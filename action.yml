@@ -55,7 +55,7 @@ runs:
 
     - name: Upload SARIF to GitHub Code Scanning
       if: inputs.format == 'sarif' && inputs.upload-sarif == 'true' && always()
-      uses: github/codeql-action/upload-sarif@2d80c1c05b6d8041cb9f2e1718508190d077bc2e # v3.28.11
+      uses: github/codeql-action/upload-sarif@38112626f97ac1fd7acf3df7ebca51f4677c1b38 # codeql-bundle-v2.27.6
       with:
         sarif_file: ${{ inputs.sarif-file }}
 
