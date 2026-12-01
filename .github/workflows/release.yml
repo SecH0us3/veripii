@@ -6,23 +6,41 @@ on:
       - "v*"
 
 permissions:
-  contents: write
-  id-token: write
-  packages: write
+  contents: read
 
 jobs:
   build-binaries:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
+            archive: tar.gz
+            ext: ""
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
+            archive: tar.gz
+            ext: ""
           - target: aarch64-apple-darwin
             os: macos-14
+            archive: tar.gz
+            ext: ""
+          - target: x86_64-apple-darwin
+            os: macos-14
+            archive: tar.gz
+            ext: ""
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+            archive: zip
+            ext: ".exe"
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            archive: zip
+            ext: ".exe"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,15 +51,43 @@ jobs:
           toolchain: "1.100.1"
           targets: ${{ matrix.target }}
 
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+
       - name: Build release binary
         run: cargo build --release --locked --target "${{ matrix.target }}" --bin veripii
 
-      - name: Package binary and checksum
+      - name: Package Unix archive and checksum
+        if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/veripii" "dist/veripii-${{ matrix.target }}"
-          sha256sum "dist/veripii-${{ matrix.target }}" > "dist/veripii-${{ matrix.target }}.sha256"
+          set -euo pipefail
+          PKG_DIR="veripii-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "stage/${PKG_DIR}" dist
+          cp "target/${{ matrix.target }}/release/veripii" "stage/${PKG_DIR}/"
+          cp LICENSE README.md "stage/${PKG_DIR}/"
+          tar -czf "dist/${PKG_DIR}.tar.gz" -C stage "${PKG_DIR}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${PKG_DIR}.tar.gz" > "${PKG_DIR}.tar.gz.sha256")
+          else
+            (cd dist && shasum -a 256 "${PKG_DIR}.tar.gz" > "${PKG_DIR}.tar.gz.sha256")
+          fi
+
+      - name: Package Windows archive and checksum
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkgDir = "veripii-$($env:GITHUB_REF_NAME)-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "stage/$pkgDir", "dist" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/veripii.exe" "stage/$pkgDir/"
+          Copy-Item "LICENSE", "README.md" "stage/$pkgDir/"
+          $zipName = "$pkgDir.zip"
+          Compress-Archive -Path "stage/$pkgDir" -DestinationPath "dist/$zipName"
+          $hash = (Get-FileHash -Algorithm SHA256 "dist/$zipName").Hash.ToLowerInvariant()
+          "$hash  $zipName" | Out-File -FilePath "dist/$zipName.sha256" -Encoding ascii -NoNewline
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -49,10 +95,13 @@ jobs:
           name: veripii-${{ matrix.target }}
           path: dist/
 
-  sbom-and-sign:
-    name: SBOM, Docker Scan & Cosign
+  release:
+    name: SBOM, Cosign & GitHub Release
     needs: build-binaries
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -63,8 +112,11 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Install Cosign
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Generate combined SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          LC_ALL=C sort dist/*.sha256 > dist/SHA256SUMS.txt
 
       - name: Generate CycloneDX SBOM
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
@@ -73,18 +125,94 @@ jobs:
           format: cyclonedx-json
           output-file: dist/veripii.sbom.cdx.json
 
-      - name: Build Docker image
-        run: docker build -t "veripii:${GITHUB_REF_NAME}" .
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign checksums and SBOM with Cosign (keyless OIDC)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in dist/SHA256SUMS.txt dist/veripii.sbom.cdx.json; do
+            cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"
+          done
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          generate_release_notes: true
+          files: dist/*
+
+  docker:
+    name: Multi-Arch Docker Image (GHCR)
+    needs: build-binaries
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+
+      - name: Build local linux/amd64 image for Trivy scan
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: veripii:scan
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
       - name: Scan Docker image with Trivy
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: "veripii:${{ github.ref_name }}"
+          image-ref: veripii:scan
           exit-code: "1"
           severity: "CRITICAL,HIGH"
 
-      - name: Sign release artifacts with Cosign (keyless OIDC)
+      - name: Build and push multi-arch Docker image
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign container image with Cosign (keyless OIDC)
+        shell: bash
         run: |
-          for f in dist/veripii-*; do
-            cosign sign-blob --yes --output-signature "${f}.sig" --output-certificate "${f}.pem" "$f"
-          done
+          set -euo pipefail
+          IMAGE_NAME="$(echo "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          cosign sign --yes "${IMAGE_NAME}@${{ steps.push.outputs.digest }}"

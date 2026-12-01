@@ -58,3 +58,45 @@ jobs:
         uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
         with:
           dockerfile: Dockerfile
+
+  secret-scan:
+    name: Secret Scan (Betterleaks)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install Betterleaks (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          curl -sSfL -o betterleaks.tar.gz \
+            "https://github.com/betterleaks/betterleaks/releases/download/v1.10.1/betterleaks_1.10.1_linux_x64.tar.gz"
+          echo "c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e  betterleaks.tar.gz" | sha256sum -c -
+          tar -xzf betterleaks.tar.gz betterleaks
+          chmod +x betterleaks
+          sudo mv betterleaks /usr/local/bin/betterleaks
+          rm -f betterleaks.tar.gz
+
+      - name: Run Betterleaks secret scan
+        id: scan
+        run: |
+          set +e
+          betterleaks git --report-format sarif --report-path betterleaks.sarif --exit-code 1 .
+          EXIT_CODE=$?
+          echo "exit_code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Upload Betterleaks SARIF to GitHub Code Scanning
+        if: always() && hashFiles('betterleaks.sarif') != ''
+        uses: github/codeql-action/upload-sarif@38112626f97ac1fd7acf3df7ebca51f4677c1b38 # codeql-bundle-v2.27.6
+        with:
+          sarif_file: betterleaks.sarif
+          category: betterleaks
+
+      - name: Enforce Betterleaks exit code
+        run: exit "${{ steps.scan.outputs.exit_code }}"

@@ -12,6 +12,34 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories and CI/CD pipe
   4. **Optional Embedded AI Decision Model (`--ai` / `--no-ai`):** runs as a dedicated Pass 2 over `UNCERTAIN` findings, outputting calibrated `p_real_pii` + `reason_code`, with prompt-injection sanitization, context-hash cache, call budget, and safe fallback to `WARN`. `HARD_BLOCK` findings can never be downgraded by AI.
 * **Live Progress (`stderr`):** single-screen colored dashboard in interactive TTYs; throttled line-by-line progress with `NO_COLOR` by default in CI/non-TTY (`--color auto|always|never`).
 
+## Installation
+
+### Prebuilt Binaries (GitHub Releases)
+
+Download the archive for your OS and architecture from [GitHub Releases](https://github.com/SecH0us3/veripii/releases):
+
+* **Linux:** `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` (`.tar.gz`)
+* **macOS:** `aarch64-apple-darwin` (Apple Silicon), `x86_64-apple-darwin` (Intel) (`.tar.gz`)
+* **Windows:** `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` (`.zip`)
+
+Verify checksums and Cosign keyless OIDC signatures before running:
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
+cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp "^https://github\.com/SecH0us3/veripii/" \
+  SHA256SUMS.txt
+```
+
+### Docker (GitHub Container Registry)
+
+Multi-arch (`linux/amd64`, `linux/arm64`) distroless images are published to GHCR:
+
+```bash
+docker run --rm -v "$PWD:/work" -w /work ghcr.io/sech0us3/veripii:latest scan fs .
+```
+
 ## Usage Examples
 
 ```bash
