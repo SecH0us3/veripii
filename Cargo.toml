@@ -43,12 +43,12 @@ toml = "0.8"
 zeroize = { version = "1.8", features = ["derive"] }
 tempfile = "3.14"
 
-veripii-core = { path = "crates/veripii-core" }
-veripii-validators = { path = "crates/veripii-validators" }
-veripii-rules = { path = "crates/veripii-rules" }
-veripii-sources = { path = "crates/veripii-sources" }
-veripii-ai = { path = "crates/veripii-ai" }
-veripii-reporters = { path = "crates/veripii-reporters" }
+veripii-core = { version = "0.1.0", path = "crates/veripii-core" }
+veripii-validators = { version = "0.1.0", path = "crates/veripii-validators" }
+veripii-rules = { version = "0.1.0", path = "crates/veripii-rules" }
+veripii-sources = { version = "0.1.0", path = "crates/veripii-sources" }
+veripii-ai = { version = "0.1.0", path = "crates/veripii-ai" }
+veripii-reporters = { version = "0.1.0", path = "crates/veripii-reporters" }
 
 [profile.release]
 debug = false
