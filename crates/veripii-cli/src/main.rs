@@ -92,6 +92,10 @@ struct GlobalOpts {
     #[arg(long, value_name = "N", default_value_t = 500, global = true)]
     max_ai_calls: usize,
 
+    /// Minimum AI probability (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays grey-zone WARN / hidden unless --show-ai-unconfirmed) [default: 0.85]
+    #[arg(long, value_name = "FLOAT", global = true)]
+    ai_threshold: Option<f32>,
+
     /// Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
     #[arg(long, value_name = "LIST", value_delimiter = ',', global = true)]
     only: Vec<String>,
@@ -328,6 +332,16 @@ fn run(cli: Cli) -> i32 {
     } else {
         "none".to_string()
     };
+    let ai_threshold = cli
+        .global
+        .ai_threshold
+        .or(file_cfg.scan.ai_threshold)
+        .unwrap_or(ScanConfig::default().block_threshold);
+    if !ai_threshold.is_finite() || !(0.0..=1.0).contains(&ai_threshold) {
+        eprintln!("config error: --ai-threshold must be between 0.0 and 1.0 (got {ai_threshold})");
+        return 2;
+    }
+
     let format_label = match cli.global.format {
         OutputFormat::Human => "human",
         OutputFormat::Jsonl => "jsonl",
@@ -347,7 +361,9 @@ fn run(cli: Cli) -> i32 {
         } else {
             "off"
         };
-        format!(" max_ai_calls={budget} show_ai_unconfirmed={unconf}")
+        format!(
+            " max_ai_calls={budget} ai_threshold={ai_threshold:.2} show_ai_unconfirmed={unconf}"
+        )
     } else {
         String::new()
     };
@@ -372,6 +388,7 @@ fn run(cli: Cli) -> i32 {
 
     let scan_cfg = ScanConfig {
         ai_enabled,
+        block_threshold: ai_threshold,
         unsafe_unredacted: cli.global.unsafe_unredacted,
         decode_base64,
         exclude_paths: file_cfg.scan.exclude_paths,

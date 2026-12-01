@@ -153,6 +153,7 @@ Options:
       --decode-base64         Decode Base64 tokens (recursion depth = 1) and scan decoded text
       --config <PATH>         Path to TOML config file (auto-loads ./veripii.toml if present)
       --max-ai-calls <N>      Max unique uncertain findings verified by AI (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>  Minimum AI probability (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays grey-zone WARN / hidden unless --show-ai-unconfirmed) [default: 0.85]
       --only <LIST>           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
       --show-ai-unconfirmed   Show AI-unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) when --ai is enabled
   -h, --help                  Print help
