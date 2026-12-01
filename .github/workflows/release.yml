@@ -18,23 +18,23 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
+            os: ubuntu-24.04 # LTS glibc compatibility for Linux binaries
             archive: tar.gz
             ext: ""
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
+            os: ubuntu-24.04-arm # LTS glibc compatibility for Linux binaries
             archive: tar.gz
             ext: ""
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: macos-26
             archive: tar.gz
             ext: ""
           - target: x86_64-apple-darwin
-            os: macos-15
+            os: macos-26
             archive: tar.gz
             ext: ""
           - target: x86_64-pc-windows-msvc
-            os: windows-2022
+            os: windows-2025
             archive: zip
             ext: ".exe"
           - target: aarch64-pc-windows-msvc
@@ -98,7 +98,7 @@ jobs:
   release:
     name: SBOM, Cosign & GitHub Release
     needs: build-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
       id-token: write
@@ -145,7 +145,7 @@ jobs:
   docker:
     name: Multi-Arch Docker Image (GHCR)
     needs: build-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       packages: write
@@ -175,7 +175,6 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
 
       - name: Build local linux/amd64 image for Trivy scan
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
