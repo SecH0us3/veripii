@@ -1,0 +1,26 @@
+[package]
+name = "veripii-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "veripii"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+clap_complete.workspace = true
+veripii-ai.workspace = true
+veripii-core.workspace = true
+veripii-reporters.workspace = true
+veripii-rules.workspace = true
+veripii-sources.workspace = true
+veripii-validators.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

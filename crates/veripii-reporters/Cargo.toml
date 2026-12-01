@@ -1,0 +1,15 @@
+[package]
+name = "veripii-reporters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+indicatif.workspace = true
+owo-colors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+veripii-core.workspace = true

@@ -1,0 +1,582 @@
+#![forbid(unsafe_code)]
+
+pub mod config;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use regex::bytes::Regex;
+use veripii_core::{
+    BaseVerdict, CategoryId, CategoryMeta, CategoryRegistry, DefaultCategoryRegistry, Rule,
+    RulePack, RuleTestCases, ValidationContext, ValidationStatus, Validator, Verdict,
+};
+
+pub struct PciRulePack;
+
+impl RulePack for PciRulePack {
+    fn pack_id(&self) -> &'static str {
+        "builtin.pci"
+    }
+
+    fn categories(&self) -> Vec<CategoryMeta> {
+        vec![CategoryMeta {
+            id: CategoryId::PCI,
+            display_name: "PCI / Payment".to_string(),
+            default_severity: Verdict::HardBlock,
+        }]
+    }
+
+    fn rules(&self) -> Vec<Rule> {
+        vec![
+            Rule {
+                id: "pci.pan".to_string(),
+                category: CategoryId::PCI,
+                description: "Payment card Primary Account Number (PAN) validated with Luhn".to_string(),
+                prefilter_literals: vec![],
+                pattern: Regex::new(r"\b(?:[2-6][0-9]{3}(?:[- ]?[0-9]{4}){3}|3[47][0-9]{2}[- ]?[0-9]{6}[- ]?[0-9]{5}|3(?:0[0-5]|[689][0-9])[0-9]{11})\b").unwrap(),
+                validator_id: Some("luhn_pan".to_string()),
+                context_keywords: vec!["card", "pan", "visa", "mastercard", "amex", "payment"]
+                    .into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::HardBlockIfValid,
+                test_cases: RuleTestCases {
+                    positive: vec!["card=4532015112830366".to_string()],
+                    negative: vec!["card=4532015112830367".to_string(), "test=4242424242424242".to_string()],
+                },
+            },
+            Rule {
+                id: "pci.iban".to_string(),
+                category: CategoryId::PCI,
+                description: "International Bank Account Number (IBAN) validated with ISO 7064 mod 97".to_string(),
+                prefilter_literals: vec![],
+                pattern: Regex::new(r"\b[A-Z]{2}[0-9]{2}(?:[ -]?[A-Z0-9]{4}){2,7}(?:[ -]?[A-Z0-9]{1,4})?\b").unwrap(),
+                validator_id: Some("iban_mod97".to_string()),
+                context_keywords: vec!["iban", "bank", "account", "swift", "sepa"]
+                    .into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::HardBlockIfValid,
+                test_cases: RuleTestCases {
+                    positive: vec!["iban=PL61109010140000071219812874".to_string()],
+                    negative: vec!["iban=PL61109010140000071219812875".to_string(), "iban=DE89370400440532013000".to_string()],
+                },
+            },
+            Rule {
+                id: "pci.cvv".to_string(),
+                category: CategoryId::PCI,
+                description: "Card verification value (CVV/CVC) with explicit context".to_string(),
+                prefilter_literals: vec!["cvv", "cvc", "cvv2", "cvc2", "security_code", "card_code"]
+                    .into_iter().map(String::from).collect(),
+                pattern: Regex::new(r#"(?i)\b(?:cvv2?|cvc2?|security[_ -]?code|card[_ -]?code)\b\s*[:=]\s*["']?[0-9]{3,4}["']?"#).unwrap(),
+                validator_id: Some("cvv_context".to_string()),
+                context_keywords: vec!["cvv", "cvc", "cvv2", "cvc2", "security_code", "card_code"]
+                    .into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["cvv=742".to_string(), "cvv2=742".to_string()],
+                    negative: vec![
+                        "port=742".to_string(),
+                        "cvv=123".to_string(),
+                        "csc_mapping_table;font-weight:800;font-weight:900".to_string(),
+                    ],
+                },
+            },
+            Rule {
+                id: "pci.us_aba".to_string(),
+                category: CategoryId::PCI,
+                description: "US ABA Routing Transit Number (context required)".to_string(),
+                prefilter_literals: vec!["aba", "routing", "rtn"]
+                    .into_iter().map(String::from).collect(),
+                pattern: Regex::new(r"\b[0-9]{9}\b").unwrap(),
+                validator_id: Some("us_aba".to_string()),
+                context_keywords: vec!["aba", "routing", "rtn", "bank"]
+                    .into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["routing=121000358".to_string()],
+                    negative: vec!["routing=121000359".to_string()],
+                },
+            },
+        ]
+    }
+}
+
+pub struct NationalIdRulePack;
+
+impl RulePack for NationalIdRulePack {
+    fn pack_id(&self) -> &'static str {
+        "builtin.national_id"
+    }
+
+    fn categories(&self) -> Vec<CategoryMeta> {
+        vec![CategoryMeta {
+            id: CategoryId::NATIONAL_ID,
+            display_name: "National IDs (US/EU)".to_string(),
+            default_severity: Verdict::HardBlock,
+        }]
+    }
+
+    fn rules(&self) -> Vec<Rule> {
+        vec![
+            Rule {
+                id: "us.ssn_dashed".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "US Social Security Number (dashed)".to_string(),
+                prefilter_literals: vec![],
+                pattern: Regex::new(r"\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b").unwrap(),
+                validator_id: Some("us_ssn".to_string()),
+                context_keywords: vec!["ssn", "social_security", "tax_id"]
+                    .into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::HardBlockIfValid,
+                test_cases: RuleTestCases {
+                    positive: vec!["ssn=123-45-6780".to_string()],
+                    negative: vec!["ssn=666-12-3456".to_string(), "ssn=123-45-6789".to_string()],
+                },
+            },
+            Rule {
+                id: "us.ssn_plain".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "US SSN without dashes (context required)".to_string(),
+                prefilter_literals: vec!["ssn", "social_security"]
+                    .into_iter().map(String::from).collect(),
+                pattern: Regex::new(r"\b[0-9]{9}\b").unwrap(),
+                validator_id: Some("us_ssn".to_string()),
+                context_keywords: vec!["ssn", "social_security"]
+                    .into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["ssn=123456780".to_string()],
+                    negative: vec!["ssn=666123456".to_string()],
+                },
+            },
+            Rule {
+                id: "us.itin".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "US Individual Taxpayer Identification Number (ITIN)".to_string(),
+                prefilter_literals: vec![],
+                pattern: Regex::new(r"\b9[0-9]{2}-[0-9]{2}-[0-9]{4}\b").unwrap(),
+                validator_id: Some("us_itin".to_string()),
+                context_keywords: vec!["itin", "tax"]
+                    .into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::HardBlockIfValid,
+                test_cases: RuleTestCases {
+                    positive: vec!["itin=912-70-1234".to_string()],
+                    negative: vec!["itin=812-70-1234".to_string()],
+                },
+            },
+            Rule {
+                id: "eu.fr_nir".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "French NIR / INSEE number (mod 97)".to_string(),
+                prefilter_literals: vec![],
+                pattern: Regex::new(r"\b[123478][ -]?[0-9]{2}[ -]?(?:0[1-9]|1[0-2]|[2-9][0-9])[ -]?(?:2[AB]|[0-9]{2})[ -]?[0-9]{3}[ -]?[0-9]{3}[ -]?[0-9]{2}\b").unwrap(),
+                validator_id: Some("fr_nir".to_string()),
+                context_keywords: vec!["nir", "insee", "secu"]
+                    .into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::HardBlockIfValid,
+                test_cases: RuleTestCases {
+                    positive: vec!["nir=2 90 03 2A 123 456 94".to_string()],
+                    negative: vec!["nir=2 90 03 2A 123 456 99".to_string()],
+                },
+            },
+            Rule {
+                id: "eu.it_cf".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Italian Codice Fiscale".to_string(),
+                prefilter_literals: vec![],
+                pattern: Regex::new(r"\b[A-Z]{6}[0-9]{2}[A-Z][0-9]{2}[A-Z][0-9]{3}[A-Z]\b").unwrap(),
+                validator_id: Some("it_codice_fiscale".to_string()),
+                context_keywords: vec!["codice_fiscale", "cf", "fiscale"]
+                    .into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::HardBlockIfValid,
+                test_cases: RuleTestCases {
+                    positive: vec!["cf=VRDGPP80A01H501U".to_string()],
+                    negative: vec!["cf=VRDGPP80A01H501A".to_string()],
+                },
+            },
+            Rule {
+                id: "eu.de_steuer_id".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "German Steuer-IdNr (context required)".to_string(),
+                prefilter_literals: vec!["steuer", "idnr", "tin"]
+                    .into_iter().map(String::from).collect(),
+                pattern: Regex::new(r"\b[1-9][0-9]{10}\b").unwrap(),
+                validator_id: Some("de_steuer_id".to_string()),
+                context_keywords: vec!["steuer", "idnr", "tin", "tax"]
+                    .into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["steuer_id=86095742719".to_string()],
+                    negative: vec!["steuer_id=86095742718".to_string()],
+                },
+            },
+            Rule {
+                id: "eu.pl_pesel".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Polish PESEL (context required)".to_string(),
+                prefilter_literals: vec!["pesel"]
+                    .into_iter().map(String::from).collect(),
+                pattern: Regex::new(r"\b[0-9]{11}\b").unwrap(),
+                validator_id: Some("pl_pesel".to_string()),
+                context_keywords: vec!["pesel"]
+                    .into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["pesel=90010112349".to_string()],
+                    negative: vec!["pesel=90010112340".to_string()],
+                },
+            },
+            Rule {
+                id: "eu.nl_bsn".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Dutch BSN (context required)".to_string(),
+                prefilter_literals: vec!["bsn", "burgerservicenummer"]
+                    .into_iter().map(String::from).collect(),
+                pattern: Regex::new(r"\b[0-9]{9}\b").unwrap(),
+                validator_id: Some("nl_bsn".to_string()),
+                context_keywords: vec!["bsn", "burgerservicenummer"]
+                    .into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["bsn=123456782".to_string()],
+                    negative: vec!["bsn=123456783".to_string()],
+                },
+            },
+            Rule {
+                id: "eu.uk_nino".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "UK National Insurance Number (NINO)".to_string(),
+                prefilter_literals: vec!["nino", "national_insurance"]
+                    .into_iter().map(String::from).collect(),
+                pattern: Regex::new(r"\b[A-CEGHJ-PR-TW-Z]{2}[ -]?[0-9]{2}[ -]?[0-9]{2}[ -]?[0-9]{2}[ -]?[A-D]\b").unwrap(),
+                validator_id: Some("uk_nino".to_string()),
+                context_keywords: vec!["nino", "national_insurance"]
+                    .into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["nino=AB 12 34 56 C".to_string()],
+                    negative: vec!["nino=QQ 12 34 56 C".to_string()],
+                },
+            },
+            Rule {
+                id: "eu.es_dni_nie".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Spanish DNI / NIE".to_string(),
+                prefilter_literals: vec!["dni", "nie", "nif"]
+                    .into_iter().map(String::from).collect(),
+                pattern: Regex::new(r"\b[XYZ0-9][0-9]{7}[ -]?[A-Z]\b").unwrap(),
+                validator_id: Some("es_dni_nie".to_string()),
+                context_keywords: vec!["dni", "nie", "nif"]
+                    .into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["nie=X1234567L".to_string()],
+                    negative: vec!["nie=X1234567A".to_string()],
+                },
+            },
+            Rule {
+                id: "eu.se_personnummer".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Swedish Personnummer (Luhn)".to_string(),
+                prefilter_literals: vec!["personnummer", "pnr"]
+                    .into_iter().map(String::from).collect(),
+                pattern: Regex::new(r"\b(?:19|20)?[0-9]{6}[-+]?[0-9]{4}\b").unwrap(),
+                validator_id: Some("se_personnummer".to_string()),
+                context_keywords: vec!["personnummer", "pnr"]
+                    .into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["personnummer=19850709-9805".to_string()],
+                    negative: vec!["personnummer=19850709-9806".to_string()],
+                },
+            },
+        ]
+    }
+}
+
+pub struct ContactRulePack;
+
+impl RulePack for ContactRulePack {
+    fn pack_id(&self) -> &'static str {
+        "builtin.contact"
+    }
+
+    fn categories(&self) -> Vec<CategoryMeta> {
+        vec![CategoryMeta {
+            id: CategoryId::CONTACT,
+            display_name: "Contacts & Personal Fields".to_string(),
+            default_severity: Verdict::Warn,
+        }]
+    }
+
+    fn rules(&self) -> Vec<Rule> {
+        vec![
+            Rule {
+                id: "contact.email".to_string(),
+                category: CategoryId::CONTACT,
+                description: "Email address (uncertain without AI verification)".to_string(),
+                prefilter_literals: vec!["@".to_string()],
+                pattern: Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").unwrap(),
+                validator_id: Some("email".to_string()),
+                context_keywords: vec![],
+                base_verdict: BaseVerdict::Uncertain,
+                test_cases: RuleTestCases {
+                    positive: vec!["email=alice.smith@acme-corp.io".to_string()],
+                    negative: vec!["email=user@example.com".to_string()],
+                },
+            },
+            Rule {
+                id: "contact.phone_e164".to_string(),
+                category: CategoryId::CONTACT,
+                description: "International phone number (E.164)".to_string(),
+                prefilter_literals: vec!["+".to_string()],
+                pattern: Regex::new(r"\+[1-9][0-9]{7,14}\b").unwrap(),
+                validator_id: Some("phone_e164".to_string()),
+                context_keywords: vec!["phone", "tel", "mobile"]
+                    .into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::Uncertain,
+                test_cases: RuleTestCases {
+                    positive: vec!["phone=+491701234567".to_string()],
+                    negative: vec!["phone=+15550199999".to_string()],
+                },
+            },
+            Rule {
+                id: "contact.person_name_field".to_string(),
+                category: CategoryId::CONTACT,
+                description: "Structured personal name / cardholder / FIO field".to_string(),
+                prefilter_literals: vec!["first_name", "full_name", "cardholder", "fio"]
+                    .into_iter().map(String::from).collect(),
+                pattern: Regex::new(r#"(?i)\b(?:first_name|full_name|cardholder|fio)\b\s*[:=]\s*["'][^"'\r\n]{3,60}["']"#).unwrap(),
+                validator_id: None,
+                context_keywords: vec![],
+                base_verdict: BaseVerdict::Uncertain,
+                test_cases: RuleTestCases {
+                    positive: vec![r#"cardholder = "Ivan Petrov""#.to_string()],
+                    negative: vec!["let x = 42;".to_string()],
+                },
+            },
+        ]
+    }
+}
+
+pub struct BinaryDumpRulePack;
+
+impl RulePack for BinaryDumpRulePack {
+    fn pack_id(&self) -> &'static str {
+        "builtin.binary_dump"
+    }
+
+    fn categories(&self) -> Vec<CategoryMeta> {
+        vec![CategoryMeta {
+            id: CategoryId::BINARY_DUMP,
+            display_name: "Binary Dumps & Databases".to_string(),
+            default_severity: Verdict::HardBlock,
+        }]
+    }
+
+    fn rules(&self) -> Vec<Rule> {
+        vec![]
+    }
+}
+
+pub fn default_rule_packs() -> Vec<Box<dyn RulePack>> {
+    vec![
+        Box::new(PciRulePack),
+        Box::new(NationalIdRulePack),
+        Box::new(ContactRulePack),
+        Box::new(BinaryDumpRulePack),
+    ]
+}
+
+pub fn load_default_rules_and_categories() -> (DefaultCategoryRegistry, Vec<Rule>) {
+    let mut reg = DefaultCategoryRegistry::new();
+    let mut rules = Vec::new();
+    for pack in default_rule_packs() {
+        for cat in pack.categories() {
+            reg.register(cat);
+        }
+        rules.extend(pack.rules());
+    }
+    (reg, rules)
+}
+
+pub fn verify_all_rules(
+    rules: &[Rule],
+    validators: &HashMap<String, Arc<dyn Validator>>,
+) -> Result<usize, Vec<String>> {
+    let mut errors = Vec::new();
+    let mut checked = 0usize;
+
+    for rule in rules {
+        for pos in &rule.test_cases.positive {
+            checked += 1;
+            let matched = eval_rule_sample(rule, pos, validators);
+            if !matched {
+                errors.push(format!("Rule '{}' positive case failed: {}", rule.id, pos));
+            }
+        }
+        for neg in &rule.test_cases.negative {
+            checked += 1;
+            let matched = eval_rule_sample(rule, neg, validators);
+            if matched {
+                errors.push(format!(
+                    "Rule '{}' negative case unexpectedly matched: {}",
+                    rule.id, neg
+                ));
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(checked)
+    } else {
+        Err(errors)
+    }
+}
+
+fn eval_rule_sample(
+    rule: &Rule,
+    sample: &str,
+    validators: &HashMap<String, Arc<dyn Validator>>,
+) -> bool {
+    let bytes = sample.as_bytes();
+    let lower = sample.to_ascii_lowercase();
+    let has_kw = rule
+        .context_keywords
+        .iter()
+        .any(|kw| lower.contains(&kw.to_ascii_lowercase()));
+
+    for m in rule.pattern.find_iter(bytes) {
+        let cand = String::from_utf8_lossy(m.as_bytes());
+        let status = if let Some(ref vid) = rule.validator_id {
+            if let Some(v) = validators.get(vid) {
+                let ctx = ValidationContext {
+                    line_bytes: bytes,
+                    path: Path::new("rule_check.txt"),
+                    has_context_keyword: has_kw,
+                };
+                v.validate(&cand, &ctx)
+            } else {
+                ValidationStatus::Valid
+            }
+        } else {
+            ValidationStatus::Valid
+        };
+        if status == ValidationStatus::Valid {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn filter_rules_by_only(
+    all_rules: Vec<Rule>,
+    cats: &DefaultCategoryRegistry,
+    only_tokens: &[String],
+) -> Result<(Vec<Rule>, bool), String> {
+    if only_tokens.is_empty() {
+        return Ok((all_rules, true));
+    }
+
+    let mut selected_categories = std::collections::HashSet::new();
+    let mut selected_rule_ids = std::collections::HashSet::new();
+    let mut scan_binaries = false;
+
+    for raw_tok in only_tokens {
+        let tok = raw_tok.trim().to_ascii_lowercase();
+        if tok.is_empty() {
+            continue;
+        }
+
+        if matches!(tok.as_str(), "binary_dump" | "binary" | "binaries") {
+            selected_categories.insert("binary_dump".to_string());
+            scan_binaries = true;
+            continue;
+        }
+
+        if cats
+            .all()
+            .iter()
+            .any(|c| c.id.as_str().eq_ignore_ascii_case(&tok))
+        {
+            selected_categories.insert(tok);
+            continue;
+        }
+
+        if let Some(matched) = all_rules.iter().find(|r| r.id.eq_ignore_ascii_case(&tok)) {
+            selected_rule_ids.insert(matched.id.clone());
+            continue;
+        }
+
+        let alias_rules: &[&str] = match tok.as_str() {
+            "email" | "emails" => &["contact.email"],
+            "phone" | "phones" => &["contact.phone_e164"],
+            "name" | "names" => &["contact.person_name_field"],
+            "pan" | "card" | "cards" => &["pci.pan"],
+            "iban" => &["pci.iban"],
+            "cvv" | "cvc" => &["pci.cvv"],
+            "aba" => &["pci.us_aba"],
+            "ssn" => &["us.ssn_dashed", "us.ssn_plain"],
+            "itin" => &["us.itin"],
+            "nir" => &["eu.fr_nir"],
+            "cf" => &["eu.it_cf"],
+            "steuer" => &["eu.de_steuer_id"],
+            "pesel" => &["eu.pl_pesel"],
+            "bsn" => &["eu.nl_bsn"],
+            "nino" => &["eu.uk_nino"],
+            "dni" | "nie" => &["eu.es_dni_nie"],
+            "personnummer" => &["eu.se_personnummer"],
+            _ => {
+                return Err(format!(
+                    "unknown analyzer '{raw_tok}'. Run 'veripii rules list' to see available categories, aliases, and rule IDs."
+                ));
+            }
+        };
+
+        for &id in alias_rules {
+            selected_rule_ids.insert(id.to_string());
+        }
+    }
+
+    let filtered = all_rules
+        .into_iter()
+        .filter(|r| {
+            selected_categories.contains(&r.category.as_str().to_ascii_lowercase())
+                || selected_rule_ids.contains(&r.id)
+        })
+        .collect();
+
+    Ok((filtered, scan_binaries))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_builtin_rules_pass_self_check() {
+        let (_cats, rules) = load_default_rules_and_categories();
+        let validators = veripii_validators::default_validators();
+        let res = verify_all_rules(&rules, &validators);
+        assert!(res.is_ok(), "rule check errors: {:?}", res.err());
+        assert!(res.unwrap() >= 30);
+    }
+
+    #[test]
+    fn filter_rules_by_only_supports_aliases_categories_and_rejects_unknown() {
+        let (cats, rules) = load_default_rules_and_categories();
+
+        let (email_phone, bin1) =
+            filter_rules_by_only(rules.clone(), &cats, &["email".into(), "phone".into()]).unwrap();
+        assert!(!bin1);
+        assert_eq!(email_phone.len(), 2);
+        assert!(email_phone.iter().any(|r| r.id == "contact.email"));
+        assert!(email_phone.iter().any(|r| r.id == "contact.phone_e164"));
+
+        let (pci_only, bin2) = filter_rules_by_only(rules.clone(), &cats, &["pci".into()]).unwrap();
+        assert!(!bin2);
+        assert!(pci_only.iter().all(|r| r.category == CategoryId::PCI));
+        assert!(pci_only.len() >= 4);
+
+        let err = filter_rules_by_only(rules, &cats, &["unknown_thing".into()]).unwrap_err();
+        assert!(err.contains("unknown analyzer 'unknown_thing'"));
+    }
+}

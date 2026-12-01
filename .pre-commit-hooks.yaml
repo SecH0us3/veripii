@@ -1,0 +1,15 @@
+- id: veripii-staged
+  name: veripii (staged PII/PCI scan)
+  description: Fast deterministic offline PII/PCI scan on git staged changes
+  entry: veripii scan git --mode staged --no-ai
+  language: system
+  pass_filenames: false
+  stages: [pre-commit]
+
+- id: veripii-staged-ai
+  name: veripii (staged PII/PCI scan with AI verification)
+  description: Offline PII/PCI scan on git staged changes with embedded Decision Model
+  entry: veripii scan git --mode staged --ai
+  language: system
+  pass_filenames: false
+  stages: [pre-commit]

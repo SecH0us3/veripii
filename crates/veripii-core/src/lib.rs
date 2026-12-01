@@ -1,0 +1,21 @@
+#![forbid(unsafe_code)]
+
+pub mod category;
+pub mod model;
+pub mod pipeline;
+pub mod sensitive;
+pub mod traits;
+
+pub use category::{CategoryId, CategoryMeta, CategoryRegistry, DefaultCategoryRegistry};
+pub use model::{
+    BaseVerdict, BinaryKind, Finding, GitDiffMode, Location, ReasonCode, Rule, RuleTestCases,
+    ScanSummary, ScanUnit, ValidationContext, ValidationStatus, Verdict, VerificationDecision,
+    VerificationRequest,
+};
+pub use pipeline::{ScanConfig, ScanEngine};
+pub use sensitive::{RedactedMatch, SensitiveText};
+pub use traits::{
+    NoopVerifier, ProgressEvent, ProgressSink, ReportError, Reporter, ReporterFactory,
+    ReporterOptions, ReporterRegistry, RulePack, SilentProgressSink, Source, SourceDescriptor,
+    SourceError, SourceOptions, SourceRegistry, Validator, Verifier, VerifyError,
+};

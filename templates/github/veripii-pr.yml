@@ -1,0 +1,36 @@
+name: veripii PR Scan
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  pii-pci-scan:
+    name: Offline PII/PCI Scan (Per-Commit)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout full PR history
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Run veripii (no-network, AI enabled)
+        run: |
+          set +e
+          veripii --ai --format sarif scan ci > veripii.sarif
+          EXIT_CODE=$?
+          echo "VERIPII_EXIT=${EXIT_CODE}" >> "$GITHUB_ENV"
+          exit 0
+
+      - name: Upload SARIF to GitHub Security
+        if: always()
+        uses: github/codeql-action/upload-sarif@2d80c1c05b6d8041cb9f2e1718508190d077bc2e # v3.28.11
+        with:
+          sarif_file: veripii.sarif
+
+      - name: Fail on BLOCK findings
+        run: exit "${VERIPII_EXIT}"

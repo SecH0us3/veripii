@@ -1,0 +1,97 @@
+use std::io::Write;
+
+use veripii_core::{Finding, ReportError, Reporter, ScanSummary, Verdict};
+
+pub struct MarkdownReporter<W: Write> {
+    writer: W,
+    warn_exit_code: bool,
+    fail_on_inline_allow: bool,
+    ai_enabled: bool,
+    show_ai_unconfirmed: bool,
+    findings: Vec<Finding>,
+}
+
+impl<W: Write> MarkdownReporter<W> {
+    pub fn new(
+        writer: W,
+        warn_exit_code: bool,
+        fail_on_inline_allow: bool,
+        ai_enabled: bool,
+        show_ai_unconfirmed: bool,
+    ) -> Self {
+        Self {
+            writer,
+            warn_exit_code,
+            fail_on_inline_allow,
+            ai_enabled,
+            show_ai_unconfirmed,
+            findings: Vec::new(),
+        }
+    }
+}
+
+fn escape_md_cell(s: &str) -> String {
+    s.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
+impl<W: Write> Reporter for MarkdownReporter<W> {
+    fn write_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
+        if crate::should_display_finding(finding.verdict, self.ai_enabled, self.show_ai_unconfirmed)
+        {
+            self.findings.push(finding.clone());
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, summary: &ScanSummary) -> Result<(), ReportError> {
+        let code = summary.exit_code(self.warn_exit_code, self.fail_on_inline_allow);
+        writeln!(self.writer, "# veripii Scan Report\n")?;
+        writeln!(
+            self.writer,
+            "- **Outcome:** `exit={code}`\n- **Units scanned:** {}\n- **Bytes scanned:** {}\n- **Hard Blocks:** {} | **Blocks:** {} | **Warns:** {} | **AI Checked:** {} | **AI Confirmed:** {} | **Suppressed by AI:** {} | **Ignored:** {}\n",
+            summary.units_scanned,
+            summary.bytes_scanned,
+            summary.hard_blocks,
+            summary.blocks,
+            summary.warns,
+            summary.ai_checked,
+            summary.ai_confirmed,
+            summary.suppressed_by_ai,
+            summary.ignored,
+        )?;
+
+        if self.findings.is_empty() {
+            writeln!(self.writer, "_No blocking or warning findings detected._")?;
+            return Ok(());
+        }
+
+        writeln!(
+            self.writer,
+            "| Verdict | Rule | Category | Location | Details |"
+        )?;
+        writeln!(self.writer, "| :--- | :--- | :--- | :--- | :--- |")?;
+        for f in &self.findings {
+            let verdict = match f.verdict {
+                Verdict::HardBlock => "`HARD_BLOCK`",
+                Verdict::Block => "`BLOCK`",
+                Verdict::Warn => "`WARN`",
+                Verdict::SuppressedByAi => "`SUPPRESSED_BY_AI`",
+                Verdict::Ignored => "`IGNORED`",
+            };
+            let line = f.location.line.map(|l| format!(":{l}")).unwrap_or_default();
+            let loc = format!("{}{}", f.location.path.display(), line);
+            let mut details = format!("len={}, fp=`{}`", f.redacted.length, f.redacted.fingerprint);
+            if let Some(ref preview) = f.redacted.preview {
+                details.push_str(&format!(", `{}`", escape_md_cell(preview)));
+            }
+            writeln!(
+                self.writer,
+                "| {verdict} | `{}` | `{}` | `{}` | {details} |",
+                escape_md_cell(&f.rule_id),
+                escape_md_cell(f.category.as_str()),
+                escape_md_cell(&loc),
+            )?;
+        }
+        Ok(())
+    }
+}

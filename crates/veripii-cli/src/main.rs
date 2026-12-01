@@ -1,0 +1,637 @@
+#![forbid(unsafe_code)]
+
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use veripii_ai::{
+    EmbeddedDecisionVerifier, GuardConfig, GuardedVerifier, append_model_payload,
+    read_appended_payload, verify_file_sha256,
+};
+use veripii_core::{
+    CategoryRegistry, GitDiffMode, NoopVerifier, ReporterOptions, ReporterRegistry, ScanConfig,
+    ScanEngine, SourceOptions, SourceRegistry, Verifier,
+};
+use veripii_reporters::{
+    ColorChoice, DefaultReporterRegistry, create_progress_sink, should_use_color,
+};
+use veripii_rules::config::{VeripiiConfig, apply_config};
+use veripii_sources::{DefaultSourceRegistry, GitHistorySource};
+
+#[derive(Parser)]
+#[command(
+    name = "veripii",
+    version,
+    about = "Autonomous offline PII/PCI scanner for Git & CI/CD",
+    after_help = "\
+Exit codes:
+  0  Clean (or only WARN findings when --warn-exit-code is not set)
+  1  HARD_BLOCK or BLOCK findings present (or veripii:allow with --fail-on-inline-allow)
+  2  Configuration, git (e.g. shallow clone), or runtime error
+  3  WARN findings present when --warn-exit-code is enabled (e.g. GitLab allow_failure)
+
+Examples:
+  cat export.csv | veripii --format sarif > report.sarif
+  veripii scan fs ./src
+  veripii --only email,phone scan fs ./src
+  veripii scan git --base origin/main --head HEAD
+  veripii --ai --warn-exit-code scan ci"
+)]
+struct Cli {
+    #[command(flatten)]
+    global: GlobalOpts,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Args, Clone)]
+struct GlobalOpts {
+    /// Output report format written to stdout (progress always goes to stderr)
+    #[arg(long, value_enum, default_value_t = OutputFormat::Human, global = true)]
+    format: OutputFormat,
+
+    /// Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set)
+    #[arg(long, value_enum, default_value_t = CliColor::Auto, global = true)]
+    color: CliColor,
+
+    /// Suppress live progress output on stderr
+    #[arg(long, global = true)]
+    quiet: bool,
+
+    /// Enable embedded offline AI Decision Model (Pass 2 verification of UNCERTAIN findings)
+    #[arg(long, global = true)]
+    ai: bool,
+
+    /// Force-disable AI verification even if enabled in veripii.toml
+    #[arg(long, global = true)]
+    no_ai: bool,
+
+    /// Exit with code 3 instead of 0 when WARN findings remain
+    #[arg(long, global = true)]
+    warn_exit_code: bool,
+
+    /// Exit with code 1 if any inline `veripii:allow` suppression is used
+    #[arg(long, global = true)]
+    fail_on_inline_allow: bool,
+
+    /// LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human & jsonl). NEVER enable in CI/CD logs; SARIF always stays redacted
+    #[arg(long, global = true)]
+    unsafe_unredacted: bool,
+
+    /// Decode Base64 tokens (recursion depth = 1) and scan decoded text
+    #[arg(long, global = true)]
+    decode_base64: bool,
+
+    /// Path to TOML config file (auto-loads ./veripii.toml if present)
+    #[arg(long, value_name = "PATH", global = true)]
+    config: Option<PathBuf>,
+
+    /// Max unique uncertain findings verified by AI (0 = unlimited; protects CI runners from timeouts)
+    #[arg(long, value_name = "N", default_value_t = 500, global = true)]
+    max_ai_calls: usize,
+
+    /// Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+    #[arg(long, value_name = "LIST", value_delimiter = ',', global = true)]
+    only: Vec<String>,
+
+    /// Show AI-unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) when --ai is enabled
+    #[arg(long, global = true)]
+    show_ai_unconfirmed: bool,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
+enum OutputFormat {
+    Human,
+    Jsonl,
+    Json,
+    Sarif,
+    #[value(alias = "md")]
+    Markdown,
+    Html,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
+enum CliColor {
+    Auto,
+    Always,
+    Never,
+}
+
+impl From<CliColor> for ColorChoice {
+    fn from(value: CliColor) -> Self {
+        match value {
+            CliColor::Auto => ColorChoice::Auto,
+            CliColor::Always => ColorChoice::Always,
+            CliColor::Never => ColorChoice::Never,
+        }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
+enum CliGitMode {
+    Commits,
+    NetDiff,
+    Staged,
+}
+
+impl From<CliGitMode> for GitDiffMode {
+    fn from(value: CliGitMode) -> Self {
+        match value {
+            CliGitMode::Commits => GitDiffMode::PerCommit,
+            CliGitMode::NetDiff => GitDiffMode::NetDiff,
+            CliGitMode::Staged => GitDiffMode::Staged,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Scan a specific source (fs, git, stdin, ci, or '-' for stdin)
+    Scan {
+        #[command(subcommand)]
+        target: Option<ScanTarget>,
+        /// Shorthand target (e.g. '-' for stdin or path for fs)
+        #[arg(value_name = "TARGET")]
+        raw_target: Option<String>,
+    },
+    /// Verify all built-in rules and test cases
+    Rules {
+        #[command(subcommand)]
+        action: RulesAction,
+    },
+    /// Validate veripii.toml configuration and run rule self-tests
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// Inspect and verify embedded or external AI decision model weights
+    Models {
+        #[command(subcommand)]
+        action: ModelsAction,
+    },
+    /// Generate shell autocompletion script for fish, zsh, bash, elvish, or powershell
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+}
+
+#[derive(Subcommand)]
+enum ScanTarget {
+    /// Scan local filesystem directory or file (.gitignore aware)
+    Fs {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
+    /// Scan Git diff / commit range or full history
+    Git {
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long)]
+        head: Option<String>,
+        #[arg(long, value_enum, default_value_t = CliGitMode::Commits)]
+        mode: CliGitMode,
+        #[arg(long)]
+        all_history: bool,
+    },
+    /// Scan data piped via stdin
+    Stdin {
+        #[arg(long)]
+        name: Option<PathBuf>,
+    },
+    /// Auto-detect GitHub Actions / GitLab CI PR/MR range
+    Ci {
+        #[arg(default_value = ".")]
+        repo: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum RulesAction {
+    /// Compile all rules and run built-in positive/negative self-tests
+    Check,
+    /// List all available categories, aliases, and rule IDs for use with --only
+    List,
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Load config, compile custom + built-in rules, and run self-tests
+    Check,
+}
+
+#[derive(Subcommand)]
+enum ModelsAction {
+    /// Print embedded decision model metadata and SHA-256
+    Info,
+    /// Verify external model weights file against expected SHA-256
+    Verify {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        sha256: String,
+    },
+    /// Pack external model weights into a single-file binary (appended payload + SHA-256)
+    Pack {
+        #[arg(long)]
+        binary: PathBuf,
+        #[arg(long)]
+        weights: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
+}
+
+fn main() -> ExitCode {
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_else(|| "unknown".to_string());
+        eprintln!("veripii internal error at {loc} (details redacted for zero-leak safety)");
+    }));
+
+    let cli = Cli::parse();
+    let code = run(cli);
+    ExitCode::from(code as u8)
+}
+
+fn run(cli: Cli) -> i32 {
+    if let Some(Commands::Rules { action }) = &cli.command {
+        return match action {
+            RulesAction::Check => run_config_check(cli.global.config.as_deref()),
+            RulesAction::List => run_rules_list(cli.global.config.as_deref()),
+        };
+    }
+    if let Some(Commands::Config {
+        action: ConfigAction::Check,
+    }) = cli.command
+    {
+        return run_config_check(cli.global.config.as_deref());
+    }
+    if let Some(Commands::Models { action }) = cli.command {
+        return run_models_cmd(action);
+    }
+    if let Some(Commands::Completions { shell }) = cli.command {
+        let mut cmd = Cli::command();
+        clap_complete::generate(shell, &mut cmd, "veripii", &mut std::io::stdout());
+        return 0;
+    }
+
+    let (file_cfg, cats, all_rules) = match load_effective_rules(cli.global.config.as_deref()) {
+        Ok(res) => res,
+        Err(msg) => {
+            eprintln!("config error: {msg}");
+            return 2;
+        }
+    };
+
+    let (rules, scan_binaries) =
+        match veripii_rules::filter_rules_by_only(all_rules, &cats, &cli.global.only) {
+            Ok(res) => res,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return 2;
+            }
+        };
+
+    let registry = DefaultSourceRegistry::default();
+    let source = match resolve_source(&registry, &cli.command) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+
+    let validators = veripii_validators::default_validators();
+    let engine = ScanEngine::new(rules, validators);
+
+    let ai_enabled = if cli.global.no_ai {
+        false
+    } else {
+        cli.global.ai || file_cfg.scan.ai_enabled.unwrap_or(false)
+    };
+    let decode_base64 = cli.global.decode_base64 || file_cfg.scan.decode_base64.unwrap_or(false);
+    let warn_exit_code = cli.global.warn_exit_code || file_cfg.scan.warn_exit_code.unwrap_or(false);
+    let fail_on_inline_allow =
+        cli.global.fail_on_inline_allow || file_cfg.scan.fail_on_inline_allow.unwrap_or(false);
+
+    let config_label = if let Some(ref p) = cli.global.config {
+        p.display().to_string()
+    } else if std::path::Path::new("veripii.toml").exists() {
+        "veripii.toml".to_string()
+    } else {
+        "none".to_string()
+    };
+    let format_label = match cli.global.format {
+        OutputFormat::Human => "human",
+        OutputFormat::Jsonl => "jsonl",
+        OutputFormat::Json => "json",
+        OutputFormat::Sarif => "sarif",
+        OutputFormat::Markdown => "markdown",
+        OutputFormat::Html => "html",
+    };
+    let ai_budget_label = if ai_enabled {
+        let budget = if cli.global.max_ai_calls == 0 {
+            "unlimited".to_string()
+        } else {
+            cli.global.max_ai_calls.to_string()
+        };
+        let unconf = if cli.global.show_ai_unconfirmed {
+            "on"
+        } else {
+            "off"
+        };
+        format!(" max_ai_calls={budget} show_ai_unconfirmed={unconf}")
+    } else {
+        String::new()
+    };
+    let only_label = if cli.global.only.is_empty() {
+        "all".to_string()
+    } else {
+        cli.global.only.join(",")
+    };
+    let effective_flags_summary = format!(
+        "format={format_label} only={only_label} ai={}{} base64={} warn_exit_code={} fail_on_inline_allow={} redacted={} config={config_label}",
+        if ai_enabled { "on" } else { "off" },
+        ai_budget_label,
+        if decode_base64 { "on" } else { "off" },
+        if warn_exit_code { "on" } else { "off" },
+        if fail_on_inline_allow { "on" } else { "off" },
+        if cli.global.unsafe_unredacted {
+            "off(UNSAFE)"
+        } else {
+            "on"
+        },
+    );
+
+    let scan_cfg = ScanConfig {
+        ai_enabled,
+        unsafe_unredacted: cli.global.unsafe_unredacted,
+        decode_base64,
+        exclude_paths: file_cfg.scan.exclude_paths,
+        custom_synthetic_values: file_cfg.allowlist.synthetic_values,
+        max_ai_calls: cli.global.max_ai_calls,
+        scan_binaries,
+        effective_flags_summary: Some(effective_flags_summary),
+        ..ScanConfig::default()
+    };
+
+    if cli.global.unsafe_unredacted {
+        eprintln!(
+            "WARNING: --unsafe-unredacted is enabled; raw PII/PCI values will be printed (do NOT use in CI/CD logs)."
+        );
+    }
+
+    let color_choice: ColorChoice = cli.global.color.into();
+    let progress = create_progress_sink(cli.global.quiet, color_choice);
+
+    let stdout = std::io::stdout();
+    let use_stdout_color = should_use_color(color_choice, stdout.is_terminal());
+    let reporter_registry = DefaultReporterRegistry::default();
+    let reporter_opts = ReporterOptions {
+        use_color: use_stdout_color,
+        warn_exit_code,
+        fail_on_inline_allow,
+        ai_enabled,
+        show_ai_unconfirmed: cli.global.show_ai_unconfirmed,
+    };
+    let mut reporter =
+        match reporter_registry.create(format_label, Box::new(stdout.lock()), &reporter_opts) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("reporter error: {e}");
+                return 2;
+            }
+        };
+
+    let verifier: Box<dyn Verifier> = if ai_enabled {
+        Box::new(GuardedVerifier::new(
+            EmbeddedDecisionVerifier::default(),
+            GuardConfig {
+                max_calls: cli.global.max_ai_calls,
+                ..GuardConfig::default()
+            },
+        ))
+    } else {
+        Box::new(NoopVerifier)
+    };
+
+    match engine.run(
+        source.as_ref(),
+        verifier.as_ref(),
+        progress.as_ref(),
+        reporter.as_mut(),
+        &scan_cfg,
+    ) {
+        Ok(summary) => summary.exit_code(warn_exit_code, fail_on_inline_allow),
+        Err(e) => {
+            eprintln!("scan error: {e}");
+            2
+        }
+    }
+}
+
+fn resolve_source(
+    registry: &DefaultSourceRegistry,
+    command: &Option<Commands>,
+) -> Result<Box<dyn veripii_core::Source>, veripii_core::SourceError> {
+    match command {
+        None => registry.resolve(None, &SourceOptions::default()),
+        Some(Commands::Scan { target, raw_target }) => match target {
+            Some(ScanTarget::Fs { path }) => {
+                let target_str = format!("fs://{}", path.display());
+                registry.resolve(Some(&target_str), &SourceOptions::default())
+            }
+            Some(ScanTarget::Git {
+                repo,
+                base,
+                head,
+                mode,
+                all_history,
+            }) => {
+                if *all_history {
+                    return Ok(Box::new(GitHistorySource::new(repo, None)));
+                }
+                let opts = SourceOptions {
+                    base_ref: base.clone(),
+                    head_ref: head.clone(),
+                    diff_mode: Some((*mode).into()),
+                    ..SourceOptions::default()
+                };
+                let target_str = format!("git://{}", repo.display());
+                registry.resolve(Some(&target_str), &opts)
+            }
+            Some(ScanTarget::Stdin { name }) => {
+                let opts = SourceOptions {
+                    virtual_name: name.clone(),
+                    ..SourceOptions::default()
+                };
+                registry.resolve(Some("stdin://"), &opts)
+            }
+            Some(ScanTarget::Ci { repo }) => {
+                let target_str = format!("ci://{}", repo.display());
+                registry.resolve(Some(&target_str), &SourceOptions::default())
+            }
+            None => registry.resolve(raw_target.as_deref(), &SourceOptions::default()),
+        },
+        Some(
+            Commands::Rules { .. }
+            | Commands::Config { .. }
+            | Commands::Models { .. }
+            | Commands::Completions { .. },
+        ) => {
+            unreachable!()
+        }
+    }
+}
+
+fn load_effective_rules(
+    explicit_config: Option<&std::path::Path>,
+) -> Result<
+    (
+        VeripiiConfig,
+        veripii_core::DefaultCategoryRegistry,
+        Vec<veripii_core::Rule>,
+    ),
+    String,
+> {
+    let (mut cats, mut rules) = veripii_rules::load_default_rules_and_categories();
+    let cfg = if let Some(path) = explicit_config {
+        VeripiiConfig::from_file(path).map_err(|e| e.to_string())?
+    } else {
+        let default_path = std::path::Path::new("veripii.toml");
+        if default_path.exists() {
+            VeripiiConfig::from_file(default_path).map_err(|e| e.to_string())?
+        } else {
+            VeripiiConfig::default()
+        }
+    };
+    apply_config(&cfg, &mut cats, &mut rules).map_err(|e| e.to_string())?;
+    Ok((cfg, cats, rules))
+}
+
+fn run_config_check(explicit_config: Option<&std::path::Path>) -> i32 {
+    let (_cfg, _cats, rules) = match load_effective_rules(explicit_config) {
+        Ok(res) => res,
+        Err(msg) => {
+            eprintln!("FAIL: {msg}");
+            return 2;
+        }
+    };
+    let validators = veripii_validators::default_validators();
+    match veripii_rules::verify_all_rules(&rules, &validators) {
+        Ok(count) => {
+            println!(
+                "OK: {} rules verified ({} test cases passed)",
+                rules.len(),
+                count
+            );
+            0
+        }
+        Err(errors) => {
+            for err in errors {
+                eprintln!("FAIL: {err}");
+            }
+            2
+        }
+    }
+}
+
+fn run_rules_list(explicit_config: Option<&std::path::Path>) -> i32 {
+    let (_cfg, cats, rules) = match load_effective_rules(explicit_config) {
+        Ok(res) => res,
+        Err(msg) => {
+            eprintln!("FAIL: {msg}");
+            return 2;
+        }
+    };
+    println!("Categories:");
+    for c in cats.all() {
+        println!("  {:<14} {}", c.id.as_str(), c.display_name);
+    }
+    println!("\nShort aliases (--only):");
+    println!(
+        "  email, phone, name, card/pan, iban, cvv, aba, ssn, itin, nir, cf, steuer, pesel, bsn, nino, dni/nie, personnummer, binary"
+    );
+    println!("\nRules:");
+    for r in rules {
+        println!("  {:<26} [{}] {}", r.id, r.category, r.description);
+    }
+    0
+}
+
+fn run_models_cmd(action: ModelsAction) -> i32 {
+    match action {
+        ModelsAction::Info => {
+            let verifier = EmbeddedDecisionVerifier::default();
+            let exe_status = std::env::current_exe()
+                .ok()
+                .and_then(|p| read_appended_payload(&p).ok())
+                .flatten()
+                .map(|b| format!("appended ({} bytes)", b.len()))
+                .unwrap_or_else(|| "builtin-weights".to_string());
+            println!("model_id: {}", verifier.id());
+            println!("sha256:   {}", verifier.model_sha256());
+            println!("payload:  {exe_status}");
+            0
+        }
+        ModelsAction::Verify { file, sha256 } => match verify_file_sha256(&file, &sha256) {
+            Ok(actual) => {
+                println!("OK: {} sha256={actual}", file.display());
+                0
+            }
+            Err(e) => {
+                eprintln!("FAIL: {e}");
+                2
+            }
+        },
+        ModelsAction::Pack {
+            binary,
+            weights,
+            output,
+        } => run_models_pack(&binary, &weights, &output),
+    }
+}
+
+fn run_models_pack(binary: &PathBuf, weights: &PathBuf, output: &PathBuf) -> i32 {
+    if let Err(e) = std::fs::copy(binary, output) {
+        eprintln!("FAIL: failed to copy binary: {e}");
+        return 2;
+    }
+    let weights_bytes = match std::fs::read(weights) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("FAIL: failed to read weights: {e}");
+            return 2;
+        }
+    };
+    let digest = match append_model_payload(output, &weights_bytes) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("FAIL: failed to append payload: {e}");
+            return 2;
+        }
+    };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(output, std::fs::Permissions::from_mode(0o755)) {
+            eprintln!("FAIL: failed to set permissions: {e}");
+            return 2;
+        }
+    }
+
+    println!(
+        "OK: packed {} ({} bytes payload, sha256={digest})",
+        output.display(),
+        weights_bytes.len()
+    );
+    0
+}

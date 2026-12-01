@@ -1,0 +1,64 @@
+name: "veripii PII/PCI Scanner"
+description: "Autonomous offline PII/PCI scanner for Git & CI/CD with native checksums and embedded Decision Model"
+branding:
+  icon: "shield"
+  color: "red"
+
+inputs:
+  ai:
+    description: "Enable embedded offline AI Decision Model (--ai)"
+    required: false
+    default: "false"
+  format:
+    description: "Output format (human, jsonl, sarif)"
+    required: false
+    default: "sarif"
+  warn-exit-code:
+    description: "Return exit code 3 when WARN findings are present"
+    required: false
+    default: "false"
+  upload-sarif:
+    description: "Upload SARIF report to GitHub Code Scanning"
+    required: false
+    default: "true"
+  sarif-file:
+    description: "Path to write SARIF output when format=sarif"
+    required: false
+    default: "veripii.sarif"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run veripii CI scan
+      id: scan
+      shell: bash
+      run: |
+        set +e
+        FLAGS=(--format "${{ inputs.format }}")
+        if [ "${{ inputs.ai }}" = "true" ]; then
+          FLAGS+=(--ai)
+        else
+          FLAGS+=(--no-ai)
+        fi
+        if [ "${{ inputs.warn-exit-code }}" = "true" ]; then
+          FLAGS+=(--warn-exit-code)
+        fi
+        if [ "${{ inputs.format }}" = "sarif" ]; then
+          veripii "${FLAGS[@]}" scan ci > "${{ inputs.sarif-file }}"
+          EXIT_CODE=$?
+        else
+          veripii "${FLAGS[@]}" scan ci
+          EXIT_CODE=$?
+        fi
+        echo "exit_code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+        exit 0
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: inputs.format == 'sarif' && inputs.upload-sarif == 'true' && always()
+      uses: github/codeql-action/upload-sarif@2d80c1c05b6d8041cb9f2e1718508190d077bc2e # v3.28.11
+      with:
+        sarif_file: ${{ inputs.sarif-file }}
+
+    - name: Enforce veripii exit code
+      shell: bash
+      run: exit "${{ steps.scan.outputs.exit_code }}"

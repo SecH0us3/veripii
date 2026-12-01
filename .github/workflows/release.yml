@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+  packages: write
+
+jobs:
+  build-binaries:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d907a0b0e2e3d03f64f7b0a9b47151b5a90 # master
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target "${{ matrix.target }}" --bin veripii
+
+      - name: Package binary and checksum
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/veripii" "dist/veripii-${{ matrix.target }}"
+          sha256sum "dist/veripii-${{ matrix.target }}" > "dist/veripii-${{ matrix.target }}.sha256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b3886735517a6d9 # v4.6.2
+        with:
+          name: veripii-${{ matrix.target }}
+          path: dist/
+
+  sbom-and-sign:
+    name: SBOM, Docker Scan & Cosign
+    needs: build-binaries
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc29e # v4.2.1
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@3454372f29500a442c0c40f950f4c9288488ab7e # v3.8.1
+
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@78fc58e266e87a38d4190b0135a2a42d5239ca29 # v0.19.0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: dist/veripii.sbom.cdx.json
+
+      - name: Build & Scan Docker image with Trivy
+        run: |
+          docker build -t "veripii:${GITHUB_REF_NAME}" .
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy@sha256:49a6f4704793c01e7f480e79e8d3fb33f4a1983f3d32b7a98c84a83f0b61a442 \
+            image --exit-code 1 --severity CRITICAL,HIGH "veripii:${GITHUB_REF_NAME}"
+
+      - name: Sign release artifacts with Cosign (keyless OIDC)
+        run: |
+          for f in dist/veripii-*; do
+            cosign sign-blob --yes --output-signature "${f}.sig" --output-certificate "${f}.pem" "$f"
+          done

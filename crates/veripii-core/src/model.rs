@@ -1,0 +1,254 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::category::CategoryId;
+use crate::sensitive::{RedactedMatch, SensitiveText};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Location {
+    pub path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_oid: Option<String>,
+    pub is_binary: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BinaryKind {
+    SqliteDb,
+    PgDump,
+    Excel,
+    Parquet,
+    Archive,
+    DatabaseBackup,
+}
+
+impl BinaryKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SqliteDb => "sqlite_db",
+            Self::PgDump => "pg_dump",
+            Self::Excel => "excel",
+            Self::Parquet => "parquet",
+            Self::Archive => "archive",
+            Self::DatabaseBackup => "database_backup",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitDiffMode {
+    /// По умолчанию: патч и сообщение каждого коммита в `base..head` (как Gitleaks/Betterleaks)
+    PerCommit,
+    /// Итоговый дифф `merge-base(base, head)..head` (как Semgrep)
+    NetDiff,
+    /// Только staged-изменения в индексе (для pre-commit)
+    Staged,
+}
+
+pub enum ScanUnit {
+    Text {
+        location: Location,
+        /// Сырые байты (может быть невалидный UTF-8)
+        content: Vec<u8>,
+        /// Номера реально добавленных строк (1-based; None = весь файл)
+        added_lines: Option<Vec<u32>>,
+    },
+    BinaryArtifact {
+        location: Location,
+        detected_kind: BinaryKind,
+        size_bytes: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationStatus {
+    Valid,
+    SyntheticTest,
+    Invalid,
+}
+
+pub struct ValidationContext<'a> {
+    pub line_bytes: &'a [u8],
+    pub path: &'a Path,
+    pub has_context_keyword: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseVerdict {
+    HardBlockIfValid,
+    ContextRequired,
+    Uncertain,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuleTestCases {
+    pub positive: Vec<String>,
+    pub negative: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Rule {
+    pub id: String,
+    pub category: CategoryId,
+    pub description: String,
+    pub prefilter_literals: Vec<String>,
+    pub pattern: regex::bytes::Regex,
+    pub validator_id: Option<String>,
+    pub context_keywords: Vec<String>,
+    pub base_verdict: BaseVerdict,
+    pub test_cases: RuleTestCases,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Verdict {
+    HardBlock,
+    Block,
+    Warn,
+    SuppressedByAi,
+    Ignored,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReasonCode {
+    RealData,
+    TestFixture,
+    CodeIdentifier,
+    Documentation,
+    MockConfig,
+    FallbackTimeout,
+}
+
+pub struct VerificationRequest<'a> {
+    pub rule_id: &'a str,
+    pub category: &'a CategoryId,
+    pub file_path: &'a str,
+    pub context_window: &'a SensitiveText,
+    pub context_hash: [u8; 32],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerificationDecision {
+    pub p_real_pii: f32,
+    pub reason_code: ReasonCode,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Finding {
+    pub rule_id: String,
+    pub category: CategoryId,
+    pub verdict: Verdict,
+    pub location: Location,
+    pub redacted: RedactedMatch,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_decision: Option<VerificationDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suppression_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inline_allowed: Option<bool>,
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct ScanSummary {
+    pub units_scanned: u64,
+    pub bytes_scanned: u64,
+    pub duration_ms: u64,
+    pub hard_blocks: usize,
+    pub blocks: usize,
+    pub warns: usize,
+    pub suppressed_by_ai: usize,
+    pub ai_checked: usize,
+    pub ai_confirmed: usize,
+    pub ai_skipped_budget: usize,
+    pub ignored: usize,
+    pub inline_allow_count: usize,
+    pub by_category: BTreeMap<String, usize>,
+}
+
+impl ScanSummary {
+    pub fn record_finding(&mut self, finding: &Finding) {
+        match finding.verdict {
+            Verdict::HardBlock => self.hard_blocks += 1,
+            Verdict::Block => self.blocks += 1,
+            Verdict::Warn => self.warns += 1,
+            Verdict::SuppressedByAi => self.suppressed_by_ai += 1,
+            Verdict::Ignored => self.ignored += 1,
+        }
+        if finding.inline_allowed == Some(true) {
+            self.inline_allow_count += 1;
+        }
+        if !matches!(finding.verdict, Verdict::Ignored | Verdict::SuppressedByAi) {
+            *self
+                .by_category
+                .entry(finding.category.as_str().to_string())
+                .or_insert(0) += 1;
+        }
+    }
+
+    /// Коды возврата:
+    /// 0 — чисто (или только WARN без --warn-exit-code)
+    /// 1 — есть BLOCK/HARD_BLOCK (или inline-allow при --fail-on-inline-allow)
+    /// 3 — есть WARN при --warn-exit-code
+    pub fn exit_code(&self, warn_exit_code: bool, fail_on_inline_allow: bool) -> i32 {
+        if self.hard_blocks > 0 || self.blocks > 0 {
+            return 1;
+        }
+        if fail_on_inline_allow && self.inline_allow_count > 0 {
+            return 1;
+        }
+        if warn_exit_code && self.warns > 0 {
+            return 3;
+        }
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_finding(verdict: Verdict, inline_allowed: bool) -> Finding {
+        let secret = SensitiveText::new("dummy");
+        Finding {
+            rule_id: "pci.pan.visa".to_string(),
+            category: CategoryId::PCI,
+            verdict,
+            location: Location {
+                path: PathBuf::from("test.txt"),
+                line: Some(1),
+                column: Some(1),
+                commit_oid: None,
+                is_binary: false,
+            },
+            redacted: RedactedMatch::from_raw("pci.pan.visa", &secret, false),
+            ai_decision: None,
+            suppression_reason: None,
+            inline_allowed: if inline_allowed { Some(true) } else { None },
+        }
+    }
+
+    #[test]
+    fn exit_codes_follow_spec() {
+        let clean = ScanSummary::default();
+        assert_eq!(clean.exit_code(false, false), 0);
+
+        let mut with_warn = ScanSummary::default();
+        with_warn.record_finding(&dummy_finding(Verdict::Warn, false));
+        assert_eq!(with_warn.exit_code(false, false), 0);
+        assert_eq!(with_warn.exit_code(true, false), 3);
+
+        let mut with_block = ScanSummary::default();
+        with_block.record_finding(&dummy_finding(Verdict::HardBlock, false));
+        assert_eq!(with_block.exit_code(true, false), 1);
+
+        let mut with_inline = ScanSummary::default();
+        with_inline.record_finding(&dummy_finding(Verdict::Ignored, true));
+        assert_eq!(with_inline.exit_code(false, false), 0);
+        assert_eq!(with_inline.exit_code(false, true), 1);
+    }
+}

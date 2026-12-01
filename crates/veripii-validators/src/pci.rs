@@ -1,0 +1,367 @@
+use veripii_core::{ValidationContext, ValidationStatus, Validator};
+
+use crate::{all_same_char, digits_only, luhn_check, normalize_alnum};
+
+pub struct LuhnPanValidator;
+
+const SYNTHETIC_PANS: &[&str] = &[
+    "4242424242424242",
+    "4000056655665556",
+    "4111111111111111",
+    "4012888888881881",
+    "5555555555554444",
+    "5105105105105100",
+    "2223003122003110",
+    "378282246310005",
+    "371449635398431",
+    "6011111111111117",
+    "6011000990139424",
+    "3530111333300000",
+    "30569309025904",
+];
+
+impl Validator for LuhnPanValidator {
+    fn id(&self) -> &'static str {
+        "luhn_pan"
+    }
+
+    fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
+        let digits = digits_only(candidate);
+        if !(13..=19).contains(&digits.len()) {
+            return ValidationStatus::Invalid;
+        }
+        if !matches_card_iin(&digits) || !luhn_check(&digits) {
+            return ValidationStatus::Invalid;
+        }
+        if all_same_char(&digits) || SYNTHETIC_PANS.contains(&digits.as_str()) {
+            return ValidationStatus::SyntheticTest;
+        }
+        ValidationStatus::Valid
+    }
+}
+
+fn matches_card_iin(d: &str) -> bool {
+    let len = d.len();
+    // Visa: 4... (13, 16, 19)
+    if d.starts_with('4') && matches!(len, 13 | 16 | 19) {
+        return true;
+    }
+    // Mastercard: 51-55 or 2221-2720 (16)
+    if len == 16 {
+        if let Ok(p2) = d[..2].parse::<u32>()
+            && (51..=55).contains(&p2)
+        {
+            return true;
+        }
+        if let Ok(p4) = d[..4].parse::<u32>()
+            && (2221..=2720).contains(&p4)
+        {
+            return true;
+        }
+    }
+    // Amex: 34, 37 (15)
+    if len == 15 && (d.starts_with("34") || d.starts_with("37")) {
+        return true;
+    }
+    // Diners: 300-305, 36, 38-39 (14, 16)
+    if matches!(len, 14 | 16)
+        && (d.starts_with("36")
+            || d.starts_with("38")
+            || d.starts_with("39")
+            || (300..=305).contains(&d[..3].parse::<u32>().unwrap_or(0)))
+    {
+        return true;
+    }
+    // Discover: 6011, 65, 644-649 (16)
+    if len == 16
+        && (d.starts_with("6011")
+            || d.starts_with("65")
+            || (644..=649).contains(&d[..3].parse::<u32>().unwrap_or(0)))
+    {
+        return true;
+    }
+    // JCB: 3528-3589 (16)
+    if len == 16 && (3528..=3589).contains(&d[..4].parse::<u32>().unwrap_or(0)) {
+        return true;
+    }
+    // UnionPay: 62 (16-19)
+    if (16..=19).contains(&len) && d.starts_with("62") {
+        return true;
+    }
+    // Mir: 2200-2204 (16-19)
+    if (16..=19).contains(&len) && (2200..=2204).contains(&d[..4].parse::<u32>().unwrap_or(0)) {
+        return true;
+    }
+    false
+}
+
+pub struct CvvContextValidator;
+
+impl Validator for CvvContextValidator {
+    fn id(&self) -> &'static str {
+        "cvv_context"
+    }
+
+    fn validate(&self, candidate: &str, ctx: &ValidationContext<'_>) -> ValidationStatus {
+        if !ctx.has_context_keyword {
+            return ValidationStatus::Invalid;
+        }
+        let value_part = candidate
+            .rsplit(['=', ':', ' '])
+            .next()
+            .unwrap_or(candidate);
+        let d = digits_only(value_part);
+        if !matches!(d.len(), 3 | 4) {
+            return ValidationStatus::Invalid;
+        }
+        if matches!(d.as_str(), "000" | "123" | "999" | "0000" | "1234" | "9999")
+            || all_same_char(&d)
+        {
+            return ValidationStatus::SyntheticTest;
+        }
+        ValidationStatus::Valid
+    }
+}
+
+pub struct IbanMod97Validator;
+
+const SYNTHETIC_IBANS: &[&str] = &[
+    "DE89370400440532013000",
+    "GB29NWBK60161331926819",
+    "GB82WEST12345698765432",
+    "FR1420041010050500013M02606",
+    "ES9121000418450200051332",
+];
+
+impl Validator for IbanMod97Validator {
+    fn id(&self) -> &'static str {
+        "iban_mod97"
+    }
+
+    fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
+        let s = normalize_alnum(candidate);
+        if s.len() < 15 || s.len() > 34 {
+            return ValidationStatus::Invalid;
+        }
+        let bytes = s.as_bytes();
+        if !bytes[0].is_ascii_uppercase()
+            || !bytes[1].is_ascii_uppercase()
+            || !bytes[2].is_ascii_digit()
+            || !bytes[3].is_ascii_digit()
+        {
+            return ValidationStatus::Invalid;
+        }
+        let country = &s[..2];
+        if let Some(expected_len) = iban_country_length(country) {
+            if s.len() != expected_len {
+                return ValidationStatus::Invalid;
+            }
+        } else {
+            return ValidationStatus::Invalid;
+        }
+        if !s[4..].bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return ValidationStatus::Invalid;
+        }
+        // ISO 7064 mod 97-10
+        let rearranged = format!("{}{}", &s[4..], &s[..4]);
+        let mut rem: u32 = 0;
+        for ch in rearranged.bytes() {
+            if ch.is_ascii_digit() {
+                rem = (rem * 10 + (ch - b'0') as u32) % 97;
+            } else {
+                let val = (ch - b'A' + 10) as u32;
+                rem = (rem * 100 + val) % 97;
+            }
+        }
+        if rem != 1 {
+            return ValidationStatus::Invalid;
+        }
+        if SYNTHETIC_IBANS.contains(&s.as_str()) {
+            return ValidationStatus::SyntheticTest;
+        }
+        ValidationStatus::Valid
+    }
+}
+
+fn iban_country_length(country: &str) -> Option<usize> {
+    match country {
+        "AL" => Some(28),
+        "AD" => Some(24),
+        "AT" => Some(20),
+        "AZ" => Some(28),
+        "BH" => Some(22),
+        "BY" => Some(28),
+        "BE" => Some(16),
+        "BA" => Some(20),
+        "BR" => Some(29),
+        "BG" => Some(22),
+        "CR" => Some(22),
+        "HR" => Some(21),
+        "CY" => Some(28),
+        "CZ" => Some(24),
+        "DK" => Some(18),
+        "DO" => Some(28),
+        "EE" => Some(20),
+        "FI" => Some(18),
+        "FR" => Some(27),
+        "GE" => Some(22),
+        "DE" => Some(22),
+        "GI" => Some(23),
+        "GR" => Some(27),
+        "GT" => Some(28),
+        "HU" => Some(28),
+        "IS" => Some(26),
+        "IE" => Some(22),
+        "IL" => Some(23),
+        "IT" => Some(27),
+        "JO" => Some(30),
+        "KZ" => Some(20),
+        "KW" => Some(30),
+        "LV" => Some(21),
+        "LB" => Some(28),
+        "LI" => Some(21),
+        "LT" => Some(20),
+        "LU" => Some(20),
+        "MT" => Some(31),
+        "MR" => Some(27),
+        "MU" => Some(30),
+        "MC" => Some(27),
+        "MD" => Some(24),
+        "ME" => Some(22),
+        "NL" => Some(18),
+        "MK" => Some(19),
+        "NO" => Some(15),
+        "PK" => Some(24),
+        "PS" => Some(29),
+        "PL" => Some(28),
+        "PT" => Some(25),
+        "QA" => Some(29),
+        "RO" => Some(24),
+        "SM" => Some(27),
+        "SA" => Some(24),
+        "RS" => Some(22),
+        "SK" => Some(24),
+        "SI" => Some(19),
+        "ES" => Some(24),
+        "SE" => Some(24),
+        "CH" => Some(21),
+        "TN" => Some(24),
+        "TR" => Some(26),
+        "AE" => Some(23),
+        "GB" => Some(22),
+        "UA" => Some(29),
+        _ => None,
+    }
+}
+
+pub struct UsAbaValidator;
+
+impl Validator for UsAbaValidator {
+    fn id(&self) -> &'static str {
+        "us_aba"
+    }
+
+    fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
+        let d = digits_only(candidate);
+        if d.len() != 9 {
+            return ValidationStatus::Invalid;
+        }
+        let prefix: u32 = d[..2].parse().unwrap_or(99);
+        let valid_prefix = (0..=12).contains(&prefix)
+            || (21..=32).contains(&prefix)
+            || (61..=72).contains(&prefix)
+            || prefix == 80;
+        if !valid_prefix {
+            return ValidationStatus::Invalid;
+        }
+        let nums: Vec<u32> = d.bytes().map(|b| (b - b'0') as u32).collect();
+        let sum = 3 * (nums[0] + nums[3] + nums[6])
+            + 7 * (nums[1] + nums[4] + nums[7])
+            + (nums[2] + nums[5] + nums[8]);
+        if !sum.is_multiple_of(10) {
+            return ValidationStatus::Invalid;
+        }
+        if d == "011000015" || all_same_char(&d) {
+            return ValidationStatus::SyntheticTest;
+        }
+        ValidationStatus::Valid
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    fn ctx(has_kw: bool) -> ValidationContext<'static> {
+        ValidationContext {
+            line_bytes: b"",
+            path: Path::new("test.txt"),
+            has_context_keyword: has_kw,
+        }
+    }
+
+    #[test]
+    fn luhn_pan_valid_invalid_synthetic() {
+        let v = LuhnPanValidator;
+        assert_eq!(
+            v.validate("4532-0151-1283-0366", &ctx(false)),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            v.validate("4532-0151-1283-0367", &ctx(false)),
+            ValidationStatus::Invalid
+        );
+        assert_eq!(
+            v.validate("4242 4242 4242 4242", &ctx(false)),
+            ValidationStatus::SyntheticTest
+        );
+    }
+
+    #[test]
+    fn cvv_context_valid_invalid_synthetic() {
+        let v = CvvContextValidator;
+        assert_eq!(v.validate("742", &ctx(true)), ValidationStatus::Valid);
+        assert_eq!(v.validate("cvv2=742", &ctx(true)), ValidationStatus::Valid);
+        assert_eq!(v.validate("742", &ctx(false)), ValidationStatus::Invalid);
+        assert_eq!(
+            v.validate("123", &ctx(true)),
+            ValidationStatus::SyntheticTest
+        );
+    }
+
+    #[test]
+    fn iban_mod97_valid_invalid_synthetic() {
+        let v = IbanMod97Validator;
+        assert_eq!(
+            v.validate("PL61 1090 1014 0000 0712 1981 2874", &ctx(false)),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            v.validate("PL61 1090 1014 0000 0712 1981 2875", &ctx(false)),
+            ValidationStatus::Invalid
+        );
+        assert_eq!(
+            v.validate("DE89370400440532013000", &ctx(false)),
+            ValidationStatus::SyntheticTest
+        );
+    }
+
+    #[test]
+    fn us_aba_valid_invalid_synthetic() {
+        let v = UsAbaValidator;
+        assert_eq!(
+            v.validate("121000358", &ctx(false)),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            v.validate("121000359", &ctx(false)),
+            ValidationStatus::Invalid
+        );
+        assert_eq!(
+            v.validate("011000015", &ctx(false)),
+            ValidationStatus::SyntheticTest
+        );
+    }
+}

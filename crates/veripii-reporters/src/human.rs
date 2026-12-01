@@ -1,0 +1,227 @@
+use std::io::Write;
+
+use owo_colors::OwoColorize;
+use veripii_core::{Finding, ReportError, Reporter, ScanSummary, Verdict};
+
+pub struct HumanReporter<W: Write> {
+    writer: W,
+    use_color: bool,
+    warn_exit_code: bool,
+    fail_on_inline_allow: bool,
+    ai_enabled: bool,
+    show_ai_unconfirmed: bool,
+    findings: Vec<Finding>,
+}
+
+impl<W: Write> HumanReporter<W> {
+    pub fn new(writer: W, use_color: bool) -> Self {
+        Self::new_with_opts(writer, use_color, false, false, false, false)
+    }
+
+    pub fn new_with_opts(
+        writer: W,
+        use_color: bool,
+        warn_exit_code: bool,
+        fail_on_inline_allow: bool,
+        ai_enabled: bool,
+        show_ai_unconfirmed: bool,
+    ) -> Self {
+        Self {
+            writer,
+            use_color,
+            warn_exit_code,
+            fail_on_inline_allow,
+            ai_enabled,
+            show_ai_unconfirmed,
+            findings: Vec::new(),
+        }
+    }
+
+    fn print_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
+        let label = match finding.verdict {
+            Verdict::HardBlock => "HARD_BLOCK",
+            Verdict::Block => "BLOCK",
+            Verdict::Warn => "WARN",
+            Verdict::SuppressedByAi => "SUPPRESSED_BY_AI",
+            Verdict::Ignored => "IGNORED",
+        };
+        let line_part = finding
+            .location
+            .line
+            .map(|l| format!(":{l}"))
+            .unwrap_or_default();
+        let commit_part = finding
+            .location
+            .commit_oid
+            .as_deref()
+            .map(|c| format!(" @{}", &c[..c.len().min(8)]))
+            .unwrap_or_default();
+
+        if self.use_color {
+            let styled_label = match finding.verdict {
+                Verdict::HardBlock | Verdict::Block => label.red().bold().to_string(),
+                Verdict::Warn => label.yellow().bold().to_string(),
+                _ => label.dimmed().to_string(),
+            };
+            let styled_rule = finding.rule_id.cyan().bold().to_string();
+            let styled_cat = format!("({})", finding.category).blue().to_string();
+            let styled_loc = format!(
+                "{}{}{}",
+                finding.location.path.display(),
+                line_part,
+                commit_part
+            )
+            .bright_white()
+            .bold()
+            .to_string();
+            let ai_part = finding
+                .ai_decision
+                .as_ref()
+                .map(|d| format!(", ai_p={:.2}", d.p_real_pii))
+                .unwrap_or_default();
+            let styled_meta = format!(
+                "len={}, fp={}{ai_part}",
+                finding.redacted.length, finding.redacted.fingerprint
+            )
+            .dimmed()
+            .to_string();
+            let styled_preview = finding
+                .redacted
+                .preview
+                .as_deref()
+                .map(|p| format!(", {}", format!("{p:?}").bright_magenta().bold()))
+                .unwrap_or_default();
+
+            writeln!(
+                self.writer,
+                "[{styled_label}] {styled_rule} {styled_cat} {styled_loc} [{styled_meta}{styled_preview}]"
+            )?;
+        } else {
+            let ai_part = finding
+                .ai_decision
+                .as_ref()
+                .map(|d| format!(", ai_p={:.2}", d.p_real_pii))
+                .unwrap_or_default();
+            let preview_part = finding
+                .redacted
+                .preview
+                .as_deref()
+                .map(|p| format!(", {p:?}"))
+                .unwrap_or_default();
+            writeln!(
+                self.writer,
+                "[{label}] {rule} ({cat}) {path}{line}{commit} [len={len}, fp={fp}{ai_part}{preview}]",
+                rule = finding.rule_id,
+                cat = finding.category,
+                path = finding.location.path.display(),
+                line = line_part,
+                commit = commit_part,
+                len = finding.redacted.length,
+                fp = finding.redacted.fingerprint,
+                ai_part = ai_part,
+                preview = preview_part,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl<W: Write> Reporter for HumanReporter<W> {
+    fn write_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
+        if crate::should_display_finding(finding.verdict, self.ai_enabled, self.show_ai_unconfirmed)
+        {
+            self.findings.push(finding.clone());
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, summary: &ScanSummary) -> Result<(), ReportError> {
+        let buffered = std::mem::take(&mut self.findings);
+        for finding in &buffered {
+            self.print_finding(finding)?;
+        }
+
+        let budget_note = if summary.ai_skipped_budget > 0 {
+            format!(
+                " ai_skipped_budget={} (pass --max-ai-calls 0 for unlimited)",
+                summary.ai_skipped_budget
+            )
+        } else {
+            String::new()
+        };
+
+        writeln!(
+            self.writer,
+            "Summary: units={} bytes={} hard_block={} block={} warn={} ai_checked={} ai_confirmed={} suppressed_ai={} ignored={} inline_allow={}{} duration={}ms",
+            summary.units_scanned,
+            summary.bytes_scanned,
+            summary.hard_blocks,
+            summary.blocks,
+            summary.warns,
+            summary.ai_checked,
+            summary.ai_confirmed,
+            summary.suppressed_by_ai,
+            summary.ignored,
+            summary.inline_allow_count,
+            budget_note,
+            summary.duration_ms
+        )?;
+
+        let code = summary.exit_code(self.warn_exit_code, self.fail_on_inline_allow);
+        let reason = if summary.hard_blocks > 0 || summary.blocks > 0 {
+            format!(
+                "{} hard_block + {} block findings",
+                summary.hard_blocks, summary.blocks
+            )
+        } else if self.fail_on_inline_allow && summary.inline_allow_count > 0 {
+            format!(
+                "{} inline veripii:allow findings with --fail-on-inline-allow",
+                summary.inline_allow_count
+            )
+        } else if self.warn_exit_code && summary.warns > 0 {
+            format!("{} warn findings with --warn-exit-code", summary.warns)
+        } else if summary.warns > 0 {
+            if self.ai_enabled {
+                format!(
+                    "{} warn findings in grey zone (pass --warn-exit-code to fail with exit 3)",
+                    summary.warns
+                )
+            } else {
+                format!(
+                    "{} warn findings (pass --warn-exit-code to exit 3, or --ai to verify uncertain)",
+                    summary.warns
+                )
+            }
+        } else {
+            "clean".to_string()
+        };
+
+        let hidden_ai_note = if self.ai_enabled
+            && !self.show_ai_unconfirmed
+            && (summary.warns > 0 || summary.suppressed_by_ai > 0)
+        {
+            format!(
+                "; {} AI-unconfirmed hidden (use --show-ai-unconfirmed to view)",
+                summary.warns + summary.suppressed_by_ai
+            )
+        } else {
+            String::new()
+        };
+
+        if self.use_color {
+            let outcome_line = format!("Outcome: exit={code} (reason: {reason}{hidden_ai_note})");
+            let styled = match code {
+                0 => outcome_line.green().bold().to_string(),
+                3 => outcome_line.yellow().bold().to_string(),
+                _ => outcome_line.red().bold().to_string(),
+            };
+            writeln!(self.writer, "{styled}")?;
+        } else {
+            writeln!(
+                self.writer,
+                "Outcome: exit={code} (reason: {reason}{hidden_ai_note})"
+            )?;
+        }
+        Ok(())
+    }
+}

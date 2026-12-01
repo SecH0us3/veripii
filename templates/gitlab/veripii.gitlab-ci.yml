@@ -1,0 +1,20 @@
+veripii_mr_scan:
+  stage: test
+  image:
+    name: ghcr.io/veripii/veripii:0.1.0
+    entrypoint: [""]
+  variables:
+    GIT_DEPTH: 0
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  script:
+    - veripii --ai --warn-exit-code --format sarif scan ci > veripii.sarif
+  allow_failure:
+    exit_codes:
+      - 3
+  artifacts:
+    when: always
+    paths:
+      - veripii.sarif
+    reports:
+      sast: veripii.sarif
