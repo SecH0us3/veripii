@@ -80,9 +80,153 @@ veripii models pack --binary target/release/veripii --weights weights.onnx --out
 ## Documentation & Integrations
 
 * Architecture & Threat Model: [docs/RFC-001-architecture.md](docs/RFC-001-architecture.md)
+* Agent instructions (`README` <-> `--help` sync): [AGENTS.md](AGENTS.md)
 * GitHub Actions workflow template: [templates/github/veripii-pr.yml](templates/github/veripii-pr.yml)
 * GitLab CI template: [templates/gitlab/veripii.gitlab-ci.yml](templates/gitlab/veripii.gitlab-ci.yml)
 * Pre-commit hooks: [.pre-commit-hooks.yaml](.pre-commit-hooks.yaml)
+
+## Detected Data Types & Rules
+
+Run `veripii rules list` to inspect all built-in rules, categories, and `--only` aliases.
+
+| Rule ID | Category | `--only` Alias | Validation / Check | Default Verdict |
+| :--- | :--- | :--- | :--- | :--- |
+| `pci.pan` | `pci` | `card`, `pan` | Payment card PAN (Luhn checksum + BIN/length) | `HARD_BLOCK` |
+| `pci.iban` | `pci` | `iban` | International Bank Account Number (ISO 7064 mod 97) | `HARD_BLOCK` |
+| `pci.cvv` | `pci` | `cvv` | Card verification value (CVV/CVC, explicit key-value context) | `HARD_BLOCK` |
+| `pci.us_aba` | `pci` | `aba` | US ABA Routing Transit Number (3-7-1 checksum, context required) | `HARD_BLOCK` |
+| `us.ssn_dashed` | `national_id` | `ssn` | US Social Security Number (`XXX-XX-XXXX`) | `HARD_BLOCK` |
+| `us.ssn_plain` | `national_id` | `ssn` | US SSN without dashes (9 digits, context required) | `HARD_BLOCK` |
+| `us.itin` | `national_id` | `itin` | US Individual Taxpayer Identification Number | `HARD_BLOCK` |
+| `eu.fr_nir` | `national_id` | `nir` | French NIR / INSEE number (mod 97, incl. `2A`/`2B`) | `HARD_BLOCK` |
+| `eu.it_cf` | `national_id` | `cf` | Italian Codice Fiscale (checksum) | `HARD_BLOCK` |
+| `eu.de_steuer_id` | `national_id` | `steuer` | German Steuer-IdNr (ISO 7064 mod 11,10, context required) | `HARD_BLOCK` |
+| `eu.pl_pesel` | `national_id` | `pesel` | Polish PESEL (checksum, context required) | `HARD_BLOCK` |
+| `eu.nl_bsn` | `national_id` | `bsn` | Dutch BSN (11-proof checksum, context required) | `HARD_BLOCK` |
+| `eu.uk_nino` | `national_id` | `nino` | UK National Insurance Number (NINO) | `HARD_BLOCK` |
+| `eu.es_dni_nie` | `national_id` | `dni`, `nie` | Spanish DNI / NIE (control letter) | `HARD_BLOCK` |
+| `eu.se_personnummer` | `national_id` | `personnummer` | Swedish Personnummer (Luhn) | `HARD_BLOCK` |
+| `contact.email` | `contact` | `email` | Email address (filters Retina `@1x/@2x/@3x/@4x` assets) | `WARN` (AI-verifiable) |
+| `contact.phone_e164` | `contact` | `phone` | International phone number (E.164) | `WARN` (AI-verifiable) |
+| `contact.person_name_field` | `contact` | `name` | Structured personal name / cardholder / FIO field | `WARN` (AI-verifiable) |
+| `binary.dump` | `binary_dump` | `binary` | Magic-bytes binary DB/dump detection (`.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`) | `HARD_BLOCK` |
+
+## Output Formats
+
+Select the output format via `--format <FORMAT>` (reports go to `stdout`; live progress always goes to `stderr`):
+
+| Format | `--format` Value | Description |
+| :--- | :--- | :--- |
+| **Human** | `human` *(default)* | Colorized terminal report with file, line, rule ID, length, BLAKE3 fingerprint, summary, and outcome |
+| **JSON Lines** | `jsonl` | Newline-delimited JSON objects (streaming-friendly for log pipelines) |
+| **JSON** | `json` | Single structured JSON document containing findings and summary |
+| **SARIF** | `sarif` | SARIF 2.1.0 for GitHub Code Scanning / IDE integration (always redacted, even with `--unsafe-unredacted`) |
+| **Markdown** | `markdown` *(or `md`)* | Markdown table report suitable for PR comments and documentation |
+| **HTML** | `html` | Standalone XSS-escaped HTML report |
+
+## CLI Reference (`--help`)
+
+> Keep this section synchronized with the output of `veripii --help`, `veripii scan --help`, `veripii scan git --help`, and `veripii models --help` (see [AGENTS.md](AGENTS.md)).
+
+```text
+Autonomous offline PII/PCI scanner for Git & CI/CD
+
+Usage: veripii [OPTIONS] [COMMAND]
+
+Commands:
+  scan         Scan a specific source (fs, git, stdin, ci, or '-' for stdin)
+  rules        Verify all built-in rules and test cases
+  config       Validate veripii.toml configuration and run rule self-tests
+  models       Inspect and verify embedded or external AI decision model weights
+  completions  Generate shell autocompletion script for fish, zsh, bash, elvish, or powershell
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+      --format <FORMAT>       Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html]
+      --color <COLOR>         Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --quiet                 Suppress live progress output on stderr
+      --ai                    Enable embedded offline AI Decision Model (Pass 2 verification of UNCERTAIN findings)
+      --no-ai                 Force-disable AI verification even if enabled in veripii.toml
+      --warn-exit-code        Exit with code 3 instead of 0 when WARN findings remain
+      --fail-on-inline-allow  Exit with code 1 if any inline `veripii:allow` suppression is used
+      --unsafe-unredacted     LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human & jsonl). NEVER enable in CI/CD logs; SARIF always stays redacted
+      --decode-base64         Decode Base64 tokens (recursion depth = 1) and scan decoded text
+      --config <PATH>         Path to TOML config file (auto-loads ./veripii.toml if present)
+      --max-ai-calls <N>      Max unique uncertain findings verified by AI (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --only <LIST>           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+      --show-ai-unconfirmed   Show AI-unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) when --ai is enabled
+  -h, --help                  Print help
+  -V, --version               Print version
+
+Exit codes:
+  0  Clean (or only WARN findings when --warn-exit-code is not set)
+  1  HARD_BLOCK or BLOCK findings present (or veripii:allow with --fail-on-inline-allow)
+  2  Configuration, git (e.g. shallow clone), or runtime error
+  3  WARN findings present when --warn-exit-code is enabled (e.g. GitLab allow_failure)
+
+Examples:
+  cat export.csv | veripii --format sarif > report.sarif
+  veripii scan fs ./src
+  veripii --only email,phone scan fs ./src
+  veripii scan git --base origin/main --head HEAD
+  veripii --ai --warn-exit-code scan ci
+```
+
+<details>
+<summary><code>veripii scan --help</code></summary>
+
+```text
+Scan a specific source (fs, git, stdin, ci, or '-' for stdin)
+
+Usage: veripii scan [OPTIONS] [TARGET] [COMMAND]
+
+Commands:
+  fs     Scan local filesystem directory or file (.gitignore aware)
+  git    Scan Git diff / commit range or full history
+  stdin  Scan data piped via stdin
+  ci     Auto-detect GitHub Actions / GitLab CI PR/MR range
+  help   Print this message or the help of the given subcommand(s)
+
+Arguments:
+  [TARGET]  Shorthand target (e.g. '-' for stdin or path for fs)
+```
+
+</details>
+
+<details>
+<summary><code>veripii scan git --help</code></summary>
+
+```text
+Scan Git diff / commit range or full history
+
+Usage: veripii scan git [OPTIONS]
+
+Options:
+      --repo <REPO>    [default: .]
+      --base <BASE>
+      --head <HEAD>
+      --mode <MODE>    [default: commits] [possible values: commits, net-diff, staged]
+      --all-history
+```
+
+</details>
+
+<details>
+<summary><code>veripii models --help</code></summary>
+
+```text
+Inspect and verify embedded or external AI decision model weights
+
+Usage: veripii models [OPTIONS] <COMMAND>
+
+Commands:
+  info    Print embedded decision model metadata and SHA-256
+  verify  Verify external model weights file against expected SHA-256
+  pack    Pack external model weights into a single-file binary (appended payload + SHA-256)
+  help    Print this message or the help of the given subcommand(s)
+```
+
+</details>
 
 ## Shell Completions
 

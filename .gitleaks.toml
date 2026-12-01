@@ -1,0 +1,13 @@
+title = "veripii Betterleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic base64 test vector in E2E test"
+paths = [
+  '''^crates/veripii-cli/tests/cli_e2e\.rs$''',
+]
+regexes = [
+  '''secret_b64=Y2FyZD00NTMyMDE1MTEyODMwMzY2''',
+]

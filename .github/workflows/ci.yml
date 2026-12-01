@@ -86,7 +86,7 @@ jobs:
         id: scan
         run: |
           set +e
-          betterleaks git --report-format sarif --report-path betterleaks.sarif --exit-code 1 .
+          betterleaks git --config .gitleaks.toml --report-format sarif --report-path betterleaks.sarif --exit-code 1 .
           EXIT_CODE=$?
           echo "exit_code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
           exit 0
