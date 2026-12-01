@@ -43,6 +43,7 @@ pub struct VeripiiConfig {
 #[serde(default)]
 pub struct ScanSection {
     pub ai_enabled: Option<bool>,
+    pub ai_threshold: Option<f32>,
     pub decode_base64: Option<bool>,
     pub warn_exit_code: Option<bool>,
     pub fail_on_inline_allow: Option<bool>,

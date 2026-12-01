@@ -704,3 +704,68 @@ fn ai_hides_unconfirmed_by_default_and_shows_with_flag() {
     assert!(shown_stdout.contains("ai_p="));
     assert!(shown_stderr.contains("show_ai_unconfirmed=on"));
 }
+
+#[test]
+fn ai_threshold_controls_confirmation_cutoff_and_validates_range() {
+    let payload = b"let contact = \"alice.smith@acme-corp.io\";\n";
+
+    // High threshold (0.99): stays unconfirmed WARN and hidden -> exit 0
+    let mut high = Command::new(veripii_bin())
+        .args([
+            "--ai",
+            "--ai-threshold",
+            "0.99",
+            "--format",
+            "human",
+            "scan",
+            "stdin",
+            "--name",
+            "src/app.rs",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    high.stdin.as_mut().unwrap().write_all(payload).unwrap();
+    let high_out = high.wait_with_output().unwrap();
+    assert_eq!(high_out.status.code(), Some(0));
+    let high_stdout = String::from_utf8_lossy(&high_out.stdout);
+    let high_stderr = String::from_utf8_lossy(&high_out.stderr);
+    assert!(high_stdout.contains("warn=1 ai_checked=1 ai_confirmed=0"));
+    assert!(high_stdout.contains("AI-unconfirmed hidden"));
+    assert!(high_stderr.contains("ai_threshold=0.99"));
+
+    // Lower threshold (0.50): same finding is confirmed as BLOCK -> exit 1
+    let mut low = Command::new(veripii_bin())
+        .args([
+            "--ai",
+            "--ai-threshold",
+            "0.50",
+            "--format",
+            "human",
+            "scan",
+            "stdin",
+            "--name",
+            "src/app.rs",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    low.stdin.as_mut().unwrap().write_all(payload).unwrap();
+    let low_out = low.wait_with_output().unwrap();
+    assert_eq!(low_out.status.code(), Some(1));
+    let low_stdout = String::from_utf8_lossy(&low_out.stdout);
+    assert!(low_stdout.contains("[BLOCK] contact.email"));
+    assert!(low_stdout.contains("block=1 warn=0 ai_checked=1 ai_confirmed=1"));
+
+    // Out-of-range threshold (1.5) -> exit 2
+    let invalid = Command::new(veripii_bin())
+        .args(["--ai-threshold", "1.5", "scan", "stdin"])
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("--ai-threshold"));
+}
