@@ -59,6 +59,12 @@ jobs:
         with:
           dockerfile: Dockerfile
 
+      - name: Build and smoke-test static distroless image
+        run: |
+          docker build -t veripii:ci .
+          docker run --rm veripii:ci --version
+          docker images veripii:ci --format "Image size: {{.Size}}"
+
   secret-scan:
     name: Secret Scan (Betterleaks)
     runs-on: ubuntu-26.04
