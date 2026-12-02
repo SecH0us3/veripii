@@ -324,6 +324,68 @@ impl Validator for UsAbaValidator {
     }
 }
 
+pub struct PciTrack1Validator;
+
+impl Validator for PciTrack1Validator {
+    fn id(&self) -> &'static str {
+        "pci_track1"
+    }
+
+    fn validate(&self, candidate: &str, ctx: &ValidationContext<'_>) -> ValidationStatus {
+        let Some(rest) = candidate.strip_prefix("%B") else {
+            return ValidationStatus::Invalid;
+        };
+        let rest = rest.strip_suffix('?').unwrap_or(rest);
+        let mut parts = rest.splitn(3, '^');
+        let (Some(pan), Some(name), Some(tail)) = (parts.next(), parts.next(), parts.next()) else {
+            return ValidationStatus::Invalid;
+        };
+        if !(13..=19).contains(&pan.len())
+            || !pan.bytes().all(|b| b.is_ascii_digit())
+            || name.len() < 2
+            || name.len() > 26
+            || tail.len() < 7
+        {
+            return ValidationStatus::Invalid;
+        }
+        let exp_month: u32 = tail[2..4].parse().unwrap_or(0);
+        if !(1..=12).contains(&exp_month) {
+            return ValidationStatus::Invalid;
+        }
+        LuhnPanValidator.validate(pan, ctx)
+    }
+}
+
+pub struct PciTrack2Validator;
+
+impl Validator for PciTrack2Validator {
+    fn id(&self) -> &'static str {
+        "pci_track2"
+    }
+
+    fn validate(&self, candidate: &str, ctx: &ValidationContext<'_>) -> ValidationStatus {
+        let Some(rest) = candidate.strip_prefix(';') else {
+            return ValidationStatus::Invalid;
+        };
+        let rest = rest.strip_suffix('?').unwrap_or(rest);
+        let Some((pan, tail)) = rest.split_once('=').or_else(|| rest.split_once('D')) else {
+            return ValidationStatus::Invalid;
+        };
+        if !(13..=19).contains(&pan.len())
+            || !pan.bytes().all(|b| b.is_ascii_digit())
+            || tail.len() < 7
+            || !tail[..7].bytes().all(|b| b.is_ascii_digit())
+        {
+            return ValidationStatus::Invalid;
+        }
+        let exp_month: u32 = tail[2..4].parse().unwrap_or(0);
+        if !(1..=12).contains(&exp_month) {
+            return ValidationStatus::Invalid;
+        }
+        LuhnPanValidator.validate(pan, ctx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -414,6 +476,45 @@ mod tests {
         );
         assert_eq!(
             v.validate("011000015", &ctx(false)),
+            ValidationStatus::SyntheticTest
+        );
+    }
+
+    #[test]
+    fn pci_track1_and_track2_valid_invalid_synthetic() {
+        let t1 = PciTrack1Validator;
+        assert_eq!(
+            t1.validate("%B4532015112830366^DOE/JOHN^281210100000000?", &ctx(false)),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            t1.validate("%B4532015112830367^DOE/JOHN^281210100000000?", &ctx(false)),
+            ValidationStatus::Invalid
+        );
+        assert_eq!(
+            t1.validate("%B4532015112830366^DOE/JOHN^281310100000000?", &ctx(false)),
+            ValidationStatus::Invalid
+        );
+        assert_eq!(
+            t1.validate("%B4242424242424242^TEST/USER^281210100000000?", &ctx(false)),
+            ValidationStatus::SyntheticTest
+        );
+
+        let t2 = PciTrack2Validator;
+        assert_eq!(
+            t2.validate(";4532015112830366=281210100000000?", &ctx(false)),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            t2.validate(";4532015112830366D281210100000000?", &ctx(false)),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            t2.validate(";4532015112830367=281210100000000?", &ctx(false)),
+            ValidationStatus::Invalid
+        );
+        assert_eq!(
+            t2.validate(";4242424242424242=281210100000000?", &ctx(false)),
             ValidationStatus::SyntheticTest
         );
     }

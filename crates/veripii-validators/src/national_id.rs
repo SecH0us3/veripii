@@ -436,6 +436,89 @@ impl Validator for SePersonnummerValidator {
     }
 }
 
+pub struct MrzTd3Validator;
+
+fn mrz_char_val(b: u8) -> Option<u32> {
+    match b {
+        b'<' => Some(0),
+        b'0'..=b'9' => Some((b - b'0') as u32),
+        b'A'..=b'Z' => Some((b - b'A' + 10) as u32),
+        _ => None,
+    }
+}
+
+fn mrz_check_digit(slice: &[u8]) -> Option<u8> {
+    const WEIGHTS: [u32; 3] = [7, 3, 1];
+    let mut sum = 0u32;
+    for (idx, &b) in slice.iter().enumerate() {
+        let v = mrz_char_val(b)?;
+        sum += v * WEIGHTS[idx % 3];
+    }
+    Some(b'0' + (sum % 10) as u8)
+}
+
+impl Validator for MrzTd3Validator {
+    fn id(&self) -> &'static str {
+        "mrz_td3"
+    }
+
+    fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
+        let b = candidate.as_bytes();
+        if b.len() != 44 {
+            return ValidationStatus::Invalid;
+        }
+        if !b
+            .iter()
+            .all(|&c| c == b'<' || c.is_ascii_digit() || c.is_ascii_uppercase())
+        {
+            return ValidationStatus::Invalid;
+        }
+        if mrz_check_digit(&b[0..9]) != Some(b[9]) {
+            return ValidationStatus::Invalid;
+        }
+        let birth_mm: u32 = candidate[15..17].parse().unwrap_or(0);
+        let birth_dd: u32 = candidate[17..19].parse().unwrap_or(0);
+        if !(1..=12).contains(&birth_mm) || !(1..=31).contains(&birth_dd) {
+            return ValidationStatus::Invalid;
+        }
+        if mrz_check_digit(&b[13..19]) != Some(b[19]) {
+            return ValidationStatus::Invalid;
+        }
+        if !matches!(b[20], b'M' | b'F' | b'<') {
+            return ValidationStatus::Invalid;
+        }
+        let exp_mm: u32 = candidate[23..25].parse().unwrap_or(0);
+        let exp_dd: u32 = candidate[25..27].parse().unwrap_or(0);
+        if !(1..=12).contains(&exp_mm) || !(1..=31).contains(&exp_dd) {
+            return ValidationStatus::Invalid;
+        }
+        if mrz_check_digit(&b[21..27]) != Some(b[27]) {
+            return ValidationStatus::Invalid;
+        }
+        let opt_all_fill = b[28..42].iter().all(|&c| c == b'<');
+        if !(opt_all_fill && b[42] == b'<') && mrz_check_digit(&b[28..42]) != Some(b[42]) {
+            return ValidationStatus::Invalid;
+        }
+
+        let mut composite = Vec::with_capacity(39);
+        composite.extend_from_slice(&b[0..10]);
+        composite.extend_from_slice(&b[13..20]);
+        composite.extend_from_slice(&b[21..43]);
+        if mrz_check_digit(&composite) != Some(b[43]) {
+            return ValidationStatus::Invalid;
+        }
+
+        if matches!(
+            candidate,
+            "L898902C36UTO7408122F1204159ZE184226B<<<<<10"
+                | "L898902C<3UTO6908061F9406236ZE184226B<<<<<14"
+        ) {
+            return ValidationStatus::SyntheticTest;
+        }
+        ValidationStatus::Valid
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -595,6 +678,23 @@ mod tests {
         );
         assert_eq!(
             se.validate("811218-9876", &ctx()),
+            ValidationStatus::SyntheticTest
+        );
+    }
+
+    #[test]
+    fn mrz_td3_valid_invalid_synthetic() {
+        let mrz = MrzTd3Validator;
+        assert_eq!(
+            mrz.validate("AB12345671D<<8507099M3012316<<<<<<<<<<<<<<06", &ctx()),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            mrz.validate("AB12345672D<<8507099M3012316<<<<<<<<<<<<<<06", &ctx()),
+            ValidationStatus::Invalid
+        );
+        assert_eq!(
+            mrz.validate("L898902C36UTO7408122F1204159ZE184226B<<<<<10", &ctx()),
             ValidationStatus::SyntheticTest
         );
     }

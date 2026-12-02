@@ -95,6 +95,40 @@ impl RulePack for PciRulePack {
                     negative: vec!["routing=121000359".to_string()],
                 },
             },
+            Rule {
+                id: "pci.track1".to_string(),
+                category: CategoryId::PCI,
+                description: "Payment card Track 1 magnetic stripe data (ISO/IEC 7813)".to_string(),
+                prefilter_literals: vec!["%B".to_string()],
+                pattern: Regex::new(r"%B[2-6][0-9]{12,18}\^[^^\r\n]{2,26}\^[0-9]{7,}[0-9A-Za-z]*\?").unwrap(),
+                validator_id: Some("pci_track1".to_string()),
+                context_keywords: vec![],
+                base_verdict: BaseVerdict::HardBlockIfValid,
+                test_cases: RuleTestCases {
+                    positive: vec!["%B4532015112830366^DOE/JOHN^281210100000000?".to_string()],
+                    negative: vec![
+                        "%B4532015112830367^DOE/JOHN^281210100000000?".to_string(),
+                        "%B4242424242424242^TEST/USER^281210100000000?".to_string(),
+                    ],
+                },
+            },
+            Rule {
+                id: "pci.track2".to_string(),
+                category: CategoryId::PCI,
+                description: "Payment card Track 2 magnetic stripe data (ISO/IEC 7813)".to_string(),
+                prefilter_literals: vec![";".to_string()],
+                pattern: Regex::new(r";[2-6][0-9]{12,18}[=D][0-9]{7,}\?").unwrap(),
+                validator_id: Some("pci_track2".to_string()),
+                context_keywords: vec![],
+                base_verdict: BaseVerdict::HardBlockIfValid,
+                test_cases: RuleTestCases {
+                    positive: vec![";4532015112830366=281210100000000?".to_string()],
+                    negative: vec![
+                        ";4532015112830367=281210100000000?".to_string(),
+                        ";4242424242424242=281210100000000?".to_string(),
+                    ],
+                },
+            },
         ]
     }
 }
@@ -310,6 +344,28 @@ impl RulePack for NationalIdRulePack {
                 test_cases: RuleTestCases {
                     positive: vec!["personnummer=19850709-9805".to_string()],
                     negative: vec!["personnummer=19850709-9806".to_string()],
+                },
+            },
+            Rule {
+                id: "id.mrz_td3".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "ICAO 9303 TD3 passport machine-readable zone (line 2)".to_string(),
+                prefilter_literals: vec![],
+                pattern: Regex::new(
+                    r"\b[A-Z0-9<]{9}[0-9][A-Z<]{3}[0-9]{6}[0-9][MF<][0-9]{6}[0-9][A-Z0-9<]{14}[0-9<][0-9]\b",
+                )
+                .unwrap(),
+                validator_id: Some("mrz_td3".to_string()),
+                context_keywords: vec![],
+                base_verdict: BaseVerdict::HardBlockIfValid,
+                test_cases: RuleTestCases {
+                    positive: vec![
+                        "AB12345671D<<8507099M3012316<<<<<<<<<<<<<<06".to_string()
+                    ],
+                    negative: vec![
+                        "AB12345672D<<8507099M3012316<<<<<<<<<<<<<<06".to_string(),
+                        "L898902C36UTO7408122F1204159ZE184226B<<<<<10".to_string(),
+                    ],
                 },
             },
         ]
@@ -549,6 +605,9 @@ pub fn filter_rules_by_only(
             "phone" | "phones" => &["contact.phone_e164"],
             "name" | "names" => &["contact.person_name_field"],
             "pan" | "card" | "cards" => &["pci.pan"],
+            "track" => &["pci.track1", "pci.track2"],
+            "track1" => &["pci.track1"],
+            "track2" => &["pci.track2"],
             "iban" => &["pci.iban"],
             "cvv" | "cvc" => &["pci.cvv"],
             "aba" => &["pci.us_aba"],
@@ -563,6 +622,7 @@ pub fn filter_rules_by_only(
             "nino" => &["eu.uk_nino"],
             "dni" | "nie" => &["eu.es_dni_nie"],
             "personnummer" => &["eu.se_personnummer"],
+            "mrz" | "passport" => &["id.mrz_td3"],
             _ => {
                 return Err(format!(
                     "unknown analyzer '{raw_tok}'. Run 'veripii rules list' to see available categories, aliases, and rule IDs."

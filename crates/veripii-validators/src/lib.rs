@@ -12,9 +12,12 @@ use veripii_core::Validator;
 pub fn default_validators() -> HashMap<String, Arc<dyn Validator>> {
     let list: Vec<Arc<dyn Validator>> = vec![
         Arc::new(pci::LuhnPanValidator),
+        Arc::new(pci::PciTrack1Validator),
+        Arc::new(pci::PciTrack2Validator),
         Arc::new(pci::CvvContextValidator),
         Arc::new(pci::IbanMod97Validator),
         Arc::new(pci::UsAbaValidator),
+        Arc::new(national_id::MrzTd3Validator),
         Arc::new(national_id::UsSsnValidator),
         Arc::new(national_id::UsItinValidator),
         Arc::new(national_id::DeSteuerIdValidator),
