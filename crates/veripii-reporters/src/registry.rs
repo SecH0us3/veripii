@@ -20,14 +20,17 @@ impl ReporterFactory for HumanReporterFactory {
         writer: Box<dyn Write + 'a>,
         opts: &ReporterOptions,
     ) -> Box<dyn Reporter + 'a> {
-        Box::new(HumanReporter::new_with_opts(
-            writer,
-            opts.use_color,
-            opts.warn_exit_code,
-            opts.fail_on_inline_allow,
-            opts.ai_enabled,
-            opts.show_ai_unconfirmed,
-        ))
+        Box::new(
+            HumanReporter::new_with_opts(
+                writer,
+                opts.use_color,
+                opts.warn_exit_code,
+                opts.fail_on_inline_allow,
+                opts.ai_enabled,
+                opts.show_ai_unconfirmed,
+            )
+            .with_fail_on_skipped(opts.fail_on_skipped),
+        )
     }
 }
 
@@ -98,13 +101,16 @@ impl ReporterFactory for MarkdownReporterFactory {
         writer: Box<dyn Write + 'a>,
         opts: &ReporterOptions,
     ) -> Box<dyn Reporter + 'a> {
-        Box::new(MarkdownReporter::new(
-            writer,
-            opts.warn_exit_code,
-            opts.fail_on_inline_allow,
-            opts.ai_enabled,
-            opts.show_ai_unconfirmed,
-        ))
+        Box::new(
+            MarkdownReporter::new(
+                writer,
+                opts.warn_exit_code,
+                opts.fail_on_inline_allow,
+                opts.ai_enabled,
+                opts.show_ai_unconfirmed,
+            )
+            .with_fail_on_skipped(opts.fail_on_skipped),
+        )
     }
 }
 
@@ -121,13 +127,16 @@ impl ReporterFactory for HtmlReporterFactory {
         writer: Box<dyn Write + 'a>,
         opts: &ReporterOptions,
     ) -> Box<dyn Reporter + 'a> {
-        Box::new(HtmlReporter::new(
-            writer,
-            opts.warn_exit_code,
-            opts.fail_on_inline_allow,
-            opts.ai_enabled,
-            opts.show_ai_unconfirmed,
-        ))
+        Box::new(
+            HtmlReporter::new(
+                writer,
+                opts.warn_exit_code,
+                opts.fail_on_inline_allow,
+                opts.ai_enabled,
+                opts.show_ai_unconfirmed,
+            )
+            .with_fail_on_skipped(opts.fail_on_skipped),
+        )
     }
 }
 

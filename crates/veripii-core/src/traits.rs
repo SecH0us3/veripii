@@ -153,6 +153,7 @@ pub struct ReporterOptions {
     pub use_color: bool,
     pub warn_exit_code: bool,
     pub fail_on_inline_allow: bool,
+    pub fail_on_skipped: bool,
     pub ai_enabled: bool,
     pub show_ai_unconfirmed: bool,
 }

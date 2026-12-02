@@ -340,7 +340,8 @@ impl Validator for PciTrack1Validator {
         let (Some(pan), Some(name), Some(tail)) = (parts.next(), parts.next(), parts.next()) else {
             return ValidationStatus::Invalid;
         };
-        if !(13..=19).contains(&pan.len())
+        if !tail.is_ascii()
+            || !(13..=19).contains(&pan.len())
             || !pan.bytes().all(|b| b.is_ascii_digit())
             || name.len() < 2
             || name.len() > 26
@@ -371,7 +372,8 @@ impl Validator for PciTrack2Validator {
         let Some((pan, tail)) = rest.split_once('=').or_else(|| rest.split_once('D')) else {
             return ValidationStatus::Invalid;
         };
-        if !(13..=19).contains(&pan.len())
+        if !tail.is_ascii()
+            || !(13..=19).contains(&pan.len())
             || !pan.bytes().all(|b| b.is_ascii_digit())
             || tail.len() < 7
             || !tail[..7].bytes().all(|b| b.is_ascii_digit())
@@ -516,6 +518,18 @@ mod tests {
         assert_eq!(
             t2.validate(";4242424242424242=281210100000000?", &ctx(false)),
             ValidationStatus::SyntheticTest
+        );
+    }
+
+    #[test]
+    fn stage0b_item17_track_non_ascii_does_not_panic() {
+        assert_eq!(
+            PciTrack1Validator.validate("%B4532015112830366^DOE/JOHN^28Ж10100000?", &ctx(false)),
+            ValidationStatus::Invalid
+        );
+        assert_eq!(
+            PciTrack2Validator.validate(";4532015112830366=28Ж10100000?", &ctx(false)),
+            ValidationStatus::Invalid
         );
     }
 }

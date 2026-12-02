@@ -160,7 +160,7 @@ impl Validator for FrNirValidator {
 
     fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
         let s = normalize_alnum(candidate);
-        if s.len() != 15 {
+        if !s.is_ascii() || s.len() != 15 {
             return ValidationStatus::Invalid;
         }
         let sex = s.as_bytes()[0];
@@ -200,7 +200,7 @@ impl Validator for UkNinoValidator {
 
     fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
         let s = normalize_alnum(candidate);
-        if s.len() != 9 {
+        if !s.is_ascii() || s.len() != 9 {
             return ValidationStatus::Invalid;
         }
         let b = s.as_bytes();
@@ -234,7 +234,7 @@ impl Validator for EsDniNieValidator {
 
     fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
         let s = normalize_alnum(candidate);
-        if s.len() != 9 {
+        if !s.is_ascii() || s.len() != 9 {
             return ValidationStatus::Invalid;
         }
         let first = s.as_bytes()[0];
@@ -269,7 +269,7 @@ impl Validator for ItCodiceFiscaleValidator {
 
     fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
         let s = normalize_alnum(candidate);
-        if s.len() != 16 {
+        if !s.is_ascii() || s.len() != 16 {
             return ValidationStatus::Invalid;
         }
         let b = s.as_bytes();
@@ -768,5 +768,25 @@ mod tests {
 
         let es = EsDniNieValidator;
         assert_eq!(es.validate("K1234567L", &ctx()), ValidationStatus::Valid);
+    }
+
+    #[test]
+    fn stage0b_item17_non_ascii_does_not_panic() {
+        assert_eq!(
+            FrNirValidator.validate("18505Ж80060849", &ctx()),
+            ValidationStatus::Invalid
+        );
+        assert_eq!(
+            EsDniNieValidator.validate("Ж12345678", &ctx()),
+            ValidationStatus::Invalid
+        );
+        assert_eq!(
+            UkNinoValidator.validate("АБ123456В", &ctx()),
+            ValidationStatus::Invalid
+        );
+        assert_eq!(
+            ItCodiceFiscaleValidator.validate("АБВГДЕ12Ж34З567И", &ctx()),
+            ValidationStatus::Invalid
+        );
     }
 }

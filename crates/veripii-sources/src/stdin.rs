@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use veripii_core::{Location, ScanUnit, Source, SourceError};
 
 use crate::binary::{
-    decode_utf16_bytes, detect_dangerous_binary, detect_utf16, is_probably_binary,
+    decode_utf16_bytes, detect_dangerous_binary, detect_utf16, extract_csv_header_if_applicable,
+    is_probably_binary,
 };
 
 const STDIN_CHUNK_BYTES: usize = 1024 * 1024;
@@ -46,6 +47,7 @@ struct StdinStreamIter<R: Read> {
     reader: Option<StdinReader<R>>,
     virtual_name: PathBuf,
     one_shot: Option<ScanUnit>,
+    csv_header: Option<Vec<u8>>,
     next_line: u32,
     done: bool,
 }
@@ -59,6 +61,7 @@ impl<R: Read> StdinStreamIter<R> {
                 reader: None,
                 virtual_name,
                 one_shot: None,
+                csv_header: None,
                 next_line: 1,
                 done: true,
             });
@@ -80,6 +83,7 @@ impl<R: Read> StdinStreamIter<R> {
                     detected_kind: kind,
                     size_bytes: n as u64,
                 }),
+                csv_header: None,
                 next_line: 1,
                 done: false,
             });
@@ -95,6 +99,7 @@ impl<R: Read> StdinStreamIter<R> {
                     )))),
                     virtual_name,
                     one_shot: None,
+                    csv_header: None,
                     next_line: 1,
                     done: false,
                 });
@@ -112,6 +117,7 @@ impl<R: Read> StdinStreamIter<R> {
                     },
                     reason: "binary".to_string(),
                 }),
+                csv_header: None,
                 next_line: 1,
                 done: false,
             });
@@ -131,6 +137,7 @@ impl<R: Read> StdinStreamIter<R> {
                     },
                     reason: "binary".to_string(),
                 }),
+                csv_header: None,
                 next_line: 1,
                 done: false,
             });
@@ -141,6 +148,7 @@ impl<R: Read> StdinStreamIter<R> {
             reader: Some(StdinReader::Stream(BufReader::new(chained))),
             virtual_name,
             one_shot: None,
+            csv_header: None,
             next_line: 1,
             done: false,
         })
@@ -171,6 +179,10 @@ impl<R: Read> Iterator for StdinStreamIter<R> {
                     break;
                 }
                 Ok(_) => {
+                    if self.next_line == 1 && self.csv_header.is_none() {
+                        self.csv_header =
+                            extract_csv_header_if_applicable(&self.virtual_name, &line_buf);
+                    }
                     content.extend_from_slice(&line_buf);
                     if line_buf.ends_with(b"\n") {
                         self.next_line += 1;
@@ -200,6 +212,7 @@ impl<R: Read> Iterator for StdinStreamIter<R> {
             },
             content,
             added_lines: None,
+            csv_header: self.csv_header.clone(),
         }))
     }
 }

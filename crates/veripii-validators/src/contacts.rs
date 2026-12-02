@@ -62,6 +62,20 @@ impl Validator for PhoneE164Validator {
     }
 
     fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
+        let trimmed = candidate.trim();
+        let body = trimmed.strip_prefix('+').unwrap_or(trimmed);
+        if is_iso_date_like(body) {
+            return ValidationStatus::Invalid;
+        }
+        if body.contains([' ', '-']) {
+            let single_digit_groups = body
+                .split([' ', '-'])
+                .filter(|g| !g.is_empty() && g.len() == 1)
+                .count();
+            if single_digit_groups >= 3 {
+                return ValidationStatus::Invalid;
+            }
+        }
         let d = digits_only(candidate);
         if !(8..=15).contains(&d.len()) {
             return ValidationStatus::Invalid;
@@ -71,6 +85,24 @@ impl Validator for PhoneE164Validator {
         }
         ValidationStatus::Valid
     }
+}
+
+fn is_iso_date_like(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    if b.len() > 10 && b[10].is_ascii_digit() {
+        return false;
+    }
+    let (Ok(y), Ok(m), Ok(d)) = (
+        s[0..4].parse::<u32>(),
+        s[5..7].parse::<u32>(),
+        s[8..10].parse::<u32>(),
+    ) else {
+        return false;
+    };
+    (1900..=2100).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d)
 }
 
 #[cfg(test)]

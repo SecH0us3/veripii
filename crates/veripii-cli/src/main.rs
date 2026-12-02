@@ -97,11 +97,11 @@ struct GlobalOpts {
     #[arg(long, value_name = "FLOAT", global = true)]
     ai_threshold: Option<f32>,
 
-    /// Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+    /// Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
     #[arg(long, value_name = "LIST", value_delimiter = ',', global = true)]
     only: Vec<String>,
 
-    /// Comma-separated list of analyzers to exclude: categories, rule IDs, region groups (us,eu,uk,br,cis), or short aliases
+    /// Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
     #[arg(long, value_name = "LIST", value_delimiter = ',', global = true)]
     exclude: Vec<String>,
 
@@ -345,8 +345,8 @@ fn run(cli: Cli) -> i32 {
         }
     };
 
-    let (rules, scan_binaries) = match veripii_rules::filter_rules_by_only_and_exclude(
-        all_rules,
+    let analyzers = match veripii_rules::filter_analyzers_by_only_and_exclude(
+        all_rules.clone(),
         &cats,
         &cli.global.only,
         &cli.global.exclude,
@@ -357,6 +357,8 @@ fn run(cli: Cli) -> i32 {
             return 2;
         }
     };
+    let rules = analyzers.rules;
+    let scan_binaries = !analyzers.enabled_binary_rules.is_empty();
 
     let registry = DefaultSourceRegistry::default();
     let source = match resolve_source(&registry, &cli.command) {
@@ -368,7 +370,7 @@ fn run(cli: Cli) -> i32 {
     };
 
     let validators = veripii_validators::default_validators();
-    let engine = ScanEngine::new(rules, validators);
+    let engine = ScanEngine::new(rules, validators).with_all_rules_context(&all_rules);
 
     let ai_enabled = if cli.global.no_ai {
         false
@@ -479,6 +481,8 @@ fn run(cli: Cli) -> i32 {
         custom_synthetic_values: file_cfg.allowlist.synthetic_values,
         max_ai_calls: cli.global.max_ai_calls,
         scan_binaries,
+        enabled_binary_rules: Some(analyzers.enabled_binary_rules),
+        enabled_composite_rules: Some(analyzers.enabled_composite_rules),
         scan_commit_trailers,
         builtin_path_ignores,
         no_path_ignores,
@@ -504,6 +508,7 @@ fn run(cli: Cli) -> i32 {
         use_color: use_stdout_color,
         warn_exit_code,
         fail_on_inline_allow,
+        fail_on_skipped: cli.global.fail_on_skipped,
         ai_enabled,
         show_ai_unconfirmed: cli.global.show_ai_unconfirmed,
     };
@@ -535,13 +540,11 @@ fn run(cli: Cli) -> i32 {
         reporter.as_mut(),
         &scan_cfg,
     ) {
-        Ok(summary) => {
-            if summary.scan_errors > 0 || (cli.global.fail_on_skipped && summary.skipped > 0) {
-                2
-            } else {
-                summary.exit_code(warn_exit_code, fail_on_inline_allow)
-            }
-        }
+        Ok(summary) => summary.effective_exit_code(
+            warn_exit_code,
+            fail_on_inline_allow,
+            cli.global.fail_on_skipped,
+        ),
         Err(e) => {
             eprintln!("scan error: {e}");
             2
@@ -659,6 +662,8 @@ fn run_config_check(explicit_config: Option<&std::path::Path>) -> i32 {
 }
 
 fn run_rules_list(explicit_config: Option<&std::path::Path>) -> i32 {
+    use std::io::Write as _;
+
     let (_cfg, cats, rules) = match load_effective_rules(explicit_config) {
         Ok(res) => res,
         Err(msg) => {
@@ -666,35 +671,72 @@ fn run_rules_list(explicit_config: Option<&std::path::Path>) -> i32 {
             return 2;
         }
     };
-    println!("Categories:");
-    for c in cats.all() {
-        println!("  {:<14} {}", c.id.as_str(), c.display_name);
-    }
-    println!("\nShort aliases (--only):");
-    println!("  Regions (--only/--exclude): us, eu, uk, br, cis/ru, ca, in");
-    println!(
-        "  Aliases: email, phone, name, full_name/person_name, imei, imsi, mac, ip, gps/geo, dob, address, security_qa/maiden_name, gdpr_special/health, vin, card/pan, track/track1/track2, iban, cvv, pin/banking_pin, aba, ssn, itin, npi, mbi/medicare, dea, nir, siren/siret, cf, piva, steuer, rvnr, kvnr, pesel, bsn, btw, nino, dni/nie, nuss/naf, personnummer, mrz/passport, ehic, snils, inn, rnokpp, iin, sin, cpf, cns, cnh, pis/pasep/nit, cnpj, titulo, aadhaar, ahv/avs, nhs, dvla, utr, chi, uk_vat, binary"
-    );
-    println!("\nRules:");
-    for r in rules {
-        println!("  {:<26} [{}] {}", r.id, r.category, r.description);
-    }
-    println!("\nBinary detectors (--only binary or binary.<kind>):");
-    for (id, desc) in [
-        ("binary.sqlite_db", "SQLite 3 database (magic bytes)"),
-        ("binary.pg_dump", "PostgreSQL custom dump (magic bytes)"),
-        ("binary.parquet", "Apache Parquet file (magic bytes)"),
-        ("binary.excel", "Excel OOXML spreadsheet (.xlsx)"),
-        (
-            "binary.archive",
-            "Archive / compressed dump (.zip/.tar/.gz/.7z/.bak/.dump)",
-        ),
-        (
-            "binary.database_backup",
-            "Binary database/backup file (.sqlite/.db/.dump/.bak)",
-        ),
-    ] {
-        println!("  {:<26} [binary_dump] {}", id, desc);
+
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let write_all = || -> std::io::Result<()> {
+        writeln!(out, "Categories:")?;
+        for c in cats.all() {
+            writeln!(out, "  {:<14} {}", c.id.as_str(), c.display_name)?;
+        }
+        writeln!(out, "\nShort aliases (--only):")?;
+        writeln!(
+            out,
+            "  Regions (--only/--exclude): us, eu, uk, br, cis/ru, ca, in"
+        )?;
+        writeln!(
+            out,
+            "  Aliases: email, phone, name, full_name/person_name, imei, imsi, mac, ip, gps/geo, dob, address, security_qa/maiden_name, gdpr_special/health, vin, card/pan, track/track1/track2, iban, cvv, pin/banking_pin, aba, ssn, itin, npi, mbi/medicare, dea, nir, siren/siret, cf, piva, steuer, rvnr, kvnr, pesel, bsn, btw, nino, dni/nie, nuss/naf, personnummer, mrz/passport, ehic, snils, inn, rnokpp, iin, sin, cpf, cns, cnh, pis/pasep/nit, cnpj, titulo, aadhaar, ahv/avs, nhs, dvla, utr, chi, uk_vat, composite, binary"
+        )?;
+        writeln!(out, "\nRules:")?;
+        for r in rules {
+            writeln!(out, "  {:<26} [{}] {}", r.id, r.category, r.description)?;
+        }
+        writeln!(
+            out,
+            "\nComposite rules (--only/--exclude composite or exact ID):"
+        )?;
+        for (id, desc) in [
+            (
+                "composite.multi_pii_line",
+                "Escalation when >= 2 distinct non-overlapping uncertain PII rules match on one line",
+            ),
+            (
+                "composite.pii_table_dump",
+                "CSV/TSV dump with >= 3 PII header columns and >= 3 data rows",
+            ),
+            (
+                "composite.bulk_emails",
+                "> 50 distinct emails in a built-in path-ignored metadata file",
+            ),
+        ] {
+            writeln!(out, "  {:<26} [contact] {}", id, desc)?;
+        }
+        writeln!(out, "\nBinary detectors (--only binary or binary.<kind>):")?;
+        for (id, desc) in [
+            ("binary.sqlite_db", "SQLite 3 database (magic bytes)"),
+            ("binary.pg_dump", "PostgreSQL custom dump (magic bytes)"),
+            ("binary.parquet", "Apache Parquet file (magic bytes)"),
+            ("binary.excel", "Excel OOXML spreadsheet (.xlsx)"),
+            (
+                "binary.archive",
+                "Archive / compressed dump (.zip/.tar/.gz/.7z/.bak/.dump)",
+            ),
+            (
+                "binary.database_backup",
+                "Binary database/backup file (.sqlite/.db/.dump/.bak)",
+            ),
+        ] {
+            writeln!(out, "  {:<26} [binary_dump] {}", id, desc)?;
+        }
+        Ok(())
+    };
+
+    if let Err(e) = write_all()
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        eprintln!("output error: {e}");
+        return 2;
     }
     0
 }
