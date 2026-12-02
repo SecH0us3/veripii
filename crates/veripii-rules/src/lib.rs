@@ -530,11 +530,17 @@ impl RulePack for NationalIdRulePack {
             Rule {
                 id: "uk.nhs".to_string(),
                 category: CategoryId::NATIONAL_ID,
-                description: "UK NHS number (mod 11, context required)".to_string(),
-                prefilter_literals: vec!["nhs"].into_iter().map(String::from).collect(),
+                description: "UK NHS / NI H&C number (mod 11, context required)".to_string(),
+                prefilter_literals: vec!["nhs", "hsc", "health_and_care"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
                 pattern: Regex::new(r"\b[0-9]{3}[- ]?[0-9]{3}[- ]?[0-9]{4}\b").unwrap(),
                 validator_id: Some("uk_nhs".to_string()),
-                context_keywords: vec!["nhs"].into_iter().map(String::from).collect(),
+                context_keywords: vec!["nhs", "hsc", "health_and_care"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
                 base_verdict: BaseVerdict::ContextRequired,
                 test_cases: RuleTestCases {
                     positive: vec!["nhs=943 476 5919".to_string()],
@@ -771,6 +777,171 @@ impl RulePack for NationalIdRulePack {
                 test_cases: RuleTestCases {
                     positive: vec!["chi=1205851232".to_string()],
                     negative: vec!["chi=1205851233".to_string()],
+                },
+            },
+            Rule {
+                id: "us.npi".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "US National Provider Identifier (NPI, Luhn 80840, context required)"
+                    .to_string(),
+                prefilter_literals: vec!["npi"].into_iter().map(String::from).collect(),
+                pattern: Regex::new(r"\b[12][0-9]{9}\b").unwrap(),
+                validator_id: Some("us_npi".to_string()),
+                context_keywords: vec!["npi"].into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["npi=1234567893".to_string()],
+                    negative: vec!["npi=1234567894".to_string()],
+                },
+            },
+            Rule {
+                id: "us.mbi".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "US Medicare Beneficiary Identifier (MBI, context required)"
+                    .to_string(),
+                prefilter_literals: vec!["mbi", "medicare"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(
+                    r"\b[1-9][AC-HJKMNP-RT-Y][0-9AC-HJKMNP-RT-Y][0-9]-?[AC-HJKMNP-RT-Y][0-9AC-HJKMNP-RT-Y][0-9]-?[AC-HJKMNP-RT-Y]{2}[0-9]{2}\b",
+                )
+                .unwrap(),
+                validator_id: Some("us_mbi".to_string()),
+                context_keywords: vec!["mbi", "medicare"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["mbi=1EG4-TE5-MK72".to_string()],
+                    negative: vec!["mbi=1SG4-TE5-MK72".to_string()],
+                },
+            },
+            Rule {
+                id: "us.dea".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "US DEA registration number (checksum, context required)".to_string(),
+                prefilter_literals: vec!["dea"].into_iter().map(String::from).collect(),
+                pattern: Regex::new(r"\b[A-HJ-NP-Z][A-Z9][0-9]{7}\b").unwrap(),
+                validator_id: Some("us_dea".to_string()),
+                context_keywords: vec!["dea"].into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["dea=AB1234563".to_string()],
+                    negative: vec!["dea=AB1234564".to_string()],
+                },
+            },
+            Rule {
+                id: "br.cns".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Brazilian Cartao Nacional de Saude (CNS, mod 11, context required)"
+                    .to_string(),
+                prefilter_literals: vec!["cns", "cartao_sus", "sus"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(r"\b[12789][0-9]{2}[ ]?[0-9]{4}[ ]?[0-9]{4}[ ]?[0-9]{4}\b")
+                    .unwrap(),
+                validator_id: Some("br_cns".to_string()),
+                context_keywords: vec!["cns", "cartao_sus", "sus"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["cns=123456789010000".to_string()],
+                    negative: vec!["cns=123456789010001".to_string()],
+                },
+            },
+            Rule {
+                id: "br.cnh".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Brazilian Driver Licence (CNH, mod 11, context required)"
+                    .to_string(),
+                prefilter_literals: vec!["cnh", "habilitacao"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(r"\b[0-9]{11}\b").unwrap(),
+                validator_id: Some("br_cnh".to_string()),
+                context_keywords: vec!["cnh", "habilitacao"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["cnh=12345678900".to_string()],
+                    negative: vec!["cnh=12345678901".to_string()],
+                },
+            },
+            Rule {
+                id: "br.pis".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Brazilian PIS / PASEP / NIT (mod 11, context required)".to_string(),
+                prefilter_literals: vec!["pis", "pasep", "nit"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(r"\b[0-9]{3}\.?[0-9]{5}\.?[0-9]{2}-?[0-9]\b").unwrap(),
+                validator_id: Some("br_pis".to_string()),
+                context_keywords: vec!["pis", "pasep", "nit"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["pis=120.56412.34-0".to_string()],
+                    negative: vec!["pis=120.56412.34-1".to_string()],
+                },
+            },
+            Rule {
+                id: "br.cnpj".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Brazilian CNPJ (mod 11, context required)".to_string(),
+                prefilter_literals: vec!["cnpj"].into_iter().map(String::from).collect(),
+                pattern: Regex::new(r"\b[0-9]{2}\.?[0-9]{3}\.?[0-9]{3}/?[0-9]{4}-?[0-9]{2}\b")
+                    .unwrap(),
+                validator_id: Some("br_cnpj".to_string()),
+                context_keywords: vec!["cnpj"].into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["cnpj=11.222.333/0001-81".to_string()],
+                    negative: vec!["cnpj=11.222.333/0001-82".to_string()],
+                },
+            },
+            Rule {
+                id: "br.titulo_eleitor".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Brazilian Titulo de Eleitor (mod 11, context required)".to_string(),
+                prefilter_literals: vec!["titulo_eleitor", "eleitor"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(r"\b[0-9]{4}[ ]?[0-9]{4}[ ]?[0-9]{4}\b").unwrap(),
+                validator_id: Some("br_titulo_eleitor".to_string()),
+                context_keywords: vec!["titulo_eleitor", "eleitor"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["eleitor=1234 5678 0396".to_string()],
+                    negative: vec!["eleitor=1234 5678 0397".to_string()],
+                },
+            },
+            Rule {
+                id: "uk.vat".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "UK VAT registration number (GB + mod 97)".to_string(),
+                prefilter_literals: vec!["GB"].into_iter().map(String::from).collect(),
+                pattern: Regex::new(r"\bGB[0-9]{9}\b").unwrap(),
+                validator_id: Some("uk_vat".to_string()),
+                context_keywords: vec!["vat", "hmrc"].into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::HardBlockIfValid,
+                test_cases: RuleTestCases {
+                    positive: vec!["vat=GB123456782".to_string()],
+                    negative: vec!["vat=GB123456783".to_string()],
                 },
             },
         ]
@@ -1052,6 +1223,15 @@ pub fn filter_rules_by_only(
             "dvla" => &["uk.driving_licence"],
             "utr" => &["uk.utr"],
             "chi" => &["uk.chi"],
+            "npi" => &["us.npi"],
+            "mbi" | "medicare" => &["us.mbi"],
+            "dea" => &["us.dea"],
+            "cns" => &["br.cns"],
+            "cnh" => &["br.cnh"],
+            "pis" | "pasep" | "nit" => &["br.pis"],
+            "cnpj" => &["br.cnpj"],
+            "titulo" | "titulo_eleitor" => &["br.titulo_eleitor"],
+            "uk_vat" => &["uk.vat"],
             "snils" => &["ru.snils"],
             "inn" => &["ru.inn"],
             "rnokpp" | "ipn" => &["ua.rnokpp"],
