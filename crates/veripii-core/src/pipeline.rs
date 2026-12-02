@@ -121,7 +121,7 @@ struct UnitScanOutput {
 
 pub struct ScanEngine {
     rules: Vec<Rule>,
-    all_rule_patterns: Vec<Regex>,
+    all_rule_patterns: Vec<(String, Regex)>,
     known_rule_ids: HashSet<String>,
     validators: HashMap<String, Arc<dyn Validator>>,
     prefilter_ac: Option<AhoCorasick>,
@@ -203,7 +203,10 @@ impl ScanEngine {
             Some(RegexSet::new(&always_patterns).expect("valid always_check regexes"))
         };
 
-        let all_rule_patterns: Vec<Regex> = rules.iter().map(|r| r.pattern.clone()).collect();
+        let all_rule_patterns: Vec<(String, Regex)> = rules
+            .iter()
+            .map(|r| (r.id.clone(), r.pattern.clone()))
+            .collect();
         let mut known_rule_ids: HashSet<String> = rules.iter().map(|r| r.id.clone()).collect();
         for id in [
             "composite.multi_pii_line",
@@ -236,7 +239,10 @@ impl ScanEngine {
     }
 
     pub fn with_all_rules_context(mut self, all_rules: &[Rule]) -> Self {
-        self.all_rule_patterns = all_rules.iter().map(|r| r.pattern.clone()).collect();
+        self.all_rule_patterns = all_rules
+            .iter()
+            .map(|r| (r.id.clone(), r.pattern.clone()))
+            .collect();
         for r in all_rules {
             self.known_rule_ids.insert(r.id.clone());
         }
@@ -1228,24 +1234,8 @@ impl ScanEngine {
     }
 
     fn sanitize_suppression_reason(&self, raw: &str) -> String {
-        let mut spans: Vec<(usize, usize)> = Vec::new();
         let bytes = raw.as_bytes();
-        for pat in &self.all_rule_patterns {
-            let mut search_pos = 0usize;
-            while search_pos <= bytes.len() {
-                let Some(m) = pat.find_at(bytes, search_pos) else {
-                    break;
-                };
-                spans.push((m.start(), m.end()));
-                let next_pos_default = m.end().max(search_pos + 1);
-                search_pos = m
-                    .as_bytes()
-                    .iter()
-                    .position(|&b| b == b' ')
-                    .map(|sp| (m.start() + sp + 1).max(search_pos + 1))
-                    .unwrap_or(next_pos_default);
-            }
-        }
+        let mut spans = collect_all_rule_redaction_spans(&self.all_rule_patterns, bytes);
         // Also mask any long digit run (>= 4 digits) or email-like token containing '@'
         let mut i = 0;
         while i < bytes.len() {
@@ -1283,10 +1273,32 @@ impl ScanEngine {
         let trimmed = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
         let line_str = String::from_utf8_lossy(trimmed);
         let bytes = line_str.as_bytes();
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-        for pat in &self.all_rule_patterns {
+        let mut spans = collect_all_rule_redaction_spans(&self.all_rule_patterns, bytes);
+        if let Some((st, en)) = extra_span {
+            spans.push((st.min(bytes.len()), en.min(bytes.len())));
+        }
+        replace_byte_spans(&line_str, &mut spans, "<REDACTED>")
+    }
+}
+
+fn collect_all_rule_redaction_spans(
+    patterns: &[(String, Regex)],
+    bytes: &[u8],
+) -> Vec<(usize, usize)> {
+    collect_all_rule_redaction_spans_counted(patterns, bytes, |_| {})
+}
+
+fn collect_all_rule_redaction_spans_counted(
+    patterns: &[(String, Regex)],
+    bytes: &[u8],
+    mut on_search: impl FnMut(&str),
+) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    for (rule_id, pat) in patterns {
+        if rule_id == "contact.person_full_name" {
             let mut search_pos = 0usize;
             while search_pos <= bytes.len() {
+                on_search(rule_id);
                 let Some(m) = pat.find_at(bytes, search_pos) else {
                     break;
                 };
@@ -1299,12 +1311,14 @@ impl ScanEngine {
                     .map(|sp| (m.start() + sp + 1).max(search_pos + 1))
                     .unwrap_or(next_pos_default);
             }
+        } else {
+            on_search(rule_id);
+            for m in pat.find_iter(bytes) {
+                spans.push((m.start(), m.end()));
+            }
         }
-        if let Some((st, en)) = extra_span {
-            spans.push((st.min(bytes.len()), en.min(bytes.len())));
-        }
-        replace_byte_spans(&line_str, &mut spans, "<REDACTED>")
     }
+    spans
 }
 
 fn split_whitespace_byte_spans(s: &str) -> Vec<(usize, &str)> {
@@ -2943,5 +2957,37 @@ mod tests {
             skipped.contains(&2),
             "Signed-off-by before SSH signature block must be detected as trailer: {skipped:?}"
         );
+    }
+
+    #[test]
+    fn stage1_r3_card_redaction_search_steps_do_not_grow_with_spaces() {
+        let (_, rules) = veripii_rules::load_default_rules_and_categories();
+        let patterns: Vec<(String, Regex)> = rules
+            .iter()
+            .filter(|r| r.id == "pci.pan" || r.id == "contact.person_full_name")
+            .map(|r| (r.id.clone(), r.pattern.clone()))
+            .collect();
+
+        let long_line = format!("card=4532015112830366 {}", "4532 ".repeat(1000));
+        let mut pan_searches = 0usize;
+        let spans =
+            collect_all_rule_redaction_spans_counted(&patterns, long_line.as_bytes(), |rule_id| {
+                if rule_id == "pci.pan" {
+                    pan_searches += 1;
+                }
+            });
+        assert!(
+            !spans.is_empty(),
+            "expected at least the card span to be redacted"
+        );
+        assert_eq!(
+            pan_searches, 1,
+            "pci.pan must use a single find_iter pass regardless of spaces, got {pan_searches}"
+        );
+
+        let name_line = "Contact Michael Johnson";
+        let mut name_spans = collect_all_rule_redaction_spans(&patterns, name_line.as_bytes());
+        let redacted = replace_byte_spans(name_line, &mut name_spans, "<REDACTED>");
+        assert_eq!(redacted, "<REDACTED>");
     }
 }
