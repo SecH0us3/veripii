@@ -3,7 +3,9 @@ use std::path::PathBuf;
 
 use veripii_core::{Location, ScanUnit, Source, SourceError};
 
-use crate::binary::{detect_dangerous_binary, is_probably_binary};
+use crate::binary::{
+    decode_utf16_bytes, detect_dangerous_binary, detect_utf16, is_probably_binary,
+};
 
 const STDIN_CHUNK_BYTES: usize = 1024 * 1024;
 
@@ -26,8 +28,22 @@ impl StdinSource {
     }
 }
 
+enum StdinReader<R: Read> {
+    Stream(BufReader<std::io::Chain<std::io::Cursor<Vec<u8>>, R>>),
+    Decoded(BufReader<std::io::Cursor<Vec<u8>>>),
+}
+
+impl<R: Read> StdinReader<R> {
+    fn read_until(&mut self, byte: u8, buf: &mut Vec<u8>) -> std::io::Result<usize> {
+        match self {
+            Self::Stream(r) => r.read_until(byte, buf),
+            Self::Decoded(r) => r.read_until(byte, buf),
+        }
+    }
+}
+
 struct StdinStreamIter<R: Read> {
-    reader: Option<BufReader<std::io::Chain<std::io::Cursor<Vec<u8>>, R>>>,
+    reader: Option<StdinReader<R>>,
     virtual_name: PathBuf,
     one_shot: Option<ScanUnit>,
     next_line: u32,
@@ -69,19 +85,60 @@ impl<R: Read> StdinStreamIter<R> {
             });
         }
 
+        if let Some(enc) = detect_utf16(head_slice) {
+            let mut raw = head_slice.to_vec();
+            reader.read_to_end(&mut raw)?;
+            if let Some(utf8) = decode_utf16_bytes(&raw, enc) {
+                return Ok(Self {
+                    reader: Some(StdinReader::Decoded(BufReader::new(std::io::Cursor::new(
+                        utf8,
+                    )))),
+                    virtual_name,
+                    one_shot: None,
+                    next_line: 1,
+                    done: false,
+                });
+            }
+            return Ok(Self {
+                reader: None,
+                virtual_name: virtual_name.clone(),
+                one_shot: Some(ScanUnit::Skipped {
+                    location: Location {
+                        path: virtual_name,
+                        line: None,
+                        column: None,
+                        commit_oid: None,
+                        is_binary: true,
+                    },
+                    reason: "binary".to_string(),
+                }),
+                next_line: 1,
+                done: false,
+            });
+        }
+
         if is_probably_binary(head_slice) {
             return Ok(Self {
                 reader: None,
-                virtual_name,
-                one_shot: None,
+                virtual_name: virtual_name.clone(),
+                one_shot: Some(ScanUnit::Skipped {
+                    location: Location {
+                        path: virtual_name,
+                        line: None,
+                        column: None,
+                        commit_oid: None,
+                        is_binary: true,
+                    },
+                    reason: "binary".to_string(),
+                }),
                 next_line: 1,
-                done: true,
+                done: false,
             });
         }
 
         let chained = std::io::Cursor::new(head_slice.to_vec()).chain(reader);
         Ok(Self {
-            reader: Some(BufReader::new(chained)),
+            reader: Some(StdinReader::Stream(BufReader::new(chained))),
             virtual_name,
             one_shot: None,
             next_line: 1,
@@ -209,5 +266,32 @@ mod tests {
             _ => false,
         };
         assert!(last_contains_email, "last chunk must contain trailing PII");
+    }
+
+    #[test]
+    fn stage0_item7_stdin_decodes_utf16_and_skips_binary() {
+        let mut utf16_le = vec![0xFF, 0xFE];
+        let payload = concat!("card=4532", "0151", "1283", "0366\n");
+        for u in payload.encode_utf16() {
+            utf16_le.extend_from_slice(&u.to_le_bytes());
+        }
+        let units =
+            StdinSource::from_reader(utf16_le.as_slice(), PathBuf::from("<stdin>")).unwrap();
+        assert!(
+            units.iter().any(|u| matches!(
+                u,
+                ScanUnit::Text { content, .. } if String::from_utf8_lossy(content).contains(concat!("4532", "0151", "1283", "0366"))
+            )),
+            "UTF-16LE stdin must be decoded to Text"
+        );
+
+        let bin = vec![0x00, 0x01, 0x02, 0x03, 0x00, 0xFF, 0xFE, 0x00, 0x11, 0x22];
+        let bin_units = StdinSource::from_reader(bin.as_slice(), PathBuf::from("<stdin>")).unwrap();
+        assert!(
+            bin_units
+                .iter()
+                .any(|u| matches!(u, ScanUnit::Skipped { reason, .. } if reason == "binary")),
+            "binary stdin must emit ScanUnit::Skipped"
+        );
     }
 }

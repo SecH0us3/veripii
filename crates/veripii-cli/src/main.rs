@@ -10,8 +10,9 @@ use veripii_ai::{
     read_appended_payload, verify_file_sha256,
 };
 use veripii_core::{
-    CategoryRegistry, GitDiffMode, NoopVerifier, ReporterOptions, ReporterRegistry, ScanConfig,
-    ScanEngine, SourceOptions, SourceRegistry, Verifier,
+    CategoryRegistry, GitDiffMode, NameEmailLineMode, NoopVerifier, PathIgnoreRule,
+    ReporterOptions, ReporterRegistry, ScanConfig, ScanEngine, SourceOptions, SourceRegistry,
+    Verifier,
 };
 use veripii_reporters::{
     ColorChoice, DefaultReporterRegistry, create_progress_sink, should_use_color,
@@ -111,6 +112,35 @@ struct GlobalOpts {
     /// Exit with code 2 if any files were skipped (e.g. non-text binary files)
     #[arg(long, global = true)]
     fail_on_skipped: bool,
+
+    /// Scan names and emails in Git commit/tag trailers (Signed-off-by, Co-authored-by, etc.)
+    #[arg(long, global = true)]
+    scan_commit_trailers: bool,
+
+    /// Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
+    #[arg(long, global = true)]
+    no_path_ignores: bool,
+
+    /// Verdict for name + email on the same line when no other PII is present (block, warn, or off)
+    #[arg(long, value_enum, global = true)]
+    name_email_line: Option<CliNameEmailLine>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
+enum CliNameEmailLine {
+    Block,
+    Warn,
+    Off,
+}
+
+impl From<CliNameEmailLine> for NameEmailLineMode {
+    fn from(value: CliNameEmailLine) -> Self {
+        match value {
+            CliNameEmailLine::Block => NameEmailLineMode::Block,
+            CliNameEmailLine::Warn => NameEmailLineMode::Warn,
+            CliNameEmailLine::Off => NameEmailLineMode::Off,
+        }
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
@@ -411,6 +441,35 @@ fn run(cli: Cli) -> i32 {
         },
     );
 
+    let scan_commit_trailers =
+        cli.global.scan_commit_trailers || file_cfg.scan.scan_commit_trailers.unwrap_or(false);
+    let builtin_path_ignores = file_cfg.scan.builtin_path_ignores.unwrap_or(true);
+    let no_path_ignores = cli.global.no_path_ignores;
+    let path_ignores: Vec<PathIgnoreRule> = file_cfg
+        .scan
+        .path_ignores
+        .into_iter()
+        .map(|pi| PathIgnoreRule {
+            paths: pi.paths,
+            rules: pi.rules,
+            reason: pi.reason,
+        })
+        .collect();
+    let name_email_line = match cli.global.name_email_line {
+        Some(m) => m.into(),
+        None => match file_cfg.scan.name_email_line.as_deref() {
+            Some("block") | None => NameEmailLineMode::Block,
+            Some("warn") => NameEmailLineMode::Warn,
+            Some("off") => NameEmailLineMode::Off,
+            Some(other) => {
+                eprintln!(
+                    "config error: invalid scan.name_email_line '{other}' (expected 'block', 'warn', or 'off')"
+                );
+                return 2;
+            }
+        },
+    };
+
     let scan_cfg = ScanConfig {
         ai_enabled,
         block_threshold: ai_threshold,
@@ -420,6 +479,11 @@ fn run(cli: Cli) -> i32 {
         custom_synthetic_values: file_cfg.allowlist.synthetic_values,
         max_ai_calls: cli.global.max_ai_calls,
         scan_binaries,
+        scan_commit_trailers,
+        builtin_path_ignores,
+        no_path_ignores,
+        path_ignores,
+        name_email_line,
         effective_flags_summary: Some(effective_flags_summary),
         ..ScanConfig::default()
     };

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -6,7 +6,7 @@ use std::thread::JoinHandle;
 
 use veripii_core::{GitDiffMode, Location, ScanUnit, Source, SourceError};
 
-use crate::binary::{detect_dangerous_binary, is_probably_binary};
+use crate::binary::{classify_in_memory_blob, detect_dangerous_binary};
 use crate::fs::is_ignored_dir_or_file;
 
 const GIT_SAFE_CONFIG_ARGS: &[&str] = &[
@@ -18,6 +18,8 @@ const GIT_SAFE_CONFIG_ARGS: &[&str] = &[
     "diff.noprefix=false",
     "-c",
     "diff.mnemonicPrefix=false",
+    "-c",
+    "diff.relative=false",
 ];
 
 pub trait GitBackend: Send + Sync {
@@ -91,6 +93,8 @@ impl GitBackend for CliGitBackend {
                 "-U0",
                 "--no-ext-diff",
                 "--no-color",
+                "--no-renames",
+                "--no-relative",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
                 "--no-textconv",
@@ -105,6 +109,8 @@ impl GitBackend for CliGitBackend {
             "-U0",
             "--no-ext-diff",
             "--no-color",
+            "--no-renames",
+            "--no-relative",
             "--src-prefix=a/",
             "--dst-prefix=b/",
             "--no-textconv",
@@ -205,10 +211,11 @@ impl Source for GitDiffSource {
     fn stream(
         &self,
     ) -> Result<Box<dyn Iterator<Item = Result<ScanUnit, SourceError>> + Send>, SourceError> {
-        let single_or_new = self.base_ref.is_empty()
-            || (self.base_ref == "HEAD~1" && self.backend.is_single_commit(&self.repo_path)?);
         match self.mode {
             GitDiffMode::PerCommit => {
+                let single_or_new = self.base_ref.is_empty()
+                    || (self.base_ref == "HEAD~1"
+                        && self.backend.is_single_commit(&self.repo_path)?);
                 self.backend
                     .verify_commit(&self.repo_path, &self.head_ref)?;
                 let range = if single_or_new {
@@ -227,6 +234,9 @@ impl Source for GitDiffSource {
                 }))
             }
             GitDiffMode::NetDiff => {
+                let single_or_new = self.base_ref.is_empty()
+                    || (self.base_ref == "HEAD~1"
+                        && self.backend.is_single_commit(&self.repo_path)?);
                 self.backend
                     .verify_commit(&self.repo_path, &self.head_ref)?;
                 let range = if single_or_new {
@@ -462,32 +472,12 @@ fn parse_unified_diff(
             }
             let rev_spec = format!("{blob_rev_prefix}{rel}");
             let blob = read_blob(&rev_spec)?;
-            let head = &blob[..blob.len().min(8192)];
-            if let Some(kind) = detect_dangerous_binary(&p, head) {
-                units.push(ScanUnit::BinaryArtifact {
-                    location: Location {
-                        path: p,
-                        line: None,
-                        column: None,
-                        commit_oid: commit_oid.map(String::from),
-                        is_binary: true,
-                    },
-                    detected_kind: kind,
-                    size_bytes: blob.len() as u64,
-                });
-            } else if !is_probably_binary(head) {
-                units.push(ScanUnit::Text {
-                    location: Location {
-                        path: p,
-                        line: None,
-                        column: None,
-                        commit_oid: commit_oid.map(String::from),
-                        is_binary: false,
-                    },
-                    content: blob,
-                    added_lines: None,
-                });
-            }
+            units.push(classify_in_memory_blob(
+                p,
+                commit_oid.map(String::from),
+                blob,
+                None,
+            ));
             continue;
         }
         if let Some((old_cnt, new_start, new_cnt)) = parse_hunk_header(line) {
@@ -539,10 +529,11 @@ impl GitHistorySource {
 
 struct GitCatFileIterator {
     pending_messages: std::vec::IntoIter<ScanUnit>,
+    pending_units: VecDeque<ScanUnit>,
     child: Child,
     stdout: BufReader<ChildStdout>,
     writer_handle: Option<JoinHandle<Result<(), std::io::Error>>>,
-    oid_to_path: HashMap<String, PathBuf>,
+    oid_to_paths: HashMap<String, Vec<PathBuf>>,
     max_file_size_bytes: u64,
     finished: bool,
 }
@@ -552,7 +543,7 @@ impl GitCatFileIterator {
         repo_path: &Path,
         message_units: Vec<ScanUnit>,
         unique_oids: Vec<String>,
-        oid_to_path: HashMap<String, PathBuf>,
+        oid_to_paths: HashMap<String, Vec<PathBuf>>,
         max_file_size_bytes: u64,
     ) -> Result<Self, SourceError> {
         let mut child = Command::new("git")
@@ -585,10 +576,11 @@ impl GitCatFileIterator {
 
         Ok(Self {
             pending_messages: message_units.into_iter(),
+            pending_units: VecDeque::new(),
             child,
             stdout: BufReader::new(stdout),
             writer_handle: Some(writer_handle),
-            oid_to_path,
+            oid_to_paths,
             max_file_size_bytes,
             finished: false,
         })
@@ -625,6 +617,9 @@ impl Iterator for GitCatFileIterator {
         if let Some(msg_unit) = self.pending_messages.next() {
             return Some(Ok(msg_unit));
         }
+        if let Some(unit) = self.pending_units.pop_front() {
+            return Some(Ok(unit));
+        }
         if self.finished {
             return None;
         }
@@ -657,10 +652,85 @@ impl Iterator for GitCatFileIterator {
                 Err(_) => continue,
             };
 
-            let mut payload = vec![0u8; size];
-            if let Err(e) = self.stdout.read_exact(&mut payload) {
+            let head_len = size.min(8192);
+            let mut head = vec![0u8; head_len];
+            if let Err(e) = self.stdout.read_exact(&mut head) {
                 self.finished = true;
                 return Some(Err(SourceError::Io(e)));
+            }
+
+            if obj_type != "blob" {
+                if let Err(e) = drain_cat_file_rest(&mut self.stdout, size - head_len) {
+                    self.finished = true;
+                    return Some(Err(SourceError::Io(e)));
+                }
+                continue;
+            }
+
+            let mut paths = self
+                .oid_to_paths
+                .get(&oid)
+                .cloned()
+                .unwrap_or_else(|| vec![PathBuf::from(&oid)]);
+            if paths.is_empty() {
+                paths.push(PathBuf::from(&oid));
+            }
+
+            if let Some(kind) = detect_dangerous_binary(&paths[0], &head) {
+                if let Err(e) = drain_cat_file_rest(&mut self.stdout, size - head_len) {
+                    self.finished = true;
+                    return Some(Err(SourceError::Io(e)));
+                }
+                for p in paths {
+                    self.pending_units.push_back(ScanUnit::BinaryArtifact {
+                        location: Location {
+                            path: p,
+                            line: None,
+                            column: None,
+                            commit_oid: Some(oid.clone()),
+                            is_binary: true,
+                        },
+                        detected_kind: kind,
+                        size_bytes: size as u64,
+                    });
+                }
+                if let Some(u) = self.pending_units.pop_front() {
+                    return Some(Ok(u));
+                }
+                continue;
+            }
+
+            if (size as u64) > self.max_file_size_bytes {
+                if let Err(e) = drain_cat_file_rest(&mut self.stdout, size - head_len) {
+                    self.finished = true;
+                    return Some(Err(SourceError::Io(e)));
+                }
+                for p in paths {
+                    self.pending_units.push_back(ScanUnit::Skipped {
+                        location: Location {
+                            path: p,
+                            line: None,
+                            column: None,
+                            commit_oid: Some(oid.clone()),
+                            is_binary: false,
+                        },
+                        reason: "too_large".to_string(),
+                    });
+                }
+                if let Some(u) = self.pending_units.pop_front() {
+                    return Some(Ok(u));
+                }
+                continue;
+            }
+
+            let mut payload = Vec::with_capacity(size);
+            payload.extend_from_slice(&head);
+            if size > head_len {
+                payload.resize(size, 0);
+                if let Err(e) = self.stdout.read_exact(&mut payload[head_len..]) {
+                    self.finished = true;
+                    return Some(Err(SourceError::Io(e)));
+                }
             }
             // Consume trailing LF emitted by `git cat-file --batch`
             let mut lf = [0u8; 1];
@@ -671,48 +741,44 @@ impl Iterator for GitCatFileIterator {
                 return Some(Err(SourceError::Io(e)));
             }
 
-            if obj_type != "blob" {
-                continue;
+            let last_idx = paths.len() - 1;
+            for (idx, p) in paths.into_iter().enumerate() {
+                let blob_data = if idx == last_idx {
+                    std::mem::take(&mut payload)
+                } else {
+                    payload.clone()
+                };
+                self.pending_units.push_back(classify_in_memory_blob(
+                    p,
+                    Some(oid.clone()),
+                    blob_data,
+                    Some(self.max_file_size_bytes),
+                ));
             }
-
-            let path = self
-                .oid_to_path
-                .get(&oid)
-                .cloned()
-                .unwrap_or_else(|| PathBuf::from(&oid));
-            let head = &payload[..payload.len().min(8192)];
-
-            if let Some(kind) = detect_dangerous_binary(&path, head) {
-                return Some(Ok(ScanUnit::BinaryArtifact {
-                    location: Location {
-                        path,
-                        line: None,
-                        column: None,
-                        commit_oid: Some(oid),
-                        is_binary: true,
-                    },
-                    detected_kind: kind,
-                    size_bytes: size as u64,
-                }));
+            if let Some(u) = self.pending_units.pop_front() {
+                return Some(Ok(u));
             }
-
-            if (size as u64) > self.max_file_size_bytes || is_probably_binary(head) {
-                continue;
-            }
-
-            return Some(Ok(ScanUnit::Text {
-                location: Location {
-                    path,
-                    line: None,
-                    column: None,
-                    commit_oid: Some(oid),
-                    is_binary: false,
-                },
-                content: payload,
-                added_lines: None,
-            }));
         }
     }
+}
+
+fn drain_cat_file_rest(
+    stdout: &mut BufReader<ChildStdout>,
+    mut remaining: usize,
+) -> std::io::Result<()> {
+    let mut scratch = [0u8; 8192];
+    while remaining > 0 {
+        let to_read = remaining.min(scratch.len());
+        stdout.read_exact(&mut scratch[..to_read])?;
+        remaining -= to_read;
+    }
+    let mut lf = [0u8; 1];
+    if let Err(e) = stdout.read_exact(&mut lf)
+        && e.kind() != std::io::ErrorKind::UnexpectedEof
+    {
+        return Err(e);
+    }
+    Ok(())
 }
 
 impl Source for GitHistorySource {
@@ -749,12 +815,102 @@ impl Source for GitHistorySource {
             }
         }
 
-        // 2. Получаем уникальные объекты с путями (дедупликация по OID)
-        let rev_raw = self.run_git(&["rev-list", "--all", "--objects"])?;
+        // 1б. Сканируем сообщения аннотированных тегов
+        if let Ok(tags_raw) = self.run_git(&[
+            "for-each-ref",
+            "refs/tags",
+            "--format=%(objecttype)%00%(objectname)%00%(refname:short)%00%(contents)%00",
+        ]) {
+            let mut parts = tags_raw.split(|&b| b == 0);
+            while let Some(obj_type_bytes) = parts.next() {
+                let obj_type = trim_ascii_whitespace(obj_type_bytes);
+                let Some(oid_bytes) = parts.next() else {
+                    break;
+                };
+                let Some(name_bytes) = parts.next() else {
+                    break;
+                };
+                let Some(body_bytes) = parts.next() else {
+                    break;
+                };
+                if obj_type != b"tag" {
+                    continue;
+                }
+                let msg_trimmed = trim_ascii_whitespace(body_bytes);
+                if msg_trimmed.is_empty() {
+                    continue;
+                }
+                let tag_oid = String::from_utf8_lossy(trim_ascii_whitespace(oid_bytes)).to_string();
+                let tag_name =
+                    String::from_utf8_lossy(trim_ascii_whitespace(name_bytes)).to_string();
+                msg_units.push(ScanUnit::Text {
+                    location: Location {
+                        path: PathBuf::from(format!("<tag-message:{tag_name}>")),
+                        line: None,
+                        column: None,
+                        commit_oid: Some(tag_oid),
+                        is_binary: false,
+                    },
+                    content: msg_trimmed.to_vec(),
+                    added_lines: None,
+                });
+            }
+        }
+
+        // 2. Получаем уникальные объекты со всеми неигнорируемыми путями (дедупликация по OID)
         let mut seen_oids = HashSet::new();
         let mut unique_oids = Vec::new();
-        let mut oid_to_path = HashMap::new();
+        let mut oid_to_paths: HashMap<String, Vec<PathBuf>> = HashMap::new();
 
+        let raw_log = self.run_git(&[
+            "log",
+            "--all",
+            "--root",
+            "-m",
+            "--raw",
+            "--no-abbrev",
+            "--no-renames",
+            "--format=",
+            "-z",
+        ])?;
+        let mut tokens = raw_log.split(|&b| b == 0).peekable();
+        while let Some(tok) = tokens.next() {
+            let meta = tok.strip_prefix(b"\n").unwrap_or(tok);
+            let meta = meta.strip_prefix(b"\r").unwrap_or(meta);
+            if !meta.starts_with(b":") {
+                continue;
+            }
+            let Some(path_bytes) = tokens.next() else {
+                break;
+            };
+            let meta_str = String::from_utf8_lossy(&meta[1..]);
+            let cols: Vec<&str> = meta_str.split_whitespace().collect();
+            if cols.len() < 5 {
+                continue;
+            }
+            let new_mode = cols[1];
+            let new_oid = cols[3];
+            let status = cols[4];
+            if status == "D" || new_mode == "160000" || new_oid.bytes().all(|b| b == b'0') {
+                continue;
+            }
+            let path_str = String::from_utf8_lossy(path_bytes);
+            let path = PathBuf::from(path_str.as_ref());
+            if path_str.is_empty() || is_ignored_dir_or_file(&path) {
+                continue;
+            }
+            let oid_owned = new_oid.to_string();
+            let entry = oid_to_paths.entry(oid_owned.clone()).or_default();
+            if !entry.contains(&path) {
+                entry.push(path);
+            }
+            if seen_oids.insert(oid_owned.clone()) {
+                unique_oids.push(oid_owned);
+            }
+        }
+
+        // Дополняем объектами из rev-list --objects (например, блобы в тегах вне коммитов)
+        let rev_raw = self.run_git(&["rev-list", "--all", "--objects"])?;
         for raw_line in rev_raw.split(|&b| b == b'\n') {
             let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
             let Some(space_idx) = line.iter().position(|&b| b == b' ') else {
@@ -768,7 +924,7 @@ impl Source for GitHistorySource {
                 continue;
             }
             if seen_oids.insert(oid.clone()) {
-                oid_to_path.insert(oid.clone(), path);
+                oid_to_paths.entry(oid.clone()).or_default().push(path);
                 unique_oids.push(oid);
             }
         }
@@ -778,7 +934,7 @@ impl Source for GitHistorySource {
             &self.repo_path,
             msg_units,
             unique_oids,
-            oid_to_path,
+            oid_to_paths,
             self.max_file_size_bytes,
         )?;
         Ok(Box::new(iter))
@@ -1204,5 +1360,181 @@ mod tests {
             }
             _ => panic!("expected ScanUnit::DiffLines"),
         }
+    }
+
+    #[test]
+    fn stage0_item3_git_decodes_utf16_and_emits_skipped_for_binary_and_large() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-b", "main"]);
+        git(repo, &["config", "user.email", "test@example.com"]);
+        git(repo, &["config", "user.name", "Tester"]);
+
+        let mut utf16_le = vec![0xFF, 0xFE];
+        for u in "card=4532015112830366\n".encode_utf16() {
+            utf16_le.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(repo.join("utf16.txt"), utf16_le).unwrap();
+        std::fs::write(
+            repo.join("blob.bin"),
+            [0x00, 0x01, 0x02, 0x03, 0x00, 0xFF, 0xFE, 0x00, 0x11, 0x22],
+        )
+        .unwrap();
+        std::fs::write(repo.join("big.txt"), "A".repeat(1024)).unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "utf16 and binary"]);
+
+        // PerCommit mode
+        let diff_src = GitDiffSource::new(repo, "HEAD~1", "HEAD", GitDiffMode::PerCommit);
+        let diff_units: Vec<ScanUnit> = diff_src.stream().unwrap().map(|r| r.unwrap()).collect();
+        assert!(
+            diff_units.iter().any(|u| matches!(
+                u,
+                ScanUnit::Text { location, content, .. }
+                    if location.path == Path::new("utf16.txt")
+                        && String::from_utf8_lossy(content).contains("4532015112830366")
+            )),
+            "PerCommit must decode UTF-16LE file"
+        );
+        assert!(
+            diff_units.iter().any(|u| matches!(
+                u,
+                ScanUnit::Skipped { location, reason }
+                    if location.path == Path::new("blob.bin") && reason == "binary"
+            )),
+            "PerCommit must emit Skipped for binary file"
+        );
+
+        // History mode with small limit (512 bytes)
+        let hist_src = GitHistorySource::new(repo, Some(512));
+        let hist_units: Vec<ScanUnit> = hist_src.stream().unwrap().map(|r| r.unwrap()).collect();
+        assert!(
+            hist_units.iter().any(|u| matches!(
+                u,
+                ScanUnit::Text { location, content, .. }
+                    if location.path == Path::new("utf16.txt")
+                        && String::from_utf8_lossy(content).contains("4532015112830366")
+            )),
+            "all-history must decode UTF-16LE file"
+        );
+        assert!(
+            hist_units.iter().any(|u| matches!(
+                u,
+                ScanUnit::Skipped { location, reason }
+                    if location.path == Path::new("blob.bin") && reason == "binary"
+            )),
+            "all-history must emit Skipped for binary file"
+        );
+        assert!(
+            hist_units.iter().any(|u| matches!(
+                u,
+                ScanUnit::Skipped { location, reason }
+                    if location.path == Path::new("big.txt") && reason == "too_large"
+            )),
+            "all-history must emit Skipped(too_large) for oversized file"
+        );
+    }
+
+    #[test]
+    fn stage0_items_4_5_6_8_11_git_fixes() {
+        // Item 11: brand-new repo with 0 commits, staged mode must not fail on missing HEAD
+        let dir11 = tempdir().unwrap();
+        let repo11 = dir11.path();
+        git(repo11, &["init", "-b", "main"]);
+        std::fs::write(repo11.join("staged.txt"), "card=4532015112830366\n").unwrap();
+        git(repo11, &["add", "staged.txt"]);
+        let staged_src = GitDiffSource::new(repo11, "HEAD~1", "HEAD", GitDiffMode::Staged);
+        let staged_units: Vec<ScanUnit> =
+            staged_src.stream().unwrap().map(|r| r.unwrap()).collect();
+        assert!(
+            staged_units.iter().any(|u| matches!(
+                u,
+                ScanUnit::DiffLines { location, .. } if location.path == Path::new("staged.txt")
+            )),
+            "staged mode on empty repo (no HEAD) must scan staged.txt"
+        );
+
+        // Item 4: git mv vendor/x.txt y.txt -> y.txt must be scanned with --no-renames
+        let dir4 = tempdir().unwrap();
+        let repo4 = dir4.path();
+        git(repo4, &["init", "-b", "main"]);
+        git(repo4, &["config", "user.email", "test@example.com"]);
+        git(repo4, &["config", "user.name", "Tester"]);
+        std::fs::create_dir_all(repo4.join("vendor")).unwrap();
+        std::fs::write(repo4.join("vendor/x.txt"), "card=4532015112830366\n").unwrap();
+        git(repo4, &["add", "."]);
+        git(repo4, &["commit", "-m", "add vendor"]);
+        git(repo4, &["mv", "vendor/x.txt", "y.txt"]);
+        git(repo4, &["commit", "-m", "move from vendor"]);
+        let diff4 = GitDiffSource::new(repo4, "HEAD~1", "HEAD", GitDiffMode::PerCommit);
+        let units4: Vec<ScanUnit> = diff4.stream().unwrap().map(|r| r.unwrap()).collect();
+        assert!(
+            units4.iter().any(|u| matches!(
+                u,
+                ScanUnit::DiffLines { location, lines }
+                    if location.path == Path::new("y.txt")
+                        && lines.iter().any(|(_, b, added)| *added && String::from_utf8_lossy(b).contains("4532015112830366"))
+            )),
+            "moving file out of vendor/ must show added lines in y.txt"
+        );
+
+        // Item 5: identical blob in vendor/a.txt and a.txt -> --all-history must emit a.txt
+        let dir5 = tempdir().unwrap();
+        let repo5 = dir5.path();
+        git(repo5, &["init", "-b", "main"]);
+        git(repo5, &["config", "user.email", "test@example.com"]);
+        git(repo5, &["config", "user.name", "Tester"]);
+        std::fs::create_dir_all(repo5.join("vendor")).unwrap();
+        std::fs::write(repo5.join("vendor/a.txt"), "card=4532015112830366\n").unwrap();
+        std::fs::write(repo5.join("a.txt"), "card=4532015112830366\n").unwrap();
+        git(repo5, &["add", "."]);
+        git(repo5, &["commit", "-m", "dup blob"]);
+        // Item 8: annotated tag message in --all-history
+        git(
+            repo5,
+            &["tag", "-a", "v1.0", "-m", "tag card 4532015112830366"],
+        );
+        let hist5 = GitHistorySource::new(repo5, None);
+        let units5: Vec<ScanUnit> = hist5.stream().unwrap().map(|r| r.unwrap()).collect();
+        assert!(
+            units5.iter().any(|u| matches!(
+                u,
+                ScanUnit::Text { location, .. } if location.path == Path::new("a.txt")
+            )),
+            "all-history must not hide a.txt when vendor/a.txt has the same blob OID"
+        );
+        assert!(
+            units5.iter().any(|u| matches!(
+                u,
+                ScanUnit::Text { location, content, .. }
+                    if location.path.to_string_lossy().starts_with("<tag-message:")
+                        && String::from_utf8_lossy(content).contains("4532015112830366")
+            )),
+            "all-history must scan annotated tag messages"
+        );
+
+        // Item 6: diff.relative=true with --repo sub must still include files outside sub/
+        let dir6 = tempdir().unwrap();
+        let repo6 = dir6.path();
+        git(repo6, &["init", "-b", "main"]);
+        git(repo6, &["config", "user.email", "test@example.com"]);
+        git(repo6, &["config", "user.name", "Tester"]);
+        git(repo6, &["config", "diff.relative", "true"]);
+        std::fs::create_dir_all(repo6.join("sub")).unwrap();
+        std::fs::write(repo6.join("sub/keep.txt"), "ok\n").unwrap();
+        git(repo6, &["add", "."]);
+        git(repo6, &["commit", "-m", "init"]);
+        std::fs::write(repo6.join("outside.txt"), "card=4532015112830366\n").unwrap();
+        git(repo6, &["add", "."]);
+        git(repo6, &["commit", "-m", "add outside"]);
+        let diff6 = GitDiffSource::new(repo6.join("sub"), "HEAD~1", "HEAD", GitDiffMode::PerCommit);
+        let units6: Vec<ScanUnit> = diff6.stream().unwrap().map(|r| r.unwrap()).collect();
+        assert!(
+            units6.iter().any(|u| matches!(
+                u,
+                ScanUnit::DiffLines { location, .. } if location.path == Path::new("outside.txt")
+            )),
+            "diff.relative=true with --repo sub must still scan outside.txt"
+        );
     }
 }

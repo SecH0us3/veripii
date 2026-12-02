@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use ignore::{Walk, WalkBuilder};
 use veripii_core::{Location, ScanUnit, Source, SourceError};
 
-use crate::binary::{detect_dangerous_binary, is_probably_binary};
+use crate::binary::{
+    decode_utf16_bytes, detect_dangerous_binary, detect_utf16, is_probably_binary,
+};
 
 const DEFAULT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -39,6 +41,7 @@ impl Source for FsSource {
             )));
         }
 
+        let root = self.root.clone();
         let walker = WalkBuilder::new(&self.root)
             .hidden(false)
             .follow_links(false)
@@ -46,7 +49,13 @@ impl Source for FsSource {
             .git_ignore(true)
             .git_global(true)
             .git_exclude(true)
-            .filter_entry(|entry| !is_ignored_dir_or_file(entry.path()))
+            .filter_entry(move |entry| {
+                let rel = entry.path().strip_prefix(&root).unwrap_or(entry.path());
+                if rel.as_os_str().is_empty() {
+                    return true;
+                }
+                !is_ignored_dir_or_file(rel)
+            })
             .build();
 
         Ok(Box::new(FsStreamIter {
@@ -90,61 +99,6 @@ impl Iterator for FsStreamIter {
             }
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Utf16Encoding {
-    Le,
-    Be,
-}
-
-fn detect_utf16(head: &[u8]) -> Option<Utf16Encoding> {
-    if head.starts_with(&[0xFF, 0xFE]) {
-        return Some(Utf16Encoding::Le);
-    }
-    if head.starts_with(&[0xFE, 0xFF]) {
-        return Some(Utf16Encoding::Be);
-    }
-    if head.len() < 8 {
-        return None;
-    }
-    let pairs = head.len() / 2;
-    let mut even_zero = 0usize;
-    let mut odd_zero = 0usize;
-    for pair in head.as_chunks::<2>().0 {
-        if pair[0] == 0 {
-            even_zero += 1;
-        }
-        if pair[1] == 0 {
-            odd_zero += 1;
-        }
-    }
-    if odd_zero * 10 >= pairs * 4 && even_zero * 10 <= pairs {
-        return Some(Utf16Encoding::Le);
-    }
-    if even_zero * 10 >= pairs * 4 && odd_zero * 10 <= pairs {
-        return Some(Utf16Encoding::Be);
-    }
-    None
-}
-
-fn decode_utf16_bytes(raw: &[u8], enc: Utf16Encoding) -> Option<Vec<u8>> {
-    let body = if raw.starts_with(&[0xFF, 0xFE]) || raw.starts_with(&[0xFE, 0xFF]) {
-        &raw[2..]
-    } else {
-        raw
-    };
-    let units: Vec<u16> = body
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| match enc {
-            Utf16Encoding::Le => u16::from_le_bytes([c[0], c[1]]),
-            Utf16Encoding::Be => u16::from_be_bytes([c[0], c[1]]),
-        })
-        .collect();
-    let decoded = String::from_utf16(&units).ok()?;
-    Some(decoded.into_bytes())
 }
 
 fn read_path_units(path: &Path, chunk_bytes: u64) -> Result<Vec<ScanUnit>, SourceError> {
@@ -431,5 +385,29 @@ mod tests {
             has_skipped,
             "non-text binary file must emit ScanUnit::Skipped"
         );
+    }
+
+    #[test]
+    fn stage0_item2_scans_root_inside_target_but_skips_nested_target() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("target").join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("app.txt"), "card=4532015112830366\n").unwrap();
+
+        let nested_target = proj.join("target");
+        std::fs::create_dir_all(&nested_target).unwrap();
+        std::fs::write(nested_target.join("a.txt"), "card=4532015112830366\n").unwrap();
+
+        let src = FsSource::new(&proj, None);
+        let units: Vec<ScanUnit> = src.stream().unwrap().map(|r| r.unwrap()).collect();
+
+        let found_app = units.iter().any(
+            |u| matches!(u, ScanUnit::Text { location, .. } if location.path.ends_with("app.txt")),
+        );
+        let found_nested = units.iter().any(
+            |u| matches!(u, ScanUnit::Text { location, .. } if location.path.ends_with("a.txt")),
+        );
+        assert!(found_app, "must scan files when root is inside target/");
+        assert!(!found_nested, "must still skip nested target/ inside root");
     }
 }

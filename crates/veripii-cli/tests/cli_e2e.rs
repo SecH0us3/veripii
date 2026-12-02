@@ -960,3 +960,457 @@ fn cli_exclude_flag_skips_excluded_rules() {
         "contact.email must be excluded:\n{stdout}"
     );
 }
+
+#[test]
+fn stage0_item1_pci_pan_trailing_digits_and_consecutive_cards() {
+    // 1) card + space + 123, card + space + 12/27, two cards in a row (compact & spaced)
+    let payload = concat!(
+        "card 4532015112830366 123\n",
+        "card 4532015112830366 12/27\n",
+        "4532015112830366 4532015112830366\n",
+        "4532 0151 1283 0366 4532 0151 1283 0366\n",
+    );
+    let mut cmd = veripii_cmd()
+        .args(["--format", "json", "scan", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    cmd.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let out = cmd.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let pan_count = parsed["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["rule_id"] == "pci.pan")
+        .count();
+    assert_eq!(
+        pan_count,
+        6,
+        "expected 6 pci.pan findings, got {pan_count}: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // 2) 25 contiguous digits containing a valid PAN inside + non-Luhn groups -> clean
+    let clean_payload = "2222453201511283036612345\n4532 0151 1283 0367 1234\n";
+    let mut clean_cmd = veripii_cmd()
+        .args(["--format", "json", "scan", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    clean_cmd
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(clean_payload.as_bytes())
+        .unwrap();
+    let clean_out = clean_cmd.wait_with_output().unwrap();
+    assert_eq!(
+        clean_out.status.code(),
+        Some(0),
+        "expected clean (exit 0), got stdout: {}",
+        String::from_utf8_lossy(&clean_out.stdout)
+    );
+}
+
+#[test]
+fn stage0_item9_commit_trailers_skipped_by_default() {
+    let git = |repo: &std::path::Path, args: &[&str]| {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {:?} failed", args);
+    };
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "user.name", "Tester"]);
+    std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    git(repo, &["add", "."]);
+    git(
+        repo,
+        &[
+            "commit",
+            "-m",
+            "feat: initial\n\nCo-authored-by: Michael Johnson <michael@acme-corp.io>",
+        ],
+    );
+
+    let out = veripii_cmd()
+        .args(["--format", "json", "scan", "git", "--repo"])
+        .arg(repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "Co-authored-by name+email must not block: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["findings"].as_array().unwrap().len(), 0);
+    assert_eq!(parsed["summary"]["commit_trailers_skipped"], 1);
+
+    // Card inside Co-authored-by must still HARD_BLOCK
+    std::fs::write(repo.join("b.txt"), "world\n").unwrap();
+    git(repo, &["add", "."]);
+    git(
+        repo,
+        &[
+            "commit",
+            "-m",
+            "chore: test\n\nCo-authored-by: 4532015112830366",
+        ],
+    );
+    let card_out = veripii_cmd()
+        .args(["--format", "json", "scan", "git", "--repo"])
+        .arg(repo)
+        .output()
+        .unwrap();
+    assert_eq!(card_out.status.code(), Some(1));
+}
+
+#[test]
+fn stage0_item10_overlapping_person_name_is_warn_not_block() {
+    let mut cmd = veripii_cmd()
+        .args(["--format", "json", "scan", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    cmd.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"full_name = \"Michael Johnson\"\n")
+        .unwrap();
+    let out = cmd.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "overlapping person_name_field + person_full_name must be WARN (exit 0), got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["summary"]["blocks"], 0);
+    assert!(parsed["summary"]["warns"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn stage0_item12_path_ignores_and_bulk_emails() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("package.json"),
+        "{\"author\": \"Michael Johnson <michael@acme-corp.io>\"}\n",
+    )
+    .unwrap();
+    let clean_out = veripii_cmd()
+        .args(["--format", "json", "scan", "fs"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        clean_out.status.code(),
+        Some(0),
+        "name+email in package.json must be clean: {}",
+        String::from_utf8_lossy(&clean_out.stdout)
+    );
+    let parsed_clean: serde_json::Value = serde_json::from_slice(&clean_out.stdout).unwrap();
+    assert_eq!(parsed_clean["findings"].as_array().unwrap().len(), 0);
+    assert!(parsed_clean["summary"]["path_ignored"].as_u64().unwrap() >= 2);
+
+    // Card in package.json must still HARD_BLOCK
+    let dir_card = tempdir().unwrap();
+    std::fs::write(
+        dir_card.path().join("package.json"),
+        "{\"card\": \"4532015112830366\"}\n",
+    )
+    .unwrap();
+    let card_out = veripii_cmd()
+        .args(["--format", "json", "scan", "fs"])
+        .arg(dir_card.path())
+        .output()
+        .unwrap();
+    assert_eq!(card_out.status.code(), Some(1));
+
+    // >50 distinct emails in package.json -> single WARN composite.bulk_emails
+    let dir_bulk = tempdir().unwrap();
+    let mut pkg = String::from("{\n  \"contributors\": [\n");
+    for i in 1..=51 {
+        let comma = if i < 51 { "," } else { "" };
+        pkg.push_str(&format!("    \"user{i}@acme-corp.io\"{comma}\n"));
+    }
+    pkg.push_str("  ]\n}\n");
+    std::fs::write(dir_bulk.path().join("package.json"), &pkg).unwrap();
+    let bulk_out = veripii_cmd()
+        .args(["--format", "json", "--warn-exit-code", "scan", "fs"])
+        .arg(dir_bulk.path())
+        .output()
+        .unwrap();
+    assert_eq!(bulk_out.status.code(), Some(3));
+    let parsed_bulk: serde_json::Value = serde_json::from_slice(&bulk_out.stdout).unwrap();
+    let bulk_findings: Vec<_> = parsed_bulk["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["rule_id"] == "composite.bulk_emails" && f["verdict"] == "Warn")
+        .collect();
+    assert_eq!(bulk_findings.len(), 1);
+
+    // >50 distinct emails in AUTHORS -> clean (exempt)
+    let dir_authors = tempdir().unwrap();
+    let mut authors = String::new();
+    for i in 1..=51 {
+        authors.push_str(&format!("user{i}@acme-corp.io\n"));
+    }
+    std::fs::write(dir_authors.path().join("AUTHORS"), &authors).unwrap();
+    let authors_out = veripii_cmd()
+        .args(["--format", "json", "--warn-exit-code", "scan", "fs"])
+        .arg(dir_authors.path())
+        .output()
+        .unwrap();
+    assert_eq!(authors_out.status.code(), Some(0));
+}
+
+#[test]
+fn stage0_item13_name_email_line_modes() {
+    let line = b"Michael Johnson <michael@acme-corp.io>\n";
+    let run_stdin = |extra_args: &[&str], payload: &[u8]| {
+        let mut cmd = veripii_cmd()
+            .args(["--format", "json"])
+            .args(extra_args)
+            .args(["scan", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        cmd.stdin.as_mut().unwrap().write_all(payload).unwrap();
+        cmd.wait_with_output().unwrap()
+    };
+
+    // Default -> BLOCK (exit 1)
+    let out_def = run_stdin(&[], line);
+    assert_eq!(out_def.status.code(), Some(1));
+
+    // warn -> WARN (exit 0, or exit 3 with --warn-exit-code)
+    let out_warn = run_stdin(&["--name-email-line", "warn"], line);
+    assert_eq!(out_warn.status.code(), Some(0));
+    let out_warn3 = run_stdin(&["--name-email-line", "warn", "--warn-exit-code"], line);
+    assert_eq!(out_warn3.status.code(), Some(3));
+
+    // off -> no composite.multi_pii_line, individual findings remain WARN
+    let out_off = run_stdin(&["--name-email-line", "off"], line);
+    assert_eq!(out_off.status.code(), Some(0));
+    let parsed_off: serde_json::Value = serde_json::from_slice(&out_off.stdout).unwrap();
+    assert!(
+        !parsed_off["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "composite.multi_pii_line")
+    );
+    assert!(parsed_off["summary"]["warns"].as_u64().unwrap() >= 2);
+
+    // off + phone on same line -> BLOCK (exit 1)
+    let with_phone = b"Michael Johnson <michael@acme-corp.io> +491701234567\n";
+    let out_phone = run_stdin(&["--name-email-line", "off"], with_phone);
+    assert_eq!(out_phone.status.code(), Some(1));
+
+    // config off + CLI --name-email-line block -> BLOCK (exit 1)
+    let dir_cfg = tempdir().unwrap();
+    let cfg_path = dir_cfg.path().join("veripii.toml");
+    std::fs::write(&cfg_path, "[scan]\nname_email_line = \"off\"\n").unwrap();
+    let mut cmd_override = veripii_cmd()
+        .args(["--config"])
+        .arg(&cfg_path)
+        .args(["--name-email-line", "block", "scan", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    cmd_override
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(line)
+        .unwrap();
+    assert_eq!(
+        cmd_override.wait_with_output().unwrap().status.code(),
+        Some(1)
+    );
+
+    // Invalid name_email_line in TOML -> exit 2
+    let bad_cfg = dir_cfg.path().join("bad.toml");
+    std::fs::write(&bad_cfg, "[scan]\nname_email_line = \"bogus\"\n").unwrap();
+    let bad_out = veripii_cmd()
+        .args(["--config"])
+        .arg(&bad_cfg)
+        .args(["scan", "fs"])
+        .arg(dir_cfg.path())
+        .output()
+        .unwrap();
+    assert_eq!(bad_out.status.code(), Some(2));
+}
+
+#[test]
+fn stage0_extra_edge_cases_path_ignores_trailers_and_fail_on_skipped() {
+    let git = |repo: &std::path::Path, args: &[&str]| {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {:?} failed", args);
+    };
+
+    // 1) Custom [[scan.path_ignores]] + unknown rule error + builtin_path_ignores = false + --no-path-ignores
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("custom.txt"),
+        "Michael Johnson <michael@acme-corp.io>\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("package.json"),
+        "{\"author\": \"Michael Johnson <michael@acme-corp.io>\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("README.md"),
+        "Author: Michael Johnson <michael@acme-corp.io>\n",
+    )
+    .unwrap();
+
+    let cfg_custom = dir.path().join("custom.toml");
+    std::fs::write(
+        &cfg_custom,
+        r#"
+[[scan.path_ignores]]
+paths = ["custom.txt"]
+rules = ["contact.email", "contact.person_full_name"]
+reason = "fixture"
+"#,
+    )
+    .unwrap();
+    // README.md is not in built-in list, so scanning README.md alone blocks
+    let readme_out = veripii_cmd()
+        .args(["scan", "fs"])
+        .arg(dir.path().join("README.md"))
+        .output()
+        .unwrap();
+    assert_eq!(readme_out.status.code(), Some(1));
+
+    // custom.txt is ignored by custom rule, package.json by built-in
+    let custom_out = veripii_cmd()
+        .args(["--config"])
+        .arg(&cfg_custom)
+        .args(["scan", "fs"])
+        .arg(dir.path().join("custom.txt"))
+        .output()
+        .unwrap();
+    assert_eq!(custom_out.status.code(), Some(0));
+
+    // --no-path-ignores disables both built-in and custom
+    let no_pi_out = veripii_cmd()
+        .args(["--config"])
+        .arg(&cfg_custom)
+        .args(["--no-path-ignores", "scan", "fs"])
+        .arg(dir.path().join("package.json"))
+        .output()
+        .unwrap();
+    assert_eq!(no_pi_out.status.code(), Some(1));
+
+    // builtin_path_ignores = false disables built-in
+    let cfg_no_builtin = dir.path().join("no_builtin.toml");
+    std::fs::write(&cfg_no_builtin, "[scan]\nbuiltin_path_ignores = false\n").unwrap();
+    let no_bi_out = veripii_cmd()
+        .args(["--config"])
+        .arg(&cfg_no_builtin)
+        .args(["scan", "fs"])
+        .arg(dir.path().join("package.json"))
+        .output()
+        .unwrap();
+    assert_eq!(no_bi_out.status.code(), Some(1));
+
+    // Unknown rule in [[scan.path_ignores]] -> exit 2
+    let cfg_bad_rule = dir.path().join("bad_rule.toml");
+    std::fs::write(
+        &cfg_bad_rule,
+        "[[scan.path_ignores]]\npaths = [\"a.txt\"]\nrules = [\"no.such.rule\"]\nreason = \"x\"\n",
+    )
+    .unwrap();
+    let bad_rule_out = veripii_cmd()
+        .args(["--config"])
+        .arg(&cfg_bad_rule)
+        .args(["scan", "fs"])
+        .arg(dir.path().join("custom.txt"))
+        .output()
+        .unwrap();
+    assert_eq!(bad_rule_out.status.code(), Some(2));
+
+    // 2) fs vs git parity on package.json + --scan-commit-trailers + --fail-on-skipped in git
+    let repo_dir = tempdir().unwrap();
+    let repo = repo_dir.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "user.name", "Tester"]);
+    std::fs::write(
+        repo.join("package.json"),
+        "{\"author\": \"Michael Johnson <michael@acme-corp.io>\"}\n",
+    )
+    .unwrap();
+    git(repo, &["add", "package.json"]);
+    git(
+        repo,
+        &[
+            "commit",
+            "-m",
+            "feat: pkg\n\nSigned-off-by: Michael Johnson <michael@acme-corp.io>",
+        ],
+    );
+
+    let git_pkg = veripii_cmd()
+        .args(["scan", "git", "--repo"])
+        .arg(repo)
+        .output()
+        .unwrap();
+    assert_eq!(git_pkg.status.code(), Some(0));
+
+    let git_trailers_on = veripii_cmd()
+        .args(["--scan-commit-trailers", "scan", "git", "--repo"])
+        .arg(repo)
+        .output()
+        .unwrap();
+    assert_eq!(git_trailers_on.status.code(), Some(1));
+
+    // Binary file with NUL bytes in git + --fail-on-skipped -> exit 2
+    std::fs::write(
+        repo.join("blob.bin"),
+        [0x00, 0x01, 0x02, 0x03, 0x00, 0xFF, 0xFE, 0x00, 0x11, 0x22],
+    )
+    .unwrap();
+    git(repo, &["add", "blob.bin"]);
+    git(repo, &["commit", "-m", "add bin"]);
+    let fail_skip = veripii_cmd()
+        .args(["--fail-on-skipped", "scan", "git", "--repo"])
+        .arg(repo)
+        .output()
+        .unwrap();
+    assert_eq!(fail_skip.status.code(), Some(2));
+}
