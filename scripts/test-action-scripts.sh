@@ -332,4 +332,78 @@ EOF
 done
 pass "scan wrapper: empty SARIF on exit 0/1/3 -> exit_code=2 and empty report_path/findings"
 
+# Test: real Windows .zip extraction via installer
+WIN_PKG="veripii-v0.2.0-x86_64-pc-windows-msvc"
+mkdir -p "${FIXTURE_DIR}/${WIN_PKG}"
+printf '#!/usr/bin/env bash\necho "veripii 0.2.0-win-zip"\n' > "${FIXTURE_DIR}/${WIN_PKG}/veripii.exe"
+chmod +x "${FIXTURE_DIR}/${WIN_PKG}/veripii.exe"
+WIN_ZIP="${FIXTURE_DIR}/${WIN_PKG}.zip"
+if command -v zip >/dev/null 2>&1; then
+  (cd "${FIXTURE_DIR}" && zip -rq "${WIN_ZIP}" "${WIN_PKG}")
+elif command -v powershell.exe >/dev/null 2>&1; then
+  WIN_SRC="$(cygpath -w "${FIXTURE_DIR}/${WIN_PKG}")"
+  WIN_DST="$(cygpath -w "${WIN_ZIP}")"
+  powershell.exe -NoProfile -Command "Compress-Archive -Path '${WIN_SRC}' -DestinationPath '${WIN_DST}' -Force"
+else
+  python3 -c '
+import os, sys, zipfile
+root = sys.argv[1]
+pkg = sys.argv[2]
+out_zip = sys.argv[3]
+with zipfile.ZipFile(out_zip, "w") as zf:
+    for base, _, files in os.walk(os.path.join(root, pkg)):
+        for fn in files:
+            full = os.path.join(base, fn)
+            zf.write(full, os.path.relpath(full, root))
+' "${FIXTURE_DIR}" "${WIN_PKG}" "${WIN_ZIP}"
+fi
+WIN_SHA="$(compute_sha256 "${WIN_ZIP}")"
+printf '%s  %s\n' "${WIN_SHA}" "${WIN_PKG}.zip" >> "${FIXTURE_DIR}/SHA256SUMS.txt"
+
+WIN_OUT_BIN="$(
+  MOCK_UNAME_S="MINGW64_NT-10.0" \
+  MOCK_UNAME_M="x86_64" \
+  MOCK_EXPECT_TAG=v0.2.0 \
+  INPUT_VERSION=v0.2.0 \
+  INSTALL_DIR="${WORK}/inst_win" \
+  run_installer
+)" || fail "installer (Windows zip): exited non-zero"
+[ "${WIN_OUT_BIN}" = "${WORK}/inst_win/veripii.exe" ] || fail "installer (Windows zip): unexpected path ${WIN_OUT_BIN}"
+[ -x "${WIN_OUT_BIN}" ] || fail "installer (Windows zip): veripii.exe not executable"
+pass "installer: extracts real Windows .zip archive cleanly"
+
+# Test: scripts/check-release-tag.sh
+TAG_CHECKER="${ROOT_DIR}/scripts/check-release-tag.sh"
+TEST_CARGO="${WORK}/TestCargo.toml"
+
+cat > "${TEST_CARGO}" <<'EOF'
+[workspace.package]
+version = "0.2.0"
+
+[workspace.dependencies]
+serde = "1.0"
+EOF
+GH_TAG_OUT="${WORK}/tag_out_1.txt"
+: > "${GH_TAG_OUT}"
+RELEASE_TAG="v0.2.0" CARGO_TOML="${TEST_CARGO}" GITHUB_OUTPUT="${GH_TAG_OUT}" "${TAG_CHECKER}" >/dev/null
+[ "$(awk -F= '$1=="is_prerelease"{print $2}' "${GH_TAG_OUT}")" = "false" ] || fail "check-release-tag: expected is_prerelease=false"
+
+cat > "${TEST_CARGO}" <<'EOF'
+[workspace.package]
+version = "0.2.0-rc.1"
+EOF
+GH_TAG_OUT2="${WORK}/tag_out_2.txt"
+: > "${GH_TAG_OUT2}"
+RELEASE_TAG="v0.2.0-rc.1" CARGO_TOML="${TEST_CARGO}" GITHUB_OUTPUT="${GH_TAG_OUT2}" "${TAG_CHECKER}" >/dev/null
+[ "$(awk -F= '$1=="is_prerelease"{print $2}' "${GH_TAG_OUT2}")" = "true" ] || fail "check-release-tag: expected is_prerelease=true"
+
+for bad_tag in "v0.2.0" "v0.1.0" "0.2.0-rc.1" $'v0.2.0-rc.1\nx'; do
+  set +e
+  RELEASE_TAG="${bad_tag}" CARGO_TOML="${TEST_CARGO}" "${TAG_CHECKER}" >/dev/null 2>&1
+  RC=$?
+  set -e
+  [ "${RC}" -eq 2 ] || fail "check-release-tag (bad_tag='${bad_tag}'): expected exit 2, got ${RC}"
+done
+pass "check-release-tag: validates tag vs Cargo.toml and prerelease flag"
+
 echo "All ${PASS} action script tests passed."

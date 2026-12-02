@@ -9,8 +9,27 @@ permissions:
   contents: read
 
 jobs:
+  validate-tag:
+    name: Validate Release Tag vs Cargo.toml
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      is_prerelease: ${{ steps.check.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate release tag matches Cargo.toml
+        id: check
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: bash scripts/check-release-tag.sh
+
   test:
     name: Format, Clippy, Test & Self-Scan
+    needs: validate-tag
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -162,7 +181,7 @@ jobs:
 
   release:
     name: SBOM, Cosign & GitHub Release
-    needs: build-binaries
+    needs: [validate-tag, build-binaries]
     runs-on: ubuntu-26.04
     permissions:
       contents: write
@@ -205,11 +224,13 @@ jobs:
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           generate_release_notes: true
+          prerelease: ${{ needs.validate-tag.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ needs.validate-tag.outputs.is_prerelease == 'true' && 'false' || 'true' }}
           files: dist/*
 
   docker:
     name: Multi-Arch Docker Image (GHCR)
-    needs: build-binaries
+    needs: [validate-tag, build-binaries]
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -237,9 +258,11 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=${{ needs.validate-tag.outputs.is_prerelease != 'true' }}
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ needs.validate-tag.outputs.is_prerelease != 'true' }}
 
       - name: Build local linux/amd64 image for Trivy scan
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
