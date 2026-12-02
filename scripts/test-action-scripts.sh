@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+INSTALLER="${ROOT_DIR}/scripts/install-verified-release.sh"
+SCAN_WRAPPER="${ROOT_DIR}/scripts/run-action-scan.sh"
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "${WORK}"' EXIT
+
+PASS=0
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+pass() {
+  PASS=$((PASS + 1))
+  echo "PASS: $*"
+}
+
+compute_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+# Build fixture archives for Linux x86_64 musl & macOS arm64
+FIXTURE_DIR="${WORK}/fixtures"
+mkdir -p "${FIXTURE_DIR}/veripii-v0.2.0-x86_64-unknown-linux-musl"
+cat > "${FIXTURE_DIR}/veripii-v0.2.0-x86_64-unknown-linux-musl/veripii" <<'EOF'
+#!/usr/bin/env bash
+echo "veripii 0.2.0-verified"
+EOF
+chmod +x "${FIXTURE_DIR}/veripii-v0.2.0-x86_64-unknown-linux-musl/veripii"
+tar -czf "${FIXTURE_DIR}/veripii-v0.2.0-x86_64-unknown-linux-musl.tar.gz" \
+  -C "${FIXTURE_DIR}" "veripii-v0.2.0-x86_64-unknown-linux-musl"
+
+MUSL_SHA="$(compute_sha256 "${FIXTURE_DIR}/veripii-v0.2.0-x86_64-unknown-linux-musl.tar.gz")"
+printf '%s  %s\n' "${MUSL_SHA}" "veripii-v0.2.0-x86_64-unknown-linux-musl.tar.gz" > "${FIXTURE_DIR}/SHA256SUMS.txt"
+printf '{"mock":"sigstore-bundle"}\n' > "${FIXTURE_DIR}/SHA256SUMS.txt.sigstore.json"
+
+# Mock tools directory (prepended to PATH during installer tests)
+MOCK_BIN="${WORK}/mock_bin"
+mkdir -p "${MOCK_BIN}"
+
+# Hostile veripii in PATH to prove installer never uses PATH veripii
+cat > "${MOCK_BIN}/veripii" <<'EOF'
+#!/usr/bin/env bash
+echo "EVIL PATH VERIPII" >&2
+exit 99
+EOF
+chmod +x "${MOCK_BIN}/veripii"
+
+# Mock uname (configurable via MOCK_UNAME_S / MOCK_UNAME_M)
+cat > "${MOCK_BIN}/uname" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  -s) printf '%s\n' "${MOCK_UNAME_S:-Linux}" ;;
+  -m) printf '%s\n' "${MOCK_UNAME_M:-x86_64}" ;;
+  *)  printf '%s %s\n' "${MOCK_UNAME_S:-Linux}" "${MOCK_UNAME_M:-x86_64}" ;;
+esac
+EOF
+chmod +x "${MOCK_BIN}/uname"
+
+# Mock curl: enforces exact SecH0us3/veripii release URL and copies from FIXTURE_DIR
+cat > "${MOCK_BIN}/curl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+OUT=""
+URL=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) OUT="$2"; shift 2 ;;
+    -sSfL|-sSf|-s|-S|-f|-L) shift ;;
+    -*) shift ;;
+    *) URL="$1"; shift ;;
+  esac
+done
+EXPECTED_PREFIX="https://github.com/SecH0us3/veripii/releases/download/${MOCK_EXPECT_TAG:-v0.2.0}/"
+if [ "${URL#${EXPECTED_PREFIX}}" = "${URL}" ]; then
+  echo "mock curl: unexpected URL ${URL} (expected prefix ${EXPECTED_PREFIX})" >&2
+  exit 22
+fi
+FILE="${URL##*/}"
+if [ "${MOCK_CURL_MISSING_SIG:-0}" = "1" ] && [ "${FILE}" = "SHA256SUMS.txt.sigstore.json" ]; then
+  echo "mock curl: 404 ${FILE}" >&2
+  exit 22
+fi
+SRC="${MOCK_FIXTURE_DIR}/${FILE}"
+if [ ! -f "${SRC}" ]; then
+  echo "mock curl: 404 ${FILE}" >&2
+  exit 22
+fi
+cp "${SRC}" "${OUT}"
+EOF
+chmod +x "${MOCK_BIN}/curl"
+
+# Mock cosign: strictly verifies ALL arguments!
+cat > "${MOCK_BIN}/cosign" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${MOCK_COSIGN_FAIL:-0}" = "1" ]; then
+  echo "mock cosign: invalid signature" >&2
+  exit 1
+fi
+[ "${1:-}" = "verify-blob" ] || { echo "mock cosign: expected verify-blob, got ${1:-}" >&2; exit 1; }
+[ "${2:-}" = "--bundle" ] || { echo "mock cosign: expected --bundle, got ${2:-}" >&2; exit 1; }
+[ -f "${3:-}" ] || { echo "mock cosign: missing bundle file ${3:-}" >&2; exit 1; }
+[ "${4:-}" = "--certificate-oidc-issuer" ] || { echo "mock cosign: expected --certificate-oidc-issuer, got ${4:-}" >&2; exit 1; }
+[ "${5:-}" = "https://token.actions.githubusercontent.com" ] || { echo "mock cosign: bad issuer ${5:-}" >&2; exit 1; }
+[ "${6:-}" = "--certificate-identity" ] || { echo "mock cosign: expected --certificate-identity, got ${6:-}" >&2; exit 1; }
+EXP_ID="https://github.com/SecH0us3/veripii/.github/workflows/release.yml@refs/tags/${MOCK_EXPECT_TAG:-v0.2.0}"
+[ "${7:-}" = "${EXP_ID}" ] || { echo "mock cosign: bad identity ${7:-} != ${EXP_ID}" >&2; exit 1; }
+[ -f "${8:-}" ] || { echo "mock cosign: missing sums file ${8:-}" >&2; exit 1; }
+[ "$#" -eq 8 ] || { echo "mock cosign: unexpected arg count $#" >&2; exit 1; }
+echo "Verified OK" >&2
+EOF
+chmod +x "${MOCK_BIN}/cosign"
+
+run_installer() {
+  env -u RUNNER_OS -u RUNNER_ARCH \
+    PATH="${MOCK_BIN}:${PATH}" \
+    MOCK_FIXTURE_DIR="${FIXTURE_DIR}" \
+    "$@" \
+    "${INSTALLER}"
+}
+
+# Test 1: Success + ignores VERIPII_RELEASE_REPO=evil/fork & VERIPII_RELEASE_BASE_URL & PATH veripii
+OUT_BIN="$(
+  MOCK_EXPECT_TAG=v0.2.0 \
+  INPUT_VERSION=v0.2.0 \
+  INSTALL_DIR="${WORK}/inst1" \
+  VERIPII_RELEASE_REPO=evil/fork \
+  VERIPII_RELEASE_BASE_URL=https://evil.example/dl \
+  run_installer
+)" || fail "Test 1 (success) exited non-zero"
+[ "${OUT_BIN}" = "${WORK}/inst1/veripii" ] || fail "Test 1: unexpected binary path ${OUT_BIN}"
+OUT_VER="$("${OUT_BIN}" --version)"
+[ "${OUT_VER}" = "veripii 0.2.0-verified" ] || fail "Test 1: ran wrong binary: ${OUT_VER}"
+pass "installer: valid signature, ignores VERIPII_RELEASE_REPO=evil/fork and PATH veripii"
+
+# Test 2: Corrupted archive -> exit 2
+cp -r "${FIXTURE_DIR}" "${WORK}/fix_corrupt"
+printf 'corrupted' > "${WORK}/fix_corrupt/veripii-v0.2.0-x86_64-unknown-linux-musl.tar.gz"
+set +e
+MOCK_FIXTURE_DIR="${WORK}/fix_corrupt" MOCK_EXPECT_TAG=v0.2.0 INPUT_VERSION=v0.2.0 INSTALL_DIR="${WORK}/inst2" \
+  env -u RUNNER_OS -u RUNNER_ARCH PATH="${MOCK_BIN}:${PATH}" "${INSTALLER}" >/dev/null 2>&1
+RC=$?
+set -e
+[ "${RC}" -eq 2 ] || fail "Test 2 (corrupted archive): expected exit 2, got ${RC}"
+pass "installer: corrupted archive -> exit 2"
+
+# Test 3: Archive missing from SHA256SUMS.txt -> exit 2
+cp -r "${FIXTURE_DIR}" "${WORK}/fix_missing_entry"
+printf '' > "${WORK}/fix_missing_entry/SHA256SUMS.txt"
+set +e
+MOCK_FIXTURE_DIR="${WORK}/fix_missing_entry" MOCK_EXPECT_TAG=v0.2.0 INPUT_VERSION=v0.2.0 INSTALL_DIR="${WORK}/inst3" \
+  env -u RUNNER_OS -u RUNNER_ARCH PATH="${MOCK_BIN}:${PATH}" "${INSTALLER}" >/dev/null 2>&1
+RC=$?
+set -e
+[ "${RC}" -eq 2 ] || fail "Test 3 (missing entry in SHA256SUMS.txt): expected exit 2, got ${RC}"
+pass "installer: archive missing from SHA256SUMS.txt -> exit 2"
+
+# Test 4: Missing signature (.sigstore.json 404) -> exit 2
+set +e
+MOCK_CURL_MISSING_SIG=1 MOCK_EXPECT_TAG=v0.2.0 INPUT_VERSION=v0.2.0 INSTALL_DIR="${WORK}/inst4" \
+  run_installer >/dev/null 2>&1
+RC=$?
+set -e
+[ "${RC}" -eq 2 ] || fail "Test 4 (missing signature): expected exit 2, got ${RC}"
+pass "installer: missing signature -> exit 2"
+
+# Test 5: Invalid signature -> exit 2
+set +e
+MOCK_COSIGN_FAIL=1 MOCK_EXPECT_TAG=v0.2.0 INPUT_VERSION=v0.2.0 INSTALL_DIR="${WORK}/inst5" \
+  run_installer >/dev/null 2>&1
+RC=$?
+set -e
+[ "${RC}" -eq 2 ] || fail "Test 5 (invalid signature): expected exit 2, got ${RC}"
+pass "installer: invalid signature -> exit 2"
+
+# Test 6: Wrong tag / foreign identity (mock cosign expects v0.2.1 while installer sends v0.2.0) -> exit 2
+set +e
+MOCK_EXPECT_TAG=v0.2.1 INPUT_VERSION=v0.2.0 INSTALL_DIR="${WORK}/inst6" \
+  run_installer >/dev/null 2>&1
+RC=$?
+set -e
+[ "${RC}" -eq 2 ] || fail "Test 6 (wrong tag/identity): expected exit 2, got ${RC}"
+pass "installer: wrong tag/workflow/repo identity -> exit 2"
+
+# Test 7: Unsupported OS / arch -> exit 2
+for pair in "Darwin x86_64" "FreeBSD x86_64"; do
+  OS_P="${pair%% *}"
+  ARCH_P="${pair##* }"
+  set +e
+  MOCK_UNAME_S="${OS_P}" MOCK_UNAME_M="${ARCH_P}" MOCK_EXPECT_TAG=v0.2.0 INPUT_VERSION=v0.2.0 INSTALL_DIR="${WORK}/inst7" \
+    run_installer >/dev/null 2>&1
+  RC=$?
+  set -e
+  [ "${RC}" -eq 2 ] || fail "Test 7 (${pair}): expected exit 2, got ${RC}"
+done
+pass "installer: unsupported OS/arch -> exit 2"
+
+# Test 8: Invalid INPUT_VERSION format -> exit 2
+for bad_ver in "0.2.0" "v1.2" "v0.2.0/../evil" ""; do
+  set +e
+  INPUT_VERSION="${bad_ver}" INSTALL_DIR="${WORK}/inst8" run_installer >/dev/null 2>&1
+  RC=$?
+  set -e
+  [ "${RC}" -eq 2 ] || fail "Test 8 (version='${bad_ver}'): expected exit 2, got ${RC}"
+done
+pass "installer: invalid INPUT_VERSION -> exit 2"
+
+# --- Scan wrapper tests (scripts/run-action-scan.sh) ---
+if [ -n "${VERIPII_TEST_BIN:-}" ]; then
+  VERIPII_BIN="${VERIPII_TEST_BIN}"
+elif [ -x "${ROOT_DIR}/target/debug/veripii" ]; then
+  VERIPII_BIN="${ROOT_DIR}/target/debug/veripii"
+elif [ -x "${ROOT_DIR}/target/debug/veripii.exe" ]; then
+  VERIPII_BIN="${ROOT_DIR}/target/debug/veripii.exe"
+else
+  cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" --locked --bin veripii >&2
+  if [ -x "${ROOT_DIR}/target/debug/veripii.exe" ]; then
+    VERIPII_BIN="${ROOT_DIR}/target/debug/veripii.exe"
+  else
+    VERIPII_BIN="${ROOT_DIR}/target/debug/veripii"
+  fi
+fi
+
+SCAN_FILE="${WORK}/sample.txt"
+printf 'card=%s%s\nuser@acme-corp.io\ncard=%s%s # veripii:allow pci.pan synthetic\n' \
+  "45320151" "12830366" "45320151" "12830366" > "${SCAN_FILE}"
+
+# Expected active findings: 1 HardBlock + 1 Warn = 2 (Ignored excluded)
+for fmt in human jsonl json sarif markdown html; do
+  GH_OUT="${WORK}/gh_out_${fmt}.txt"
+  SARIF_OUT="${WORK}/out_${fmt}.sarif"
+  : > "${GH_OUT}"
+  VERIPII_BIN="${VERIPII_BIN}" \
+    INPUT_FORMAT="${fmt}" \
+    INPUT_AI="false" \
+    INPUT_WARN_EXIT_CODE="false" \
+    INPUT_SARIF_FILE="${SARIF_OUT}" \
+    GITHUB_OUTPUT="${GH_OUT}" \
+    "${SCAN_WRAPPER}" scan fs "${SCAN_FILE}" >/dev/null
+  F_COUNT="$(awk -F= '$1=="findings"{print $2}' "${GH_OUT}")"
+  EXIT_VAL="$(awk -F= '$1=="exit_code"{print $2}' "${GH_OUT}")"
+  REP_VAL="$(awk -F= '$1=="report_path"{print $2}' "${GH_OUT}")"
+  [ "${EXIT_VAL}" = "1" ] || fail "scan (${fmt}): expected exit_code=1, got '${EXIT_VAL}'"
+  [ "${F_COUNT}" = "2" ] || fail "scan (${fmt}): expected findings=2, got '${F_COUNT}'"
+  if [ "${fmt}" = "sarif" ]; then
+    [ "${REP_VAL}" = "${SARIF_OUT}" ] && [ -f "${SARIF_OUT}" ] || fail "scan (sarif): missing report_path"
+  else
+    [ -z "${REP_VAL}" ] || fail "scan (${fmt}): expected empty report_path, got '${REP_VAL}'"
+  fi
+done
+pass "scan wrapper: findings=2 (hard_block+block+warn only) across all 6 formats"
+
+# Unwritable SARIF path -> exit_code=2, report_path="", findings=""
+GH_OUT_ERR="${WORK}/gh_out_err.txt"
+: > "${GH_OUT_ERR}"
+VERIPII_BIN="${VERIPII_BIN}" \
+  INPUT_FORMAT="sarif" \
+  INPUT_SARIF_FILE="${WORK}/nonexistent_dir/veripii.sarif" \
+  GITHUB_OUTPUT="${GH_OUT_ERR}" \
+  "${SCAN_WRAPPER}" scan fs "${SCAN_FILE}" >/dev/null 2>&1
+[ "$(awk -F= '$1=="exit_code"{print $2}' "${GH_OUT_ERR}")" = "2" ] || fail "unwritable sarif: expected exit_code=2"
+[ -z "$(awk -F= '$1=="report_path"{print $2}' "${GH_OUT_ERR}")" ] || fail "unwritable sarif: expected empty report_path"
+[ -z "$(awk -F= '$1=="findings"{print $2}' "${GH_OUT_ERR}")" ] || fail "unwritable sarif: expected empty findings"
+pass "scan wrapper: unwritable SARIF path -> exit_code=2 and empty report_path"
+
+# Unparseable output -> findings="" (NOT 0)
+BAD_BIN="${WORK}/bad_veripii"
+cat > "${BAD_BIN}" <<'EOF'
+#!/usr/bin/env bash
+echo "unexpected crash output"
+exit 2
+EOF
+chmod +x "${BAD_BIN}"
+GH_OUT_BAD="${WORK}/gh_out_bad.txt"
+: > "${GH_OUT_BAD}"
+VERIPII_BIN="${BAD_BIN}" \
+  INPUT_FORMAT="human" \
+  GITHUB_OUTPUT="${GH_OUT_BAD}" \
+  "${SCAN_WRAPPER}" scan fs "${SCAN_FILE}" >/dev/null
+[ "$(awk -F= '$1=="exit_code"{print $2}' "${GH_OUT_BAD}")" = "2" ] || fail "unparseable output: expected exit_code=2"
+[ -z "$(awk -F= '$1=="findings"{print $2}' "${GH_OUT_BAD}")" ] || fail "unparseable output: expected empty findings, not 0"
+pass "scan wrapper: unparseable output -> empty findings (not 0)"
+
+echo "All ${PASS} action script tests passed."

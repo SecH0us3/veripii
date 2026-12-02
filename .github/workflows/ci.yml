@@ -108,3 +108,55 @@ jobs:
         env:
           SCAN_EXIT_CODE: ${{ steps.scan.outputs.exit_code }}
         run: exit "${SCAN_EXIT_CODE}"
+
+  musl-build:
+    name: Build Static musl (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build and smoke-test musl binary in pinned Alpine container
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "${PWD}:/work" \
+            -w /work \
+            -e RUSTFLAGS="-C target-feature=+crt-static" \
+            -e TARGET="${TARGET}" \
+            rust:1.100.1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 \
+            sh -c 'cargo build --release --locked --target "${TARGET}" --bin veripii && "./target/${TARGET}/release/veripii" --version'
+
+  action-scripts-test:
+    name: Action Scripts (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-26, windows-2025]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build veripii binary for script tests
+        run: cargo build --locked --bin veripii
+
+      - name: Run action script tests
+        shell: bash
+        run: bash scripts/test-action-scripts.sh

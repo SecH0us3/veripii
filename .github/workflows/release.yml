@@ -52,57 +52,73 @@ jobs:
             os: ubuntu-24.04 # LTS glibc compatibility for Linux binaries
             archive: tar.gz
             ext: ""
-            rustflags: ""
+            container_build: false
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm # LTS glibc compatibility for Linux binaries
             archive: tar.gz
             ext: ""
-            rustflags: ""
+            container_build: false
           - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
             archive: tar.gz
             ext: ""
-            rustflags: "-C target-feature=+crt-static"
+            container_build: true
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             archive: tar.gz
             ext: ""
-            rustflags: "-C target-feature=+crt-static"
+            container_build: true
           - target: aarch64-apple-darwin
             os: macos-26
             archive: tar.gz
             ext: ""
-            rustflags: ""
+            container_build: false
           - target: x86_64-pc-windows-msvc
             os: windows-2025
             archive: zip
             ext: ".exe"
-            rustflags: ""
+            container_build: false
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
             archive: zip
             ext: ".exe"
-            rustflags: ""
+            container_build: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
+        if: matrix.container_build == false
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: "1.100.1"
           targets: ${{ matrix.target }}
 
       - name: Rust cache
+        if: matrix.container_build == false
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-${{ matrix.target }}
 
-      - name: Build release binary
+      - name: Build release binary (native)
+        if: matrix.container_build == false
         env:
           TARGET: ${{ matrix.target }}
-          RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo build --release --locked --target "${TARGET}" --bin veripii
+
+      - name: Build static musl release binary in pinned Alpine container
+        if: matrix.container_build == true
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "${PWD}:/work" \
+            -w /work \
+            -e RUSTFLAGS="-C target-feature=+crt-static" \
+            -e TARGET="${TARGET}" \
+            rust:1.100.1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 \
+            sh -c 'cargo build --release --locked --target "${TARGET}" --bin veripii && "./target/${TARGET}/release/veripii" --version'
 
       - name: Package Unix archive and checksum
         if: matrix.archive == 'tar.gz'

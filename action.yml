@@ -63,55 +63,19 @@ runs:
       id: scan
       shell: bash
       env:
+        ACTION_PATH: ${{ github.action_path }}
         VERIPII_BIN: ${{ steps.install.outputs.veripii_bin }}
         INPUT_FORMAT: ${{ inputs.format }}
         INPUT_AI: ${{ inputs.ai }}
         INPUT_WARN_EXIT_CODE: ${{ inputs.warn-exit-code }}
         INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
-      run: |
-        set +e
-        FLAGS=(--format "${INPUT_FORMAT}")
-        if [ "${INPUT_AI}" = "true" ]; then
-          FLAGS+=(--ai)
-        else
-          FLAGS+=(--no-ai)
-        fi
-        if [ "${INPUT_WARN_EXIT_CODE}" = "true" ]; then
-          FLAGS+=(--warn-exit-code)
-        fi
-
-        REPORT_PATH=""
-        OUT_TMP="$(mktemp)"
-        trap 'rm -f "${OUT_TMP}"' EXIT
-
-        if [ "${INPUT_FORMAT}" = "sarif" ]; then
-          "${VERIPII_BIN}" "${FLAGS[@]}" scan ci > "${INPUT_SARIF_FILE}"
-          EXIT_CODE=$?
-          REPORT_PATH="${INPUT_SARIF_FILE}"
-          FINDINGS="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d.get("runs",[{}])[0].get("results",[])))' "${INPUT_SARIF_FILE}" 2>/dev/null || echo 0)"
-        else
-          "${VERIPII_BIN}" "${FLAGS[@]}" scan ci | tee "${OUT_TMP}"
-          EXIT_CODE=${PIPESTATUS[0]}
-          if [ "${INPUT_FORMAT}" = "json" ]; then
-            FINDINGS="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); s=d.get("summary",{}); print(int(s.get("hard_blocks",0))+int(s.get("blocks",0))+int(s.get("warns",0)))' "${OUT_TMP}" 2>/dev/null || echo 0)"
-          elif [ "${INPUT_FORMAT}" = "jsonl" ]; then
-            FINDINGS="$(grep -c '"type":"finding"' "${OUT_TMP}" || true)"
-          else
-            FINDINGS="$(sed -n 's/.*hard_block=\([0-9]*\) block=\([0-9]*\) warn=\([0-9]*\).*/\1 \2 \3/p' "${OUT_TMP}" | tail -n1 | awk '{print $1+$2+$3}')"
-            FINDINGS="${FINDINGS:-0}"
-          fi
-        fi
-
-        echo "exit_code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
-        echo "findings=${FINDINGS}" >> "$GITHUB_OUTPUT"
-        echo "report_path=${REPORT_PATH}" >> "$GITHUB_OUTPUT"
-        exit 0
+      run: '"${ACTION_PATH}/scripts/run-action-scan.sh"'
 
     - name: Upload SARIF to GitHub Code Scanning
-      if: inputs.format == 'sarif' && inputs.upload-sarif == 'true' && always()
+      if: inputs.format == 'sarif' && inputs.upload-sarif == 'true' && steps.scan.outputs.report_path != '' && always()
       uses: github/codeql-action/upload-sarif@38112626f97ac1fd7acf3df7ebca51f4677c1b38 # codeql-bundle-v2.27.6
       with:
-        sarif_file: ${{ inputs.sarif-file }}
+        sarif_file: ${{ steps.scan.outputs.report_path }}
 
     - name: Enforce veripii exit code
       shell: bash
