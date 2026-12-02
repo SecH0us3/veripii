@@ -7,7 +7,8 @@ use ignore::{Walk, WalkBuilder};
 use veripii_core::{Location, ScanUnit, Source, SourceError};
 
 use crate::binary::{
-    decode_utf16_bytes, detect_dangerous_binary, detect_utf16, is_probably_binary,
+    decode_utf16_bytes, detect_dangerous_binary, detect_utf16, extract_csv_header_if_applicable,
+    is_probably_binary,
 };
 
 const DEFAULT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -139,6 +140,7 @@ fn read_path_units(path: &Path, chunk_bytes: u64) -> Result<Vec<ScanUnit>, Sourc
                 },
                 content: utf8,
                 added_lines: None,
+                csv_header: None,
             }]);
         }
     }
@@ -170,6 +172,7 @@ fn read_path_units(path: &Path, chunk_bytes: u64) -> Result<Vec<ScanUnit>, Sourc
             },
             content,
             added_lines: None,
+            csv_header: None,
         }]);
     }
 
@@ -182,12 +185,16 @@ fn read_path_units(path: &Path, chunk_bytes: u64) -> Result<Vec<ScanUnit>, Sourc
     let mut chunk_start_line: u32 = 1;
     let mut current_line: u32 = 1;
     let mut line_buf = Vec::new();
+    let mut csv_header: Option<Vec<u8>> = None;
 
     loop {
         line_buf.clear();
         let bytes_read = reader.read_until(b'\n', &mut line_buf)?;
         if bytes_read == 0 {
             break;
+        }
+        if current_line == 1 {
+            csv_header = extract_csv_header_if_applicable(path, &line_buf);
         }
         if !buf.is_empty() && buf.len() + line_buf.len() > limit {
             out.push(ScanUnit::Text {
@@ -200,6 +207,7 @@ fn read_path_units(path: &Path, chunk_bytes: u64) -> Result<Vec<ScanUnit>, Sourc
                 },
                 content: std::mem::take(&mut buf),
                 added_lines: None,
+                csv_header: csv_header.clone(),
             });
             chunk_start_line = current_line;
         }
@@ -218,6 +226,7 @@ fn read_path_units(path: &Path, chunk_bytes: u64) -> Result<Vec<ScanUnit>, Sourc
             },
             content: buf,
             added_lines: None,
+            csv_header,
         });
     }
 

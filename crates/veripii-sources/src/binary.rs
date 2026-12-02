@@ -117,6 +117,25 @@ pub(crate) fn decode_utf16_bytes(raw: &[u8], enc: Utf16Encoding) -> Option<Vec<u
     Some(decoded.into_bytes())
 }
 
+pub(crate) fn extract_csv_header_if_applicable(path: &Path, first_line: &[u8]) -> Option<Vec<u8>> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let trimmed = first_line
+        .strip_suffix(b"\n")
+        .unwrap_or(first_line)
+        .strip_suffix(b"\r")
+        .unwrap_or_else(|| first_line.strip_suffix(b"\n").unwrap_or(first_line));
+    if matches!(ext.as_deref(), Some("csv" | "tsv"))
+        && (trimmed.contains(&b',') || trimmed.contains(&b'\t') || trimmed.contains(&b';'))
+    {
+        Some(trimmed.to_vec())
+    } else {
+        None
+    }
+}
+
 pub(crate) fn classify_in_memory_blob(
     path: PathBuf,
     commit_oid: Option<String>,
@@ -168,6 +187,7 @@ pub(crate) fn classify_in_memory_blob(
             },
             content: utf8,
             added_lines: None,
+            csv_header: None,
         };
     }
 
@@ -194,6 +214,7 @@ pub(crate) fn classify_in_memory_blob(
         },
         content: payload,
         added_lines: None,
+        csv_header: None,
     }
 }
 

@@ -2,7 +2,7 @@
 
 pub mod config;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -166,7 +166,7 @@ impl RulePack for NationalIdRulePack {
     fn categories(&self) -> Vec<CategoryMeta> {
         vec![CategoryMeta {
             id: CategoryId::NATIONAL_ID,
-            display_name: "National IDs (US/EU)".to_string(),
+            display_name: "National IDs (Global)".to_string(),
             default_severity: Verdict::HardBlock,
         }]
     }
@@ -399,7 +399,7 @@ impl RulePack for NationalIdRulePack {
                 id: "ru.snils".to_string(),
                 category: CategoryId::NATIONAL_ID,
                 description: "Russian SNILS (mod 101, context required)".to_string(),
-                prefilter_literals: vec!["snils", "снилс"]
+                prefilter_literals: vec!["snils", "снилс", "СНИЛС", "Снилс"]
                     .into_iter()
                     .map(String::from)
                     .collect(),
@@ -423,7 +423,7 @@ impl RulePack for NationalIdRulePack {
                 id: "ru.inn".to_string(),
                 category: CategoryId::NATIONAL_ID,
                 description: "Russian individual INN (12 digits, context required)".to_string(),
-                prefilter_literals: vec!["inn", "инн"]
+                prefilter_literals: vec!["inn", "инн", "ИНН", "Инн"]
                     .into_iter()
                     .map(String::from)
                     .collect(),
@@ -443,10 +443,12 @@ impl RulePack for NationalIdRulePack {
                 id: "ua.rnokpp".to_string(),
                 category: CategoryId::NATIONAL_ID,
                 description: "Ukrainian RNOKPP / IPN (10 digits, context required)".to_string(),
-                prefilter_literals: vec!["rnokpp", "ipn", "рнокпп", "іпн"]
-                    .into_iter()
-                    .map(String::from)
-                    .collect(),
+                prefilter_literals: vec![
+                    "rnokpp", "ipn", "рнокпп", "РНОКПП", "Рнокпп", "іпн", "ІПН", "Іпн",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
                 pattern: Regex::new(r"\b[0-9]{10}\b").unwrap(),
                 validator_id: Some("ua_rnokpp".to_string()),
                 context_keywords: vec!["rnokpp", "ipn", "рнокпп", "іпн"]
@@ -463,7 +465,7 @@ impl RulePack for NationalIdRulePack {
                 id: "kz.iin".to_string(),
                 category: CategoryId::NATIONAL_ID,
                 description: "Kazakhstan IIN (12 digits, context required)".to_string(),
-                prefilter_literals: vec!["iin", "иин", "жсн"]
+                prefilter_literals: vec!["iin", "иин", "ИИН", "Иин", "жсн", "ЖСН", "Жсн"]
                     .into_iter()
                     .map(String::from)
                     .collect(),
@@ -1007,7 +1009,7 @@ impl RulePack for ContactRulePack {
                 category: CategoryId::CONTACT,
                 description: "International phone number (E.164)".to_string(),
                 prefilter_literals: vec!["+".to_string()],
-                pattern: Regex::new(r"\+[1-9][0-9]{7,14}\b").unwrap(),
+                pattern: Regex::new(r"\+[1-9](?:[ -]?[0-9]){7,14}\b").unwrap(),
                 validator_id: Some("phone_e164".to_string()),
                 context_keywords: vec!["phone", "tel", "mobile"]
                     .into_iter().map(String::from).collect(),
@@ -1021,9 +1023,20 @@ impl RulePack for ContactRulePack {
                 id: "contact.person_name_field".to_string(),
                 category: CategoryId::CONTACT,
                 description: "Structured personal name / cardholder / FIO field".to_string(),
-                prefilter_literals: vec!["first_name", "full_name", "cardholder", "fio"]
-                    .into_iter().map(String::from).collect(),
-                pattern: Regex::new(r#"(?i)\b(?:first_name|full_name|cardholder|fio)\b["']?\s*[:=]\s*["'][^"'\r\n]{3,60}["']"#).unwrap(),
+                prefilter_literals: vec![
+                    "first_name",
+                    "firstName",
+                    "last_name",
+                    "lastName",
+                    "full_name",
+                    "fullName",
+                    "cardholder",
+                    "fio",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                pattern: Regex::new(r#"(?i)\b(?:first_?name|last_?name|full_?name|cardholder|fio)\b["']?\s*[:=]\s*["'][^"'\r\n]{3,60}["']"#).unwrap(),
                 validator_id: None,
                 context_keywords: vec![],
                 base_verdict: BaseVerdict::Uncertain,
@@ -1186,12 +1199,13 @@ impl RulePack for ContactRulePack {
                     "billing_address",
                     "shipping_address",
                     "postal_address",
+                    "address",
                 ]
                 .into_iter()
                 .map(String::from)
                 .collect(),
                 pattern: Regex::new(
-                    r#"(?i)\b(?:street_address|home_address|billing_address|shipping_address|postal_address)\b["']?\s*[:=]\s*["'][^"'\r\n]{6,120}["']"#,
+                    r#"(?i)(?:\b(?:street_address|home_address|billing_address|shipping_address|postal_address)\b["']?\s*[:=]\s*["'][^"'\r\n]{6,120}["']|\baddress\b["']?\s*[:=]\s*["']?[0-9]{1,6}[A-Za-z]?\s+[^"'\r\n]{2,100}\b(?:Street|St\.?|Avenue|Ave\.?|Road|Rd\.?|Boulevard|Blvd\.?|Drive|Dr\.?|Lane|Ln\.?|Way|Court|Ct\.?|Place|Pl\.?|Parkway|Pkwy\.?|Circle|Cir\.?)\b[^"'\r\n]{0,60})"#,
                 )
                 .unwrap(),
                 validator_id: None,
@@ -1405,6 +1419,27 @@ fn eval_rule_sample(
     false
 }
 
+pub const ALL_BINARY_RULES: &[&str] = &[
+    "binary.sqlite_db",
+    "binary.pg_dump",
+    "binary.parquet",
+    "binary.excel",
+    "binary.archive",
+    "binary.database_backup",
+];
+
+pub const ALL_COMPOSITE_RULES: &[&str] = &[
+    "composite.multi_pii_line",
+    "composite.pii_table_dump",
+    "composite.bulk_emails",
+];
+
+pub struct FilteredAnalyzers {
+    pub rules: Vec<Rule>,
+    pub enabled_binary_rules: HashSet<String>,
+    pub enabled_composite_rules: HashSet<String>,
+}
+
 pub fn filter_rules_by_only(
     all_rules: Vec<Rule>,
     cats: &DefaultCategoryRegistry,
@@ -1419,57 +1454,101 @@ pub fn filter_rules_by_only_and_exclude(
     only_tokens: &[String],
     exclude_tokens: &[String],
 ) -> Result<(Vec<Rule>, bool), String> {
-    let (selected_cats, selected_ids, mut scan_binaries) = if only_tokens.is_empty() {
-        (None, None, true)
-    } else {
-        let (cats_set, ids_set, bin) = resolve_selector_tokens(&all_rules, cats, only_tokens)?;
-        (Some(cats_set), Some(ids_set), bin)
-    };
+    let res = filter_analyzers_by_only_and_exclude(all_rules, cats, only_tokens, exclude_tokens)?;
+    let scan_binaries = !res.enabled_binary_rules.is_empty();
+    Ok((res.rules, scan_binaries))
+}
 
-    let (excluded_cats, excluded_ids, excl_bin) = if exclude_tokens.is_empty() {
-        (
-            std::collections::HashSet::new(),
-            std::collections::HashSet::new(),
-            false,
-        )
-    } else {
-        resolve_selector_tokens(&all_rules, cats, exclude_tokens)?
-    };
-    if excl_bin {
-        scan_binaries = false;
+pub fn filter_analyzers_by_only_and_exclude(
+    all_rules: Vec<Rule>,
+    cats: &DefaultCategoryRegistry,
+    only_tokens: &[String],
+    exclude_tokens: &[String],
+) -> Result<FilteredAnalyzers, String> {
+    let (selected_cats, selected_ids, mut enabled_binary_rules, mut enabled_composite_rules) =
+        if only_tokens.is_empty() {
+            (
+                None,
+                None,
+                ALL_BINARY_RULES.iter().map(|s| (*s).to_string()).collect(),
+                ALL_COMPOSITE_RULES
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            )
+        } else {
+            let sel = resolve_selector_tokens(&all_rules, cats, only_tokens)?;
+            (
+                Some(sel.categories),
+                Some(sel.rule_ids),
+                sel.binary_rules,
+                sel.composite_rules,
+            )
+        };
+
+    if !exclude_tokens.is_empty() {
+        let excl = resolve_selector_tokens(&all_rules, cats, exclude_tokens)?;
+        for b in &excl.binary_rules {
+            enabled_binary_rules.remove(b);
+        }
+        for c in &excl.composite_rules {
+            enabled_composite_rules.remove(c);
+        }
+        let excluded_cats = excl.categories;
+        let excluded_ids = excl.rule_ids;
+        let filtered = all_rules
+            .into_iter()
+            .filter(|r| {
+                let cat_lower = r.category.as_str().to_ascii_lowercase();
+                let included = match (&selected_cats, &selected_ids) {
+                    (Some(sc), Some(si)) => sc.contains(&cat_lower) || si.contains(&r.id),
+                    _ => true,
+                };
+                let excluded = excluded_cats.contains(&cat_lower) || excluded_ids.contains(&r.id);
+                included && !excluded
+            })
+            .collect();
+        return Ok(FilteredAnalyzers {
+            rules: filtered,
+            enabled_binary_rules,
+            enabled_composite_rules,
+        });
     }
 
     let filtered = all_rules
         .into_iter()
         .filter(|r| {
             let cat_lower = r.category.as_str().to_ascii_lowercase();
-            let included = match (&selected_cats, &selected_ids) {
+            match (&selected_cats, &selected_ids) {
                 (Some(sc), Some(si)) => sc.contains(&cat_lower) || si.contains(&r.id),
                 _ => true,
-            };
-            let excluded = excluded_cats.contains(&cat_lower) || excluded_ids.contains(&r.id);
-            included && !excluded
+            }
         })
         .collect();
 
-    Ok((filtered, scan_binaries))
+    Ok(FilteredAnalyzers {
+        rules: filtered,
+        enabled_binary_rules,
+        enabled_composite_rules,
+    })
+}
+
+struct SelectorResolution {
+    categories: HashSet<String>,
+    rule_ids: HashSet<String>,
+    binary_rules: HashSet<String>,
+    composite_rules: HashSet<String>,
 }
 
 fn resolve_selector_tokens(
     all_rules: &[Rule],
     cats: &DefaultCategoryRegistry,
     tokens: &[String],
-) -> Result<
-    (
-        std::collections::HashSet<String>,
-        std::collections::HashSet<String>,
-        bool,
-    ),
-    String,
-> {
-    let mut selected_categories = std::collections::HashSet::new();
-    let mut selected_rule_ids = std::collections::HashSet::new();
-    let mut mentions_binary = false;
+) -> Result<SelectorResolution, String> {
+    let mut selected_categories = HashSet::new();
+    let mut selected_rule_ids = HashSet::new();
+    let mut selected_binary_rules = HashSet::new();
+    let mut selected_composite_rules = HashSet::new();
 
     for raw_tok in tokens {
         let tok = raw_tok.trim().to_ascii_lowercase();
@@ -1479,21 +1558,37 @@ fn resolve_selector_tokens(
 
         if matches!(
             tok.as_str(),
-            "binary_dump"
-                | "binary"
-                | "binaries"
-                | "binary.dump"
-                | "binary.sqlite_db"
-                | "binary.pg_dump"
-                | "binary.postgres_dump"
-                | "binary.excel"
-                | "binary.excel_spreadsheet"
-                | "binary.parquet"
-                | "binary.archive"
-                | "binary.database_backup"
+            "binary_dump" | "binary" | "binaries" | "binary.dump"
         ) {
             selected_categories.insert("binary_dump".to_string());
-            mentions_binary = true;
+            for &b in ALL_BINARY_RULES {
+                selected_binary_rules.insert(b.to_string());
+            }
+            continue;
+        }
+
+        if let Some(exact_bin) = match tok.as_str() {
+            "binary.sqlite_db" => Some("binary.sqlite_db"),
+            "binary.pg_dump" | "binary.postgres_dump" => Some("binary.pg_dump"),
+            "binary.excel" | "binary.excel_spreadsheet" => Some("binary.excel"),
+            "binary.parquet" => Some("binary.parquet"),
+            "binary.archive" => Some("binary.archive"),
+            "binary.database_backup" => Some("binary.database_backup"),
+            _ => None,
+        } {
+            selected_binary_rules.insert(exact_bin.to_string());
+            continue;
+        }
+
+        if tok == "composite" {
+            for &c in ALL_COMPOSITE_RULES {
+                selected_composite_rules.insert(c.to_string());
+            }
+            continue;
+        }
+
+        if let Some(&exact_comp) = ALL_COMPOSITE_RULES.iter().find(|&&c| c == tok) {
+            selected_composite_rules.insert(exact_comp.to_string());
             continue;
         }
 
@@ -1502,6 +1597,11 @@ fn resolve_selector_tokens(
             .iter()
             .any(|c| c.id.as_str().eq_ignore_ascii_case(&tok))
         {
+            if tok == "contact" {
+                for &c in ALL_COMPOSITE_RULES {
+                    selected_composite_rules.insert(c.to_string());
+                }
+            }
             selected_categories.insert(tok);
             continue;
         }
@@ -1610,7 +1710,12 @@ fn resolve_selector_tokens(
         }
     }
 
-    Ok((selected_categories, selected_rule_ids, mentions_binary))
+    Ok(SelectorResolution {
+        categories: selected_categories,
+        rule_ids: selected_rule_ids,
+        binary_rules: selected_binary_rules,
+        composite_rules: selected_composite_rules,
+    })
 }
 
 #[cfg(test)]

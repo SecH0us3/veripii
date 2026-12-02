@@ -8,6 +8,7 @@ pub struct HumanReporter<W: Write> {
     use_color: bool,
     warn_exit_code: bool,
     fail_on_inline_allow: bool,
+    fail_on_skipped: bool,
     ai_enabled: bool,
     show_ai_unconfirmed: bool,
     findings: Vec<Finding>,
@@ -31,10 +32,16 @@ impl<W: Write> HumanReporter<W> {
             use_color,
             warn_exit_code,
             fail_on_inline_allow,
+            fail_on_skipped: false,
             ai_enabled,
             show_ai_unconfirmed,
             findings: Vec::new(),
         }
+    }
+
+    pub fn with_fail_on_skipped(mut self, fail_on_skipped: bool) -> Self {
+        self.fail_on_skipped = fail_on_skipped;
+        self
     }
 
     fn print_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
@@ -200,8 +207,16 @@ impl<W: Write> Reporter for HumanReporter<W> {
             summary.duration_ms
         )?;
 
-        let code = summary.exit_code(self.warn_exit_code, self.fail_on_inline_allow);
-        let reason = if summary.hard_blocks > 0 || summary.blocks > 0 {
+        let code = summary.effective_exit_code(
+            self.warn_exit_code,
+            self.fail_on_inline_allow,
+            self.fail_on_skipped,
+        );
+        let reason = if summary.scan_errors > 0 {
+            format!("{} scan error(s)", summary.scan_errors)
+        } else if self.fail_on_skipped && summary.skipped > 0 {
+            format!("{} skipped file(s) with --fail-on-skipped", summary.skipped)
+        } else if summary.hard_blocks > 0 || summary.blocks > 0 {
             format!(
                 "{} hard_block + {} block findings",
                 summary.hard_blocks, summary.blocks

@@ -216,15 +216,32 @@ impl Validator for DobValidator {
         }
         let n = parts.len();
         let (a, b, c) = (parts[n - 3], parts[n - 2], parts[n - 1]);
+        let max_year = current_utc_year();
         let valid_ymd =
-            (1900..=2026).contains(&a) && (1..=12).contains(&b) && (1..=31).contains(&c);
+            (1900..=max_year).contains(&a) && (1..=12).contains(&b) && (1..=31).contains(&c);
         let valid_dmy =
-            (1..=31).contains(&a) && (1..=12).contains(&b) && (1900..=2026).contains(&c);
+            (1..=31).contains(&a) && (1..=12).contains(&b) && (1900..=max_year).contains(&c);
         if !valid_ymd && !valid_dmy {
             return ValidationStatus::Invalid;
         }
         ValidationStatus::Valid
     }
+}
+
+fn current_utc_year() -> u32 {
+    let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return 2026;
+    };
+    let days = (dur.as_secs() / 86_400) as i64 + 719_468;
+    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
+    let doe = (days - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    year.max(2026) as u32
 }
 
 #[cfg(test)]

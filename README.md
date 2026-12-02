@@ -65,7 +65,7 @@ veripii --ai scan ci --format sarif > veripii.sarif
 # 5. Validate veripii.toml and run built-in + custom rule self-tests
 veripii --config veripii.toml config check
 
-# 6. Inspect, verify, or pack single-file AI weights
+# 6. Inspect built-in heuristic verifier metadata or verify/pack external payloads
 veripii models info
 veripii models verify --file weights.onnx --sha256 <HEX>
 veripii models pack --binary target/release/veripii --weights weights.onnx --output veripii-airgapped
@@ -189,7 +189,7 @@ category = "corp_hr"
 description = "Internal employee badge ID"
 prefilter_literals = ["EMP-"]
 pattern = "\\bEMP-[0-9]{6}\\b"
-validator_id = ""            # optional built-in validator ID
+# validator_id = "luhn_pan"  # optional built-in validator ID
 context_keywords = ["employee"]
 base_verdict = "hard_block"  # "hard_block", "context_required", or "uncertain"
 positive = ["employee EMP-123456"]
@@ -227,7 +227,7 @@ let card = "4111111111111111";
 ```
 
 * `rule_id` is optional: omitting it suppresses any rule on that line; specifying it scopes suppression to that rule only.
-* `reason="..."` is optional, truncated to 128 chars, and automatically scanned/redacted if it accidentally contains PII/PCI.
+* `reason="..."` is optional, truncated to 64 bytes, and automatically scanned/redacted if it accidentally contains PII/PCI.
 * Pass `--fail-on-inline-allow` in CI to fail with exit code `1` whenever any `veripii:allow` is present.
 
 ## Output Formats

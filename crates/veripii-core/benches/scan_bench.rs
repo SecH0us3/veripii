@@ -42,6 +42,7 @@ impl Source for MemSource {
                 },
                 content,
                 added_lines: None,
+                csv_header: None,
             })
         });
         Ok(Box::new(iter))

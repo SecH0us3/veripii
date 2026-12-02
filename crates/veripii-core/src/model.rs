@@ -58,6 +58,8 @@ pub enum ScanUnit {
         content: Vec<u8>,
         /// Номера реально добавленных строк (1-based; None = весь файл)
         added_lines: Option<Vec<u32>>,
+        /// Заголовок CSV/TSV (передаётся во все чанки большого файла)
+        csv_header: Option<Vec<u8>>,
     },
     GitMessage {
         location: Location,
@@ -82,7 +84,17 @@ pub enum ScanUnit {
 impl Drop for ScanUnit {
     fn drop(&mut self) {
         match self {
-            ScanUnit::Text { content, .. } | ScanUnit::GitMessage { content, .. } => {
+            ScanUnit::Text {
+                content,
+                csv_header,
+                ..
+            } => {
+                zeroize::Zeroize::zeroize(content);
+                if let Some(h) = csv_header {
+                    zeroize::Zeroize::zeroize(h);
+                }
+            }
+            ScanUnit::GitMessage { content, .. } => {
                 zeroize::Zeroize::zeroize(content);
             }
             ScanUnit::DiffLines { lines, .. } => {
@@ -267,6 +279,18 @@ impl ScanSummary {
             return 3;
         }
         0
+    }
+
+    pub fn effective_exit_code(
+        &self,
+        warn_exit_code: bool,
+        fail_on_inline_allow: bool,
+        fail_on_skipped: bool,
+    ) -> i32 {
+        if self.scan_errors > 0 || (fail_on_skipped && self.skipped > 0) {
+            return 2;
+        }
+        self.exit_code(warn_exit_code, fail_on_inline_allow)
     }
 }
 

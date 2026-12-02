@@ -1591,3 +1591,363 @@ fn stage0_review_item7_readme_stage0_config_example_passes_config_check() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn stage0b_items_1_2_3_10_22_rules_and_validators() {
+    let run_stdin = |args: &[&str], payload: &[u8]| {
+        let mut cmd = veripii_cmd()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        cmd.stdin.as_mut().unwrap().write_all(payload).unwrap();
+        cmd.wait_with_output().unwrap()
+    };
+
+    // Item 1: Cyrillic uppercase keywords
+    let out1 = run_stdin(
+        &["--format", "json", "scan", "-"],
+        "СНИЛС: 159-753-842 23\n".as_bytes(),
+    );
+    assert_eq!(out1.status.code(), Some(1), "uppercase СНИЛС must block");
+
+    // Item 2: y = sin(123456782) must NOT trigger ca.sin; sin = 123456782 MUST trigger
+    let out2_clean = run_stdin(&["scan", "-"], b"y = sin(123456782)\n");
+    assert_eq!(
+        out2_clean.status.code(),
+        Some(0),
+        "y = sin(...) must not block: {}",
+        String::from_utf8_lossy(&out2_clean.stdout)
+    );
+    let out2_hit = run_stdin(&["scan", "-"], b"sin = 123456782\n");
+    assert_eq!(out2_hit.status.code(), Some(1));
+
+    // Item 3: Contact Michael Johnson today -> WARN contact.person_full_name
+    let out3 = run_stdin(
+        &["--format", "json", "scan", "-"],
+        b"Contact Michael Johnson today\n",
+    );
+    let p3: serde_json::Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert!(
+        p3["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "contact.person_full_name"),
+        "Contact Michael Johnson today must detect Michael Johnson: {}",
+        String::from_utf8_lossy(&out3.stdout)
+    );
+
+    // Item 10: camelCase firstName and spaced phone
+    let out10 = run_stdin(
+        &["--format", "json", "scan", "-"],
+        b"{\"firstName\": \"Alice\"} phone +49 170 1234567\n",
+    );
+    let p10: serde_json::Value = serde_json::from_slice(&out10.stdout).unwrap();
+    let rules10: Vec<_> = p10["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["rule_id"].as_str())
+        .collect();
+    assert!(
+        rules10.contains(&"contact.person_name_field"),
+        "{rules10:?}"
+    );
+    assert!(rules10.contains(&"contact.phone_e164"), "{rules10:?}");
+
+    // Item 22: address: 123 Main Street, Springfield, IL 62704
+    let out22 = run_stdin(
+        &["--format", "json", "scan", "-"],
+        b"address: 123 Main Street, Springfield, IL 62704\n",
+    );
+    let p22: serde_json::Value = serde_json::from_slice(&out22.stdout).unwrap();
+    assert!(
+        p22["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "contact.physical_address"),
+        "expected contact.physical_address: {}",
+        String::from_utf8_lossy(&out22.stdout)
+    );
+}
+
+#[test]
+fn stage0b_items_4_5_6_csv_and_git_fs_parity() {
+    let git = |repo: &std::path::Path, args: &[&str]| {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {:?} failed", args);
+    };
+
+    // Item 6: CSV with ';'
+    let mut cmd6 = veripii_cmd()
+        .args(["--format", "json", "scan", "stdin", "--name", "u.csv"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    cmd6.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"email;phone;full_name;dob\na@acme-corp.io;+491701112233;Alice;1990-01-01\nb@acme-corp.io;+491701112234;Bob;1991-02-02\nc@acme-corp.io;+491701112235;Carol;1992-03-03\n")
+        .unwrap();
+    let out6 = cmd6.wait_with_output().unwrap();
+    assert_eq!(out6.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out6.stdout).contains("composite.pii_table_dump"),
+        "semicolon CSV must trigger composite.pii_table_dump"
+    );
+
+    // Item 5: large CSV > 1 MiB via stdin preserves header for trailing rows
+    let mut big_csv = String::from("id,pesel\n");
+    for i in 0..70_000 {
+        big_csv.push_str(&format!("{i},00000000000000\n"));
+    }
+    big_csv.push_str("70001,90010112349\n");
+    let mut cmd5 = veripii_cmd()
+        .args(["--format", "json", "scan", "stdin", "--name", "big.csv"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    cmd5.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(big_csv.as_bytes())
+        .unwrap();
+    let out5 = cmd5.wait_with_output().unwrap();
+    assert_eq!(
+        out5.status.code(),
+        Some(1),
+        "large CSV via stdin must preserve header for trailing PESEL: {}",
+        String::from_utf8_lossy(&out5.stdout)
+    );
+
+    // Item 4: git and fs parity for veripii:allow on preceding unchanged line
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "user.name", "Tester"]);
+    std::fs::write(
+        repo.join("a.rs"),
+        "// veripii:allow pci.pan reason=\"fixture\"\nlet x = 1;\n",
+    )
+    .unwrap();
+    git(repo, &["add", "a.rs"]);
+    git(repo, &["commit", "-m", "init"]);
+    std::fs::write(
+        repo.join("a.rs"),
+        "// veripii:allow pci.pan reason=\"fixture\"\nlet x = \"4532015112830366\";\n",
+    )
+    .unwrap();
+    git(repo, &["add", "a.rs"]);
+    git(repo, &["commit", "-m", "add card under allow"]);
+
+    let fs_out = veripii_cmd()
+        .args(["scan", "fs"])
+        .arg(repo)
+        .output()
+        .unwrap();
+    let git_out = veripii_cmd()
+        .args(["scan", "git", "--repo"])
+        .arg(repo)
+        .output()
+        .unwrap();
+    assert_eq!(fs_out.status.code(), Some(0));
+    assert_eq!(
+        git_out.status.code(),
+        Some(0),
+        "git must see veripii:allow on unchanged preceding line just like fs: {}",
+        String::from_utf8_lossy(&git_out.stdout)
+    );
+}
+
+#[test]
+fn stage0b_items_7_8_9_13_16_19_20() {
+    let git = |repo: &std::path::Path, args: &[&str]| {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {:?} failed", args);
+    };
+
+    // Item 7: --exclude composite.multi_pii_line and --only card
+    let mut cmd7 = veripii_cmd()
+        .args(["--exclude", "composite.multi_pii_line", "scan", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    cmd7.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"Michael Johnson <michael@acme-corp.io>\n")
+        .unwrap();
+    assert_eq!(cmd7.wait_with_output().unwrap().status.code(), Some(0));
+
+    let mut cmd7b = veripii_cmd()
+        .args(["--only", "card", "scan", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    cmd7b
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"Michael Johnson <michael@acme-corp.io>\n")
+        .unwrap();
+    assert_eq!(cmd7b.wait_with_output().unwrap().status.code(), Some(0));
+
+    // Item 8: --only binary.parquet must not trigger on SQLite
+    let dir8 = tempdir().unwrap();
+    let mut sqlite = b"SQLite format 3\0".to_vec();
+    sqlite.extend_from_slice(&[0u8; 32]);
+    std::fs::write(dir8.path().join("users.sqlite"), sqlite).unwrap();
+    let out8 = veripii_cmd()
+        .args(["--only", "binary.parquet", "scan", "fs"])
+        .arg(dir8.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out8.status.code(),
+        Some(0),
+        "--only binary.parquet must not trigger on SQLite: {}",
+        String::from_utf8_lossy(&out8.stdout)
+    );
+
+    // Item 9: Outcome exit=2 when --fail-on-skipped triggers
+    let dir9 = tempdir().unwrap();
+    std::fs::write(dir9.path().join("blob.bin"), [0x00, 0x01, 0x02, 0x00, 0xFF]).unwrap();
+    let out9 = veripii_cmd()
+        .args(["--fail-on-skipped", "scan", "fs"])
+        .arg(dir9.path())
+        .output()
+        .unwrap();
+    assert_eq!(out9.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out9.stdout).contains("Outcome: exit=2"),
+        "human report Outcome must match exit=2: {}",
+        String::from_utf8_lossy(&out9.stdout)
+    );
+
+    // Item 13: veripii:allow unknown.rule warns on stderr
+    // Item 16: --only email still sanitizes card in veripii:allow reason
+    let mut cmd13 = veripii_cmd()
+        .args(["--only", "email", "--format", "json", "scan", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    cmd13
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"// veripii:allow no.such.rule\n// veripii:allow contact.email reason=\"card 4532015112830366\"\nalice@acme-corp.io\n")
+        .unwrap();
+    let out13 = cmd13.wait_with_output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&out13.stderr).contains("no.such.rule"),
+        "unknown rule in veripii:allow must warn on stderr: {}",
+        String::from_utf8_lossy(&out13.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out13.stdout).contains("4532015112830366"),
+        "reason must be sanitized by ALL rules even under --only"
+    );
+
+    // Item 19: UTF-16 file with " and " in filename in git diff
+    let dir19 = tempdir().unwrap();
+    let repo19 = dir19.path();
+    git(repo19, &["init", "-b", "main"]);
+    git(repo19, &["config", "user.email", "test@example.com"]);
+    git(repo19, &["config", "user.name", "Tester"]);
+    let mut utf16 = vec![0xFF, 0xFE];
+    for u in "card=4532015112830366\n".encode_utf16() {
+        utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    std::fs::write(repo19.join("x and y.txt"), utf16).unwrap();
+    git(repo19, &["add", "."]);
+    git(repo19, &["commit", "-m", "utf16 with and"]);
+    let out19 = veripii_cmd()
+        .args(["scan", "git", "--repo"])
+        .arg(repo19)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out19.status.code(),
+        Some(1),
+        "UTF-16 file named 'x and y.txt' must be scanned (exit 1), not fail with exit 2: {}",
+        String::from_utf8_lossy(&out19.stderr)
+    );
+
+    // Item 12: rules list with closed stdout pipe must exit 0 (not panic 101)
+    let mut cmd12 = veripii_cmd()
+        .args(["rules", "list"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(cmd12.stdout.take());
+    let out12 = cmd12.wait_with_output().unwrap();
+    assert_eq!(
+        out12.status.code(),
+        Some(0),
+        "rules list on closed stdout must exit 0: {}",
+        String::from_utf8_lossy(&out12.stderr)
+    );
+}
+
+#[test]
+fn stage0b_item11_readme_main_config_example_passes_config_check() {
+    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let readme = std::fs::read_to_string(workspace_root.join("README.md")).unwrap();
+    let marker = "```toml\n[scan]\nai_enabled = false";
+    let start = readme
+        .find(marker)
+        .expect("README.md must contain main veripii.toml example")
+        + "```toml\n".len();
+    let end = readme[start..]
+        .find("\n```")
+        .expect("main veripii.toml example must be closed")
+        + start;
+    let snippet = &readme[start..end];
+
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("veripii.toml");
+    std::fs::write(&cfg_path, snippet).unwrap();
+
+    let out = veripii_cmd()
+        .args(["--config"])
+        .arg(&cfg_path)
+        .args(["config", "check"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "README main veripii.toml example failed `config check`: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

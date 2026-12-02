@@ -44,6 +44,8 @@ pub struct ScanConfig {
     pub suppress_threshold: f32,
     pub max_ai_calls: usize,
     pub scan_binaries: bool,
+    pub enabled_binary_rules: Option<HashSet<String>>,
+    pub enabled_composite_rules: Option<HashSet<String>>,
     pub scan_commit_trailers: bool,
     pub builtin_path_ignores: bool,
     pub no_path_ignores: bool,
@@ -64,12 +66,33 @@ impl Default for ScanConfig {
             suppress_threshold: 0.10,
             max_ai_calls: 500,
             scan_binaries: true,
+            enabled_binary_rules: None,
+            enabled_composite_rules: None,
             scan_commit_trailers: false,
             builtin_path_ignores: true,
             no_path_ignores: false,
             path_ignores: Vec::new(),
             name_email_line: NameEmailLineMode::Block,
             effective_flags_summary: None,
+        }
+    }
+}
+
+impl ScanConfig {
+    pub fn is_binary_rule_enabled(&self, rule_id: &str) -> bool {
+        if !self.scan_binaries {
+            return false;
+        }
+        match &self.enabled_binary_rules {
+            Some(set) => set.contains(rule_id),
+            None => true,
+        }
+    }
+
+    pub fn is_composite_rule_enabled(&self, rule_id: &str) -> bool {
+        match &self.enabled_composite_rules {
+            Some(set) => set.contains(rule_id),
+            None => true,
         }
     }
 }
@@ -98,6 +121,8 @@ struct UnitScanOutput {
 
 pub struct ScanEngine {
     rules: Vec<Rule>,
+    all_rule_patterns: Vec<Regex>,
+    known_rule_ids: HashSet<String>,
     validators: HashMap<String, Arc<dyn Validator>>,
     prefilter_ac: Option<AhoCorasick>,
     /// Для каждого паттерна в prefilter_ac — индекс правила.
@@ -157,8 +182,26 @@ impl ScanEngine {
             Some(RegexSet::new(&always_patterns).expect("valid always_check regexes"))
         };
 
+        let all_rule_patterns: Vec<Regex> = rules.iter().map(|r| r.pattern.clone()).collect();
+        let mut known_rule_ids: HashSet<String> = rules.iter().map(|r| r.id.clone()).collect();
+        for id in [
+            "composite.multi_pii_line",
+            "composite.pii_table_dump",
+            "composite.bulk_emails",
+            "binary.sqlite_db",
+            "binary.pg_dump",
+            "binary.parquet",
+            "binary.excel",
+            "binary.archive",
+            "binary.database_backup",
+        ] {
+            known_rule_ids.insert(id.to_string());
+        }
+
         Self {
             rules,
+            all_rule_patterns,
+            known_rule_ids,
             validators,
             prefilter_ac,
             prefilter_rule_map: rule_map,
@@ -167,6 +210,14 @@ impl ScanEngine {
             rule_context_tokens,
             base64_re: Regex::new(r"[A-Za-z0-9+/]{16,4096}={0,2}").expect("valid base64 regex"),
         }
+    }
+
+    pub fn with_all_rules_context(mut self, all_rules: &[Rule]) -> Self {
+        self.all_rule_patterns = all_rules.iter().map(|r| r.pattern.clone()).collect();
+        for r in all_rules {
+            self.known_rule_ids.insert(r.id.clone());
+        }
+        self
     }
 
     pub fn run(
@@ -384,10 +435,11 @@ impl ScanEngine {
             } => {
                 out.unit_path = location.path.clone();
                 out.bytes_scanned = *size_bytes;
-                if config.scan_binaries {
+                let rule_id = format!("binary.{}", detected_kind.as_str());
+                if config.is_binary_rule_enabled(&rule_id) {
                     let raw = SensitiveText::new(format!("binary:{}", detected_kind.as_str()));
                     out.findings.push(Finding {
-                        rule_id: format!("binary.{}", detected_kind.as_str()),
+                        rule_id,
                         category: CategoryId::BINARY_DUMP,
                         verdict: Verdict::HardBlock,
                         location: location.clone(),
@@ -406,6 +458,7 @@ impl ScanEngine {
                 location,
                 content,
                 added_lines,
+                csv_header,
             } => {
                 out.unit_path = location.path.clone();
                 out.bytes_scanned = content.len() as u64;
@@ -413,6 +466,7 @@ impl ScanEngine {
                     location,
                     content,
                     added_lines.as_deref(),
+                    csv_header.as_deref(),
                     false,
                     config,
                     allowlist,
@@ -427,6 +481,7 @@ impl ScanEngine {
                 self.scan_text_unit(
                     location,
                     content,
+                    None,
                     None,
                     true,
                     config,
@@ -460,6 +515,7 @@ impl ScanEngine {
         location: &Location,
         content: &[u8],
         added_lines: Option<&[u32]>,
+        csv_header: Option<&[u8]>,
         is_git_message: bool,
         config: &ScanConfig,
         allowlist: &PreparedAllowlist,
@@ -479,10 +535,14 @@ impl ScanEngine {
             HashSet::new()
         };
         let mut ignored_email_hashes: HashSet<[u8; 32]> = HashSet::new();
-        let header_line =
-            (lines.len() > 1 && is_csv_or_tsv_header(&location.path, lines[0])).then_some(lines[0]);
+        let header_line = csv_header.or_else(|| {
+            (base_line == 0 && lines.len() > 1 && is_csv_or_tsv_header(&location.path, lines[0]))
+                .then_some(lines[0])
+        });
 
-        if let Some(hdr) = header_line {
+        if base_line == 0
+            && let Some(hdr) = header_line
+        {
             let pii_cols = count_pii_header_columns(hdr);
             let data_rows = lines[1..]
                 .iter()
@@ -490,7 +550,11 @@ impl ScanEngine {
                 .count();
             let suppressed =
                 parse_inline_allow(hdr).is_some_and(|a| a.matches_rule("composite.pii_table_dump"));
-            if pii_cols >= 3 && data_rows >= 3 && !suppressed {
+            if pii_cols >= 3
+                && data_rows >= 3
+                && !suppressed
+                && config.is_composite_rule_enabled("composite.pii_table_dump")
+            {
                 let meta = SensitiveText::new(format!("pii_cols={pii_cols};rows={data_rows}"));
                 out.findings.push(Finding {
                     rule_id: "composite.pii_table_dump".to_string(),
@@ -523,6 +587,17 @@ impl ScanEngine {
                     .filter(|l| is_comment_only_line(l))
                     .and_then(parse_inline_allow)
             });
+            if let Some(ref allow) = inline_allow
+                && let Some(ref rid) = allow.rule_id
+                && !self.known_rule_ids.contains(rid)
+            {
+                eprintln!(
+                    "WARNING: {}:{} unknown rule '{}' in veripii:allow",
+                    location.path.display(),
+                    line_no,
+                    rid
+                );
+            }
 
             let skip_trailer_name_email = skippable_trailers.contains(&zero_idx);
 
@@ -599,6 +674,17 @@ impl ScanEngine {
                     .filter(|l| is_comment_only_line(l))
                     .and_then(parse_inline_allow)
             });
+            if let Some(ref allow) = inline_allow
+                && let Some(ref rid) = allow.rule_id
+                && !self.known_rule_ids.contains(rid)
+            {
+                eprintln!(
+                    "WARNING: {}:{} unknown rule '{}' in veripii:allow",
+                    location.path.display(),
+                    line_no,
+                    rid
+                );
+            }
 
             self.scan_line_bytes(
                 location,
@@ -687,11 +773,28 @@ impl ScanEngine {
                 continue;
             }
             let kw_tokens = &self.rule_context_tokens[rule_idx];
-            for m in rule.pattern.find_iter(line_bytes) {
+            let mut search_pos = 0usize;
+            while search_pos <= line_bytes.len() {
+                let Some(m) = rule.pattern.find_at(line_bytes, search_pos) else {
+                    break;
+                };
+                let next_pos_default = m.end().max(search_pos + 1);
+                let next_pos_on_invalid = if rule.id == "contact.person_full_name" {
+                    m.as_bytes()
+                        .iter()
+                        .position(|&b| b == b' ')
+                        .map(|sp| m.start() + sp + 1)
+                        .unwrap_or(next_pos_default)
+                        .max(search_pos + 1)
+                } else {
+                    next_pos_default
+                };
+
                 if rule.id == "pci.pan"
                     && rule.validator_id.as_deref() == Some("luhn_pan")
                     && let Some(validator) = self.validators.get("luhn_pan")
                 {
+                    search_pos = next_pos_default;
                     let ctx = ValidationContext {
                         line_bytes,
                         path: &location.path,
@@ -700,11 +803,12 @@ impl ScanEngine {
                             m.start(),
                             m.end(),
                             kw_tokens,
+                            false,
                         ) || header_line.is_some_and(|hdr| {
-                            has_context_keyword_tokens(hdr, 0, hdr.len(), kw_tokens)
+                            has_context_keyword_tokens(hdr, 0, hdr.len(), kw_tokens, true)
                         }) || prev_line.is_some_and(|prev| {
                             header_line.is_some()
-                                && has_context_keyword_tokens(prev, 0, prev.len(), kw_tokens)
+                                && has_context_keyword_tokens(prev, 0, prev.len(), kw_tokens, false)
                         }),
                     };
                     for (sub_start, sub_end, val_status) in extract_pan_submatches(
@@ -796,14 +900,15 @@ impl ScanEngine {
 
                 let raw_str = String::from_utf8_lossy(m.as_bytes()).into_owned();
                 let raw_secret = SensitiveText::new(raw_str);
-                let has_ctx = has_context_keyword_tokens(line_bytes, m.start(), m.end(), kw_tokens)
-                    || header_line.is_some_and(|hdr| {
-                        has_context_keyword_tokens(hdr, 0, hdr.len(), kw_tokens)
-                    })
-                    || prev_line.is_some_and(|prev| {
-                        header_line.is_some()
-                            && has_context_keyword_tokens(prev, 0, prev.len(), kw_tokens)
-                    });
+                let has_ctx =
+                    has_context_keyword_tokens(line_bytes, m.start(), m.end(), kw_tokens, false)
+                        || header_line.is_some_and(|hdr| {
+                            has_context_keyword_tokens(hdr, 0, hdr.len(), kw_tokens, true)
+                        })
+                        || prev_line.is_some_and(|prev| {
+                            header_line.is_some()
+                                && has_context_keyword_tokens(prev, 0, prev.len(), kw_tokens, false)
+                        });
 
                 let loc = make_location(location, line_no, m.start() + 1);
                 let redacted =
@@ -812,6 +917,7 @@ impl ScanEngine {
                 if let Some(allow) = inline_allow
                     && allow.matches_rule(&rule.id)
                 {
+                    search_pos = next_pos_default;
                     let reason = allow
                         .reason
                         .as_deref()
@@ -829,6 +935,7 @@ impl ScanEngine {
                 }
 
                 if allowlist.contains(raw_secret.as_str()) {
+                    search_pos = next_pos_default;
                     out.findings.push(make_finding(
                         rule,
                         Verdict::Ignored,
@@ -855,8 +962,10 @@ impl ScanEngine {
                 };
 
                 if val_status == ValidationStatus::Invalid {
+                    search_pos = next_pos_on_invalid;
                     continue;
                 }
+                search_pos = next_pos_default;
 
                 if val_status == ValidationStatus::SyntheticTest {
                     out.findings.push(make_finding(
@@ -931,6 +1040,7 @@ impl ScanEngine {
         if let Some((cluster_count, all_rules)) = cluster_uncertain_hits(&mut uncertain_hits)
             && cluster_count >= 2
             && all_rules.len() >= 2
+            && config.is_composite_rule_enabled("composite.multi_pii_line")
             && !inline_allow.is_some_and(|a| a.matches_rule("composite.multi_pii_line"))
         {
             let is_name_email_only =
@@ -1012,8 +1122,8 @@ impl ScanEngine {
     fn sanitize_suppression_reason(&self, raw: &str) -> String {
         let mut spans: Vec<(usize, usize)> = Vec::new();
         let bytes = raw.as_bytes();
-        for rule in &self.rules {
-            for m in rule.pattern.find_iter(bytes) {
+        for pat in &self.all_rule_patterns {
+            for m in pat.find_iter(bytes) {
                 spans.push((m.start(), m.end()));
             }
         }
@@ -1169,6 +1279,10 @@ fn parse_inline_allow(line: &[u8]) -> Option<InlineAllow> {
     } else if let Some(first) = rest.split_whitespace().next()
         && !first.starts_with("*/")
         && !first.starts_with("-->")
+        && first.contains('.')
+        && first
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         rule_id = Some(first.to_string());
     }
@@ -1182,7 +1296,7 @@ fn is_csv_or_tsv_header(path: &Path, first_line: &[u8]) -> bool {
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
     matches!(ext.as_deref(), Some("csv" | "tsv"))
-        && (first_line.contains(&b',') || first_line.contains(&b'\t'))
+        && (first_line.contains(&b',') || first_line.contains(&b'\t') || first_line.contains(&b';'))
 }
 
 fn count_pii_header_columns(header_line: &[u8]) -> usize {
@@ -1190,11 +1304,11 @@ fn count_pii_header_columns(header_line: &[u8]) -> usize {
         return 0;
     };
     let mut seen: HashSet<&'static str> = HashSet::new();
-    for raw_col in hdr_str.split([',', '\t']) {
+    for raw_col in hdr_str.split([',', '\t', ';']) {
         let col = raw_col
             .trim()
             .trim_matches(|c| matches!(c, '"' | '\''))
-            .to_ascii_lowercase();
+            .to_lowercase();
         let kind = match col.as_str() {
             "email" | "e_mail" | "mail" => Some("email"),
             "phone" | "phone_number" | "tel" | "mobile" => Some("phone"),
@@ -1310,11 +1424,43 @@ fn make_finding(
     }
 }
 
+const AMBIGUOUS_SHORT_KEYWORDS: &[&str] = &["sin", "inn", "tin", "chi", "pis", "sus", "vin", "dea"];
+
+fn has_key_value_keyword(win_text: &str, kw: &str) -> bool {
+    let lower = win_text.to_ascii_lowercase();
+    let kw_bytes = kw.as_bytes();
+    let bytes = lower.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find(kw) {
+        let start = pos + rel;
+        let end = start + kw_bytes.len();
+        let left_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let right_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if left_ok && right_ok {
+            let mut rest = &bytes[end..];
+            if rest.starts_with(b"\"") || rest.starts_with(b"'") {
+                rest = &rest[1..];
+            }
+            while rest.first().is_some_and(|b| b.is_ascii_whitespace()) {
+                rest = &rest[1..];
+            }
+            if rest.starts_with(b":") || rest.starts_with(b"=") {
+                return true;
+            }
+        }
+        pos = start + 1;
+    }
+    false
+}
+
 fn has_context_keyword_tokens(
     line_bytes: &[u8],
     match_start: usize,
     match_end: usize,
     keyword_tokens: &[Vec<String>],
+    is_header: bool,
 ) -> bool {
     if keyword_tokens.is_empty() {
         return false;
@@ -1327,10 +1473,18 @@ fn has_context_keyword_tokens(
         return false;
     }
     keyword_tokens.iter().any(|kw_tokens| {
-        !kw_tokens.is_empty()
-            && win_tokens
-                .windows(kw_tokens.len())
-                .any(|w| w == kw_tokens.as_slice())
+        if kw_tokens.is_empty() {
+            return false;
+        }
+        if !is_header
+            && kw_tokens.len() == 1
+            && AMBIGUOUS_SHORT_KEYWORDS.contains(&kw_tokens[0].as_str())
+        {
+            return has_key_value_keyword(&win_text, &kw_tokens[0]);
+        }
+        win_tokens
+            .windows(kw_tokens.len())
+            .any(|w| w == kw_tokens.as_slice())
     })
 }
 
@@ -1565,12 +1719,38 @@ fn is_skippable_trailer_key(key: &str) -> bool {
     )
 }
 
+fn strip_trailing_signature_block_end(lines: &[&[u8]], mut end: usize) -> usize {
+    loop {
+        while end > 0 && lines[end - 1].trim_ascii().is_empty() {
+            end -= 1;
+        }
+        if end == 0 {
+            return 0;
+        }
+        let last_trimmed = lines[end - 1].trim_ascii();
+        if last_trimmed.starts_with(b"-----END ") && last_trimmed.ends_with(b"-----") {
+            let mut idx = end - 1;
+            let mut found_begin = None;
+            while idx > 0 {
+                idx -= 1;
+                let t = lines[idx].trim_ascii();
+                if t.starts_with(b"-----BEGIN ") && t.ends_with(b"-----") {
+                    found_begin = Some(idx);
+                    break;
+                }
+            }
+            if let Some(begin_idx) = found_begin {
+                end = begin_idx;
+                continue;
+            }
+        }
+        return end;
+    }
+}
+
 fn compute_skippable_trailer_lines(lines: &[&[u8]]) -> HashSet<usize> {
     let mut result = HashSet::new();
-    let mut end = lines.len();
-    while end > 0 && lines[end - 1].trim_ascii().is_empty() {
-        end -= 1;
-    }
+    let end = strip_trailing_signature_block_end(lines, lines.len());
     if end == 0 {
         return result;
     }
@@ -1695,7 +1875,9 @@ fn emit_bulk_emails_if_needed(
     config: &ScanConfig,
     out: &mut UnitScanOutput,
 ) {
-    if ignored_email_hashes.len() <= 50 {
+    if ignored_email_hashes.len() <= 50
+        || !config.is_composite_rule_enabled("composite.bulk_emails")
+    {
         return;
     }
     let meta = SensitiveText::new(format!("emails={}", ignored_email_hashes.len()));
@@ -1762,10 +1944,12 @@ mod tests {
                         location,
                         content,
                         added_lines,
+                        csv_header,
                     } => Ok(ScanUnit::Text {
                         location: location.clone(),
                         content: content.clone(),
                         added_lines: added_lines.clone(),
+                        csv_header: csv_header.clone(),
                     }),
                     ScanUnit::GitMessage { location, content } => Ok(ScanUnit::GitMessage {
                         location: location.clone(),
@@ -1866,6 +2050,7 @@ mod tests {
             },
             content: b"pesel ID-1234\nID-5678\npesel ID-9999 // veripii:allow test.ctx_id reason=\"mock\"\n".to_vec(),
             added_lines: None,
+            csv_header: None,
         }]);
 
         let mut reporter = VecReporter::default();
@@ -1921,6 +2106,7 @@ mod tests {
                 },
                 content: format!("b64={encoded}\nTOK-2222\n").into_bytes(),
                 added_lines: None,
+                csv_header: None,
             },
             ScanUnit::Text {
                 location: Location {
@@ -1932,6 +2118,7 @@ mod tests {
                 },
                 content: b"TOK-3333\n".to_vec(),
                 added_lines: None,
+                csv_header: None,
             },
         ]);
 
@@ -1987,7 +2174,7 @@ mod tests {
             .map(|kw| tokenize_identifiers(kw))
             .filter(|t| !t.is_empty())
             .collect();
-        has_context_keyword_tokens(line_bytes, match_start, match_end, &kw_tokens)
+        has_context_keyword_tokens(line_bytes, match_start, match_end, &kw_tokens, false)
     }
 
     #[test]
@@ -2098,6 +2285,7 @@ mod tests {
             },
             content: b"tok=TOK-1111".to_vec(),
             added_lines: None,
+            csv_header: None,
         };
         let src = VecSource(vec![dir_unit]);
         let rule_map = HashMap::new();
@@ -2144,6 +2332,7 @@ mod tests {
             },
             content: content.to_vec(),
             added_lines: None,
+            csv_header: None,
         };
         let rule = Rule {
             id: "pci.pan".to_string(),
@@ -2260,6 +2449,7 @@ mod tests {
             },
             content: email.as_bytes().to_vec(),
             added_lines: None,
+            csv_header: None,
         };
         let src = VecSource(vec![
             make_unit("src/a.rs", "email=alice@acme-corp.io"),
@@ -2344,6 +2534,7 @@ mod tests {
             },
             content: long_line.into_bytes(),
             added_lines: None,
+            csv_header: None,
         }]);
         let rule = Rule {
             id: "contact.email".to_string(),
@@ -2394,6 +2585,7 @@ mod tests {
                 },
                 content: format!("let email_{i} = \"user.{i}@acme-corp.io\";\n").into_bytes(),
                 added_lines: None,
+                csv_header: None,
             });
         }
         let src = VecSource(units);
@@ -2471,6 +2663,7 @@ mod tests {
             },
             content: b"user=alice@acme-corp.io phone=+491701234567\n".to_vec(),
             added_lines: None,
+            csv_header: None,
         }]);
         let engine = ScanEngine::new(rules, HashMap::new());
         let mut rep = VecReporter::default();
@@ -2505,6 +2698,7 @@ mod tests {
                 },
                 content: b"email,phone,full_name,dob\na@x.io,+491701112233,Alice,1990-01-01\nb@x.io,+491701112234,Bob,1991-02-02\nc@x.io,+491701112235,Carol,1992-03-03\n".to_vec(),
                 added_lines: None,
+            csv_header: None,
             },
             ScanUnit::Text {
                 location: Location {
@@ -2516,6 +2710,7 @@ mod tests {
                 },
                 content: b"email,phone\na@x.io,+491701112233\n".to_vec(),
                 added_lines: None,
+            csv_header: None,
             },
         ]);
         let engine = ScanEngine::new(vec![], HashMap::new());
@@ -2551,6 +2746,7 @@ mod tests {
             },
             content: b"username,income,marital_status,ethnicity,employer\nu1,90000,married,x,Acme\nu2,80000,single,y,Beta\nu3,70000,single,z,Gamma\n".to_vec(),
             added_lines: None,
+            csv_header: None,
         }]);
         let engine = ScanEngine::new(vec![], HashMap::new());
         let mut rep = VecReporter::default();
@@ -2567,6 +2763,17 @@ mod tests {
             rep.0
                 .iter()
                 .any(|f| f.rule_id == "composite.pii_table_dump" && f.verdict == Verdict::Block)
+        );
+    }
+
+    #[test]
+    fn stage0b_item20_signed_tag_signature_block_does_not_break_trailer_skip() {
+        let msg = b"Release v1.0\n\nSigned-off-by: Michael Johnson <mj@acme-corp.io>\n-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg...\n-----END SSH SIGNATURE-----\n";
+        let lines: Vec<&[u8]> = msg.split(|&b| b == b'\n').collect();
+        let skipped = compute_skippable_trailer_lines(&lines);
+        assert!(
+            skipped.contains(&2),
+            "Signed-off-by before SSH signature block must be detected as trailer: {skipped:?}"
         );
     }
 }

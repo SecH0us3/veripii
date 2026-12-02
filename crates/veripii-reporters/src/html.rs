@@ -6,6 +6,7 @@ pub struct HtmlReporter<W: Write> {
     writer: W,
     warn_exit_code: bool,
     fail_on_inline_allow: bool,
+    fail_on_skipped: bool,
     ai_enabled: bool,
     show_ai_unconfirmed: bool,
     findings: Vec<Finding>,
@@ -23,10 +24,16 @@ impl<W: Write> HtmlReporter<W> {
             writer,
             warn_exit_code,
             fail_on_inline_allow,
+            fail_on_skipped: false,
             ai_enabled,
             show_ai_unconfirmed,
             findings: Vec::new(),
         }
+    }
+
+    pub fn with_fail_on_skipped(mut self, fail_on_skipped: bool) -> Self {
+        self.fail_on_skipped = fail_on_skipped;
+        self
     }
 }
 
@@ -55,7 +62,11 @@ impl<W: Write> Reporter for HtmlReporter<W> {
     }
 
     fn finish(&mut self, summary: &ScanSummary) -> Result<(), ReportError> {
-        let code = summary.exit_code(self.warn_exit_code, self.fail_on_inline_allow);
+        let code = summary.effective_exit_code(
+            self.warn_exit_code,
+            self.fail_on_inline_allow,
+            self.fail_on_skipped,
+        );
         let badge_class = match code {
             0 => "ok",
             3 => "warn",

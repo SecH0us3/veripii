@@ -31,7 +31,21 @@ pub trait GitBackend: Send + Sync {
     fn merge_base(&self, repo: &Path, base: &str, head: &str) -> Result<String, SourceError>;
     fn log_commits(&self, repo: &Path, range: &str) -> Result<Vec<(String, Vec<u8>)>, SourceError>;
     fn show_commit_patch(&self, repo: &Path, oid: &str) -> Result<Vec<u8>, SourceError>;
+    fn show_commit_binary_paths(
+        &self,
+        _repo: &Path,
+        _oid: &str,
+    ) -> Result<VecDeque<String>, SourceError> {
+        Ok(VecDeque::new())
+    }
     fn diff_patches(&self, repo: &Path, args: &[&str]) -> Result<Vec<u8>, SourceError>;
+    fn diff_binary_paths(
+        &self,
+        _repo: &Path,
+        _args: &[&str],
+    ) -> Result<VecDeque<String>, SourceError> {
+        Ok(VecDeque::new())
+    }
     fn read_blob(&self, repo: &Path, rev_spec: &str) -> Result<Vec<u8>, SourceError>;
 }
 
@@ -106,6 +120,27 @@ impl GitBackend for CliGitBackend {
         )
     }
 
+    fn show_commit_binary_paths(
+        &self,
+        repo: &Path,
+        oid: &str,
+    ) -> Result<VecDeque<String>, SourceError> {
+        let raw = self.run_git(
+            repo,
+            &[
+                "show",
+                "--format=",
+                "--diff-merges=remerge",
+                "--numstat",
+                "-z",
+                "--no-renames",
+                "--no-relative",
+                oid,
+            ],
+        )?;
+        Ok(parse_numstat_z_binary_paths(&raw))
+    }
+
     fn diff_patches(&self, repo: &Path, args: &[&str]) -> Result<Vec<u8>, SourceError> {
         let mut full = vec![
             "diff",
@@ -120,6 +155,17 @@ impl GitBackend for CliGitBackend {
         ];
         full.extend_from_slice(args);
         self.run_git(repo, &full)
+    }
+
+    fn diff_binary_paths(
+        &self,
+        repo: &Path,
+        args: &[&str],
+    ) -> Result<VecDeque<String>, SourceError> {
+        let mut full = vec!["diff", "--numstat", "-z", "--no-renames", "--no-relative"];
+        full.extend_from_slice(args);
+        let raw = self.run_git(repo, &full)?;
+        Ok(parse_numstat_z_binary_paths(&raw))
     }
 
     fn read_blob(&self, repo: &Path, rev_spec: &str) -> Result<Vec<u8>, SourceError> {
@@ -183,13 +229,18 @@ impl Iterator for GitPerCommitIter {
             }
             match self.backend.show_commit_patch(&self.repo_path, &oid) {
                 Ok(patch) => {
+                    let mut bin_paths = self
+                        .backend
+                        .show_commit_binary_paths(&self.repo_path, &oid)
+                        .unwrap_or_default();
                     let old_prefix = format!("{oid}^:");
                     let prefix = format!("{oid}:");
-                    match parse_unified_diff(
+                    match parse_unified_diff_with_bins(
                         &patch,
                         Some(&oid),
                         Some(&old_prefix),
                         &prefix,
+                        Some(&mut bin_paths),
                         &|spec| self.backend.read_blob(&self.repo_path, spec),
                     ) {
                         Ok(diff_units) => {
@@ -258,18 +309,35 @@ impl Source for GitDiffSource {
                     (format!("{mb}..{}", self.head_ref), Some(format!("{mb}:")))
                 };
                 let raw = self.backend.diff_patches(&self.repo_path, &[&range])?;
+                let mut bin_paths = self
+                    .backend
+                    .diff_binary_paths(&self.repo_path, &[&range])
+                    .unwrap_or_default();
                 let prefix = format!("{}:", self.head_ref);
-                let units =
-                    parse_unified_diff(&raw, None, old_prefix.as_deref(), &prefix, &|spec| {
-                        self.backend.read_blob(&self.repo_path, spec)
-                    })?;
+                let units = parse_unified_diff_with_bins(
+                    &raw,
+                    None,
+                    old_prefix.as_deref(),
+                    &prefix,
+                    Some(&mut bin_paths),
+                    &|spec| self.backend.read_blob(&self.repo_path, spec),
+                )?;
                 Ok(Box::new(units.into_iter().map(Ok)))
             }
             GitDiffMode::Staged => {
                 let raw = self.backend.diff_patches(&self.repo_path, &["--cached"])?;
-                let units = parse_unified_diff(&raw, None, Some("HEAD:"), ":", &|spec| {
-                    self.backend.read_blob(&self.repo_path, spec)
-                })?;
+                let mut bin_paths = self
+                    .backend
+                    .diff_binary_paths(&self.repo_path, &["--cached"])
+                    .unwrap_or_default();
+                let units = parse_unified_diff_with_bins(
+                    &raw,
+                    None,
+                    Some("HEAD:"),
+                    ":",
+                    Some(&mut bin_paths),
+                    &|spec| self.backend.read_blob(&self.repo_path, spec),
+                )?;
                 Ok(Box::new(units.into_iter().map(Ok)))
             }
         }
@@ -366,11 +434,43 @@ fn parse_hunk_header(line: &[u8]) -> Option<(u32, u32, u32)> {
     Some((old_count, new_start, new_count))
 }
 
+fn parse_numstat_z_binary_paths(raw: &[u8]) -> VecDeque<String> {
+    let mut out = VecDeque::new();
+    for entry in raw.split(|&b| b == 0) {
+        if let Some(path_bytes) = entry.strip_prefix(b"-\t-\t") {
+            let p = String::from_utf8_lossy(path_bytes).into_owned();
+            if !p.is_empty() {
+                out.push_back(p);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 fn parse_unified_diff(
     raw: &[u8],
     commit_oid: Option<&str>,
     old_blob_rev_prefix: Option<&str>,
     blob_rev_prefix: &str,
+    read_blob: &dyn Fn(&str) -> Result<Vec<u8>, SourceError>,
+) -> Result<Vec<ScanUnit>, SourceError> {
+    parse_unified_diff_with_bins(
+        raw,
+        commit_oid,
+        old_blob_rev_prefix,
+        blob_rev_prefix,
+        None,
+        read_blob,
+    )
+}
+
+fn parse_unified_diff_with_bins(
+    raw: &[u8],
+    commit_oid: Option<&str>,
+    old_blob_rev_prefix: Option<&str>,
+    blob_rev_prefix: &str,
+    mut binary_paths: Option<&mut VecDeque<String>>,
     read_blob: &dyn Fn(&str) -> Result<Vec<u8>, SourceError>,
 ) -> Result<Vec<ScanUnit>, SourceError> {
     let mut units = Vec::new();
@@ -389,16 +489,39 @@ fn parse_unified_diff(
             && *has_add
             && !is_ignored_dir_or_file(&path)
         {
-            out.push(ScanUnit::DiffLines {
-                location: Location {
-                    path,
-                    line: None,
-                    column: None,
-                    commit_oid: commit_oid.map(String::from),
-                    is_binary: false,
-                },
-                lines: std::mem::take(lines),
-            });
+            let rev_spec = format!("{blob_rev_prefix}{}", path.to_string_lossy());
+            if let Ok(full_blob) = read_blob(&rev_spec)
+                && !full_blob.is_empty()
+                && !is_probably_binary(&full_blob[..full_blob.len().min(8192)])
+            {
+                let added_line_nos: Vec<u32> = lines
+                    .iter()
+                    .filter_map(|(no, _, is_added)| is_added.then_some(*no))
+                    .collect();
+                out.push(ScanUnit::Text {
+                    location: Location {
+                        path,
+                        line: None,
+                        column: None,
+                        commit_oid: commit_oid.map(String::from),
+                        is_binary: false,
+                    },
+                    content: full_blob,
+                    added_lines: Some(added_line_nos),
+                    csv_header: None,
+                });
+            } else {
+                out.push(ScanUnit::DiffLines {
+                    location: Location {
+                        path,
+                        line: None,
+                        column: None,
+                        commit_oid: commit_oid.map(String::from),
+                        is_binary: false,
+                    },
+                    lines: std::mem::take(lines),
+                });
+            }
         }
         lines.clear();
         *has_add = false;
@@ -463,21 +586,40 @@ fn parse_unified_diff(
         }
         if let Some(rest) = line.strip_prefix(b"Binary files ")
             && let Some(without_suffix) = rest.strip_suffix(b" differ")
-            && let Some(and_pos) = without_suffix.windows(5).rposition(|w| w == b" and ")
         {
-            let src_raw = &without_suffix[..and_pos];
-            let src_decoded = unescape_git_path(src_raw)?;
-            let dst_raw = &without_suffix[and_pos + 5..];
-            let decoded = unescape_git_path(dst_raw)?;
-            if decoded == "/dev/null" {
+            let (old_rel_opt, rel) = if let Some(ref mut queue) = binary_paths
+                && let Some(numstat_path) = queue.pop_front()
+            {
+                let is_new = rest.starts_with(b"/dev/null and ");
+                let old_opt = (!is_new).then(|| numstat_path.clone());
+                (old_opt, numstat_path)
+            } else if let Some(and_pos) = without_suffix.windows(5).rposition(|w| w == b" and ") {
+                let src_raw = &without_suffix[..and_pos];
+                let src_decoded = unescape_git_path(src_raw)?;
+                let dst_raw = &without_suffix[and_pos + 5..];
+                let decoded = unescape_git_path(dst_raw)?;
+                if decoded == "/dev/null" {
+                    continue;
+                }
+                let rel = decoded
+                    .strip_prefix("b/")
+                    .ok_or_else(|| {
+                        SourceError::Git(format!(
+                            "unrecognized binary diff destination path: '{decoded}'"
+                        ))
+                    })?
+                    .to_string();
+                let old_opt = if src_decoded == "/dev/null" {
+                    None
+                } else {
+                    src_decoded.strip_prefix("a/").map(String::from)
+                };
+                (old_opt, rel)
+            } else {
                 continue;
-            }
-            let rel = decoded.strip_prefix("b/").ok_or_else(|| {
-                SourceError::Git(format!(
-                    "unrecognized binary diff destination path: '{decoded}'"
-                ))
-            })?;
-            let p = PathBuf::from(rel);
+            };
+
+            let p = PathBuf::from(&rel);
             if is_ignored_dir_or_file(&p) {
                 continue;
             }
@@ -489,8 +631,7 @@ fn parse_unified_diff(
                 added_lines: ref mut added_out,
                 ..
             } = unit
-                && src_decoded != "/dev/null"
-                && let Some(old_rel) = src_decoded.strip_prefix("a/")
+                && let Some(old_rel) = old_rel_opt
                 && let Some(old_prefix) = old_blob_rev_prefix
                 && let Ok(old_blob) = read_blob(&format!("{old_prefix}{old_rel}"))
             {
@@ -671,7 +812,14 @@ impl Iterator for GitCatFileIterator {
             }
 
             let parts: Vec<&str> = header.split_whitespace().collect();
-            if parts.len() < 3 || parts[1] == "missing" {
+            if parts.len() >= 2 && parts[1] == "missing" {
+                self.finished = true;
+                return Some(Err(SourceError::Git(format!(
+                    "missing git object: {}",
+                    parts[0]
+                ))));
+            }
+            if parts.len() < 3 {
                 continue;
             }
             let oid = parts[0].to_string();
@@ -1302,16 +1450,28 @@ mod tests {
 
         let file_unit = units
             .iter()
-            .find(|u| matches!(u, ScanUnit::DiffLines { location, .. } if location.path == Path::new("tricky.txt")))
+            .find(|u| matches!(u, ScanUnit::Text { location, .. } | ScanUnit::DiffLines { location, .. } if location.path == Path::new("tricky.txt")))
             .expect("tricky.txt must be scanned");
-        let ScanUnit::DiffLines { lines, .. } = file_unit else {
-            unreachable!();
+        let (joined, added_line_nos) = match file_unit {
+            ScanUnit::Text {
+                content,
+                added_lines: Some(added),
+                ..
+            } => (String::from_utf8_lossy(content).into_owned(), added.clone()),
+            ScanUnit::DiffLines { lines, .. } => (
+                lines
+                    .iter()
+                    .map(|(_, l, _)| String::from_utf8_lossy(l).into_owned())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                lines
+                    .iter()
+                    .filter(|(_, _, is_added)| *is_added)
+                    .map(|(n, _, _)| *n)
+                    .collect(),
+            ),
+            _ => unreachable!(),
         };
-        let joined: String = lines
-            .iter()
-            .map(|(_, l, _)| String::from_utf8_lossy(l).into_owned())
-            .collect::<Vec<_>>()
-            .join("\n");
         assert!(
             joined.contains("++ 4532015112830366"),
             "line starting with +++ in diff must be kept"
@@ -1320,11 +1480,6 @@ mod tests {
             joined.contains("card=4532015112830366"),
             "lines after ++ /dev/null and VERIPII_COMMIT must be kept"
         );
-        let added_line_nos: Vec<u32> = lines
-            .iter()
-            .filter(|(_, _, is_added)| *is_added)
-            .map(|(n, _, _)| *n)
-            .collect();
         assert_eq!(added_line_nos, vec![1, 2, 3, 4]);
 
         let msg_unit = units
@@ -1474,11 +1629,11 @@ mod tests {
         let src = GitDiffSource::new(repo, "HEAD~1", "HEAD", GitDiffMode::PerCommit);
         let units: Vec<ScanUnit> = src.stream().unwrap().map(|r| r.unwrap()).collect();
         assert!(
-            units.iter().any(|u| matches!(u, ScanUnit::DiffLines { location, .. } if location.path == Path::new("app.rs"))),
+            units.iter().any(|u| matches!(u, ScanUnit::Text { location, .. } | ScanUnit::DiffLines { location, .. } if location.path == Path::new("app.rs"))),
             "single-commit repo must scan root commit"
         );
         assert!(
-            !units.iter().any(|u| matches!(u, ScanUnit::DiffLines { location, .. } if location.path == Path::new("vendor/lib.rs"))),
+            !units.iter().any(|u| matches!(u, ScanUnit::Text { location, .. } | ScanUnit::DiffLines { location, .. } if location.path == Path::new("vendor/lib.rs"))),
             "vendor/lib.rs must be ignored in git just like fs"
         );
     }
@@ -1588,7 +1743,7 @@ mod tests {
         assert!(
             staged_units.iter().any(|u| matches!(
                 u,
-                ScanUnit::DiffLines { location, .. } if location.path == Path::new("staged.txt")
+                ScanUnit::Text { location, .. } | ScanUnit::DiffLines { location, .. } if location.path == Path::new("staged.txt")
             )),
             "staged mode on empty repo (no HEAD) must scan staged.txt"
         );
@@ -1608,12 +1763,25 @@ mod tests {
         let diff4 = GitDiffSource::new(repo4, "HEAD~1", "HEAD", GitDiffMode::PerCommit);
         let units4: Vec<ScanUnit> = diff4.stream().unwrap().map(|r| r.unwrap()).collect();
         assert!(
-            units4.iter().any(|u| matches!(
-                u,
-                ScanUnit::DiffLines { location, lines }
-                    if location.path == Path::new("y.txt")
-                        && lines.iter().any(|(_, b, added)| *added && String::from_utf8_lossy(b).contains("4532015112830366"))
-            )),
+            units4.iter().any(|u| match u {
+                ScanUnit::Text {
+                    location,
+                    content,
+                    added_lines: Some(added),
+                    ..
+                } => {
+                    location.path == Path::new("y.txt")
+                        && !added.is_empty()
+                        && String::from_utf8_lossy(content).contains("4532015112830366")
+                }
+                ScanUnit::DiffLines { location, lines } => {
+                    location.path == Path::new("y.txt")
+                        && lines.iter().any(|(_, b, added)| {
+                            *added && String::from_utf8_lossy(b).contains("4532015112830366")
+                        })
+                }
+                _ => false,
+            }),
             "moving file out of vendor/ must show added lines in y.txt"
         );
 
@@ -1671,7 +1839,7 @@ mod tests {
         assert!(
             units6.iter().any(|u| matches!(
                 u,
-                ScanUnit::DiffLines { location, .. } if location.path == Path::new("outside.txt")
+                ScanUnit::Text { location, .. } | ScanUnit::DiffLines { location, .. } if location.path == Path::new("outside.txt")
             )),
             "diff.relative=true with --repo sub must still scan outside.txt"
         );
@@ -1732,6 +1900,32 @@ mod tests {
         assert!(
             err_res.is_err(),
             "corrupted tag ref must return an error, not silently succeed"
+        );
+    }
+
+    #[test]
+    fn stage0b_item15_cat_file_missing_returns_error() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-b", "main"]);
+        git(repo, &["config", "user.email", "test@example.com"]);
+        git(repo, &["config", "user.name", "Tester"]);
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "init"]);
+
+        let iter = GitCatFileIterator::spawn(
+            repo,
+            Vec::new(),
+            vec!["0000000000000000000000000000000000000000".to_string()],
+            HashMap::new(),
+            1024 * 1024,
+        )
+        .unwrap();
+        let items: Vec<_> = iter.collect();
+        assert!(
+            items.iter().any(|r| r.is_err()),
+            "missing object from cat-file --batch must yield Err"
         );
     }
 }
