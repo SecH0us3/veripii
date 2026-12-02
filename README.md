@@ -104,17 +104,27 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 | `us.ssn_plain` | `national_id` | `ssn` | US SSN without dashes (9 digits, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `us.itin` | `national_id` | `itin` | US Individual Taxpayer Identification Number | `HARD_BLOCK` |
 | `eu.fr_nir` | `national_id` | `nir` | French NIR / INSEE number (mod 97, incl. `2A`/`2B`) | `HARD_BLOCK` |
+| `eu.fr_siren` | `national_id` | `siren`, `siret` | French SIREN / SIRET (Luhn, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `eu.it_cf` | `national_id` | `cf` | Italian Codice Fiscale (checksum) | `HARD_BLOCK` |
+| `eu.it_piva` | `national_id` | `piva` | Italian Partita IVA (Luhn, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `eu.de_steuer_id` | `national_id` | `steuer` | German Steuer-IdNr (ISO 7064 mod 11,10, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `eu.de_rvnr` | `national_id` | `rvnr` | German Rentenversicherungsnummer (RVNR, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `eu.de_kvnr` | `national_id` | `kvnr` | German Krankenversichertennummer (KVNR / eGK, Luhn, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `eu.pl_pesel` | `national_id` | `pesel` | Polish PESEL (checksum, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `eu.nl_bsn` | `national_id` | `bsn` | Dutch BSN (11-proof checksum, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `eu.nl_btw` | `national_id` | `btw` | Dutch BTW-identificatienummer (`NL...B..`, mod 97) | `HARD_BLOCK` |
 | `eu.uk_nino` | `national_id` | `nino` | UK National Insurance Number (NINO, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
-| `eu.es_dni_nie` | `national_id` | `dni`, `nie` | Spanish DNI / NIE (control letter, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `eu.es_dni_nie` | `national_id` | `dni`, `nie` | Spanish DNI / NIE / NIF K/L/M (control letter, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `eu.es_nuss` | `national_id` | `nuss`, `naf` | Spanish Social Security Number (NUSS / NAF, mod 97, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `eu.se_personnummer` | `national_id` | `personnummer` | Swedish Personnummer (Luhn, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `eu.ch_ahv` | `national_id` | `ahv`, `avs` | Swiss AHV / AVS number (`756.XXXX.XXXX.XX`, EAN-13) | `HARD_BLOCK` |
+| `eu.ehic` | `national_id` | `ehic` | European Health Insurance Card (EHIC, ISO 7812 Luhn) | `HARD_BLOCK` |
 | `uk.nhs` | `national_id` | `nhs` | UK NHS number (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `uk.driving_licence` | `national_id` | `dvla` | UK DVLA driving licence number (context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `uk.utr` | `national_id` | `utr` | UK HMRC Unique Taxpayer Reference (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `uk.chi` | `national_id` | `chi` | UK Scotland CHI number (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `id.mrz_td3` | `national_id` | `mrz`, `passport` | ICAO 9303 TD3 passport machine-readable zone (line 2, 4 check digits) | `HARD_BLOCK` |
+| `id.mrz_td1` | `national_id` | `mrz`, `mrz_td1` | ICAO 9303 TD1 ID card machine-readable zone (line 2, check digits) | `HARD_BLOCK` |
 | `ru.snils` | `national_id` | `snils` | Russian SNILS (mod 101, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `ru.inn` | `national_id` | `inn` | Russian individual INN (12 digits, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `ua.rnokpp` | `national_id` | `rnokpp`, `ipn` | Ukrainian RNOKPP / IPN (10 digits, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |

@@ -242,6 +242,7 @@ impl Validator for EsDniNieValidator {
             b'X' => format!("0{}", &s[1..8]),
             b'Y' => format!("1{}", &s[1..8]),
             b'Z' => format!("2{}", &s[1..8]),
+            b'K' | b'L' | b'M' => s[1..8].to_string(),
             b'0'..=b'9' => s[..8].to_string(),
             _ => return ValidationStatus::Invalid,
         };
@@ -519,6 +520,59 @@ impl Validator for MrzTd3Validator {
     }
 }
 
+pub struct MrzTd1Validator;
+
+impl Validator for MrzTd1Validator {
+    fn id(&self) -> &'static str {
+        "mrz_td1"
+    }
+
+    fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
+        let b = candidate.as_bytes();
+        if b.len() != 30 {
+            return ValidationStatus::Invalid;
+        }
+        if !b
+            .iter()
+            .all(|&c| c == b'<' || c.is_ascii_digit() || c.is_ascii_uppercase())
+        {
+            return ValidationStatus::Invalid;
+        }
+        let birth_mm: u32 = candidate[2..4].parse().unwrap_or(0);
+        let birth_dd: u32 = candidate[4..6].parse().unwrap_or(0);
+        if !(1..=12).contains(&birth_mm) || !(1..=31).contains(&birth_dd) {
+            return ValidationStatus::Invalid;
+        }
+        if mrz_check_digit(&b[0..6]) != Some(b[6]) {
+            return ValidationStatus::Invalid;
+        }
+        if !matches!(b[7], b'M' | b'F' | b'<') {
+            return ValidationStatus::Invalid;
+        }
+        let exp_mm: u32 = candidate[10..12].parse().unwrap_or(0);
+        let exp_dd: u32 = candidate[12..14].parse().unwrap_or(0);
+        if !(1..=12).contains(&exp_mm) || !(1..=31).contains(&exp_dd) {
+            return ValidationStatus::Invalid;
+        }
+        if mrz_check_digit(&b[8..14]) != Some(b[14]) {
+            return ValidationStatus::Invalid;
+        }
+        if !b[15].is_ascii_uppercase()
+            || !(b[16].is_ascii_uppercase() || b[16] == b'<')
+            || !(b[17].is_ascii_uppercase() || b[17] == b'<')
+        {
+            return ValidationStatus::Invalid;
+        }
+        if !b[18..29].contains(&b'<') || !b[29].is_ascii_digit() {
+            return ValidationStatus::Invalid;
+        }
+        if candidate == "7408122F1204159UTO<<<<<<<<<<<6" {
+            return ValidationStatus::SyntheticTest;
+        }
+        ValidationStatus::Valid
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -697,5 +751,22 @@ mod tests {
             mrz.validate("L898902C36UTO7408122F1204159ZE184226B<<<<<10", &ctx()),
             ValidationStatus::SyntheticTest
         );
+
+        let td1 = MrzTd1Validator;
+        assert_eq!(
+            td1.validate("8507099M3012316D<<<<<<<<<<<<<2", &ctx()),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            td1.validate("8507090M3012316D<<<<<<<<<<<<<2", &ctx()),
+            ValidationStatus::Invalid
+        );
+        assert_eq!(
+            td1.validate("7408122F1204159UTO<<<<<<<<<<<6", &ctx()),
+            ValidationStatus::SyntheticTest
+        );
+
+        let es = EsDniNieValidator;
+        assert_eq!(es.validate("K1234567L", &ctx()), ValidationStatus::Valid);
     }
 }
