@@ -1485,7 +1485,7 @@ fn make_finding(
 
 const AMBIGUOUS_SHORT_KEYWORDS: &[&str] = &["sin", "inn", "tin", "chi", "pis", "sus", "vin", "dea"];
 
-fn has_non_call_short_keyword(win_text: &str, kw: &str) -> bool {
+fn has_short_keyword_excluding_fn_call(win_text: &str, kw: &str) -> bool {
     let bytes = win_text.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -1496,55 +1496,15 @@ fn has_non_call_short_keyword(win_text: &str, kw: &str) -> bool {
             }
             let id_end = i;
             let ident = &win_text[id_start..id_end];
-            let id_tokens = tokenize_identifiers(ident);
-            if !id_tokens.iter().any(|t| t == kw) {
+            if !tokenize_identifiers(ident).iter().any(|t| t == kw) {
                 continue;
             }
-
-            let mut after = id_end;
-            while after < bytes.len() && bytes[after].is_ascii_whitespace() {
-                after += 1;
-            }
-            if after < bytes.len() && bytes[after] == b'(' {
+            // Exclude lowercase function calls like `sin(130692544)` or `Math.sin(130692544)`,
+            // while keeping `SIN (130692544)`, `my SIN is 130692544`, `DEA AB1234563`, etc.
+            if ident == kw && bytes.get(id_end) == Some(&b'(') {
                 continue;
             }
-
-            if id_tokens.len() > 1 {
-                return true;
-            }
-
-            if id_start > 0
-                && bytes[id_start - 1] == b'<'
-                && id_end < bytes.len()
-                && bytes[id_end] == b'>'
-            {
-                return true;
-            }
-
-            let mut kv_pos = id_end;
-            if kv_pos < bytes.len() && (bytes[kv_pos] == b'"' || bytes[kv_pos] == b'\'') {
-                kv_pos += 1;
-            }
-            while kv_pos < bytes.len() && bytes[kv_pos].is_ascii_whitespace() {
-                kv_pos += 1;
-            }
-            if kv_pos < bytes.len()
-                && (bytes[kv_pos] == b':' || bytes[kv_pos] == b'=' || bytes[kv_pos] == b'#')
-            {
-                return true;
-            }
-            if after > id_end && after < bytes.len() {
-                if bytes[after].is_ascii_digit() {
-                    return true;
-                }
-                let rest_lower = win_text[after..].to_ascii_lowercase();
-                if rest_lower.starts_with("number")
-                    || rest_lower.starts_with("no")
-                    || rest_lower.starts_with("id")
-                {
-                    return true;
-                }
-            }
+            return true;
         } else {
             i += 1;
         }
@@ -1577,7 +1537,7 @@ fn has_context_keyword_tokens(
             && kw_tokens.len() == 1
             && AMBIGUOUS_SHORT_KEYWORDS.contains(&kw_tokens[0].as_str())
         {
-            return has_non_call_short_keyword(&win_text, &kw_tokens[0]);
+            return has_short_keyword_excluding_fn_call(&win_text, &kw_tokens[0]);
         }
         if kw_tokens.len() == 1 && !kw_tokens[0].is_ascii() {
             return win_text

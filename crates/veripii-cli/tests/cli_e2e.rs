@@ -2202,3 +2202,181 @@ fn stage0b_r2_items_5_7_8_9_keywords_csv_phone_cyrillic() {
     let out9 = run_stdin("СНиЛС: 159-753-842 23\n".as_bytes());
     assert_eq!(out9.status.code(), Some(1), "mixed-case СНиЛС must block");
 }
+
+#[test]
+fn stage0b_r3_item1_newline_in_filename_does_not_hide_findings() {
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "user.name", "Tester"]);
+
+    std::fs::write(repo.join("README.md"), "init\n").unwrap();
+    std::fs::write(repo.join("c.csv"), "a,b\n1,2\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "init"]);
+
+    // Commit 2: add a file with a newline in its name and a UTF-16LE file with a card.
+    // Because `b` sorts before `z.txt`, `b\nHEAD:c.csv` is processed before `z.txt`.
+    let utf16_card = |text: &str| -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xFE];
+        for u in text.encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        bytes
+    };
+    std::fs::write(repo.join("b\nHEAD:c.csv"), "col1,col2\nhello,world\n").unwrap();
+    std::fs::write(repo.join("z.txt"), utf16_card("card=4532015112830366\n")).unwrap();
+    git(repo, &["add", "."]);
+    git(
+        repo,
+        &["commit", "-m", "add newline filename and utf16 card"],
+    );
+
+    // 1. commits mode
+    let out_commits = veripii_cmd()
+        .args(["scan", "git", "--mode", "commits", "--repo"])
+        .arg(repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_commits.status.code(),
+        Some(1),
+        "commits mode must detect card in z.txt despite newline in filename: {}",
+        String::from_utf8_lossy(&out_commits.stdout)
+    );
+
+    // 2. net-diff mode
+    let out_net = veripii_cmd()
+        .args([
+            "scan", "git", "--mode", "net-diff", "--base", "HEAD~1", "--head", "HEAD", "--repo",
+        ])
+        .arg(repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_net.status.code(),
+        Some(1),
+        "net-diff mode must detect card in z.txt despite newline in filename: {}",
+        String::from_utf8_lossy(&out_net.stdout)
+    );
+
+    // 3. staged mode (also exercises old_blob + new_blob UTF-16 diff)
+    std::fs::write(repo.join("b\nHEAD:c.csv"), "col1,col2\nhello,world2\n").unwrap();
+    std::fs::write(
+        repo.join("z.txt"),
+        utf16_card("card=4532015112830366\nsecond_card=4532015112830366\n"),
+    )
+    .unwrap();
+    git(repo, &["add", "."]);
+    let out_staged = veripii_cmd()
+        .args(["scan", "git", "--mode", "staged", "--repo"])
+        .arg(repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_staged.status.code(),
+        Some(1),
+        "staged mode must detect card in z.txt despite newline in filename: {}",
+        String::from_utf8_lossy(&out_staged.stdout)
+    );
+}
+
+#[test]
+fn stage0b_r3_item2_short_keywords_hard_block_and_fn_call_clean() {
+    let run_stdin = |input: &[u8]| {
+        let mut child = veripii_cmd()
+            .args(["scan", "stdin", "--format", "json"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    for sample in [
+        "my SIN is 130692544\n",
+        "SIN - 130692544\n",
+        "| SIN | 130692544 |\n",
+        "SIN (130692544)\n",
+        "DEA AB1234563\n",
+        "VIN of car 1HGBH41JXMN109186\n",
+        "INN клиента 500100732259\n",
+        "customer_inn=500100732259\n",
+        "\"customerInn\": \"500100732259\"\n",
+        "<inn>500100732259</inn>\n",
+        "customer_sin: 130692544\n",
+        "SIN # 130692544\n",
+        "\"employeeSin\": \"130692544\"\n",
+        "social insurance number 130692544\n",
+    ] {
+        let out = run_stdin(sample.as_bytes());
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected HARD_BLOCK for {sample:?}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    for clean in ["y = sin(130692544)\n", "y = Math.sin(130692544)\n"] {
+        let out = run_stdin(clean.as_bytes());
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "expected clean for {clean:?}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+#[test]
+fn stage0b_r3_item3_phone_iso_date_prefix_clean_and_real_phones_matched() {
+    let run_stdin = |input: &[u8]| {
+        let mut child = veripii_cmd()
+            .args(["scan", "stdin", "--format", "json"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let out_date = run_stdin(b"+2024-01-01 12:00:00 Michael Johnson\n");
+    assert_eq!(
+        out_date.status.code(),
+        Some(0),
+        "ISO date prefix must not trigger phone + name multi_pii_line: {}",
+        String::from_utf8_lossy(&out_date.stdout)
+    );
+
+    for phone in [
+        "phone=+49 170 1234567\n",
+        "phone=+33 6 12 34 56 78\n",
+        "phone=+1-415-555-2671\n",
+    ] {
+        let out_ph = run_stdin(phone.as_bytes());
+        let stdout = String::from_utf8_lossy(&out_ph.stdout);
+        assert!(
+            stdout.contains("contact.phone_e164"),
+            "expected contact.phone_e164 for {phone:?}: {stdout}"
+        );
+    }
+}

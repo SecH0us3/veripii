@@ -89,7 +89,10 @@ impl Validator for PhoneE164Validator {
 
 fn is_iso_date_like(s: &str) -> bool {
     let b = s.as_bytes();
-    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    if b.len() > 10 && b[10].is_ascii_digit() {
         return false;
     }
     let (Ok(y), Ok(m), Ok(d)) = (
