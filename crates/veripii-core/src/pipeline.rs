@@ -906,7 +906,7 @@ fn tokenize_identifiers(s: &str) -> Vec<String> {
     let chars: Vec<char> = s.chars().collect();
 
     for (idx, &ch) in chars.iter().enumerate() {
-        if !ch.is_ascii_alphanumeric() {
+        if !ch.is_alphanumeric() {
             if !cur.is_empty() {
                 tokens.push(std::mem::take(&mut cur));
             }
@@ -914,13 +914,15 @@ fn tokenize_identifiers(s: &str) -> Vec<String> {
             prev_upper = false;
             continue;
         }
-        let is_upper = ch.is_ascii_uppercase();
-        let next_is_lower = chars.get(idx + 1).is_some_and(|n| n.is_ascii_lowercase());
+        let is_upper = ch.is_uppercase();
+        let next_is_lower = chars.get(idx + 1).is_some_and(|n| n.is_lowercase());
         if is_upper && (prev_lower_or_digit || (prev_upper && next_is_lower)) && !cur.is_empty() {
             tokens.push(std::mem::take(&mut cur));
         }
-        cur.push(ch.to_ascii_lowercase());
-        prev_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        for lc in ch.to_lowercase() {
+            cur.push(lc);
+        }
+        prev_lower_or_digit = ch.is_lowercase() || ch.is_numeric();
         prev_upper = is_upper;
     }
     if !cur.is_empty() {

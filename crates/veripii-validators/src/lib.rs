@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod contacts;
+pub mod global_id;
 pub mod national_id;
 pub mod pci;
 
@@ -29,6 +30,16 @@ pub fn default_validators() -> HashMap<String, Arc<dyn Validator>> {
         Arc::new(national_id::PlPeselValidator),
         Arc::new(national_id::NlBsnValidator),
         Arc::new(national_id::SePersonnummerValidator),
+        Arc::new(global_id::RuSnilsValidator),
+        Arc::new(global_id::RuInnValidator),
+        Arc::new(global_id::UaRnokppValidator),
+        Arc::new(global_id::KzIinValidator),
+        Arc::new(global_id::CaSinValidator),
+        Arc::new(global_id::BrCpfValidator),
+        Arc::new(global_id::InAadhaarValidator),
+        Arc::new(global_id::ChAhvValidator),
+        Arc::new(global_id::UkNhsValidator),
+        Arc::new(global_id::ImeiValidator),
         Arc::new(contacts::EmailValidator),
         Arc::new(contacts::PhoneE164Validator),
     ];

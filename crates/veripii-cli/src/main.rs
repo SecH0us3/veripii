@@ -600,7 +600,7 @@ fn run_rules_list(explicit_config: Option<&std::path::Path>) -> i32 {
     }
     println!("\nShort aliases (--only):");
     println!(
-        "  email, phone, name, card/pan, track/track1/track2, iban, cvv, aba, ssn, itin, nir, cf, steuer, rvnr, pesel, bsn, nino, dni/nie, personnummer, mrz/passport, binary"
+        "  email, phone, name, imei, card/pan, track/track1/track2, iban, cvv, aba, ssn, itin, nir, cf, steuer, rvnr, pesel, bsn, nino, dni/nie, personnummer, mrz/passport, snils, inn, rnokpp, iin, sin, cpf, aadhaar, ahv/avs, nhs, binary"
     );
     println!("\nRules:");
     for r in rules {

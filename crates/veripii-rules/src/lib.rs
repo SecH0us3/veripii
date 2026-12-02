@@ -368,6 +368,175 @@ impl RulePack for NationalIdRulePack {
                     ],
                 },
             },
+            Rule {
+                id: "ru.snils".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Russian SNILS (mod 101, context required)".to_string(),
+                prefilter_literals: vec!["snils", "снилс"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(r"\b[0-9]{3}[- ]?[0-9]{3}[- ]?[0-9]{3}[- ]?[0-9]{2}\b")
+                    .unwrap(),
+                validator_id: Some("ru_snils".to_string()),
+                context_keywords: vec!["snils", "снилс"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["snils=159-753-842 23".to_string()],
+                    negative: vec![
+                        "snils=159-753-842 24".to_string(),
+                        "snils=112-233-445 95".to_string(),
+                    ],
+                },
+            },
+            Rule {
+                id: "ru.inn".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Russian individual INN (12 digits, context required)".to_string(),
+                prefilter_literals: vec!["inn", "инн"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(r"\b[0-9]{12}\b").unwrap(),
+                validator_id: Some("ru_inn".to_string()),
+                context_keywords: vec!["inn", "инн"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["inn=500100732259".to_string()],
+                    negative: vec!["inn=500100732250".to_string()],
+                },
+            },
+            Rule {
+                id: "ua.rnokpp".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Ukrainian RNOKPP / IPN (10 digits, context required)".to_string(),
+                prefilter_literals: vec!["rnokpp", "ipn", "рнокпп", "іпн"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(r"\b[0-9]{10}\b").unwrap(),
+                validator_id: Some("ua_rnokpp".to_string()),
+                context_keywords: vec!["rnokpp", "ipn", "рнокпп", "іпн"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["rnokpp=3141592650".to_string()],
+                    negative: vec!["rnokpp=3141592651".to_string()],
+                },
+            },
+            Rule {
+                id: "kz.iin".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Kazakhstan IIN (12 digits, context required)".to_string(),
+                prefilter_literals: vec!["iin", "иин", "жсн"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(r"\b[0-9]{12}\b").unwrap(),
+                validator_id: Some("kz_iin".to_string()),
+                context_keywords: vec!["iin", "иин", "жсн"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["iin=900101300116".to_string()],
+                    negative: vec!["iin=900101300117".to_string()],
+                },
+            },
+            Rule {
+                id: "ca.sin".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Canadian Social Insurance Number (Luhn, context required)".to_string(),
+                prefilter_literals: vec!["sin", "social_insurance"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(r"\b[0-9]{3}[- ]?[0-9]{3}[- ]?[0-9]{3}\b").unwrap(),
+                validator_id: Some("ca_sin".to_string()),
+                context_keywords: vec!["sin", "social_insurance"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["sin=130-692-544".to_string()],
+                    negative: vec![
+                        "sin=130-692-545".to_string(),
+                        "sin=046-454-286".to_string(),
+                    ],
+                },
+            },
+            Rule {
+                id: "br.cpf".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Brazilian CPF (mod 11, context required)".to_string(),
+                prefilter_literals: vec!["cpf"].into_iter().map(String::from).collect(),
+                pattern: Regex::new(r"\b[0-9]{3}\.?[0-9]{3}\.?[0-9]{3}-?[0-9]{2}\b").unwrap(),
+                validator_id: Some("br_cpf".to_string()),
+                context_keywords: vec!["cpf"].into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["cpf=529.982.247-25".to_string()],
+                    negative: vec!["cpf=529.982.247-26".to_string()],
+                },
+            },
+            Rule {
+                id: "in.aadhaar".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Indian Aadhaar (Verhoeff, context required)".to_string(),
+                prefilter_literals: vec!["aadhaar", "aadhar", "uidai"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(r"\b[2-9][0-9]{3}[- ]?[0-9]{4}[- ]?[0-9]{4}\b").unwrap(),
+                validator_id: Some("in_aadhaar".to_string()),
+                context_keywords: vec!["aadhaar", "aadhar", "uidai"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["aadhaar=2345 6789 0124".to_string()],
+                    negative: vec!["aadhaar=2345 6789 0125".to_string()],
+                },
+            },
+            Rule {
+                id: "eu.ch_ahv".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Swiss AHV / AVS number (756.XXXX.XXXX.XX, EAN-13)".to_string(),
+                prefilter_literals: vec!["756."].into_iter().map(String::from).collect(),
+                pattern: Regex::new(r"\b756\.[0-9]{4}\.[0-9]{4}\.[0-9]{2}\b").unwrap(),
+                validator_id: Some("ch_ahv".to_string()),
+                context_keywords: vec!["ahv", "avs"].into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::HardBlockIfValid,
+                test_cases: RuleTestCases {
+                    positive: vec!["ahv=756.9217.0769.85".to_string()],
+                    negative: vec!["ahv=756.9217.0769.86".to_string()],
+                },
+            },
+            Rule {
+                id: "uk.nhs".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "UK NHS number (mod 11, context required)".to_string(),
+                prefilter_literals: vec!["nhs"].into_iter().map(String::from).collect(),
+                pattern: Regex::new(r"\b[0-9]{3}[- ]?[0-9]{3}[- ]?[0-9]{4}\b").unwrap(),
+                validator_id: Some("uk_nhs".to_string()),
+                context_keywords: vec!["nhs"].into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["nhs=943 476 5919".to_string()],
+                    negative: vec!["nhs=943 476 5910".to_string()],
+                },
+            },
         ]
     }
 }
@@ -431,6 +600,20 @@ impl RulePack for ContactRulePack {
                 test_cases: RuleTestCases {
                     positive: vec![r#"cardholder = "Ivan Petrov""#.to_string()],
                     negative: vec!["let x = 42;".to_string()],
+                },
+            },
+            Rule {
+                id: "contact.imei".to_string(),
+                category: CategoryId::CONTACT,
+                description: "Mobile device IMEI (Luhn, context required)".to_string(),
+                prefilter_literals: vec!["imei"].into_iter().map(String::from).collect(),
+                pattern: Regex::new(r"\b[0-9]{2}[- ]?[0-9]{6}[- ]?[0-9]{6}[- ]?[0-9]\b").unwrap(),
+                validator_id: Some("imei".to_string()),
+                context_keywords: vec!["imei"].into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["imei=490154203237518".to_string()],
+                    negative: vec!["imei=490154203237519".to_string()],
                 },
             },
         ]
@@ -623,6 +806,16 @@ pub fn filter_rules_by_only(
             "dni" | "nie" => &["eu.es_dni_nie"],
             "personnummer" => &["eu.se_personnummer"],
             "mrz" | "passport" => &["id.mrz_td3"],
+            "snils" => &["ru.snils"],
+            "inn" => &["ru.inn"],
+            "rnokpp" | "ipn" => &["ua.rnokpp"],
+            "iin" => &["kz.iin"],
+            "sin" => &["ca.sin"],
+            "cpf" => &["br.cpf"],
+            "aadhaar" | "aadhar" => &["in.aadhaar"],
+            "ahv" | "avs" => &["eu.ch_ahv"],
+            "nhs" => &["uk.nhs"],
+            "imei" => &["contact.imei"],
             _ => {
                 return Err(format!(
                     "unknown analyzer '{raw_tok}'. Run 'veripii rules list' to see available categories, aliases, and rule IDs."

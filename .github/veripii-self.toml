@@ -8,6 +8,7 @@ exclude_paths = [
   "**/crates/veripii-rules/src/lib.rs",
   "**/crates/veripii-sources/src/fs.rs",
   "**/crates/veripii-sources/src/git.rs",
+  "**/crates/veripii-validators/src/global_id.rs",
   "**/crates/veripii-validators/src/national_id.rs",
   "**/crates/veripii-validators/src/pci.rs",
 ]
