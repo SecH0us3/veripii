@@ -19,7 +19,7 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories and CI/CD pipe
 Download the archive for your OS and architecture from [GitHub Releases](https://github.com/SecH0us3/veripii/releases):
 
 * **Linux:** `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` (`.tar.gz`)
-* **macOS:** `aarch64-apple-darwin` (Apple Silicon), `x86_64-apple-darwin` (Intel) (`.tar.gz`)
+* **macOS:** `aarch64-apple-darwin` (Apple Silicon) (`.tar.gz`)
 * **Windows:** `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` (`.zip`)
 
 Verify checksums and Cosign keyless OIDC signatures before running:
