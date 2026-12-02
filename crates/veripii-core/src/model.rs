@@ -64,6 +64,10 @@ pub enum ScanUnit {
         detected_kind: BinaryKind,
         size_bytes: u64,
     },
+    Skipped {
+        location: Location,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,10 +171,21 @@ pub struct ScanSummary {
     pub ai_skipped_budget: usize,
     pub ignored: usize,
     pub inline_allow_count: usize,
+    pub skipped: usize,
+    pub skipped_by_reason: BTreeMap<String, usize>,
+    pub scan_errors: usize,
     pub by_category: BTreeMap<String, usize>,
 }
 
 impl ScanSummary {
+    pub fn record_skipped(&mut self, reason: &str) {
+        self.skipped += 1;
+        *self
+            .skipped_by_reason
+            .entry(reason.to_string())
+            .or_insert(0) += 1;
+    }
+
     pub fn record_finding(&mut self, finding: &Finding) {
         match finding.verdict {
             Verdict::HardBlock => self.hard_blocks += 1,

@@ -156,6 +156,7 @@ Options:
       --ai-threshold <FLOAT>  Minimum AI probability (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays grey-zone WARN / hidden unless --show-ai-unconfirmed) [default: 0.85]
       --only <LIST>           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
       --show-ai-unconfirmed   Show AI-unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) when --ai is enabled
+      --fail-on-skipped       Exit with code 2 if any files were skipped (e.g. non-text binary files)
   -h, --help                  Print help
   -V, --version               Print version
 

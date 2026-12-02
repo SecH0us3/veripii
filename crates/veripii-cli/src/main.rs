@@ -103,6 +103,10 @@ struct GlobalOpts {
     /// Show AI-unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) when --ai is enabled
     #[arg(long, global = true)]
     show_ai_unconfirmed: bool,
+
+    /// Exit with code 2 if any files were skipped (e.g. non-text binary files)
+    #[arg(long, global = true)]
+    fail_on_skipped: bool,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
@@ -446,7 +450,13 @@ fn run(cli: Cli) -> i32 {
         reporter.as_mut(),
         &scan_cfg,
     ) {
-        Ok(summary) => summary.exit_code(warn_exit_code, fail_on_inline_allow),
+        Ok(summary) => {
+            if summary.scan_errors > 0 || (cli.global.fail_on_skipped && summary.skipped > 0) {
+                2
+            } else {
+                summary.exit_code(warn_exit_code, fail_on_inline_allow)
+            }
+        }
         Err(e) => {
             eprintln!("scan error: {e}");
             2

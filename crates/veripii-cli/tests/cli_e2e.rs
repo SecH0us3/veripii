@@ -791,3 +791,57 @@ fn p0_6_inline_allow_reason_never_leaks_secret_across_all_formats() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn p1_2_unreadable_file_still_scans_rest_and_exits_2() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bad = dir.path().join("secret_locked.txt");
+    let good = dir.path().join("readable.txt");
+    std::fs::write(&bad, "cannot read\n").unwrap();
+    std::fs::write(&good, "card=4532015112830366\n").unwrap();
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let out = Command::new(veripii_bin())
+        .args(["scan", "fs", dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+
+    // Restore permissions so tempdir cleanup succeeds
+    let _ = std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o644));
+
+    assert_eq!(out.status.code(), Some(2), "unreadable file must exit 2");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("pci.pan"),
+        "findings from readable files must still be reported: {stdout}"
+    );
+}
+
+#[test]
+fn p1_1_skipped_binary_reports_count_and_fail_on_skipped_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bin = vec![0x00, 0x01, 0x02, 0x03, 0x00, 0xFF, 0xFE, 0x00];
+    bin.extend_from_slice(&[0u8; 64]);
+    std::fs::write(dir.path().join("blob.bin"), bin).unwrap();
+
+    let ok_out = Command::new(veripii_bin())
+        .args(["scan", "fs", dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(ok_out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&ok_out.stdout).contains("skipped=1"));
+
+    let fail_out = Command::new(veripii_bin())
+        .args([
+            "--fail-on-skipped",
+            "scan",
+            "fs",
+            dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(fail_out.status.code(), Some(2));
+}

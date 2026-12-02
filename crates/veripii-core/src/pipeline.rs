@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -139,14 +140,29 @@ impl ScanEngine {
 
         let iter = source.stream()?;
         for unit_res in iter {
-            let unit = unit_res?;
+            let unit = match unit_res {
+                Ok(u) => u,
+                Err(e) => {
+                    eprintln!("scan error: {e}");
+                    summary.scan_errors += 1;
+                    continue;
+                }
+            };
             let unit_path = match &unit {
                 ScanUnit::BinaryArtifact { location, .. } => &location.path,
                 ScanUnit::Text { location, .. } => &location.path,
+                ScanUnit::Skipped { location, .. } => &location.path,
             };
-            if let Some(ref set) = exclude_set
-                && set.is_match(unit_path)
-            {
+            if let Some(ref set) = exclude_set {
+                let norm = normalize_path_for_glob(unit_path);
+                if set.is_match(unit_path) || set.is_match(&norm) {
+                    continue;
+                }
+            }
+            if matches!(unit, ScanUnit::Skipped { .. }) {
+                if let ScanUnit::Skipped { reason, .. } = unit {
+                    summary.record_skipped(&reason);
+                }
                 continue;
             }
             summary.units_scanned += 1;
@@ -210,6 +226,7 @@ impl ScanEngine {
                         &mut uncertain_buffer,
                     )?;
                 }
+                ScanUnit::Skipped { .. } => {}
             }
         }
 
@@ -297,10 +314,11 @@ impl ScanEngine {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let added_set: Option<HashSet<u32>> =
             added_lines.map(|lines| lines.iter().copied().collect());
+        let base_line = location.line.unwrap_or(1).saturating_sub(1);
         let lines: Vec<&[u8]> = content.split(|&b| b == b'\n').collect();
 
         for (zero_idx, &line_bytes) in lines.iter().enumerate() {
-            let line_no = (zero_idx + 1) as u32;
+            let line_no = base_line + (zero_idx as u32) + 1;
             if let Some(ref set) = added_set
                 && !set.contains(&line_no)
             {
@@ -761,6 +779,20 @@ fn build_context_window(
     (SensitiveText::new(buf), hash)
 }
 
+fn normalize_path_for_glob(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        if comp != std::path::Component::CurDir {
+            out.push(comp.as_os_str());
+        }
+    }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
 fn build_exclude_globset(patterns: &[String]) -> Result<Option<GlobSet>, globset::Error> {
     if patterns.is_empty() {
         return Ok(None);
@@ -845,6 +877,10 @@ mod tests {
                         location: location.clone(),
                         detected_kind: *detected_kind,
                         size_bytes: *size_bytes,
+                    }),
+                    ScanUnit::Skipped { location, reason } => Ok(ScanUnit::Skipped {
+                        location: location.clone(),
+                        reason: reason.clone(),
                     }),
                 })
                 .collect();
@@ -1100,5 +1136,50 @@ mod tests {
             nested.contains(&2) && nested.contains(&3),
             "nested literals 'abc' & 'abcdef' must trigger both rules: {nested:?}"
         );
+    }
+
+    #[test]
+    fn p1_3_exclude_paths_matches_dot_slash_prefixed_paths() {
+        let dir_unit = ScanUnit::Text {
+            location: Location {
+                path: PathBuf::from("./tests/a.rs"),
+                line: None,
+                column: None,
+                commit_oid: None,
+                is_binary: false,
+            },
+            content: b"tok=TOK-1111".to_vec(),
+            added_lines: None,
+        };
+        let src = VecSource(vec![dir_unit]);
+        let rule_map = HashMap::new();
+        let rule = Rule {
+            id: "test.tok".to_string(),
+            category: CategoryId::PCI,
+            description: String::new(),
+            prefilter_literals: vec!["TOK-".to_string()],
+            pattern: Regex::new(r"TOK-[0-9]{4}").unwrap(),
+            validator_id: None,
+            context_keywords: vec![],
+            base_verdict: BaseVerdict::HardBlockIfValid,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let engine = ScanEngine::new(vec![rule], rule_map);
+        let mut rep = VecReporter::default();
+        let cfg = ScanConfig {
+            exclude_paths: vec!["tests/**".to_string()],
+            ..ScanConfig::default()
+        };
+        let sum = engine
+            .run(&src, &NoopVerifier, &SilentProgressSink, &mut rep, &cfg)
+            .unwrap();
+        assert_eq!(
+            sum.units_scanned, 0,
+            "./tests/a.rs must be excluded by tests/**"
+        );
+        assert_eq!(sum.hard_blocks, 0);
     }
 }
