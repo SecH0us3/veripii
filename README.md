@@ -135,9 +135,9 @@ Usage: veripii [OPTIONS] [COMMAND]
 
 Commands:
   scan         Scan a specific source (fs, git, stdin, ci, or '-' for stdin)
-  rules        Verify all built-in rules and test cases
+  rules        List or verify built-in and custom rules
   config       Validate veripii.toml configuration and run rule self-tests
-  models       Inspect and verify embedded or external AI decision model weights
+  models       Inspect heuristic verifier metadata or verify/pack external payloads
   completions  Generate shell autocompletion script for fish, zsh, bash, elvish, or powershell
   help         Print this message or the help of the given subcommand(s)
 
@@ -145,17 +145,17 @@ Options:
       --format <FORMAT>       Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html]
       --color <COLOR>         Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
       --quiet                 Suppress live progress output on stderr
-      --ai                    Enable embedded offline AI Decision Model (Pass 2 verification of UNCERTAIN findings)
-      --no-ai                 Force-disable AI verification even if enabled in veripii.toml
+      --ai                    Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+      --no-ai                 Force-disable heuristic verification even if enabled in veripii.toml
       --warn-exit-code        Exit with code 3 instead of 0 when WARN findings remain
       --fail-on-inline-allow  Exit with code 1 if any inline `veripii:allow` suppression is used
-      --unsafe-unredacted     LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human & jsonl). NEVER enable in CI/CD logs; SARIF always stays redacted
+      --unsafe-unredacted     LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF always stays redacted
       --decode-base64         Decode Base64 tokens (recursion depth = 1) and scan decoded text
       --config <PATH>         Path to TOML config file (auto-loads ./veripii.toml if present)
-      --max-ai-calls <N>      Max unique uncertain findings verified by AI (0 = unlimited; protects CI runners from timeouts) [default: 500]
-      --ai-threshold <FLOAT>  Minimum AI probability (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays grey-zone WARN / hidden unless --show-ai-unconfirmed) [default: 0.85]
+      --max-ai-calls <N>      Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>  Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
       --only <LIST>           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
-      --show-ai-unconfirmed   Show AI-unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) when --ai is enabled
+      --show-ai-unconfirmed   Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
       --fail-on-skipped       Exit with code 2 if any files were skipped (e.g. non-text binary files)
   -h, --help                  Print help
   -V, --version               Print version
@@ -191,6 +191,24 @@ Commands:
 
 Arguments:
   [TARGET]  Shorthand target (e.g. '-' for stdin or path for fs)
+
+Options:
+      --format <FORMAT>       Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html]
+      --color <COLOR>         Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --quiet                 Suppress live progress output on stderr
+      --ai                    Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+      --no-ai                 Force-disable heuristic verification even if enabled in veripii.toml
+      --warn-exit-code        Exit with code 3 instead of 0 when WARN findings remain
+      --fail-on-inline-allow  Exit with code 1 if any inline `veripii:allow` suppression is used
+      --unsafe-unredacted     LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF always stays redacted
+      --decode-base64         Decode Base64 tokens (recursion depth = 1) and scan decoded text
+      --config <PATH>         Path to TOML config file (auto-loads ./veripii.toml if present)
+      --max-ai-calls <N>      Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>  Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --only <LIST>           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+      --show-ai-unconfirmed   Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
+      --fail-on-skipped       Exit with code 2 if any files were skipped (e.g. non-text binary files)
+  -h, --help                  Print help
 ```
 
 </details>
@@ -204,11 +222,27 @@ Scan Git diff / commit range or full history
 Usage: veripii scan git [OPTIONS]
 
 Options:
-      --repo <REPO>    [default: .]
-      --base <BASE>
-      --head <HEAD>
-      --mode <MODE>    [default: commits] [possible values: commits, net-diff, staged]
-      --all-history
+      --format <FORMAT>       Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html]
+      --repo <REPO>           Path to the Git repository [default: .]
+      --base <BASE>           Base Git revision/commit (default: HEAD~1)
+      --color <COLOR>         Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --head <HEAD>           Head Git revision/commit (default: HEAD)
+      --quiet                 Suppress live progress output on stderr
+      --ai                    Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+      --mode <MODE>           Git diff scanning mode (commits, net-diff, or staged; default: commits) [possible values: commits, net-diff, staged]
+      --all-history           Scan all reachable commits and blobs across full Git history
+      --no-ai                 Force-disable heuristic verification even if enabled in veripii.toml
+      --warn-exit-code        Exit with code 3 instead of 0 when WARN findings remain
+      --fail-on-inline-allow  Exit with code 1 if any inline `veripii:allow` suppression is used
+      --unsafe-unredacted     LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF always stays redacted
+      --decode-base64         Decode Base64 tokens (recursion depth = 1) and scan decoded text
+      --config <PATH>         Path to TOML config file (auto-loads ./veripii.toml if present)
+      --max-ai-calls <N>      Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>  Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --only <LIST>           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+      --show-ai-unconfirmed   Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
+      --fail-on-skipped       Exit with code 2 if any files were skipped (e.g. non-text binary files)
+  -h, --help                  Print help
 ```
 
 </details>
@@ -217,15 +251,33 @@ Options:
 <summary><code>veripii models --help</code></summary>
 
 ```text
-Inspect and verify embedded or external AI decision model weights
+Inspect heuristic verifier metadata or verify/pack external payloads
 
 Usage: veripii models [OPTIONS] <COMMAND>
 
 Commands:
-  info    Print embedded decision model metadata and SHA-256
-  verify  Verify external model weights file against expected SHA-256
-  pack    Pack external model weights into a single-file binary (appended payload + SHA-256)
+  info    Print built-in heuristic verifier metadata and manifest SHA-256
+  verify  Verify external payload file against expected SHA-256
+  pack    [EXPERIMENTAL] Append an external payload + SHA-256 trailer to a binary (not loaded by the heuristic verifier at runtime)
   help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --format <FORMAT>       Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html]
+      --color <COLOR>         Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --quiet                 Suppress live progress output on stderr
+      --ai                    Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+      --no-ai                 Force-disable heuristic verification even if enabled in veripii.toml
+      --warn-exit-code        Exit with code 3 instead of 0 when WARN findings remain
+      --fail-on-inline-allow  Exit with code 1 if any inline `veripii:allow` suppression is used
+      --unsafe-unredacted     LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF always stays redacted
+      --decode-base64         Decode Base64 tokens (recursion depth = 1) and scan decoded text
+      --config <PATH>         Path to TOML config file (auto-loads ./veripii.toml if present)
+      --max-ai-calls <N>      Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>  Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --only <LIST>           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+      --show-ai-unconfirmed   Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
+      --fail-on-skipped       Exit with code 2 if any files were skipped (e.g. non-text binary files)
+  -h, --help                  Print help
 ```
 
 </details>

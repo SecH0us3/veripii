@@ -209,6 +209,30 @@ impl RulePack for NationalIdRulePack {
                 },
             },
             Rule {
+                id: "eu.de_rvnr".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "German Rentenversicherungsnummer (RVNR, context required)"
+                    .to_string(),
+                prefilter_literals: vec!["rvnr", "rentenversicherung", "sozialversicherung"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(r"\b[0-9]{2}[ -]?[0-9]{6}[ -]?[A-Z][ -]?[0-9]{3}\b").unwrap(),
+                validator_id: Some("de_rvnr".to_string()),
+                context_keywords: vec!["rvnr", "rentenversicherung", "sozialversicherung"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["rvnr=12 050784 M 015".to_string()],
+                    negative: vec![
+                        "rvnr=12 050784 M 019".to_string(),
+                        "rvnr=65170839J003".to_string(),
+                    ],
+                },
+            },
+            Rule {
                 id: "eu.pl_pesel".to_string(),
                 category: CategoryId::NATIONAL_ID,
                 description: "Polish PESEL (context required)".to_string(),
@@ -486,7 +510,21 @@ pub fn filter_rules_by_only(
             continue;
         }
 
-        if matches!(tok.as_str(), "binary_dump" | "binary" | "binaries") {
+        if matches!(
+            tok.as_str(),
+            "binary_dump"
+                | "binary"
+                | "binaries"
+                | "binary.dump"
+                | "binary.sqlite_db"
+                | "binary.pg_dump"
+                | "binary.postgres_dump"
+                | "binary.excel"
+                | "binary.excel_spreadsheet"
+                | "binary.parquet"
+                | "binary.archive"
+                | "binary.database_backup"
+        ) {
             selected_categories.insert("binary_dump".to_string());
             scan_binaries = true;
             continue;
@@ -519,6 +557,7 @@ pub fn filter_rules_by_only(
             "nir" => &["eu.fr_nir"],
             "cf" => &["eu.it_cf"],
             "steuer" => &["eu.de_steuer_id"],
+            "rvnr" => &["eu.de_rvnr"],
             "pesel" => &["eu.pl_pesel"],
             "bsn" => &["eu.nl_bsn"],
             "nino" => &["eu.uk_nino"],
@@ -576,7 +615,32 @@ mod tests {
         assert!(pci_only.iter().all(|r| r.category == CategoryId::PCI));
         assert!(pci_only.len() >= 4);
 
-        let err = filter_rules_by_only(rules, &cats, &["unknown_thing".into()]).unwrap_err();
+        let err =
+            filter_rules_by_only(rules.clone(), &cats, &["unknown_thing".into()]).unwrap_err();
         assert!(err.contains("unknown analyzer 'unknown_thing'"));
+    }
+
+    #[test]
+    fn p2_1_de_rvnr_rule_and_binary_only_filters() {
+        let (cats, rules) = load_default_rules_and_categories();
+        assert!(
+            rules.iter().any(|r| r.id == "eu.de_rvnr"),
+            "eu.de_rvnr rule must be registered in NationalIdRulePack"
+        );
+        let validators = veripii_validators::default_validators();
+        let res = verify_all_rules(&rules, &validators);
+        assert!(res.is_ok(), "rule check errors: {:?}", res.err());
+
+        let (rvnr_only, bin_rvnr) =
+            filter_rules_by_only(rules.clone(), &cats, &["rvnr".into()]).unwrap();
+        assert!(!bin_rvnr);
+        assert_eq!(rvnr_only.len(), 1);
+        assert_eq!(rvnr_only[0].id, "eu.de_rvnr");
+
+        for tok in ["binary.dump", "binary.database_backup", "binary.sqlite_db"] {
+            let (_bin_rules, scan_bin) =
+                filter_rules_by_only(rules.clone(), &cats, &[tok.into()]).unwrap();
+            assert!(scan_bin, "{tok} must enable binary scanning");
+        }
     }
 }

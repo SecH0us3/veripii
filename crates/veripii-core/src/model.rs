@@ -70,6 +70,14 @@ pub enum ScanUnit {
     },
 }
 
+impl Drop for ScanUnit {
+    fn drop(&mut self) {
+        if let ScanUnit::Text { content, .. } = self {
+            zeroize::Zeroize::zeroize(content);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValidationStatus {
     Valid,

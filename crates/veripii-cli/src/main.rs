@@ -60,11 +60,11 @@ struct GlobalOpts {
     #[arg(long, global = true)]
     quiet: bool,
 
-    /// Enable embedded offline AI Decision Model (Pass 2 verification of UNCERTAIN findings)
+    /// Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
     #[arg(long, global = true)]
     ai: bool,
 
-    /// Force-disable AI verification even if enabled in veripii.toml
+    /// Force-disable heuristic verification even if enabled in veripii.toml
     #[arg(long, global = true)]
     no_ai: bool,
 
@@ -76,7 +76,7 @@ struct GlobalOpts {
     #[arg(long, global = true)]
     fail_on_inline_allow: bool,
 
-    /// LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human & jsonl). NEVER enable in CI/CD logs; SARIF always stays redacted
+    /// LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF always stays redacted
     #[arg(long, global = true)]
     unsafe_unredacted: bool,
 
@@ -88,11 +88,11 @@ struct GlobalOpts {
     #[arg(long, value_name = "PATH", global = true)]
     config: Option<PathBuf>,
 
-    /// Max unique uncertain findings verified by AI (0 = unlimited; protects CI runners from timeouts)
+    /// Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts)
     #[arg(long, value_name = "N", default_value_t = 500, global = true)]
     max_ai_calls: usize,
 
-    /// Minimum AI probability (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays grey-zone WARN / hidden unless --show-ai-unconfirmed) [default: 0.85]
+    /// Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
     #[arg(long, value_name = "FLOAT", global = true)]
     ai_threshold: Option<f32>,
 
@@ -100,7 +100,7 @@ struct GlobalOpts {
     #[arg(long, value_name = "LIST", value_delimiter = ',', global = true)]
     only: Vec<String>,
 
-    /// Show AI-unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) when --ai is enabled
+    /// Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
     #[arg(long, global = true)]
     show_ai_unconfirmed: bool,
 
@@ -164,7 +164,7 @@ enum Commands {
         #[arg(value_name = "TARGET")]
         raw_target: Option<String>,
     },
-    /// Verify all built-in rules and test cases
+    /// List or verify built-in and custom rules
     Rules {
         #[command(subcommand)]
         action: RulesAction,
@@ -174,7 +174,7 @@ enum Commands {
         #[command(subcommand)]
         action: ConfigAction,
     },
-    /// Inspect and verify embedded or external AI decision model weights
+    /// Inspect heuristic verifier metadata or verify/pack external payloads
     Models {
         #[command(subcommand)]
         action: ModelsAction,
@@ -190,29 +190,37 @@ enum Commands {
 enum ScanTarget {
     /// Scan local filesystem directory or file (.gitignore aware)
     Fs {
+        /// Path to file or directory to scan
         #[arg(default_value = ".")]
         path: PathBuf,
     },
     /// Scan Git diff / commit range or full history
     Git {
+        /// Path to the Git repository
         #[arg(long, default_value = ".")]
         repo: PathBuf,
+        /// Base Git revision/commit (default: HEAD~1)
         #[arg(long)]
         base: Option<String>,
+        /// Head Git revision/commit (default: HEAD)
         #[arg(long)]
         head: Option<String>,
+        /// Git diff scanning mode (commits, net-diff, or staged; default: commits)
         #[arg(long, value_enum)]
         mode: Option<CliGitMode>,
+        /// Scan all reachable commits and blobs across full Git history
         #[arg(long, conflicts_with_all = ["base", "head", "mode"])]
         all_history: bool,
     },
     /// Scan data piped via stdin
     Stdin {
+        /// Virtual file path reported for stdin findings
         #[arg(long)]
         name: Option<PathBuf>,
     },
     /// Auto-detect GitHub Actions / GitLab CI PR/MR range
     Ci {
+        /// Path to the Git repository
         #[arg(default_value = ".")]
         repo: PathBuf,
     },
@@ -234,21 +242,26 @@ enum ConfigAction {
 
 #[derive(Subcommand)]
 enum ModelsAction {
-    /// Print embedded decision model metadata and SHA-256
+    /// Print built-in heuristic verifier metadata and manifest SHA-256
     Info,
-    /// Verify external model weights file against expected SHA-256
+    /// Verify external payload file against expected SHA-256
     Verify {
+        /// Path to payload file
         #[arg(long)]
         file: PathBuf,
+        /// Expected SHA-256 hex digest
         #[arg(long)]
         sha256: String,
     },
-    /// Pack external model weights into a single-file binary (appended payload + SHA-256)
+    /// [EXPERIMENTAL] Append an external payload + SHA-256 trailer to a binary (not loaded by the heuristic verifier at runtime)
     Pack {
+        /// Path to input veripii binary
         #[arg(long)]
         binary: PathBuf,
+        /// Path to payload bytes file
         #[arg(long)]
         weights: PathBuf,
+        /// Output binary path
         #[arg(long)]
         output: PathBuf,
     },
@@ -587,11 +600,28 @@ fn run_rules_list(explicit_config: Option<&std::path::Path>) -> i32 {
     }
     println!("\nShort aliases (--only):");
     println!(
-        "  email, phone, name, card/pan, iban, cvv, aba, ssn, itin, nir, cf, steuer, pesel, bsn, nino, dni/nie, personnummer, binary"
+        "  email, phone, name, card/pan, iban, cvv, aba, ssn, itin, nir, cf, steuer, rvnr, pesel, bsn, nino, dni/nie, personnummer, binary"
     );
     println!("\nRules:");
     for r in rules {
         println!("  {:<26} [{}] {}", r.id, r.category, r.description);
+    }
+    println!("\nBinary detectors (--only binary or binary.<kind>):");
+    for (id, desc) in [
+        ("binary.sqlite_db", "SQLite 3 database (magic bytes)"),
+        ("binary.pg_dump", "PostgreSQL custom dump (magic bytes)"),
+        ("binary.parquet", "Apache Parquet file (magic bytes)"),
+        ("binary.excel", "Excel OOXML spreadsheet (.xlsx)"),
+        (
+            "binary.archive",
+            "Archive / compressed dump (.zip/.tar/.gz/.7z/.bak/.dump)",
+        ),
+        (
+            "binary.database_backup",
+            "Binary database/backup file (.sqlite/.db/.dump/.bak)",
+        ),
+    ] {
+        println!("  {:<26} [binary_dump] {}", id, desc);
     }
     0
 }

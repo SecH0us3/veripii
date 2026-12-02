@@ -893,3 +893,50 @@ fn p1_11_all_history_conflicts_with_base_head_and_mode() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn p2_1_rules_list_includes_rvnr_and_binary_detectors() {
+    let out = Command::new(veripii_bin())
+        .args(["rules", "list"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("eu.de_rvnr"),
+        "missing eu.de_rvnr:\n{stdout}"
+    );
+    assert!(stdout.contains("rvnr"), "missing rvnr alias:\n{stdout}");
+    assert!(
+        stdout.contains("binary.database_backup"),
+        "missing binary.database_backup:\n{stdout}"
+    );
+}
+
+#[test]
+fn p2_3_readme_help_blocks_match_live_cli_output() {
+    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let readme = std::fs::read_to_string(workspace_root.join("README.md")).unwrap();
+
+    for args in [
+        vec!["--help"],
+        vec!["scan", "--help"],
+        vec!["scan", "git", "--help"],
+        vec!["models", "--help"],
+    ] {
+        let out = Command::new(veripii_bin()).args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let help_txt = String::from_utf8_lossy(&out.stdout);
+        let expected_block = format!("```text\n{}\n```", help_txt.trim_end());
+        assert!(
+            readme.contains(&expected_block),
+            "README.md is out of sync with `veripii {}`!\nExpected block:\n{}",
+            args.join(" "),
+            expected_block
+        );
+    }
+}

@@ -160,23 +160,23 @@ impl ScanEngine {
                 }
             }
             if matches!(unit, ScanUnit::Skipped { .. }) {
-                if let ScanUnit::Skipped { reason, .. } = unit {
-                    summary.record_skipped(&reason);
+                if let ScanUnit::Skipped { reason, .. } = &unit {
+                    summary.record_skipped(reason);
                 }
                 continue;
             }
             summary.units_scanned += 1;
 
-            match unit {
+            match &unit {
                 ScanUnit::BinaryArtifact {
                     location,
                     detected_kind,
                     size_bytes,
                 } => {
-                    summary.bytes_scanned += size_bytes;
+                    summary.bytes_scanned += *size_bytes;
                     progress.emit(ProgressEvent::UnitScanned {
                         current_path: location.path.clone(),
-                        bytes_delta: size_bytes,
+                        bytes_delta: *size_bytes,
                     });
                     if !config.scan_binaries {
                         continue;
@@ -186,7 +186,7 @@ impl ScanEngine {
                         rule_id: format!("binary.{}", detected_kind.as_str()),
                         category: CategoryId::BINARY_DUMP,
                         verdict: Verdict::HardBlock,
-                        location,
+                        location: location.clone(),
                         redacted: RedactedMatch::from_raw(
                             "binary.artifact",
                             &raw,
@@ -216,8 +216,8 @@ impl ScanEngine {
                     });
 
                     self.scan_text_unit(
-                        &location,
-                        &content,
+                        location,
+                        content,
                         added_lines.as_deref(),
                         config,
                         progress,
@@ -905,11 +905,13 @@ fn build_exclude_globset(patterns: &[String]) -> Result<Option<GlobSet>, globset
     Ok(Some(builder.build()?))
 }
 
-fn try_decode_base64_text(raw: &[u8]) -> Option<Vec<u8>> {
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(raw)
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(raw))
-        .ok()?;
+fn try_decode_base64_text(raw: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    let decoded = zeroize::Zeroizing::new(
+        base64::engine::general_purpose::STANDARD
+            .decode(raw)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(raw))
+            .ok()?,
+    );
     if decoded.is_empty() || decoded.contains(&0) {
         return None;
     }

@@ -56,8 +56,8 @@ const PROD_PATH_MARKERS: &[&str] = &[
     "orders",
 ];
 
-/// Non-autoregressive Decision Model (парадигма Jev / Cloudflare Clef) для CPU CI:
-/// один проход скоринга с Temperature Scaling и двумя выходами (p_real_pii, reason_code).
+/// Rule/feature-based weighted heuristic verifier for CPU CI (not a neural network):
+/// single-pass linear feature scoring with sigmoid mapping to (p_real_pii, reason_code).
 #[derive(Debug, Clone)]
 pub struct EmbeddedDecisionVerifier {
     temperature: f32,
