@@ -5,11 +5,13 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 
-RUN RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --bin veripii
+RUN TARGET="$(uname -m)-unknown-linux-musl" \
+    && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --target "${TARGET}" --bin veripii \
+    && cp "target/${TARGET}/release/veripii" /usr/local/bin/veripii
 
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 
-COPY --from=builder /app/target/release/veripii /usr/local/bin/veripii
+COPY --from=builder /usr/local/bin/veripii /usr/local/bin/veripii
 
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/veripii"]
