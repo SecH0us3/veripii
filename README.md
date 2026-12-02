@@ -286,9 +286,9 @@ Options:
       --ai-threshold <FLOAT>
           Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
       --only <LIST>
-          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
-          Comma-separated list of analyzers to exclude: categories, rule IDs, region groups (us,eu,uk,br,cis), or short aliases
+          Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed
           Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
       --fail-on-skipped
@@ -362,9 +362,9 @@ Options:
       --ai-threshold <FLOAT>
           Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
       --only <LIST>
-          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
-          Comma-separated list of analyzers to exclude: categories, rule IDs, region groups (us,eu,uk,br,cis), or short aliases
+          Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed
           Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
       --fail-on-skipped
@@ -425,9 +425,9 @@ Options:
       --ai-threshold <FLOAT>
           Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
       --only <LIST>
-          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
-          Comma-separated list of analyzers to exclude: categories, rule IDs, region groups (us,eu,uk,br,cis), or short aliases
+          Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed
           Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
       --fail-on-skipped
@@ -484,9 +484,9 @@ Options:
       --ai-threshold <FLOAT>
           Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
       --only <LIST>
-          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
-          Comma-separated list of analyzers to exclude: categories, rule IDs, region groups (us,eu,uk,br,cis), or short aliases
+          Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed
           Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
       --fail-on-skipped

@@ -399,7 +399,7 @@ impl RulePack for NationalIdRulePack {
                 id: "ru.snils".to_string(),
                 category: CategoryId::NATIONAL_ID,
                 description: "Russian SNILS (mod 101, context required)".to_string(),
-                prefilter_literals: vec!["snils", "снилс", "СНИЛС", "Снилс"]
+                prefilter_literals: vec!["snils", "снилс"]
                     .into_iter()
                     .map(String::from)
                     .collect(),
@@ -423,7 +423,7 @@ impl RulePack for NationalIdRulePack {
                 id: "ru.inn".to_string(),
                 category: CategoryId::NATIONAL_ID,
                 description: "Russian individual INN (12 digits, context required)".to_string(),
-                prefilter_literals: vec!["inn", "инн", "ИНН", "Инн"]
+                prefilter_literals: vec!["inn", "инн"]
                     .into_iter()
                     .map(String::from)
                     .collect(),
@@ -443,9 +443,7 @@ impl RulePack for NationalIdRulePack {
                 id: "ua.rnokpp".to_string(),
                 category: CategoryId::NATIONAL_ID,
                 description: "Ukrainian RNOKPP / IPN (10 digits, context required)".to_string(),
-                prefilter_literals: vec![
-                    "rnokpp", "ipn", "рнокпп", "РНОКПП", "Рнокпп", "іпн", "ІПН", "Іпн",
-                ]
+                prefilter_literals: vec!["rnokpp", "ipn", "рнокпп", "іпн"]
                 .into_iter()
                 .map(String::from)
                 .collect(),
@@ -465,7 +463,7 @@ impl RulePack for NationalIdRulePack {
                 id: "kz.iin".to_string(),
                 category: CategoryId::NATIONAL_ID,
                 description: "Kazakhstan IIN (12 digits, context required)".to_string(),
-                prefilter_literals: vec!["iin", "иин", "ИИН", "Иин", "жсн", "ЖСН", "Жсн"]
+                prefilter_literals: vec!["iin", "иин", "жсн"]
                     .into_iter()
                     .map(String::from)
                     .collect(),
@@ -485,13 +483,13 @@ impl RulePack for NationalIdRulePack {
                 id: "ca.sin".to_string(),
                 category: CategoryId::NATIONAL_ID,
                 description: "Canadian Social Insurance Number (Luhn, context required)".to_string(),
-                prefilter_literals: vec!["sin", "social_insurance"]
+                prefilter_literals: vec!["sin", "social_insurance", "social insurance"]
                     .into_iter()
                     .map(String::from)
                     .collect(),
                 pattern: Regex::new(r"\b[0-9]{3}[- ]?[0-9]{3}[- ]?[0-9]{3}\b").unwrap(),
                 validator_id: Some("ca_sin".to_string()),
-                context_keywords: vec!["sin", "social_insurance"]
+                context_keywords: vec!["sin", "social_insurance", "social insurance"]
                     .into_iter()
                     .map(String::from)
                     .collect(),

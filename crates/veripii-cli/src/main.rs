@@ -97,11 +97,11 @@ struct GlobalOpts {
     #[arg(long, value_name = "FLOAT", global = true)]
     ai_threshold: Option<f32>,
 
-    /// Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+    /// Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
     #[arg(long, value_name = "LIST", value_delimiter = ',', global = true)]
     only: Vec<String>,
 
-    /// Comma-separated list of analyzers to exclude: categories, rule IDs, region groups (us,eu,uk,br,cis), or short aliases
+    /// Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
     #[arg(long, value_name = "LIST", value_delimiter = ',', global = true)]
     exclude: Vec<String>,
 

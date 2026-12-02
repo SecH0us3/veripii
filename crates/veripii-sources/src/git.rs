@@ -1,7 +1,8 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::thread::JoinHandle;
 
 use veripii_core::{GitDiffMode, Location, ScanUnit, Source, SourceError};
@@ -107,7 +108,7 @@ impl GitBackend for CliGitBackend {
                 "--format=",
                 "--diff-merges=remerge",
                 "-p",
-                "-U0",
+                "-U1",
                 "--no-ext-diff",
                 "--no-color",
                 "--no-renames",
@@ -144,7 +145,7 @@ impl GitBackend for CliGitBackend {
     fn diff_patches(&self, repo: &Path, args: &[&str]) -> Result<Vec<u8>, SourceError> {
         let mut full = vec![
             "diff",
-            "-U0",
+            "-U1",
             "--no-ext-diff",
             "--no-color",
             "--no-renames",
@@ -198,9 +199,94 @@ impl GitDiffSource {
     }
 }
 
+struct BatchBlobReader {
+    repo_path: PathBuf,
+    process: Option<(Child, ChildStdin, BufReader<ChildStdout>)>,
+}
+
+impl BatchBlobReader {
+    fn new(repo_path: impl Into<PathBuf>) -> Self {
+        Self {
+            repo_path: repo_path.into(),
+            process: None,
+        }
+    }
+
+    fn ensure_started(
+        &mut self,
+    ) -> Result<(&mut ChildStdin, &mut BufReader<ChildStdout>), SourceError> {
+        if self.process.is_none() {
+            let mut child = Command::new("git")
+                .arg("-C")
+                .arg(&self.repo_path)
+                .args(GIT_SAFE_CONFIG_ARGS)
+                .args(["cat-file", "--batch"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let stdin = child.stdin.take().ok_or_else(|| {
+                SourceError::Git("failed to capture git cat-file stdin".to_string())
+            })?;
+            let stdout = child.stdout.take().ok_or_else(|| {
+                SourceError::Git("failed to capture git cat-file stdout".to_string())
+            })?;
+            self.process = Some((child, stdin, BufReader::new(stdout)));
+        }
+        let (_, stdin, stdout) = self.process.as_mut().unwrap();
+        Ok((stdin, stdout))
+    }
+
+    fn read_blob(&mut self, rev_spec: &str) -> Result<Vec<u8>, SourceError> {
+        let (stdin, stdout) = self.ensure_started()?;
+        writeln!(stdin, "{rev_spec}")?;
+        stdin.flush()?;
+
+        let mut header = String::new();
+        let n = stdout.read_line(&mut header)?;
+        if n == 0 {
+            return Err(SourceError::Git(format!(
+                "git cat-file --batch closed unexpectedly for '{rev_spec}'"
+            )));
+        }
+        let parts: Vec<&str> = header.split_whitespace().collect();
+        if parts.len() >= 2 && parts[1] == "missing" {
+            return Err(SourceError::Git(format!("missing git object: {rev_spec}")));
+        }
+        if parts.len() < 3 {
+            return Err(SourceError::Git(format!(
+                "unexpected git cat-file --batch header: {}",
+                header.trim()
+            )));
+        }
+        let size: usize = parts[2].parse().map_err(|_| {
+            SourceError::Git(format!("invalid object size in header: {}", header.trim()))
+        })?;
+        let mut payload = vec![0u8; size];
+        stdout.read_exact(&mut payload)?;
+        let mut lf = [0u8; 1];
+        if let Err(e) = stdout.read_exact(&mut lf)
+            && e.kind() != std::io::ErrorKind::UnexpectedEof
+        {
+            return Err(SourceError::Io(e));
+        }
+        Ok(payload)
+    }
+}
+
+impl Drop for BatchBlobReader {
+    fn drop(&mut self) {
+        if let Some((mut child, stdin, _stdout)) = self.process.take() {
+            drop(stdin);
+            let _ = child.wait();
+        }
+    }
+}
+
 struct GitPerCommitIter {
     repo_path: PathBuf,
     backend: std::sync::Arc<dyn GitBackend>,
+    batch_reader: RefCell<BatchBlobReader>,
     commits: std::vec::IntoIter<(String, Vec<u8>)>,
     pending: std::collections::VecDeque<Result<ScanUnit, SourceError>>,
 }
@@ -229,10 +315,14 @@ impl Iterator for GitPerCommitIter {
             }
             match self.backend.show_commit_patch(&self.repo_path, &oid) {
                 Ok(patch) => {
-                    let mut bin_paths = self
-                        .backend
-                        .show_commit_binary_paths(&self.repo_path, &oid)
-                        .unwrap_or_default();
+                    let mut bin_paths =
+                        match self.backend.show_commit_binary_paths(&self.repo_path, &oid) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                self.pending.push_back(Err(e));
+                                continue;
+                            }
+                        };
                     let old_prefix = format!("{oid}^:");
                     let prefix = format!("{oid}:");
                     match parse_unified_diff_with_bins(
@@ -241,7 +331,7 @@ impl Iterator for GitPerCommitIter {
                         Some(&old_prefix),
                         &prefix,
                         Some(&mut bin_paths),
-                        &|spec| self.backend.read_blob(&self.repo_path, spec),
+                        &|spec| self.batch_reader.borrow_mut().read_blob(spec),
                     ) {
                         Ok(diff_units) => {
                             for u in diff_units {
@@ -287,6 +377,7 @@ impl Source for GitDiffSource {
                 Ok(Box::new(GitPerCommitIter {
                     repo_path: self.repo_path.clone(),
                     backend: std::sync::Arc::clone(&self.backend),
+                    batch_reader: RefCell::new(BatchBlobReader::new(&self.repo_path)),
                     commits: commits.into_iter(),
                     pending: std::collections::VecDeque::new(),
                 }))
@@ -309,18 +400,16 @@ impl Source for GitDiffSource {
                     (format!("{mb}..{}", self.head_ref), Some(format!("{mb}:")))
                 };
                 let raw = self.backend.diff_patches(&self.repo_path, &[&range])?;
-                let mut bin_paths = self
-                    .backend
-                    .diff_binary_paths(&self.repo_path, &[&range])
-                    .unwrap_or_default();
+                let mut bin_paths = self.backend.diff_binary_paths(&self.repo_path, &[&range])?;
                 let prefix = format!("{}:", self.head_ref);
+                let batch_reader = RefCell::new(BatchBlobReader::new(&self.repo_path));
                 let units = parse_unified_diff_with_bins(
                     &raw,
                     None,
                     old_prefix.as_deref(),
                     &prefix,
                     Some(&mut bin_paths),
-                    &|spec| self.backend.read_blob(&self.repo_path, spec),
+                    &|spec| batch_reader.borrow_mut().read_blob(spec),
                 )?;
                 Ok(Box::new(units.into_iter().map(Ok)))
             }
@@ -328,15 +417,15 @@ impl Source for GitDiffSource {
                 let raw = self.backend.diff_patches(&self.repo_path, &["--cached"])?;
                 let mut bin_paths = self
                     .backend
-                    .diff_binary_paths(&self.repo_path, &["--cached"])
-                    .unwrap_or_default();
+                    .diff_binary_paths(&self.repo_path, &["--cached"])?;
+                let batch_reader = RefCell::new(BatchBlobReader::new(&self.repo_path));
                 let units = parse_unified_diff_with_bins(
                     &raw,
                     None,
                     Some("HEAD:"),
-                    ":",
+                    ":0:",
                     Some(&mut bin_paths),
-                    &|spec| self.backend.read_blob(&self.repo_path, spec),
+                    &|spec| batch_reader.borrow_mut().read_blob(spec),
                 )?;
                 Ok(Box::new(units.into_iter().map(Ok)))
             }
@@ -489,10 +578,13 @@ fn parse_unified_diff_with_bins(
             && *has_add
             && !is_ignored_dir_or_file(&path)
         {
+            let needs_csv_header = is_csv_or_tsv_path(&path);
             let rev_spec = format!("{blob_rev_prefix}{}", path.to_string_lossy());
-            if let Ok(full_blob) = read_blob(&rev_spec)
+            if needs_csv_header
+                && let Ok(full_blob) = read_blob(&rev_spec)
                 && !full_blob.is_empty()
                 && !is_probably_binary(&full_blob[..full_blob.len().min(8192)])
+                && added_lines_match_blob(lines, &full_blob)
             {
                 let added_line_nos: Vec<u32> = lines
                     .iter()
@@ -587,10 +679,28 @@ fn parse_unified_diff_with_bins(
         if let Some(rest) = line.strip_prefix(b"Binary files ")
             && let Some(without_suffix) = rest.strip_suffix(b" differ")
         {
-            let (old_rel_opt, rel) = if let Some(ref mut queue) = binary_paths
-                && let Some(numstat_path) = queue.pop_front()
-            {
-                let is_new = rest.starts_with(b"/dev/null and ");
+            let is_deleted = without_suffix.ends_with(b" and /dev/null");
+            let is_new = without_suffix.starts_with(b"/dev/null and ");
+
+            let (old_rel_opt, rel) = if let Some(ref mut queue) = binary_paths {
+                let Some(numstat_path) = queue.pop_front() else {
+                    return Err(SourceError::Git(
+                        "binary diff entry missing from numstat".to_string(),
+                    ));
+                };
+                if !binary_header_matches_numstat_path(
+                    without_suffix,
+                    &numstat_path,
+                    is_new,
+                    is_deleted,
+                )? {
+                    return Err(SourceError::Git(format!(
+                        "binary diff path mismatch with numstat for '{numstat_path}'"
+                    )));
+                }
+                if is_deleted {
+                    continue;
+                }
                 let old_opt = (!is_new).then(|| numstat_path.clone());
                 (old_opt, numstat_path)
             } else if let Some(and_pos) = without_suffix.windows(5).rposition(|w| w == b" and ") {
@@ -665,6 +775,70 @@ fn parse_unified_diff_with_bins(
         &mut units,
     );
     Ok(units)
+}
+
+fn is_csv_or_tsv_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .is_some_and(|ext| matches!(ext.as_str(), "csv" | "tsv"))
+}
+
+fn added_lines_match_blob(lines: &[(u32, Vec<u8>, bool)], full_blob: &[u8]) -> bool {
+    let blob_lines: Vec<&[u8]> = full_blob
+        .split(|&b| b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+        .collect();
+    for (line_no, patch_bytes, is_added) in lines {
+        if !*is_added {
+            continue;
+        }
+        let Some(idx) = line_no.checked_sub(1).map(|n| n as usize) else {
+            return false;
+        };
+        let Some(&blob_line) = blob_lines.get(idx) else {
+            return false;
+        };
+        let patch_trimmed = patch_bytes.strip_suffix(b"\r").unwrap_or(patch_bytes);
+        if blob_line != patch_trimmed {
+            return false;
+        }
+    }
+    true
+}
+
+fn binary_header_matches_numstat_path(
+    without_suffix: &[u8],
+    numstat_path: &str,
+    is_new: bool,
+    is_deleted: bool,
+) -> Result<bool, SourceError> {
+    if is_deleted {
+        let src_raw = without_suffix
+            .strip_suffix(b" and /dev/null")
+            .unwrap_or(without_suffix);
+        let src = unescape_git_path(src_raw)?;
+        return Ok(src == format!("a/{numstat_path}"));
+    }
+    if is_new {
+        let dst_raw = without_suffix
+            .strip_prefix(b"/dev/null and ")
+            .unwrap_or(without_suffix);
+        let dst = unescape_git_path(dst_raw)?;
+        return Ok(dst == format!("b/{numstat_path}"));
+    }
+    let expected_plain = format!("a/{numstat_path} and b/{numstat_path}");
+    if without_suffix == expected_plain.as_bytes() {
+        return Ok(true);
+    }
+    if let Some(and_pos) = without_suffix.windows(5).rposition(|w| w == b" and ") {
+        let src = unescape_git_path(&without_suffix[..and_pos])?;
+        let dst = unescape_git_path(&without_suffix[and_pos + 5..])?;
+        if src == format!("a/{numstat_path}") && dst == format!("b/{numstat_path}") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 const DEFAULT_MAX_HISTORY_BLOB_BYTES: u64 = 10 * 1024 * 1024;
@@ -1926,6 +2100,33 @@ mod tests {
         assert!(
             items.iter().any(|r| r.is_err()),
             "missing object from cat-file --batch must yield Err"
+        );
+    }
+
+    #[test]
+    fn stage0b_r2_item6_1500_files_in_commit_is_fast() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-b", "main"]);
+        git(repo, &["config", "user.email", "test@example.com"]);
+        git(repo, &["config", "user.name", "Tester"]);
+        for i in 0..1500 {
+            let sub = repo.join(format!("d{:02}", i / 100));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join(format!("f{i:04}.txt")), format!("line {i}\n")).unwrap();
+        }
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "1500 files"]);
+
+        let start = std::time::Instant::now();
+        let src = GitDiffSource::new(repo, "HEAD~1", "HEAD", GitDiffMode::PerCommit);
+        let units: Vec<ScanUnit> = src.stream().unwrap().map(|r| r.unwrap()).collect();
+        let elapsed = start.elapsed();
+        assert!(units.len() >= 1500);
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "1500-file commit scan took {:?} (expected < 1s)",
+            elapsed
         );
     }
 }

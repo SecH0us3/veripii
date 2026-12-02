@@ -127,6 +127,9 @@ pub struct ScanEngine {
     prefilter_ac: Option<AhoCorasick>,
     /// Для каждого паттерна в prefilter_ac — индекс правила.
     prefilter_rule_map: Vec<usize>,
+    /// Не-ASCII литералы (нижний регистр) для кириллицы/UTF-8 в любом регистре.
+    unicode_prefilter_ac: Option<AhoCorasick>,
+    unicode_prefilter_rule_map: Vec<usize>,
     /// Индексы правил, у которых нет prefilter_literals.
     always_check_rules: Vec<usize>,
     /// RegexSet для быстрого отсева always_check_rules за один проход.
@@ -140,6 +143,8 @@ impl ScanEngine {
     pub fn new(rules: Vec<Rule>, validators: HashMap<String, Arc<dyn Validator>>) -> Self {
         let mut literals = Vec::new();
         let mut rule_map = Vec::new();
+        let mut unicode_literals = Vec::new();
+        let mut unicode_rule_map = Vec::new();
         let mut always_check = Vec::new();
         let mut always_patterns = Vec::new();
         let mut rule_context_tokens = Vec::with_capacity(rules.len());
@@ -158,8 +163,13 @@ impl ScanEngine {
                 always_patterns.push(rule.pattern.as_str().to_string());
             } else {
                 for lit in &rule.prefilter_literals {
-                    literals.push(lit.as_str());
-                    rule_map.push(idx);
+                    if lit.is_ascii() {
+                        literals.push(lit.clone());
+                        rule_map.push(idx);
+                    } else {
+                        unicode_literals.push(lit.to_lowercase());
+                        unicode_rule_map.push(idx);
+                    }
                 }
             }
         }
@@ -173,6 +183,17 @@ impl ScanEngine {
                     .match_kind(MatchKind::Standard)
                     .build(&literals)
                     .expect("valid prefilter literals"),
+            )
+        };
+
+        let unicode_prefilter_ac = if unicode_literals.is_empty() {
+            None
+        } else {
+            Some(
+                AhoCorasickBuilder::new()
+                    .match_kind(MatchKind::Standard)
+                    .build(&unicode_literals)
+                    .expect("valid unicode prefilter literals"),
             )
         };
 
@@ -205,6 +226,8 @@ impl ScanEngine {
             validators,
             prefilter_ac,
             prefilter_rule_map: rule_map,
+            unicode_prefilter_ac,
+            unicode_prefilter_rule_map: unicode_rule_map,
             always_check_rules: always_check,
             always_check_regex_set,
             rule_context_tokens,
@@ -544,10 +567,26 @@ impl ScanEngine {
             && let Some(hdr) = header_line
         {
             let pii_cols = count_pii_header_columns(hdr);
-            let data_rows = lines[1..]
-                .iter()
-                .filter(|l| !l.trim_ascii().is_empty())
-                .count();
+            let (data_rows, report_line) = if let Some(ref set) = added_set {
+                let mut cnt = 0usize;
+                let mut first_line = None;
+                for (z_idx, l) in lines.iter().enumerate().skip(1) {
+                    let l_no = base_line + (z_idx as u32) + 1;
+                    if set.contains(&l_no) && !l.trim_ascii().is_empty() {
+                        cnt += 1;
+                        if first_line.is_none() {
+                            first_line = Some(l_no);
+                        }
+                    }
+                }
+                (cnt, first_line.unwrap_or(1))
+            } else {
+                let cnt = lines[1..]
+                    .iter()
+                    .filter(|l| !l.trim_ascii().is_empty())
+                    .count();
+                (cnt, 1)
+            };
             let suppressed =
                 parse_inline_allow(hdr).is_some_and(|a| a.matches_rule("composite.pii_table_dump"));
             if pii_cols >= 3
@@ -560,7 +599,7 @@ impl ScanEngine {
                     rule_id: "composite.pii_table_dump".to_string(),
                     category: CategoryId::CONTACT,
                     verdict: Verdict::Block,
-                    location: make_location(location, 1, 1),
+                    location: make_location(location, report_line, 1),
                     redacted: RedactedMatch::from_raw(
                         "composite.pii_table_dump",
                         &meta,
@@ -592,10 +631,9 @@ impl ScanEngine {
                 && !self.known_rule_ids.contains(rid)
             {
                 eprintln!(
-                    "WARNING: {}:{} unknown rule '{}' in veripii:allow",
+                    "WARNING: {}:{} unknown rule in veripii:allow",
                     location.path.display(),
                     line_no,
-                    rid
                 );
             }
 
@@ -679,10 +717,9 @@ impl ScanEngine {
                 && !self.known_rule_ids.contains(rid)
             {
                 eprintln!(
-                    "WARNING: {}:{} unknown rule '{}' in veripii:allow",
+                    "WARNING: {}:{} unknown rule in veripii:allow",
                     location.path.display(),
                     line_no,
-                    rid
                 );
             }
 
@@ -1116,6 +1153,22 @@ impl ScanEngine {
             }
         }
 
+        if let Some(ref uac) = self.unicode_prefilter_ac {
+            for slice in [Some(line_bytes), prev_line, header_line]
+                .into_iter()
+                .flatten()
+            {
+                if slice.iter().any(|&b| b >= 0x80) {
+                    let lower = String::from_utf8_lossy(slice).to_lowercase();
+                    for m in uac.find_overlapping_iter(lower.as_bytes()) {
+                        let rule_idx = self.unicode_prefilter_rule_map[m.pattern().as_usize()];
+                        mask[rule_idx] = true;
+                        any = true;
+                    }
+                }
+            }
+        }
+
         any
     }
 
@@ -1248,7 +1301,11 @@ impl InlineAllow {
 fn parse_inline_allow(line: &[u8]) -> Option<InlineAllow> {
     let text = line.to_str().ok()?;
     let idx = text.find("veripii:allow")?;
-    let rest = text[idx + "veripii:allow".len()..].trim();
+    let after_marker = &text[idx + "veripii:allow".len()..];
+    if after_marker.starts_with('`') {
+        return None;
+    }
+    let rest = after_marker.trim();
 
     if rest.is_empty() {
         return Some(InlineAllow {
@@ -1265,6 +1322,9 @@ fn parse_inline_allow(line: &[u8]) -> Option<InlineAllow> {
         if let Some(first) = before.split_whitespace().next()
             && !first.is_empty()
         {
+            if first.starts_with('[') {
+                return None;
+            }
             rule_id = Some(first.to_string());
         }
         let after = rest[r_idx + "reason=".len()..].trim();
@@ -1279,11 +1339,10 @@ fn parse_inline_allow(line: &[u8]) -> Option<InlineAllow> {
     } else if let Some(first) = rest.split_whitespace().next()
         && !first.starts_with("*/")
         && !first.starts_with("-->")
-        && first.contains('.')
-        && first
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
+        if first.starts_with('[') {
+            return None;
+        }
         rule_id = Some(first.to_string());
     }
 
@@ -1426,31 +1485,69 @@ fn make_finding(
 
 const AMBIGUOUS_SHORT_KEYWORDS: &[&str] = &["sin", "inn", "tin", "chi", "pis", "sus", "vin", "dea"];
 
-fn has_key_value_keyword(win_text: &str, kw: &str) -> bool {
-    let lower = win_text.to_ascii_lowercase();
-    let kw_bytes = kw.as_bytes();
-    let bytes = lower.as_bytes();
-    let mut pos = 0usize;
-    while let Some(rel) = lower[pos..].find(kw) {
-        let start = pos + rel;
-        let end = start + kw_bytes.len();
-        let left_ok =
-            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
-        let right_ok =
-            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
-        if left_ok && right_ok {
-            let mut rest = &bytes[end..];
-            if rest.starts_with(b"\"") || rest.starts_with(b"'") {
-                rest = &rest[1..];
+fn has_non_call_short_keyword(win_text: &str, kw: &str) -> bool {
+    let bytes = win_text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+            let id_start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
             }
-            while rest.first().is_some_and(|b| b.is_ascii_whitespace()) {
-                rest = &rest[1..];
+            let id_end = i;
+            let ident = &win_text[id_start..id_end];
+            let id_tokens = tokenize_identifiers(ident);
+            if !id_tokens.iter().any(|t| t == kw) {
+                continue;
             }
-            if rest.starts_with(b":") || rest.starts_with(b"=") {
+
+            let mut after = id_end;
+            while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                after += 1;
+            }
+            if after < bytes.len() && bytes[after] == b'(' {
+                continue;
+            }
+
+            if id_tokens.len() > 1 {
                 return true;
             }
+
+            if id_start > 0
+                && bytes[id_start - 1] == b'<'
+                && id_end < bytes.len()
+                && bytes[id_end] == b'>'
+            {
+                return true;
+            }
+
+            let mut kv_pos = id_end;
+            if kv_pos < bytes.len() && (bytes[kv_pos] == b'"' || bytes[kv_pos] == b'\'') {
+                kv_pos += 1;
+            }
+            while kv_pos < bytes.len() && bytes[kv_pos].is_ascii_whitespace() {
+                kv_pos += 1;
+            }
+            if kv_pos < bytes.len()
+                && (bytes[kv_pos] == b':' || bytes[kv_pos] == b'=' || bytes[kv_pos] == b'#')
+            {
+                return true;
+            }
+            if after > id_end && after < bytes.len() {
+                if bytes[after].is_ascii_digit() {
+                    return true;
+                }
+                let rest_lower = win_text[after..].to_ascii_lowercase();
+                if rest_lower.starts_with("number")
+                    || rest_lower.starts_with("no")
+                    || rest_lower.starts_with("id")
+                {
+                    return true;
+                }
+            }
+        } else {
+            i += 1;
         }
-        pos = start + 1;
     }
     false
 }
@@ -1480,7 +1577,12 @@ fn has_context_keyword_tokens(
             && kw_tokens.len() == 1
             && AMBIGUOUS_SHORT_KEYWORDS.contains(&kw_tokens[0].as_str())
         {
-            return has_key_value_keyword(&win_text, &kw_tokens[0]);
+            return has_non_call_short_keyword(&win_text, &kw_tokens[0]);
+        }
+        if kw_tokens.len() == 1 && !kw_tokens[0].is_ascii() {
+            return win_text
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|w| w.to_lowercase() == kw_tokens[0]);
         }
         win_tokens
             .windows(kw_tokens.len())
