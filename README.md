@@ -21,18 +21,68 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, 
 
 Download the archive for your OS and architecture from [GitHub Releases](https://github.com/SecH0us3/veripii/releases):
 
-* **Linux:** `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` (`.tar.gz`)
+* **Linux (glibc):** `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` (`.tar.gz`)
+* **Linux (static musl / Alpine, available in `v0.2.0+`):** `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` (`.tar.gz`)
 * **macOS:** `aarch64-apple-darwin` (Apple Silicon) (`.tar.gz`)
 * **Windows:** `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` (`.zip`)
 
-Verify checksums and Cosign keyless OIDC signatures before running:
+Verify the Cosign keyless OIDC signature on `SHA256SUMS.txt` first (pinning the exact workflow and release tag), then verify the archive's SHA-256 checksum:
 
 ```bash
-sha256sum -c SHA256SUMS.txt --ignore-missing
+VERSION="v0.2.0" # or v0.1.0 for linux-gnu / macOS / Windows
+ARCHIVE="veripii-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+
 cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity-regexp "^https://github\.com/SecH0us3/veripii/" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  --certificate-identity "https://github.com/SecH0us3/veripii/.github/workflows/release.yml@refs/tags/${VERSION}" \
   SHA256SUMS.txt
+
+EXPECTED_SHA="$(awk -v f="${ARCHIVE}" 'NF >= 2 && $2 == f { print $1; exit }' SHA256SUMS.txt)"
+test -n "${EXPECTED_SHA}"
+echo "${EXPECTED_SHA}  ${ARCHIVE}" | sha256sum -c -
+```
+
+### GitHub Action
+
+The composite GitHub Action downloads the release for the runner's OS/architecture, verifies the Cosign signature and `SHA256SUMS.txt` checksum before running, and does not execute arbitrary `veripii` binaries from `PATH`.
+
+| Input | Default | Description |
+| :--- | :--- | :--- |
+| `version` | `v0.1.0` | Release tag to download and verify |
+| `ai` | `false` | Enable built-in offline heuristic verifier (`--ai`) |
+| `format` | `human` | Output format (`human`, `jsonl`, `json`, `sarif`, `markdown`, `html`) |
+| `warn-exit-code` | `false` | Return exit code `3` when `WARN` findings are present |
+| `upload-sarif` | `false` | Upload SARIF report to GitHub Code Scanning (requires `format: sarif` and `security-events: write`) |
+| `sarif-file` | `veripii.sarif` | Path to write SARIF output when `format: sarif` |
+
+| Output | Description |
+| :--- | :--- |
+| `exit-code` | Exit code returned by `veripii` (`2` if report writing fails) |
+| `findings` | Active findings count (`hard_block + block + warn`), or empty if unavailable |
+| `report-path` | Path to generated SARIF report when `format: sarif` and file creation succeeded, otherwise empty |
+
+Example with SARIF upload (pin the action to a full 40-character commit SHA in production):
+
+```yaml
+permissions:
+  contents: read
+
+jobs:
+  pii-scan:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write # required only when upload-sarif is true
+    steps:
+      - uses: actions/checkout@<40-char-sha>
+        with:
+          fetch-depth: 0
+      - uses: SecH0us3/veripii@<40-char-sha>
+        with:
+          version: v0.2.0
+          format: sarif
+          upload-sarif: "true"
+          sarif-file: veripii.sarif
 ```
 
 ### Docker (GitHub Container Registry)
@@ -85,9 +135,10 @@ veripii models pack --binary target/release/veripii --weights weights.onnx --out
 ## Documentation & Integrations
 
 * Architecture & Threat Model: [docs/RFC-001-architecture.md](docs/RFC-001-architecture.md)
+* Security Policy & Vulnerability Reporting: [SECURITY.md](SECURITY.md)
 * Agent instructions (`README` <-> `--help` sync): [AGENTS.md](AGENTS.md)
 * GitHub Actions workflow template: [templates/github/veripii-pr.yml](templates/github/veripii-pr.yml)
-* GitLab CI template: [templates/gitlab/veripii.gitlab-ci.yml](templates/gitlab/veripii.gitlab-ci.yml)
+* GitLab CI template (requires `v0.2.0+` musl release, not yet published): [templates/gitlab/veripii.gitlab-ci.yml](templates/gitlab/veripii.gitlab-ci.yml)
 * Pre-commit hooks: [.pre-commit-hooks.yaml](.pre-commit-hooks.yaml)
 
 ## Detected Data Types & Rules

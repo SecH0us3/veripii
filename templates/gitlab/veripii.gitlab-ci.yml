@@ -1,23 +1,47 @@
 veripii_mr_scan:
   stage: test
-  # Note: ghcr.io/sech0us3/veripii is distroless (no git/sh), so GitLab MR scanning
-  # uses an image with git + shell and downloads the SHA-256 verified release binary.
-  image: alpine/git:v2.47.2
+  # NOTE: v0.1.0 does not include static musl archives. This template requires v0.2.0+
+  # and will not work until a release with musl archives is published.
+  # ghcr.io/sech0us3/veripii is distroless (no git/sh), so GitLab MR scanning uses
+  # an image with git + shell pinned by digest and verifies Cosign + SHA-256 first.
+  image:
+    name: alpine/git:v2.47.2@sha256:062a01ad7a0eb17cff382bc5e26086b4d710e56dfdfdf001109a49b6d9bd378c
+    entrypoint: [""]
   variables:
     GIT_DEPTH: 0
-    VERIPII_VERSION: "v0.1.0"
+    VERIPII_VERSION: "v0.2.0"
+    COSIGN_VERSION: "v2.5.0"
+    COSIGN_SHA256: "1f6c194dd0891eb345b436bb71ff9f996768355f5e0ce02dde88567029ac2188"
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
   before_script:
     - apk add --no-cache curl tar
     - |
       set -eu
-      PKG="veripii-${VERIPII_VERSION}-x86_64-unknown-linux-gnu"
+      curl -sSfL -o /tmp/cosign "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
+      echo "${COSIGN_SHA256}  /tmp/cosign" | sha256sum -c -
+      install -m 0755 /tmp/cosign /usr/local/bin/cosign
+      rm -f /tmp/cosign
+
+      PKG="veripii-${VERIPII_VERSION}-x86_64-unknown-linux-musl"
+      ARCHIVE="${PKG}.tar.gz"
       BASE_URL="https://github.com/SecH0us3/veripii/releases/download/${VERIPII_VERSION}"
-      curl -sSfL -o "${PKG}.tar.gz" "${BASE_URL}/${PKG}.tar.gz"
       curl -sSfL -o SHA256SUMS.txt "${BASE_URL}/SHA256SUMS.txt"
-      sha256sum -c SHA256SUMS.txt --ignore-missing
-      tar -xzf "${PKG}.tar.gz"
+      curl -sSfL -o SHA256SUMS.txt.sigstore.json "${BASE_URL}/SHA256SUMS.txt.sigstore.json"
+      cosign verify-blob \
+        --bundle SHA256SUMS.txt.sigstore.json \
+        --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+        --certificate-identity "https://github.com/SecH0us3/veripii/.github/workflows/release.yml@refs/tags/${VERIPII_VERSION}" \
+        SHA256SUMS.txt
+
+      EXPECTED_SHA="$(awk -v f="${ARCHIVE}" 'NF >= 2 && $2 == f { print $1; exit }' SHA256SUMS.txt)"
+      if [ -z "${EXPECTED_SHA}" ]; then
+        echo "Missing checksum for ${ARCHIVE} in SHA256SUMS.txt" >&2
+        exit 2
+      fi
+      curl -sSfL -o "${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
+      echo "${EXPECTED_SHA}  ${ARCHIVE}" | sha256sum -c -
+      tar -xzf "${ARCHIVE}"
       install -m 0755 "${PKG}/veripii" /usr/local/bin/veripii
   script:
     # GitLab ingests artifacts:reports:sarif only when the job exits 0.
