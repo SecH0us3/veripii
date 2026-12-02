@@ -330,6 +330,7 @@ mod tests {
         });
         let has_ignored = units.iter().any(|u| match u {
             ScanUnit::Text { location, .. }
+            | ScanUnit::DiffLines { location, .. }
             | ScanUnit::BinaryArtifact { location, .. }
             | ScanUnit::Skipped { location, .. } => location.path.ends_with("ignored.txt"),
         });

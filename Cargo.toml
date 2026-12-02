@@ -43,6 +43,7 @@ thiserror = "2.0"
 toml = "1.2"
 zeroize = { version = "1.8", features = ["derive"] }
 tempfile = "3.14"
+criterion = { version = "0.5", default-features = false }
 
 veripii-core = { version = "0.1.0", path = "crates/veripii-core" }
 veripii-validators = { version = "0.1.0", path = "crates/veripii-validators" }

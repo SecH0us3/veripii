@@ -326,26 +326,18 @@ fn parse_unified_diff(
     let mut current_line: u32 = 0;
     let mut old_remaining: u32 = 0;
     let mut new_remaining: u32 = 0;
-    let mut file_lines: Vec<Vec<u8>> = Vec::new();
-    let mut added_lines: Vec<u32> = Vec::new();
+    let mut diff_lines: Vec<(u32, Vec<u8>, bool)> = Vec::new();
+    let mut has_added = false;
 
     let flush_file = |file: &mut Option<PathBuf>,
-                      lines: &mut Vec<Vec<u8>>,
-                      added: &mut Vec<u32>,
+                      lines: &mut Vec<(u32, Vec<u8>, bool)>,
+                      has_add: &mut bool,
                       out: &mut Vec<ScanUnit>| {
         if let Some(path) = file.take()
-            && !added.is_empty()
+            && *has_add
             && !is_ignored_dir_or_file(&path)
         {
-            let total_bytes: usize = lines.iter().map(|l| l.len() + 1).sum();
-            let mut content = Vec::with_capacity(total_bytes);
-            for (idx, l) in lines.iter().enumerate() {
-                if idx > 0 {
-                    content.push(b'\n');
-                }
-                content.extend_from_slice(l);
-            }
-            out.push(ScanUnit::Text {
+            out.push(ScanUnit::DiffLines {
                 location: Location {
                     path,
                     line: None,
@@ -353,12 +345,11 @@ fn parse_unified_diff(
                     commit_oid: commit_oid.map(String::from),
                     is_binary: false,
                 },
-                content,
-                added_lines: Some(std::mem::take(added)),
+                lines: std::mem::take(lines),
             });
         }
         lines.clear();
-        added.clear();
+        *has_add = false;
     };
 
     for raw_line in raw.split(|&b| b == b'\n') {
@@ -367,11 +358,8 @@ fn parse_unified_diff(
         if old_remaining > 0 || new_remaining > 0 {
             if let Some(added) = line.strip_prefix(b"+") {
                 if current_file.is_some() {
-                    while file_lines.len() + 1 < current_line as usize {
-                        file_lines.push(Vec::new());
-                    }
-                    file_lines.push(added.to_vec());
-                    added_lines.push(current_line);
+                    diff_lines.push((current_line, added.to_vec(), true));
+                    has_added = true;
                     current_line += 1;
                 }
                 new_remaining = new_remaining.saturating_sub(1);
@@ -381,10 +369,13 @@ fn parse_unified_diff(
                 old_remaining = old_remaining.saturating_sub(1);
                 continue;
             }
-            if line.starts_with(b" ") {
+            if let Some(ctx) = line.strip_prefix(b" ") {
+                if current_file.is_some() {
+                    diff_lines.push((current_line, ctx.to_vec(), false));
+                    current_line += 1;
+                }
                 old_remaining = old_remaining.saturating_sub(1);
                 new_remaining = new_remaining.saturating_sub(1);
-                current_line += 1;
                 continue;
             }
             if line.starts_with(b"\\") {
@@ -399,8 +390,8 @@ fn parse_unified_diff(
         if line.starts_with(b"diff --git ") {
             flush_file(
                 &mut current_file,
-                &mut file_lines,
-                &mut added_lines,
+                &mut diff_lines,
+                &mut has_added,
                 &mut units,
             );
             continue;
@@ -476,8 +467,8 @@ fn parse_unified_diff(
 
     flush_file(
         &mut current_file,
-        &mut file_lines,
-        &mut added_lines,
+        &mut diff_lines,
+        &mut has_added,
         &mut units,
     );
     Ok(units)
@@ -802,22 +793,12 @@ mod tests {
 
         let per_commit = GitDiffSource::new(repo, "main~2", "HEAD", GitDiffMode::PerCommit);
         let units: Vec<ScanUnit> = per_commit.stream().unwrap().map(|r| r.unwrap()).collect();
-        let found_in_history = units.iter().any(|u| match u {
-            ScanUnit::Text { content, .. } => {
-                String::from_utf8_lossy(content).contains("4532015112830366")
-            }
-            _ => false,
-        });
+        let found_in_history = units_contain(&units, "4532015112830366");
         assert!(found_in_history);
 
         let net_diff = GitDiffSource::new(repo, "main~2", "HEAD", GitDiffMode::NetDiff);
         let net_units: Vec<ScanUnit> = net_diff.stream().unwrap().map(|r| r.unwrap()).collect();
-        let found_in_net = net_units.iter().any(|u| match u {
-            ScanUnit::Text { content, .. } => {
-                String::from_utf8_lossy(content).contains("4532015112830366")
-            }
-            _ => false,
-        });
+        let found_in_net = units_contain(&net_units, "4532015112830366");
         assert!(!found_in_net);
     }
 
@@ -919,6 +900,9 @@ mod tests {
     fn units_contain(units: &[ScanUnit], needle: &str) -> bool {
         units.iter().any(|u| match u {
             ScanUnit::Text { content, .. } => String::from_utf8_lossy(content).contains(needle),
+            ScanUnit::DiffLines { lines, .. } => lines.iter().any(|(_, line, is_added)| {
+                *is_added && String::from_utf8_lossy(line).contains(needle)
+            }),
             _ => false,
         })
     }
@@ -990,26 +974,30 @@ mod tests {
 
         let file_unit = units
             .iter()
-            .find(|u| matches!(u, ScanUnit::Text { location, .. } if location.path == Path::new("tricky.txt")))
+            .find(|u| matches!(u, ScanUnit::DiffLines { location, .. } if location.path == Path::new("tricky.txt")))
             .expect("tricky.txt must be scanned");
-        let ScanUnit::Text {
-            content,
-            added_lines,
-            ..
-        } = file_unit
-        else {
+        let ScanUnit::DiffLines { lines, .. } = file_unit else {
             unreachable!();
         };
-        let text = String::from_utf8_lossy(content);
+        let joined: String = lines
+            .iter()
+            .map(|(_, l, _)| String::from_utf8_lossy(l).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
-            text.contains("++ 4532015112830366"),
+            joined.contains("++ 4532015112830366"),
             "line starting with +++ in diff must be kept"
         );
         assert!(
-            text.contains("card=4532015112830366"),
+            joined.contains("card=4532015112830366"),
             "lines after ++ /dev/null and VERIPII_COMMIT must be kept"
         );
-        assert_eq!(added_lines.as_deref(), Some(&[1, 2, 3, 4][..]));
+        let added_line_nos: Vec<u32> = lines
+            .iter()
+            .filter(|(_, _, is_added)| *is_added)
+            .map(|(n, _, _)| *n)
+            .collect();
+        assert_eq!(added_line_nos, vec![1, 2, 3, 4]);
 
         let msg_unit = units
             .iter()
@@ -1158,12 +1146,30 @@ mod tests {
         let src = GitDiffSource::new(repo, "HEAD~1", "HEAD", GitDiffMode::PerCommit);
         let units: Vec<ScanUnit> = src.stream().unwrap().map(|r| r.unwrap()).collect();
         assert!(
-            units.iter().any(|u| matches!(u, ScanUnit::Text { location, .. } if location.path == Path::new("app.rs"))),
+            units.iter().any(|u| matches!(u, ScanUnit::DiffLines { location, .. } if location.path == Path::new("app.rs"))),
             "single-commit repo must scan root commit"
         );
         assert!(
-            !units.iter().any(|u| matches!(u, ScanUnit::Text { location, .. } if location.path == Path::new("vendor/lib.rs"))),
+            !units.iter().any(|u| matches!(u, ScanUnit::DiffLines { location, .. } if location.path == Path::new("vendor/lib.rs"))),
             "vendor/lib.rs must be ignored in git just like fs"
         );
+    }
+
+    #[test]
+    fn p3_8_diff_at_high_line_number_does_not_pad_empty_lines() {
+        let diff = b"diff --git a/big.txt b/big.txt\n--- a/big.txt\n+++ b/big.txt\n@@ -100000,1 +100000,2 @@\n context\n+card=4532015112830366\n";
+        let units = parse_unified_diff(diff, None, "HEAD:", &|_| Ok(Vec::new())).unwrap();
+        assert_eq!(units.len(), 1);
+        match &units[0] {
+            ScanUnit::DiffLines { lines, .. } => {
+                assert!(
+                    lines.len() <= 5,
+                    "diff at line 100000 must not pad empty lines: got {} lines",
+                    lines.len()
+                );
+                assert_eq!(lines.last().map(|(n, _, a)| (*n, *a)), Some((100001, true)));
+            }
+            _ => panic!("expected ScanUnit::DiffLines"),
+        }
     }
 }

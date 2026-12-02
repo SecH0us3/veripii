@@ -7,7 +7,7 @@ use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use base64::Engine as _;
 use bstr::ByteSlice;
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use regex::bytes::Regex;
+use regex::bytes::{Regex, RegexSet};
 
 use crate::category::CategoryId;
 use crate::model::{
@@ -15,9 +15,7 @@ use crate::model::{
     ValidationStatus, Verdict, VerificationRequest,
 };
 use crate::sensitive::{RedactedMatch, SensitiveText};
-use crate::traits::{
-    ProgressEvent, ProgressSink, Reporter, Source, SourceError, Validator, Verifier,
-};
+use crate::traits::{ProgressEvent, ProgressSink, Reporter, Source, Validator, Verifier};
 
 #[derive(Debug, Clone)]
 pub struct ScanConfig {
@@ -62,8 +60,12 @@ pub struct ScanEngine {
     prefilter_ac: Option<AhoCorasick>,
     /// Для каждого паттерна в prefilter_ac — индекс правила.
     prefilter_rule_map: Vec<usize>,
-    /// Индексы правил, у которых нет prefilter_literals (проверяются всегда).
+    /// Индексы правил, у которых нет prefilter_literals.
     always_check_rules: Vec<usize>,
+    /// RegexSet для быстрого отсева always_check_rules за один проход.
+    always_check_regex_set: Option<RegexSet>,
+    /// Предварительно токенизированные context_keywords для каждого правила.
+    rule_context_tokens: Vec<Vec<Vec<String>>>,
     base64_re: Regex,
 }
 
@@ -72,10 +74,21 @@ impl ScanEngine {
         let mut literals = Vec::new();
         let mut rule_map = Vec::new();
         let mut always_check = Vec::new();
+        let mut always_patterns = Vec::new();
+        let mut rule_context_tokens = Vec::with_capacity(rules.len());
 
         for (idx, rule) in rules.iter().enumerate() {
+            let kw_tokens = rule
+                .context_keywords
+                .iter()
+                .map(|kw| tokenize_identifiers(kw))
+                .filter(|toks| !toks.is_empty())
+                .collect();
+            rule_context_tokens.push(kw_tokens);
+
             if rule.prefilter_literals.is_empty() {
                 always_check.push(idx);
+                always_patterns.push(rule.pattern.as_str().to_string());
             } else {
                 for lit in &rule.prefilter_literals {
                     literals.push(lit.as_str());
@@ -96,12 +109,20 @@ impl ScanEngine {
             )
         };
 
+        let always_check_regex_set = if always_patterns.is_empty() {
+            None
+        } else {
+            Some(RegexSet::new(&always_patterns).expect("valid always_check regexes"))
+        };
+
         Self {
             rules,
             validators,
             prefilter_ac,
             prefilter_rule_map: rule_map,
             always_check_rules: always_check,
+            always_check_regex_set,
+            rule_context_tokens,
             base64_re: Regex::new(r"[A-Za-z0-9+/]{16,4096}={0,2}").expect("valid base64 regex"),
         }
     }
@@ -118,6 +139,8 @@ impl ScanEngine {
         let mut summary = ScanSummary::default();
         let mut uncertain_buffer: Vec<BufferedUncertain> = Vec::new();
         let exclude_set = build_exclude_globset(&config.exclude_paths)?;
+        let allowlist = PreparedAllowlist::new(&config.custom_synthetic_values);
+        let mut candidate_mask = vec![false; self.rules.len()];
 
         let effective_flags = config.effective_flags_summary.clone().unwrap_or_else(|| {
             format!(
@@ -151,6 +174,7 @@ impl ScanEngine {
             let unit_path = match &unit {
                 ScanUnit::BinaryArtifact { location, .. } => &location.path,
                 ScanUnit::Text { location, .. } => &location.path,
+                ScanUnit::DiffLines { location, .. } => &location.path,
                 ScanUnit::Skipped { location, .. } => &location.path,
             };
             if let Some(ref set) = exclude_set {
@@ -220,6 +244,28 @@ impl ScanEngine {
                         content,
                         added_lines.as_deref(),
                         config,
+                        &allowlist,
+                        &mut candidate_mask,
+                        progress,
+                        reporter,
+                        &mut summary,
+                        &mut uncertain_buffer,
+                    )?;
+                }
+                ScanUnit::DiffLines { location, lines } => {
+                    let bytes_len: u64 = lines.iter().map(|(_, l, _)| l.len() as u64 + 1).sum();
+                    summary.bytes_scanned += bytes_len;
+                    progress.emit(ProgressEvent::UnitScanned {
+                        current_path: location.path.clone(),
+                        bytes_delta: bytes_len,
+                    });
+
+                    self.scan_diff_lines_unit(
+                        location,
+                        lines,
+                        config,
+                        &allowlist,
+                        &mut candidate_mask,
                         progress,
                         reporter,
                         &mut summary,
@@ -306,6 +352,8 @@ impl ScanEngine {
         content: &[u8],
         added_lines: Option<&[u32]>,
         config: &ScanConfig,
+        allowlist: &PreparedAllowlist,
+        candidate_mask: &mut [bool],
         progress: &dyn ProgressSink,
         reporter: &mut dyn Reporter,
         summary: &mut ScanSummary,
@@ -343,6 +391,8 @@ impl ScanEngine {
                 zero_idx,
                 inline_allow.as_ref(),
                 config,
+                allowlist,
+                candidate_mask,
                 progress,
                 reporter,
                 summary,
@@ -362,6 +412,82 @@ impl ScanEngine {
                             zero_idx,
                             inline_allow.as_ref(),
                             config,
+                            allowlist,
+                            candidate_mask,
+                            progress,
+                            reporter,
+                            summary,
+                            uncertain_buffer,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_diff_lines_unit(
+        &self,
+        location: &Location,
+        lines: &[(u32, Vec<u8>, bool)],
+        config: &ScanConfig,
+        allowlist: &PreparedAllowlist,
+        candidate_mask: &mut [bool],
+        progress: &dyn ProgressSink,
+        reporter: &mut dyn Reporter,
+        summary: &mut ScanSummary,
+        uncertain_buffer: &mut Vec<BufferedUncertain>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let line_slices: Vec<&[u8]> = lines.iter().map(|(_, l, _)| l.as_slice()).collect();
+        for (idx, (line_no, line_bytes, is_added)) in lines.iter().enumerate() {
+            if !*is_added {
+                continue;
+            }
+            let prev_line = idx
+                .checked_sub(1)
+                .and_then(|p| lines.get(p))
+                .filter(|(prev_no, _, _)| *prev_no + 1 == *line_no)
+                .map(|(_, prev_bytes, _)| prev_bytes.as_slice());
+            let inline_allow = parse_inline_allow(line_bytes).or_else(|| {
+                prev_line
+                    .filter(|l| is_comment_only_line(l))
+                    .and_then(parse_inline_allow)
+            });
+
+            self.scan_line_bytes(
+                location,
+                *line_no,
+                line_bytes,
+                prev_line,
+                None,
+                &line_slices,
+                idx,
+                inline_allow.as_ref(),
+                config,
+                allowlist,
+                candidate_mask,
+                progress,
+                reporter,
+                summary,
+                uncertain_buffer,
+            )?;
+
+            if config.decode_base64 {
+                for b64_match in self.base64_re.find_iter(line_bytes) {
+                    if let Some(decoded) = try_decode_base64_text(b64_match.as_bytes()) {
+                        self.scan_line_bytes(
+                            location,
+                            *line_no,
+                            &decoded,
+                            prev_line,
+                            None,
+                            &line_slices,
+                            idx,
+                            inline_allow.as_ref(),
+                            config,
+                            allowlist,
+                            candidate_mask,
                             progress,
                             reporter,
                             summary,
@@ -386,88 +512,69 @@ impl ScanEngine {
         zero_idx: usize,
         inline_allow: Option<&InlineAllow>,
         config: &ScanConfig,
+        allowlist: &PreparedAllowlist,
+        candidate_mask: &mut [bool],
         progress: &dyn ProgressSink,
         reporter: &mut dyn Reporter,
         summary: &mut ScanSummary,
         uncertain_buffer: &mut Vec<BufferedUncertain>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let candidate_rules = self.candidate_rule_indices_with_context(
+        let has_any = self.fill_candidate_mask_with_context(
             line_bytes,
             prev_line.filter(|_| header_line.is_some()),
             header_line,
+            candidate_mask,
         );
-        if candidate_rules.is_empty() {
+        if !has_any {
             return Ok(());
         }
 
-        for rule_idx in candidate_rules {
+        for (rule_idx, &is_cand) in candidate_mask.iter().enumerate() {
+            if !is_cand {
+                continue;
+            }
             let rule = &self.rules[rule_idx];
+            let kw_tokens = &self.rule_context_tokens[rule_idx];
             for m in rule.pattern.find_iter(line_bytes) {
                 let raw_str = String::from_utf8_lossy(m.as_bytes()).into_owned();
                 let raw_secret = SensitiveText::new(raw_str);
-                let has_ctx =
-                    has_context_keyword(line_bytes, m.start(), m.end(), &rule.context_keywords)
-                        || header_line.is_some_and(|hdr| {
-                            has_context_keyword(hdr, 0, hdr.len(), &rule.context_keywords)
-                        })
-                        || prev_line.is_some_and(|prev| {
-                            header_line.is_some()
-                                && has_context_keyword(prev, 0, prev.len(), &rule.context_keywords)
-                        });
+                let has_ctx = has_context_keyword_tokens(line_bytes, m.start(), m.end(), kw_tokens)
+                    || header_line.is_some_and(|hdr| {
+                        has_context_keyword_tokens(hdr, 0, hdr.len(), kw_tokens)
+                    })
+                    || prev_line.is_some_and(|prev| {
+                        header_line.is_some()
+                            && has_context_keyword_tokens(prev, 0, prev.len(), kw_tokens)
+                    });
+
+                let loc = make_location(location, line_no, m.start() + 1);
+                let redacted =
+                    RedactedMatch::from_raw(&rule.id, &raw_secret, config.unsafe_unredacted);
 
                 if let Some(allow) = inline_allow
                     && allow.matches_rule(&rule.id)
                 {
-                    let finding = Finding {
-                        rule_id: rule.id.clone(),
-                        category: rule.category.clone(),
-                        verdict: Verdict::Ignored,
-                        location: Location {
-                            path: location.path.clone(),
-                            line: Some(line_no),
-                            column: Some((m.start() + 1) as u32),
-                            commit_oid: location.commit_oid.clone(),
-                            is_binary: false,
-                        },
-                        redacted: RedactedMatch::from_raw(
-                            &rule.id,
-                            &raw_secret,
-                            config.unsafe_unredacted,
-                        ),
-                        ai_decision: None,
-                        suppression_reason: allow
-                            .reason
-                            .as_deref()
-                            .map(|r| self.sanitize_suppression_reason(r))
-                            .or_else(|| Some("inline veripii:allow".to_string())),
-                        inline_allowed: Some(true),
-                    };
+                    let reason = allow
+                        .reason
+                        .as_deref()
+                        .map(|r| self.sanitize_suppression_reason(r))
+                        .or_else(|| Some("inline veripii:allow".to_string()));
+                    let finding =
+                        make_finding(rule, Verdict::Ignored, loc, redacted, reason, Some(true));
                     summary.record_finding(&finding);
                     reporter.write_finding(&finding)?;
                     continue;
                 }
 
-                if is_custom_synthetic(raw_secret.as_str(), &config.custom_synthetic_values) {
-                    let finding = Finding {
-                        rule_id: rule.id.clone(),
-                        category: rule.category.clone(),
-                        verdict: Verdict::Ignored,
-                        location: Location {
-                            path: location.path.clone(),
-                            line: Some(line_no),
-                            column: Some((m.start() + 1) as u32),
-                            commit_oid: location.commit_oid.clone(),
-                            is_binary: false,
-                        },
-                        redacted: RedactedMatch::from_raw(
-                            &rule.id,
-                            &raw_secret,
-                            config.unsafe_unredacted,
-                        ),
-                        ai_decision: None,
-                        suppression_reason: Some("config_allowlist".to_string()),
-                        inline_allowed: None,
-                    };
+                if allowlist.contains(raw_secret.as_str()) {
+                    let finding = make_finding(
+                        rule,
+                        Verdict::Ignored,
+                        loc,
+                        redacted,
+                        Some("config_allowlist".to_string()),
+                        None,
+                    );
                     summary.record_finding(&finding);
                     reporter.write_finding(&finding)?;
                     continue;
@@ -494,27 +601,15 @@ impl ScanEngine {
                     continue;
                 }
 
-                let loc = Location {
-                    path: location.path.clone(),
-                    line: Some(line_no),
-                    column: Some((m.start() + 1) as u32),
-                    commit_oid: location.commit_oid.clone(),
-                    is_binary: false,
-                };
-                let redacted =
-                    RedactedMatch::from_raw(&rule.id, &raw_secret, config.unsafe_unredacted);
-
                 if val_status == ValidationStatus::SyntheticTest {
-                    let finding = Finding {
-                        rule_id: rule.id.clone(),
-                        category: rule.category.clone(),
-                        verdict: Verdict::Ignored,
-                        location: loc,
+                    let finding = make_finding(
+                        rule,
+                        Verdict::Ignored,
+                        loc,
                         redacted,
-                        ai_decision: None,
-                        suppression_reason: Some("synthetic_test_value".to_string()),
-                        inline_allowed: None,
-                    };
+                        Some("synthetic_test_value".to_string()),
+                        None,
+                    );
                     summary.record_finding(&finding);
                     reporter.write_finding(&finding)?;
                     continue;
@@ -527,16 +622,7 @@ impl ScanEngine {
                 };
 
                 if is_hard_block {
-                    let finding = Finding {
-                        rule_id: rule.id.clone(),
-                        category: rule.category.clone(),
-                        verdict: Verdict::HardBlock,
-                        location: loc,
-                        redacted,
-                        ai_decision: None,
-                        suppression_reason: None,
-                        inline_allowed: None,
-                    };
+                    let finding = make_finding(rule, Verdict::HardBlock, loc, redacted, None, None);
                     progress.emit(ProgressEvent::FindingDetected {
                         category: finding.category.clone(),
                         verdict: Verdict::HardBlock,
@@ -544,18 +630,15 @@ impl ScanEngine {
                     summary.record_finding(&finding);
                     reporter.write_finding(&finding)?;
                 } else {
-                    let (ctx_window, ctx_hash) =
-                        build_context_window(all_lines, zero_idx, &rule.id, &location.path);
-                    let finding = Finding {
-                        rule_id: rule.id.clone(),
-                        category: rule.category.clone(),
-                        verdict: Verdict::Warn,
-                        location: loc,
-                        redacted,
-                        ai_decision: None,
-                        suppression_reason: None,
-                        inline_allowed: None,
-                    };
+                    let (ctx_window, ctx_hash) = build_context_window(
+                        all_lines,
+                        zero_idx,
+                        m.start(),
+                        m.end(),
+                        &rule.id,
+                        &location.path,
+                    );
+                    let finding = make_finding(rule, Verdict::Warn, loc, redacted, None, None);
                     uncertain_buffer.push(BufferedUncertain {
                         finding,
                         context_window: ctx_window,
@@ -569,21 +652,29 @@ impl ScanEngine {
 
     #[cfg(test)]
     fn candidate_rule_indices(&self, line_bytes: &[u8]) -> Vec<usize> {
-        self.candidate_rule_indices_with_context(line_bytes, None, None)
+        let mut mask = vec![false; self.rules.len()];
+        self.fill_candidate_mask_with_context(line_bytes, None, None, &mut mask);
+        mask.iter()
+            .enumerate()
+            .filter_map(|(i, &hit)| hit.then_some(i))
+            .collect()
     }
 
-    fn candidate_rule_indices_with_context(
+    fn fill_candidate_mask_with_context(
         &self,
         line_bytes: &[u8],
         prev_line: Option<&[u8]>,
         header_line: Option<&[u8]>,
-    ) -> Vec<usize> {
-        let mut seen = HashSet::new();
-        let mut indices = Vec::new();
+        mask: &mut [bool],
+    ) -> bool {
+        mask.fill(false);
+        let mut any = false;
 
-        for &idx in &self.always_check_rules {
-            if seen.insert(idx) {
-                indices.push(idx);
+        if let Some(ref rs) = self.always_check_regex_set {
+            for pat_idx in rs.matches(line_bytes).iter() {
+                let rule_idx = self.always_check_rules[pat_idx];
+                mask[rule_idx] = true;
+                any = true;
             }
         }
 
@@ -594,14 +685,13 @@ impl ScanEngine {
             {
                 for m in ac.find_overlapping_iter(slice) {
                     let rule_idx = self.prefilter_rule_map[m.pattern().as_usize()];
-                    if seen.insert(rule_idx) {
-                        indices.push(rule_idx);
-                    }
+                    mask[rule_idx] = true;
+                    any = true;
                 }
             }
         }
 
-        indices
+        any
     }
 
     fn sanitize_suppression_reason(&self, raw: &str) -> String {
@@ -823,13 +913,43 @@ fn tokenize_identifiers(s: &str) -> Vec<String> {
     tokens
 }
 
-fn has_context_keyword(
+fn make_location(base: &Location, line_no: u32, col: usize) -> Location {
+    Location {
+        path: base.path.clone(),
+        line: Some(line_no),
+        column: Some(col as u32),
+        commit_oid: base.commit_oid.clone(),
+        is_binary: false,
+    }
+}
+
+fn make_finding(
+    rule: &Rule,
+    verdict: Verdict,
+    location: Location,
+    redacted: RedactedMatch,
+    suppression_reason: Option<String>,
+    inline_allowed: Option<bool>,
+) -> Finding {
+    Finding {
+        rule_id: rule.id.clone(),
+        category: rule.category.clone(),
+        verdict,
+        location,
+        redacted,
+        ai_decision: None,
+        suppression_reason,
+        inline_allowed,
+    }
+}
+
+fn has_context_keyword_tokens(
     line_bytes: &[u8],
     match_start: usize,
     match_end: usize,
-    keywords: &[String],
+    keyword_tokens: &[Vec<String>],
 ) -> bool {
-    if keywords.is_empty() {
+    if keyword_tokens.is_empty() {
         return false;
     }
     let win_start = match_start.saturating_sub(64);
@@ -839,8 +959,7 @@ fn has_context_keyword(
     if win_tokens.is_empty() {
         return false;
     }
-    keywords.iter().any(|kw| {
-        let kw_tokens = tokenize_identifiers(kw);
+    keyword_tokens.iter().any(|kw_tokens| {
         !kw_tokens.is_empty()
             && win_tokens
                 .windows(kw_tokens.len())
@@ -851,25 +970,48 @@ fn has_context_keyword(
 fn build_context_window(
     lines: &[&[u8]],
     center_idx: usize,
+    match_start: usize,
+    match_end: usize,
     rule_id: &str,
     path: &Path,
 ) -> (SensitiveText, [u8; 32]) {
-    let start = center_idx.saturating_sub(2);
-    let end = (center_idx + 3).min(lines.len());
-    let mut buf = String::new();
-    for (i, line) in lines[start..end].iter().enumerate() {
-        if i > 0 {
-            buf.push('\n');
+    let center_line = lines.get(center_idx).copied().unwrap_or(&[]);
+    let buf = if center_line.len() > 384 {
+        let mid = (match_start + match_end) / 2;
+        let mut win_start = mid.saturating_sub(256);
+        let win_end = (win_start + 512).min(center_line.len());
+        win_start = win_end.saturating_sub(512);
+        while win_start < win_end && (center_line[win_start] & 0b1100_0000) == 0b1000_0000 {
+            win_start += 1;
         }
-        buf.push_str(&String::from_utf8_lossy(line));
-    }
-    if buf.len() > 512 {
-        let mut idx = 512;
-        while idx > 0 && !buf.is_char_boundary(idx) {
-            idx -= 1;
+        let mut out = String::from_utf8_lossy(&center_line[win_start..win_end]).into_owned();
+        if out.len() > 512 {
+            let mut idx = 512;
+            while idx > 0 && !out.is_char_boundary(idx) {
+                idx -= 1;
+            }
+            out.truncate(idx);
         }
-        buf.truncate(idx);
-    }
+        out
+    } else {
+        let start = center_idx.saturating_sub(2);
+        let end = (center_idx + 3).min(lines.len());
+        let mut out = String::new();
+        for (i, line) in lines[start..end].iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(&String::from_utf8_lossy(line));
+        }
+        if out.len() > 512 {
+            let mut idx = 512;
+            while idx > 0 && !out.is_char_boundary(idx) {
+                idx -= 1;
+            }
+            out.truncate(idx);
+        }
+        out
+    };
     let mut hasher = blake3::Hasher::new();
     hasher.update(rule_id.as_bytes());
     hasher.update(b"\0");
@@ -918,25 +1060,36 @@ fn try_decode_base64_text(raw: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
     Some(decoded)
 }
 
-fn is_custom_synthetic(candidate: &str, allowlist: &[String]) -> bool {
-    if allowlist.is_empty() {
-        return false;
-    }
-    let norm = candidate
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '-'))
-        .collect::<String>();
-    allowlist.iter().any(|item| {
-        let item_norm = item
-            .chars()
-            .filter(|c| !matches!(c, ' ' | '-'))
-            .collect::<String>();
-        candidate == item || norm == item_norm
-    })
+struct PreparedAllowlist {
+    raw: HashSet<String>,
+    normalized: HashSet<String>,
 }
 
-pub fn check_source_err(e: SourceError) -> SourceError {
-    e
+impl PreparedAllowlist {
+    fn new(values: &[String]) -> Self {
+        let mut raw = HashSet::with_capacity(values.len());
+        let mut normalized = HashSet::with_capacity(values.len());
+        for item in values {
+            raw.insert(item.clone());
+            normalized.insert(normalize_allowlist_token(item));
+        }
+        Self { raw, normalized }
+    }
+
+    fn contains(&self, candidate: &str) -> bool {
+        if self.raw.is_empty() {
+            return false;
+        }
+        if self.raw.contains(candidate) {
+            return true;
+        }
+        self.normalized
+            .contains(&normalize_allowlist_token(candidate))
+    }
+}
+
+fn normalize_allowlist_token(s: &str) -> String {
+    s.chars().filter(|c| !matches!(c, ' ' | '-')).collect()
 }
 
 #[cfg(test)]
@@ -947,7 +1100,7 @@ mod tests {
 
     use super::*;
     use crate::model::{RuleTestCases, ValidationStatus};
-    use crate::traits::{NoopVerifier, ReportError, SilentProgressSink};
+    use crate::traits::{NoopVerifier, ReportError, SilentProgressSink, SourceError};
 
     struct VecSource(Vec<ScanUnit>);
 
@@ -971,6 +1124,10 @@ mod tests {
                         location: location.clone(),
                         content: content.clone(),
                         added_lines: added_lines.clone(),
+                    }),
+                    ScanUnit::DiffLines { location, lines } => Ok(ScanUnit::DiffLines {
+                        location: location.clone(),
+                        lines: lines.clone(),
                     }),
                     ScanUnit::BinaryArtifact {
                         location,
@@ -1172,11 +1329,28 @@ mod tests {
         assert_eq!(sum_b64.ignored, 1);
     }
 
+    #[cfg(test)]
+    fn has_context_keyword(
+        line_bytes: &[u8],
+        match_start: usize,
+        match_end: usize,
+        keywords: &[String],
+    ) -> bool {
+        let kw_tokens: Vec<Vec<String>> = keywords
+            .iter()
+            .map(|kw| tokenize_identifiers(kw))
+            .filter(|t| !t.is_empty())
+            .collect();
+        has_context_keyword_tokens(line_bytes, match_start, match_end, &kw_tokens)
+    }
+
     #[test]
     fn build_context_window_truncates_multibyte_utf8_safely() {
         let cyrillic = format!("x{}", "а".repeat(300));
         let (ctx_cyr, _) = build_context_window(
             &[cyrillic.as_bytes()],
+            0,
+            0,
             0,
             "contact.email",
             Path::new("a.rs"),
@@ -1185,8 +1359,14 @@ mod tests {
         assert_eq!(ctx_cyr.len(), 511);
 
         let emoji = format!("xx{}", "🦀".repeat(150));
-        let (ctx_emoji, _) =
-            build_context_window(&[emoji.as_bytes()], 0, "contact.email", Path::new("a.rs"));
+        let (ctx_emoji, _) = build_context_window(
+            &[emoji.as_bytes()],
+            0,
+            0,
+            0,
+            "contact.email",
+            Path::new("a.rs"),
+        );
         assert!(ctx_emoji.len() <= 512);
         assert_eq!(ctx_emoji.len(), 510);
     }
@@ -1195,9 +1375,9 @@ mod tests {
     fn p1_5_ai_cache_key_includes_file_path() {
         let lines: [&[u8]; 1] = [b"let email = \"alice@acme-corp.io\";"];
         let (_, hash_test) =
-            build_context_window(&lines, 0, "contact.email", Path::new("tests/a.rs"));
+            build_context_window(&lines, 0, 0, 0, "contact.email", Path::new("tests/a.rs"));
         let (_, hash_prod) =
-            build_context_window(&lines, 0, "contact.email", Path::new("src/prod.rs"));
+            build_context_window(&lines, 0, 0, 0, "contact.email", Path::new("src/prod.rs"));
         assert_ne!(
             hash_test, hash_prod,
             "AI cache key must differ for identical code in test vs prod paths"
@@ -1476,6 +1656,81 @@ mod tests {
         assert_eq!(
             sum.ai_skipped_budget, 1,
             "only unique 2nd hash exceeds budget=1"
+        );
+    }
+
+    #[test]
+    fn p3_7_context_window_centers_on_match_in_long_line() {
+        use crate::{ReasonCode, VerificationDecision, VerifyError};
+        use std::sync::Mutex;
+
+        struct CaptureVerifier(Mutex<Vec<String>>);
+        impl Verifier for CaptureVerifier {
+            fn id(&self) -> &'static str {
+                "capture"
+            }
+            fn verify(
+                &self,
+                req: &VerificationRequest<'_>,
+            ) -> Result<VerificationDecision, VerifyError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(req.context_window.as_str().to_string());
+                Ok(VerificationDecision {
+                    p_real_pii: 0.9,
+                    reason_code: ReasonCode::RealData,
+                })
+            }
+        }
+
+        let mut long_line = "x".repeat(900);
+        long_line.push_str(" marker_around_match alice@acme-corp.io ");
+        long_line.push_str(&"y".repeat(300));
+
+        let src = VecSource(vec![ScanUnit::Text {
+            location: Location {
+                path: PathBuf::from("src/long.rs"),
+                line: None,
+                column: None,
+                commit_oid: None,
+                is_binary: false,
+            },
+            content: long_line.into_bytes(),
+            added_lines: None,
+        }]);
+        let rule = Rule {
+            id: "contact.email".to_string(),
+            category: CategoryId::CONTACT,
+            description: "email".to_string(),
+            prefilter_literals: vec!["@".to_string()],
+            pattern: Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap(),
+            validator_id: None,
+            context_keywords: vec![],
+            base_verdict: BaseVerdict::Uncertain,
+            test_cases: RuleTestCases {
+                positive: vec![],
+                negative: vec![],
+            },
+        };
+        let engine = ScanEngine::new(vec![rule], HashMap::new());
+        let verifier = CaptureVerifier(Mutex::new(Vec::new()));
+        let cfg = ScanConfig {
+            ai_enabled: true,
+            ..ScanConfig::default()
+        };
+        let mut rep = VecReporter::default();
+        engine
+            .run(&src, &verifier, &SilentProgressSink, &mut rep, &cfg)
+            .unwrap();
+
+        let captured = verifier.0.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert!(
+            captured[0].contains("marker_around_match")
+                && captured[0].contains("alice@acme-corp.io"),
+            "512-byte context window must center on match in long lines, got: {}",
+            captured[0]
         );
     }
 }
