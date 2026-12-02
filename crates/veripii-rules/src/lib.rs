@@ -1267,6 +1267,30 @@ impl RulePack for ContactRulePack {
                     negative: vec!["let x = 1;".to_string()],
                 },
             },
+            Rule {
+                id: "contact.person_full_name".to_string(),
+                category: CategoryId::CONTACT,
+                description: "Popular US & European full name (Latin, Cyrillic, Greek; diacritics, hyphens, apostrophes)".to_string(),
+                prefilter_literals: vec![],
+                pattern: Regex::new(
+                    r"\b\p{Lu}[\p{Ll}\p{Mn}]{1,20}(?:-\p{Lu}[\p{Ll}\p{Mn}]{1,20})? (?:(?:van|von|de|del|della|degli|di|du|da|do|dos|das|la|le|der|den) ){0,2}(?:(?:[Dd]ell|[DdLlOo])['’])?\p{Lu}(?:[\p{Ll}\p{Mn}]{1,22}|c\p{Lu}[\p{Ll}\p{Mn}]{1,18}|ac\p{Lu}[\p{Ll}\p{Mn}]{1,18})(?:-\p{Lu}[\p{Ll}\p{Mn}]{1,22})?\b",
+                )
+                .unwrap(),
+                validator_id: Some("person_full_name".to_string()),
+                context_keywords: vec![],
+                base_verdict: BaseVerdict::Uncertain,
+                test_cases: RuleTestCases {
+                    positive: vec![
+                        "Michael Johnson".to_string(),
+                        "Lukas Müller".to_string(),
+                        "Jean-Pierre Moreau".to_string(),
+                        "Marco D'Angelo".to_string(),
+                        "Елена Соколова".to_string(),
+                        "Νίκος Γεωργίου".to_string(),
+                    ],
+                    negative: vec!["Docker Image".to_string()],
+                },
+            },
         ]
     }
 }
@@ -1514,7 +1538,7 @@ fn resolve_selector_tokens(
         let alias_rules: &[&str] = match tok.as_str() {
             "email" | "emails" => &["contact.email"],
             "phone" | "phones" => &["contact.phone_e164"],
-            "name" | "names" => &["contact.person_name_field"],
+            "name" | "names" => &["contact.person_name_field", "contact.person_full_name"],
             "pan" | "card" | "cards" => &["pci.pan"],
             "track" => &["pci.track1", "pci.track2"],
             "track1" => &["pci.track1"],
@@ -1573,6 +1597,7 @@ fn resolve_selector_tokens(
             "address" => &["contact.physical_address"],
             "security_qa" | "maiden_name" => &["contact.security_qa"],
             "gdpr_special" | "health" => &["contact.special_category_gdpr"],
+            "full_name" | "person_name" => &["contact.person_full_name"],
             _ => {
                 return Err(format!(
                     "unknown analyzer '{raw_tok}'. Run 'veripii rules list' to see available categories, aliases, and rule IDs."

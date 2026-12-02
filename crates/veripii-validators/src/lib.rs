@@ -7,6 +7,7 @@ pub mod eu_extended;
 pub mod global_id;
 pub mod national_id;
 pub mod pci;
+pub mod person_names;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -71,6 +72,7 @@ pub fn default_validators() -> HashMap<String, Arc<dyn Validator>> {
         Arc::new(device_pii::PublicIpv4Validator),
         Arc::new(device_pii::GpsCoordsValidator),
         Arc::new(device_pii::DobValidator),
+        Arc::new(person_names::PersonFullNameValidator),
     ];
 
     list.into_iter().map(|v| (v.id().to_string(), v)).collect()
