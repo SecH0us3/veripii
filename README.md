@@ -1,15 +1,18 @@
 # veripii
 
-Autonomous, 100% offline **PII/PCI scanner** for Git repositories and CI/CD pipelines, built in Rust.
+Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, and CI/CD pipelines, built in Rust.
+
+`veripii` catches accidental leaks of personal and payment data before they ship — including **payment cards, magnetic-stripe tracks, CVVs, PINs, and IBANs**; **passports (MRZ), driver licences, and national IDs** (US SSN/ITIN/NPI/MBI, EU Steuer-IdNr/NIR/BSN/DNI/Codice Fiscale/VAT, UK NINO/DVLA/UTR, RU/CIS SNILS/INN/IIN, BR CPF/CNS/CNPJ, and more); **emails, phone numbers, dates of birth, physical addresses, and GDPR Art. 9 health data**; **VINs, IMEIs, IMSIs, and GPS coordinates**; and **unredacted CSV/SQLite/database dumps** — using native checksum validation so you get high signal without noisy false positives.
 
 ## Key Capabilities
 
-* **Zero-Leak by Construction:** raw PII/PCI values are wrapped in `SensitiveText` (zeroized on drop, never serialized or logged). Output only contains file, line, rule ID, length, and BLAKE3 fingerprint (`--unsafe-unredacted` is strictly opt-in).
+* **Zero-Leak by Construction (with Explicit Scope):** raw PII/PCI values are wrapped in `SensitiveText` (zeroized on drop, never serialized or logged). `ScanUnit::Text` file/diff buffers and Base64-decoded buffers are also zeroized on drop. Output only contains file, line, rule ID, length, and a **keyed BLAKE3** fingerprint (using an ephemeral random key per run by default; set `VERIPII_FINGERPRINT_KEY` for stable cross-run fingerprints; `--unsafe-unredacted` is strictly opt-in).
+  * **Limitations:** OS pipe/subprocess (`git`) buffers, regex/formatter temporaries, and release builds compiled with `panic = "abort"` (where destructors do not unwind on panic) cannot guarantee memory erasure.
 * **Multi-Stage Funnel:**
-  1. **Sources (`SourceRegistry`):** Unix `stdin` pipe (`cat file | veripii`), filesystem (`.gitignore`-aware + dangerous binary magic-bytes detection for `.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`), Git diff (`--mode commits` per-commit by default like Gitleaks/Betterleaks, plus `net-diff` and `staged`), Git full history (`--all-history` with blob OID deduplication), and auto-detected CI PR/MR (`scan ci` for GitHub Actions / GitLab CI).
+  1. **Sources (`SourceRegistry`):** auto-detection order is `ci` (GitHub Actions / GitLab CI) → `stdin` pipe → `fs` (inside CI, pass explicit `veripii scan -` or `veripii scan stdin` when piping); Unix `stdin` pipe (`cat file | veripii`), filesystem (`.gitignore`-aware + dangerous binary magic-bytes detection for `.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`), Git diff (`--mode commits` per-commit by default like Gitleaks/Betterleaks, plus `net-diff` and `staged`), Git full history (`--all-history` with blob OID deduplication), and auto-detected CI PR/MR (`scan ci` for GitHub Actions / GitLab CI).
   2. **Fast Pre-filter:** SIMD `aho-corasick` + linear-time `regex` (no ReDoS).
   3. **Native Checksums & Synthetic Allowlists:** Visa/MC/Amex/Discover/UnionPay/Mir/JCB/Diners (Luhn), CVV (context-required), IBAN (ISO 7064 mod 97), US ABA routing (3-7-1), US SSN/ITIN, DE Steuer-IdNr & RVNR, FR NIR (incl. `2A`/`2B`), UK NINO, ES DNI/NIE, IT Codice Fiscale, PL PESEL, NL BSN, SE Personnummer, Email, E.164 phones, and inline `veripii:allow [rule_id]`.
-  4. **Optional Embedded AI Decision Model (`--ai` / `--no-ai`):** runs as a dedicated Pass 2 over `UNCERTAIN` findings, outputting calibrated `p_real_pii` + `reason_code`, with prompt-injection sanitization, context-hash cache, call budget, and safe fallback to `WARN`. `HARD_BLOCK` findings can never be downgraded by AI.
+  4. **Optional Built-in Heuristic Verifier (`--ai` / `--no-ai`):** deterministic rule/feature-based weighted scorer (no neural network) running as a dedicated Pass 2 over `UNCERTAIN` findings, outputting a heuristic `p_real_pii` score + `reason_code`, with prompt-injection sanitization, path+context-hash cache, call budget, and safe fallback to `WARN`. `HARD_BLOCK` findings can never be downgraded. `veripii models pack` is experimental and appends a verified trailer without changing the runtime heuristic scorer.
 * **Live Progress (`stderr`):** single-screen colored dashboard in interactive TTYs; throttled line-by-line progress with `NO_COLOR` by default in CI/non-TTY (`--color auto|always|never`).
 
 ## Installation
@@ -39,6 +42,8 @@ Multi-arch (`linux/amd64`, `linux/arm64`) distroless images are published to GHC
 ```bash
 docker run --rm -v "$PWD:/work" -w /work ghcr.io/sech0us3/veripii:latest scan fs .
 ```
+
+> **Note:** The distroless image contains only the static `veripii` binary (no `git`, no `/bin/sh`). Use it for `scan fs` and `stdin` piping. For `scan git` or `scan ci` in containers, run the release binary in an image that provides `git` and a shell (see [templates/gitlab/veripii.gitlab-ci.yml](templates/gitlab/veripii.gitlab-ci.yml)).
 
 ## Usage Examples
 
@@ -92,24 +97,115 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 | Rule ID | Category | `--only` Alias | Validation / Check | Default Verdict |
 | :--- | :--- | :--- | :--- | :--- |
 | `pci.pan` | `pci` | `card`, `pan` | Payment card PAN (Luhn checksum + BIN/length) | `HARD_BLOCK` |
+| `pci.track1` | `pci` | `track`, `track1` | Payment card Track 1 magnetic stripe (ISO/IEC 7813, Luhn + expiry) | `HARD_BLOCK` |
+| `pci.track2` | `pci` | `track`, `track2` | Payment card Track 2 magnetic stripe (ISO/IEC 7813, Luhn + expiry) | `HARD_BLOCK` |
 | `pci.iban` | `pci` | `iban` | International Bank Account Number (ISO 7064 mod 97) | `HARD_BLOCK` |
 | `pci.cvv` | `pci` | `cvv` | Card verification value (CVV/CVC, explicit key-value context) | `HARD_BLOCK` |
-| `pci.us_aba` | `pci` | `aba` | US ABA Routing Transit Number (3-7-1 checksum, context required) | `HARD_BLOCK` |
+| `pci.banking_pin` | `pci` | `pin`, `banking_pin` | Banking / card PIN with explicit context | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `pci.us_aba` | `pci` | `aba` | US ABA Routing Transit Number (3-7-1 checksum, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `us.ssn_dashed` | `national_id` | `ssn` | US Social Security Number (`XXX-XX-XXXX`) | `HARD_BLOCK` |
-| `us.ssn_plain` | `national_id` | `ssn` | US SSN without dashes (9 digits, context required) | `HARD_BLOCK` |
+| `us.ssn_plain` | `national_id` | `ssn` | US SSN without dashes (9 digits, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `us.itin` | `national_id` | `itin` | US Individual Taxpayer Identification Number | `HARD_BLOCK` |
+| `us.npi` | `national_id` | `npi` | US National Provider Identifier (NPI, Luhn 80840, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `us.mbi` | `national_id` | `mbi`, `medicare` | US Medicare Beneficiary Identifier (MBI, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `us.dea` | `national_id` | `dea` | US DEA registration number (checksum, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `eu.fr_nir` | `national_id` | `nir` | French NIR / INSEE number (mod 97, incl. `2A`/`2B`) | `HARD_BLOCK` |
+| `eu.fr_siren` | `national_id` | `siren`, `siret` | French SIREN / SIRET (Luhn, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `eu.it_cf` | `national_id` | `cf` | Italian Codice Fiscale (checksum) | `HARD_BLOCK` |
-| `eu.de_steuer_id` | `national_id` | `steuer` | German Steuer-IdNr (ISO 7064 mod 11,10, context required) | `HARD_BLOCK` |
-| `eu.pl_pesel` | `national_id` | `pesel` | Polish PESEL (checksum, context required) | `HARD_BLOCK` |
-| `eu.nl_bsn` | `national_id` | `bsn` | Dutch BSN (11-proof checksum, context required) | `HARD_BLOCK` |
-| `eu.uk_nino` | `national_id` | `nino` | UK National Insurance Number (NINO) | `HARD_BLOCK` |
-| `eu.es_dni_nie` | `national_id` | `dni`, `nie` | Spanish DNI / NIE (control letter) | `HARD_BLOCK` |
-| `eu.se_personnummer` | `national_id` | `personnummer` | Swedish Personnummer (Luhn) | `HARD_BLOCK` |
-| `contact.email` | `contact` | `email` | Email address (filters Retina `@1x/@2x/@3x/@4x` assets) | `WARN` (AI-verifiable) |
-| `contact.phone_e164` | `contact` | `phone` | International phone number (E.164) | `WARN` (AI-verifiable) |
-| `contact.person_name_field` | `contact` | `name` | Structured personal name / cardholder / FIO field | `WARN` (AI-verifiable) |
-| `binary.dump` | `binary_dump` | `binary` | Magic-bytes binary DB/dump detection (`.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`) | `HARD_BLOCK` |
+| `eu.it_piva` | `national_id` | `piva` | Italian Partita IVA (Luhn, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `eu.de_steuer_id` | `national_id` | `steuer` | German Steuer-IdNr (ISO 7064 mod 11,10, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `eu.de_rvnr` | `national_id` | `rvnr` | German Rentenversicherungsnummer (RVNR, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `eu.de_kvnr` | `national_id` | `kvnr` | German Krankenversichertennummer (KVNR / eGK, Luhn, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `eu.pl_pesel` | `national_id` | `pesel` | Polish PESEL (checksum, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `eu.nl_bsn` | `national_id` | `bsn` | Dutch BSN (11-proof checksum, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `eu.nl_btw` | `national_id` | `btw` | Dutch BTW-identificatienummer (`NL...B..`, mod 97) | `HARD_BLOCK` |
+| `eu.uk_nino` | `national_id` | `nino` | UK National Insurance Number (NINO, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `eu.es_dni_nie` | `national_id` | `dni`, `nie` | Spanish DNI / NIE / NIF K/L/M (control letter, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `eu.es_nuss` | `national_id` | `nuss`, `naf` | Spanish Social Security Number (NUSS / NAF, mod 97, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `eu.se_personnummer` | `national_id` | `personnummer` | Swedish Personnummer (Luhn, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `eu.ch_ahv` | `national_id` | `ahv`, `avs` | Swiss AHV / AVS number (`756.XXXX.XXXX.XX`, EAN-13) | `HARD_BLOCK` |
+| `eu.ehic` | `national_id` | `ehic` | European Health Insurance Card (EHIC, ISO 7812 Luhn) | `HARD_BLOCK` |
+| `uk.nhs` | `national_id` | `nhs` | UK NHS / NI H&C number (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `uk.driving_licence` | `national_id` | `dvla` | UK DVLA driving licence number (context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `uk.utr` | `national_id` | `utr` | UK HMRC Unique Taxpayer Reference (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `uk.chi` | `national_id` | `chi` | UK Scotland CHI number (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `uk.vat` | `national_id` | `uk_vat` | UK VAT registration number (`GB` + mod 97) | `HARD_BLOCK` |
+| `id.mrz_td3` | `national_id` | `mrz`, `passport` | ICAO 9303 TD3 passport machine-readable zone (line 2, 4 check digits) | `HARD_BLOCK` |
+| `id.mrz_td1` | `national_id` | `mrz`, `mrz_td1` | ICAO 9303 TD1 ID card machine-readable zone (line 2, check digits) | `HARD_BLOCK` |
+| `ru.snils` | `national_id` | `snils` | Russian SNILS (mod 101, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `ru.inn` | `national_id` | `inn` | Russian individual INN (12 digits, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `ua.rnokpp` | `national_id` | `rnokpp`, `ipn` | Ukrainian RNOKPP / IPN (10 digits, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `kz.iin` | `national_id` | `iin` | Kazakhstan IIN (12 digits, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `ca.sin` | `national_id` | `sin` | Canadian Social Insurance Number (Luhn, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `br.cpf` | `national_id` | `cpf` | Brazilian CPF (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `br.cns` | `national_id` | `cns` | Brazilian Cartao Nacional de Saude (CNS, mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `br.cnh` | `national_id` | `cnh` | Brazilian Driver Licence (CNH, mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `br.pis` | `national_id` | `pis`, `pasep`, `nit` | Brazilian PIS / PASEP / NIT (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `br.cnpj` | `national_id` | `cnpj` | Brazilian CNPJ (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `br.titulo_eleitor` | `national_id` | `titulo`, `titulo_eleitor` | Brazilian Titulo de Eleitor (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `in.aadhaar` | `national_id` | `aadhaar`, `aadhar` | Indian Aadhaar (Verhoeff checksum, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `contact.email` | `contact` | `email` | Email address (filters Retina `@1x/@2x/@3x/@4x` assets) | `WARN` (heuristic-verifiable) |
+| `contact.phone_e164` | `contact` | `phone` | International phone number (E.164) | `WARN` (heuristic-verifiable) |
+| `contact.person_name_field` | `contact` | `name` | Structured personal name / cardholder / FIO field | `WARN` (heuristic-verifiable) |
+| `contact.imei` | `contact` | `imei` | Mobile device IMEI (15 digits, Luhn, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `contact.vin` | `contact` | `vin` | Vehicle Identification Number (VIN, ISO 3779, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `contact.imsi` | `contact` | `imsi` | Subscriber IMSI (15 digits, valid MCC, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `contact.mac_address` | `contact` | `mac` | Device MAC address (context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `contact.user_ip` | `contact` | `ip` | Routable public IPv4 address with user/client context | `WARN` (heuristic-verifiable) |
+| `contact.gps_location` | `contact` | `gps`, `geo` | Precise GPS coordinates (`latitude`/`longitude`) | `WARN` (heuristic-verifiable) |
+| `contact.dob` | `contact` | `dob` | Date of birth field (DOB) | `WARN` (heuristic-verifiable) |
+| `contact.physical_address` | `contact` | `address` | Structured physical / home / billing address field | `WARN` (heuristic-verifiable) |
+| `contact.security_qa` | `contact` | `security_qa`, `maiden_name` | Mother's maiden name / security question answer (context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `contact.special_category_gdpr` | `contact` | `gdpr_special`, `health` | GDPR Art. 9 special category data (health, biometric, ethnicity, religion) | `WARN` (heuristic-verifiable) |
+| `composite.multi_pii_line` | `contact` | *(auto)* | Escalation when >= 2 distinct uncertain PII rules match on the same line | `BLOCK` |
+| `composite.pii_table_dump` | `contact` | *(auto)* | CSV/TSV dump with >= 3 PII header columns and >= 3 data rows | `BLOCK` |
+| `binary.sqlite_db`, `binary.pg_dump`, `binary.parquet`, `binary.excel`, `binary.archive`, `binary.database_backup` | `binary_dump` | `binary`, `binary.dump` | Magic-bytes binary DB/dump detection (`.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`) | `HARD_BLOCK` |
+
+## Configuration (`veripii.toml`) & Inline Suppressions (`veripii:allow`)
+
+`veripii` auto-loads `./veripii.toml` if present, or a custom path via `--config <PATH>`. Unknown fields are rejected (`deny_unknown_fields`).
+
+```toml
+[scan]
+ai_enabled = false
+ai_threshold = 0.85          # 0.0..=1.0
+decode_base64 = false
+warn_exit_code = false
+fail_on_inline_allow = false
+exclude_paths = ["tests/fixtures/**", "docs/*.md"]
+
+[allowlist]
+synthetic_values = ["4111-1111-1111-1111"]
+
+[categories.corp_hr]
+display_name = "Corporate HR"
+default_severity = "warn"    # "warn" or "block"
+
+[[rules]]
+id = "corp.employee_id"
+category = "corp_hr"
+description = "Internal employee badge ID"
+prefilter_literals = ["EMP-"]
+pattern = "\\bEMP-[0-9]{6}\\b"
+validator_id = ""            # optional built-in validator ID
+context_keywords = ["employee"]
+base_verdict = "hard_block"  # "hard_block", "context_required", or "uncertain"
+positive = ["employee EMP-123456"]
+negative = ["EMP-123"]
+```
+
+### Inline Suppressions (`veripii:allow`)
+
+Suppress a false positive on the **same line** or the **immediately preceding line** (e.g. a comment):
+
+```text
+# veripii:allow pci.pan reason="synthetic card in unit test"
+let card = "4111111111111111";
+```
+
+* `rule_id` is optional: omitting it suppresses any rule on that line; specifying it scopes suppression to that rule only.
+* `reason="..."` is optional, truncated to 128 chars, and automatically scanned/redacted if it accidentally contains PII/PCI.
+* Pass `--fail-on-inline-allow` in CI to fail with exit code `1` whenever any `veripii:allow` is present.
 
 ## Output Formats
 
@@ -135,9 +231,9 @@ Usage: veripii [OPTIONS] [COMMAND]
 
 Commands:
   scan         Scan a specific source (fs, git, stdin, ci, or '-' for stdin)
-  rules        Verify all built-in rules and test cases
+  rules        List or verify built-in and custom rules
   config       Validate veripii.toml configuration and run rule self-tests
-  models       Inspect and verify embedded or external AI decision model weights
+  models       Inspect heuristic verifier metadata or verify/pack external payloads
   completions  Generate shell autocompletion script for fish, zsh, bash, elvish, or powershell
   help         Print this message or the help of the given subcommand(s)
 
@@ -145,17 +241,19 @@ Options:
       --format <FORMAT>       Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html]
       --color <COLOR>         Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
       --quiet                 Suppress live progress output on stderr
-      --ai                    Enable embedded offline AI Decision Model (Pass 2 verification of UNCERTAIN findings)
-      --no-ai                 Force-disable AI verification even if enabled in veripii.toml
+      --ai                    Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+      --no-ai                 Force-disable heuristic verification even if enabled in veripii.toml
       --warn-exit-code        Exit with code 3 instead of 0 when WARN findings remain
       --fail-on-inline-allow  Exit with code 1 if any inline `veripii:allow` suppression is used
-      --unsafe-unredacted     LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human & jsonl). NEVER enable in CI/CD logs; SARIF always stays redacted
+      --unsafe-unredacted     LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF always stays redacted
       --decode-base64         Decode Base64 tokens (recursion depth = 1) and scan decoded text
       --config <PATH>         Path to TOML config file (auto-loads ./veripii.toml if present)
-      --max-ai-calls <N>      Max unique uncertain findings verified by AI (0 = unlimited; protects CI runners from timeouts) [default: 500]
-      --ai-threshold <FLOAT>  Minimum AI probability (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays grey-zone WARN / hidden unless --show-ai-unconfirmed) [default: 0.85]
-      --only <LIST>           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
-      --show-ai-unconfirmed   Show AI-unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) when --ai is enabled
+      --max-ai-calls <N>      Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>  Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --only <LIST>           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+      --exclude <LIST>        Comma-separated list of analyzers to exclude: categories, rule IDs, region groups (us,eu,uk,br,cis), or short aliases
+      --show-ai-unconfirmed   Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
+      --fail-on-skipped       Exit with code 2 if any files were skipped (e.g. non-text binary files)
   -h, --help                  Print help
   -V, --version               Print version
 
@@ -190,6 +288,25 @@ Commands:
 
 Arguments:
   [TARGET]  Shorthand target (e.g. '-' for stdin or path for fs)
+
+Options:
+      --format <FORMAT>       Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html]
+      --color <COLOR>         Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --quiet                 Suppress live progress output on stderr
+      --ai                    Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+      --no-ai                 Force-disable heuristic verification even if enabled in veripii.toml
+      --warn-exit-code        Exit with code 3 instead of 0 when WARN findings remain
+      --fail-on-inline-allow  Exit with code 1 if any inline `veripii:allow` suppression is used
+      --unsafe-unredacted     LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF always stays redacted
+      --decode-base64         Decode Base64 tokens (recursion depth = 1) and scan decoded text
+      --config <PATH>         Path to TOML config file (auto-loads ./veripii.toml if present)
+      --max-ai-calls <N>      Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>  Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --only <LIST>           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+      --exclude <LIST>        Comma-separated list of analyzers to exclude: categories, rule IDs, region groups (us,eu,uk,br,cis), or short aliases
+      --show-ai-unconfirmed   Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
+      --fail-on-skipped       Exit with code 2 if any files were skipped (e.g. non-text binary files)
+  -h, --help                  Print help
 ```
 
 </details>
@@ -203,11 +320,28 @@ Scan Git diff / commit range or full history
 Usage: veripii scan git [OPTIONS]
 
 Options:
-      --repo <REPO>    [default: .]
-      --base <BASE>
-      --head <HEAD>
-      --mode <MODE>    [default: commits] [possible values: commits, net-diff, staged]
-      --all-history
+      --format <FORMAT>       Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html]
+      --repo <REPO>           Path to the Git repository [default: .]
+      --base <BASE>           Base Git revision/commit (default: HEAD~1)
+      --color <COLOR>         Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --head <HEAD>           Head Git revision/commit (default: HEAD)
+      --quiet                 Suppress live progress output on stderr
+      --ai                    Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+      --mode <MODE>           Git diff scanning mode (commits, net-diff, or staged; default: commits) [possible values: commits, net-diff, staged]
+      --all-history           Scan all reachable commits and blobs across full Git history
+      --no-ai                 Force-disable heuristic verification even if enabled in veripii.toml
+      --warn-exit-code        Exit with code 3 instead of 0 when WARN findings remain
+      --fail-on-inline-allow  Exit with code 1 if any inline `veripii:allow` suppression is used
+      --unsafe-unredacted     LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF always stays redacted
+      --decode-base64         Decode Base64 tokens (recursion depth = 1) and scan decoded text
+      --config <PATH>         Path to TOML config file (auto-loads ./veripii.toml if present)
+      --max-ai-calls <N>      Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>  Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --only <LIST>           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+      --exclude <LIST>        Comma-separated list of analyzers to exclude: categories, rule IDs, region groups (us,eu,uk,br,cis), or short aliases
+      --show-ai-unconfirmed   Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
+      --fail-on-skipped       Exit with code 2 if any files were skipped (e.g. non-text binary files)
+  -h, --help                  Print help
 ```
 
 </details>
@@ -216,15 +350,34 @@ Options:
 <summary><code>veripii models --help</code></summary>
 
 ```text
-Inspect and verify embedded or external AI decision model weights
+Inspect heuristic verifier metadata or verify/pack external payloads
 
 Usage: veripii models [OPTIONS] <COMMAND>
 
 Commands:
-  info    Print embedded decision model metadata and SHA-256
-  verify  Verify external model weights file against expected SHA-256
-  pack    Pack external model weights into a single-file binary (appended payload + SHA-256)
+  info    Print built-in heuristic verifier metadata and manifest SHA-256
+  verify  Verify external payload file against expected SHA-256
+  pack    [EXPERIMENTAL] Append an external payload + SHA-256 trailer to a binary (not loaded by the heuristic verifier at runtime)
   help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --format <FORMAT>       Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html]
+      --color <COLOR>         Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --quiet                 Suppress live progress output on stderr
+      --ai                    Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+      --no-ai                 Force-disable heuristic verification even if enabled in veripii.toml
+      --warn-exit-code        Exit with code 3 instead of 0 when WARN findings remain
+      --fail-on-inline-allow  Exit with code 1 if any inline `veripii:allow` suppression is used
+      --unsafe-unredacted     LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF always stays redacted
+      --decode-base64         Decode Base64 tokens (recursion depth = 1) and scan decoded text
+      --config <PATH>         Path to TOML config file (auto-loads ./veripii.toml if present)
+      --max-ai-calls <N>      Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>  Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --only <LIST>           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+      --exclude <LIST>        Comma-separated list of analyzers to exclude: categories, rule IDs, region groups (us,eu,uk,br,cis), or short aliases
+      --show-ai-unconfirmed   Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
+      --fail-on-skipped       Exit with code 2 if any files were skipped (e.g. non-text binary files)
+  -h, --help                  Print help
 ```
 
 </details>

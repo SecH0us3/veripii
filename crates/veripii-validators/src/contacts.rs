@@ -18,9 +18,9 @@ const ASSET_RETINA_PREFIXES: &[&str] = &["1x.", "2x.", "3x.", "4x."];
 const NON_EMAIL_FILE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "svg", "gif", "ico", "bmp", "tiff", "css", "scss", "less", "js",
     "ts", "tsx", "jsx", "mjs", "cjs", "map", "woff", "woff2", "ttf", "otf", "eot", "mp4", "mp3",
-    "wav", "webm", "wasm", "json", "yaml", "yml", "xml", "html", "htm", "txt", "md", "pdf", "zip",
-    "gz", "tar", "rar", "7z", "exe", "dll", "so", "dylib", "class", "pyc", "rs", "go", "py", "cs",
-    "java", "cpp", "hpp", "c", "h", "lock", "log", "bak", "sql", "csv", "toml", "ini", "env",
+    "wav", "webm", "wasm", "json", "yaml", "yml", "xml", "html", "htm", "txt", "pdf", "zip", "gz",
+    "tar", "rar", "7z", "exe", "dll", "dylib", "class", "pyc", "go", "cs", "java", "cpp", "hpp",
+    "c", "h", "lock", "log", "bak", "sql", "csv", "toml", "ini", "env",
 ];
 
 impl Validator for EmailValidator {
@@ -119,6 +119,14 @@ mod tests {
             v.validate("styles@1x.css", &ctx()),
             ValidationStatus::Invalid
         );
+        // P1-8: real ccTLDs (.rs, .md, .py, .so) must not be rejected as file extensions
+        for addr in ["ivan@firma.rs", "user@site.md", "dev@org.py", "info@gov.so"] {
+            assert_eq!(
+                v.validate(addr, &ctx()),
+                ValidationStatus::Valid,
+                "{addr} must be Valid"
+            );
+        }
     }
 
     #[test]

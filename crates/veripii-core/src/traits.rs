@@ -28,6 +28,8 @@ pub enum VerifyError {
     Internal(String),
     #[error("verifier timeout")]
     Timeout,
+    #[error("AI call budget exceeded")]
+    BudgetExceeded,
 }
 
 #[derive(Debug, Error)]

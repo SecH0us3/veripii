@@ -43,6 +43,10 @@ pub fn detect_dangerous_binary(path: &Path, head: &[u8]) -> Option<BinaryKind> {
         }
     }
 
+    if !is_probably_binary(head) {
+        return None;
+    }
+
     match ext.as_deref() {
         Some("sqlite" | "sqlite3" | "db") => Some(BinaryKind::SqliteDb),
         Some("dump" | "dmp") => Some(BinaryKind::PgDump),
@@ -81,6 +85,22 @@ mod tests {
         assert_eq!(
             detect_dangerous_binary(Path::new("x.bin"), b"PAR1extra"),
             Some(BinaryKind::Parquet)
+        );
+    }
+
+    #[test]
+    fn p1_9_plain_text_bak_db_dump_files_are_not_blocked_as_binary() {
+        assert_eq!(
+            detect_dangerous_binary(Path::new("notes.bak"), b"hello\n"),
+            None
+        );
+        assert_eq!(
+            detect_dangerous_binary(Path::new("notes.db"), b"plain text config\n"),
+            None
+        );
+        assert_eq!(
+            detect_dangerous_binary(Path::new("notes.dump"), b"just a text log\n"),
+            None
         );
     }
 }

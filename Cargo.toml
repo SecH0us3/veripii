@@ -28,8 +28,10 @@ blake3 = "1.5"
 bstr = "1.11"
 clap = { version = "4.5", features = ["derive"] }
 clap_complete = "4.5"
+getrandom = "0.4"
 globset = "0.4"
 ignore = "0.4"
+rayon = "1.10"
 indicatif = "0.18"
 infer = "0.22"
 owo-colors = "4.1"
@@ -42,6 +44,7 @@ thiserror = "2.0"
 toml = "1.2"
 zeroize = { version = "1.8", features = ["derive"] }
 tempfile = "3.14"
+criterion = { version = "0.5", default-features = false }
 
 veripii-core = { version = "0.1.0", path = "crates/veripii-core" }
 veripii-validators = { version = "0.1.0", path = "crates/veripii-validators" }

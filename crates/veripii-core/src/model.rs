@@ -59,11 +59,36 @@ pub enum ScanUnit {
         /// Номера реально добавленных строк (1-based; None = весь файл)
         added_lines: Option<Vec<u32>>,
     },
+    DiffLines {
+        location: Location,
+        /// (1-based line_no, line_bytes, is_added)
+        lines: Vec<(u32, Vec<u8>, bool)>,
+    },
     BinaryArtifact {
         location: Location,
         detected_kind: BinaryKind,
         size_bytes: u64,
     },
+    Skipped {
+        location: Location,
+        reason: String,
+    },
+}
+
+impl Drop for ScanUnit {
+    fn drop(&mut self) {
+        match self {
+            ScanUnit::Text { content, .. } => {
+                zeroize::Zeroize::zeroize(content);
+            }
+            ScanUnit::DiffLines { lines, .. } => {
+                for (_, line, _) in lines {
+                    zeroize::Zeroize::zeroize(line);
+                }
+            }
+            ScanUnit::BinaryArtifact { .. } | ScanUnit::Skipped { .. } => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,10 +192,21 @@ pub struct ScanSummary {
     pub ai_skipped_budget: usize,
     pub ignored: usize,
     pub inline_allow_count: usize,
+    pub skipped: usize,
+    pub skipped_by_reason: BTreeMap<String, usize>,
+    pub scan_errors: usize,
     pub by_category: BTreeMap<String, usize>,
 }
 
 impl ScanSummary {
+    pub fn record_skipped(&mut self, reason: &str) {
+        self.skipped += 1;
+        *self
+            .skipped_by_reason
+            .entry(reason.to_string())
+            .or_insert(0) += 1;
+    }
+
     pub fn record_finding(&mut self, finding: &Finding) {
         match finding.verdict {
             Verdict::HardBlock => self.hard_blocks += 1,

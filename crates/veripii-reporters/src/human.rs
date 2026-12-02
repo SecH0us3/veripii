@@ -149,10 +149,20 @@ impl<W: Write> Reporter for HumanReporter<W> {
         } else {
             String::new()
         };
+        let skipped_note = if summary.skipped > 0 {
+            format!(" skipped={}", summary.skipped)
+        } else {
+            String::new()
+        };
+        let errors_note = if summary.scan_errors > 0 {
+            format!(" errors={}", summary.scan_errors)
+        } else {
+            String::new()
+        };
 
         writeln!(
             self.writer,
-            "Summary: units={} bytes={} hard_block={} block={} warn={} ai_checked={} ai_confirmed={} suppressed_ai={} ignored={} inline_allow={}{} duration={}ms",
+            "Summary: units={} bytes={} hard_block={} block={} warn={} ai_checked={} ai_confirmed={} suppressed_ai={} ignored={} inline_allow={}{}{}{} duration={}ms",
             summary.units_scanned,
             summary.bytes_scanned,
             summary.hard_blocks,
@@ -163,6 +173,8 @@ impl<W: Write> Reporter for HumanReporter<W> {
             summary.suppressed_by_ai,
             summary.ignored,
             summary.inline_allow_count,
+            skipped_note,
+            errors_note,
             budget_note,
             summary.duration_ms
         )?;

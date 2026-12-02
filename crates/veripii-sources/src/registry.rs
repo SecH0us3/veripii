@@ -87,9 +87,9 @@ impl Default for DefaultSourceRegistry {
             descriptors: HashMap::new(),
             order: Vec::new(),
         };
-        // Порядок приоритета авто-детекции: stdin pipe -> CI -> fs
-        reg.register(Box::new(StdinDescriptor));
+        // Порядок приоритета авто-детекции: CI -> stdin pipe -> fs
         reg.register(Box::new(CiDescriptor));
+        reg.register(Box::new(StdinDescriptor));
         reg.register(Box::new(GitDescriptor));
         reg.register(Box::new(FsDescriptor));
         reg
@@ -142,5 +142,22 @@ impl SourceRegistry for DefaultSourceRegistry {
             .get("fs")
             .ok_or_else(|| SourceError::Config("fs source not registered".to_string()))?
             .build(".", opts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p0_9_ci_descriptor_precedes_stdin_in_auto_detect_order() {
+        let reg = DefaultSourceRegistry::default();
+        let ci_pos = reg.order.iter().position(|s| s == "ci").unwrap();
+        let stdin_pos = reg.order.iter().position(|s| s == "stdin").unwrap();
+        assert!(
+            ci_pos < stdin_pos,
+            "CI auto-detection must run before stdin auto-detection (order={:?})",
+            reg.order
+        );
     }
 }

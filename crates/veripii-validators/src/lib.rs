@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 
+pub mod americas_uk;
 pub mod contacts;
+pub mod device_pii;
+pub mod eu_extended;
+pub mod global_id;
 pub mod national_id;
 pub mod pci;
 
@@ -12,9 +16,31 @@ use veripii_core::Validator;
 pub fn default_validators() -> HashMap<String, Arc<dyn Validator>> {
     let list: Vec<Arc<dyn Validator>> = vec![
         Arc::new(pci::LuhnPanValidator),
+        Arc::new(pci::PciTrack1Validator),
+        Arc::new(pci::PciTrack2Validator),
         Arc::new(pci::CvvContextValidator),
         Arc::new(pci::IbanMod97Validator),
         Arc::new(pci::UsAbaValidator),
+        Arc::new(national_id::MrzTd3Validator),
+        Arc::new(national_id::MrzTd1Validator),
+        Arc::new(eu_extended::EuEhicValidator),
+        Arc::new(eu_extended::DeKvnrValidator),
+        Arc::new(eu_extended::EsNussValidator),
+        Arc::new(eu_extended::NlBtwValidator),
+        Arc::new(eu_extended::ItPartitaIvaValidator),
+        Arc::new(eu_extended::FrSirenValidator),
+        Arc::new(eu_extended::UkDvlaValidator),
+        Arc::new(eu_extended::UkUtrValidator),
+        Arc::new(eu_extended::UkChiValidator),
+        Arc::new(americas_uk::UsNpiValidator),
+        Arc::new(americas_uk::UsMbiValidator),
+        Arc::new(americas_uk::UsDeaValidator),
+        Arc::new(americas_uk::BrCnsValidator),
+        Arc::new(americas_uk::BrCnhValidator),
+        Arc::new(americas_uk::BrPisValidator),
+        Arc::new(americas_uk::BrCnpjValidator),
+        Arc::new(americas_uk::BrTituloEleitorValidator),
+        Arc::new(americas_uk::UkVatValidator),
         Arc::new(national_id::UsSsnValidator),
         Arc::new(national_id::UsItinValidator),
         Arc::new(national_id::DeSteuerIdValidator),
@@ -26,8 +52,25 @@ pub fn default_validators() -> HashMap<String, Arc<dyn Validator>> {
         Arc::new(national_id::PlPeselValidator),
         Arc::new(national_id::NlBsnValidator),
         Arc::new(national_id::SePersonnummerValidator),
+        Arc::new(global_id::RuSnilsValidator),
+        Arc::new(global_id::RuInnValidator),
+        Arc::new(global_id::UaRnokppValidator),
+        Arc::new(global_id::KzIinValidator),
+        Arc::new(global_id::CaSinValidator),
+        Arc::new(global_id::BrCpfValidator),
+        Arc::new(global_id::InAadhaarValidator),
+        Arc::new(global_id::ChAhvValidator),
+        Arc::new(global_id::UkNhsValidator),
+        Arc::new(global_id::ImeiValidator),
         Arc::new(contacts::EmailValidator),
         Arc::new(contacts::PhoneE164Validator),
+        Arc::new(device_pii::VinValidator),
+        Arc::new(device_pii::BankingPinValidator),
+        Arc::new(device_pii::ImsiValidator),
+        Arc::new(device_pii::MacAddressValidator),
+        Arc::new(device_pii::PublicIpv4Validator),
+        Arc::new(device_pii::GpsCoordsValidator),
+        Arc::new(device_pii::DobValidator),
     ];
 
     list.into_iter().map(|v| (v.id().to_string(), v)).collect()

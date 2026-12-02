@@ -139,8 +139,8 @@ impl Validator for IbanMod97Validator {
     }
 
     fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
-        let s = normalize_alnum(candidate);
-        if s.len() < 15 || s.len() > 34 {
+        let mut s = normalize_alnum(candidate);
+        if s.len() < 15 {
             return ValidationStatus::Invalid;
         }
         let bytes = s.as_bytes();
@@ -152,11 +152,24 @@ impl Validator for IbanMod97Validator {
             return ValidationStatus::Invalid;
         }
         let country = &s[..2];
-        if let Some(expected_len) = iban_country_length(country) {
-            if s.len() != expected_len {
-                return ValidationStatus::Invalid;
+        let Some(expected_len) = iban_country_length(country) else {
+            return ValidationStatus::Invalid;
+        };
+        if s.len() > expected_len && candidate.chars().any(|c| c.is_whitespace()) {
+            let mut trimmed = candidate.trim();
+            while let Some((head, _tail)) = trimmed.rsplit_once(char::is_whitespace) {
+                let head_norm = normalize_alnum(head);
+                if head_norm.len() == expected_len {
+                    s = head_norm;
+                    break;
+                }
+                if head_norm.len() < expected_len {
+                    break;
+                }
+                trimmed = head.trim_end();
             }
-        } else {
+        }
+        if s.len() != expected_len || s.len() > 34 {
             return ValidationStatus::Invalid;
         }
         if !s[4..].bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -250,6 +263,29 @@ fn iban_country_length(country: &str) -> Option<usize> {
         "AE" => Some(23),
         "GB" => Some(22),
         "UA" => Some(29),
+        "BI" => Some(27),
+        "DJ" => Some(27),
+        "EG" => Some(29),
+        "FK" => Some(18),
+        "FO" => Some(18),
+        "GL" => Some(18),
+        "HN" => Some(28),
+        "IQ" => Some(23),
+        "LY" => Some(25),
+        "MN" => Some(20),
+        "NI" => Some(28),
+        "OM" => Some(23),
+        "RU" => Some(33),
+        "SC" => Some(31),
+        "SD" => Some(18),
+        "SO" => Some(23),
+        "ST" => Some(25),
+        "SV" => Some(28),
+        "TL" => Some(23),
+        "VA" => Some(22),
+        "VG" => Some(24),
+        "XK" => Some(20),
+        "YE" => Some(30),
         _ => None,
     }
 }
@@ -285,6 +321,68 @@ impl Validator for UsAbaValidator {
             return ValidationStatus::SyntheticTest;
         }
         ValidationStatus::Valid
+    }
+}
+
+pub struct PciTrack1Validator;
+
+impl Validator for PciTrack1Validator {
+    fn id(&self) -> &'static str {
+        "pci_track1"
+    }
+
+    fn validate(&self, candidate: &str, ctx: &ValidationContext<'_>) -> ValidationStatus {
+        let Some(rest) = candidate.strip_prefix("%B") else {
+            return ValidationStatus::Invalid;
+        };
+        let rest = rest.strip_suffix('?').unwrap_or(rest);
+        let mut parts = rest.splitn(3, '^');
+        let (Some(pan), Some(name), Some(tail)) = (parts.next(), parts.next(), parts.next()) else {
+            return ValidationStatus::Invalid;
+        };
+        if !(13..=19).contains(&pan.len())
+            || !pan.bytes().all(|b| b.is_ascii_digit())
+            || name.len() < 2
+            || name.len() > 26
+            || tail.len() < 7
+        {
+            return ValidationStatus::Invalid;
+        }
+        let exp_month: u32 = tail[2..4].parse().unwrap_or(0);
+        if !(1..=12).contains(&exp_month) {
+            return ValidationStatus::Invalid;
+        }
+        LuhnPanValidator.validate(pan, ctx)
+    }
+}
+
+pub struct PciTrack2Validator;
+
+impl Validator for PciTrack2Validator {
+    fn id(&self) -> &'static str {
+        "pci_track2"
+    }
+
+    fn validate(&self, candidate: &str, ctx: &ValidationContext<'_>) -> ValidationStatus {
+        let Some(rest) = candidate.strip_prefix(';') else {
+            return ValidationStatus::Invalid;
+        };
+        let rest = rest.strip_suffix('?').unwrap_or(rest);
+        let Some((pan, tail)) = rest.split_once('=').or_else(|| rest.split_once('D')) else {
+            return ValidationStatus::Invalid;
+        };
+        if !(13..=19).contains(&pan.len())
+            || !pan.bytes().all(|b| b.is_ascii_digit())
+            || tail.len() < 7
+            || !tail[..7].bytes().all(|b| b.is_ascii_digit())
+        {
+            return ValidationStatus::Invalid;
+        }
+        let exp_month: u32 = tail[2..4].parse().unwrap_or(0);
+        if !(1..=12).contains(&exp_month) {
+            return ValidationStatus::Invalid;
+        }
+        LuhnPanValidator.validate(pan, ctx)
     }
 }
 
@@ -338,6 +436,23 @@ mod tests {
             v.validate("PL61 1090 1014 0000 0712 1981 2874", &ctx(false)),
             ValidationStatus::Valid
         );
+        // P1-8: IBAN with trailing word + missing SWIFT countries (XK, VA, VG)
+        assert_eq!(
+            v.validate("PL61 1090 1014 0000 0712 1981 2874 BANK", &ctx(false)),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            v.validate("XK051212012345678906", &ctx(false)),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            v.validate("VA59001123000012345678", &ctx(false)),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            v.validate("VG96VPVG0000012345678901", &ctx(false)),
+            ValidationStatus::Valid
+        );
         assert_eq!(
             v.validate("PL61 1090 1014 0000 0712 1981 2875", &ctx(false)),
             ValidationStatus::Invalid
@@ -361,6 +476,45 @@ mod tests {
         );
         assert_eq!(
             v.validate("011000015", &ctx(false)),
+            ValidationStatus::SyntheticTest
+        );
+    }
+
+    #[test]
+    fn pci_track1_and_track2_valid_invalid_synthetic() {
+        let t1 = PciTrack1Validator;
+        assert_eq!(
+            t1.validate("%B4532015112830366^DOE/JOHN^281210100000000?", &ctx(false)),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            t1.validate("%B4532015112830367^DOE/JOHN^281210100000000?", &ctx(false)),
+            ValidationStatus::Invalid
+        );
+        assert_eq!(
+            t1.validate("%B4532015112830366^DOE/JOHN^281310100000000?", &ctx(false)),
+            ValidationStatus::Invalid
+        );
+        assert_eq!(
+            t1.validate("%B4242424242424242^TEST/USER^281210100000000?", &ctx(false)),
+            ValidationStatus::SyntheticTest
+        );
+
+        let t2 = PciTrack2Validator;
+        assert_eq!(
+            t2.validate(";4532015112830366=281210100000000?", &ctx(false)),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            t2.validate(";4532015112830366D281210100000000?", &ctx(false)),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            t2.validate(";4532015112830367=281210100000000?", &ctx(false)),
+            ValidationStatus::Invalid
+        );
+        assert_eq!(
+            t2.validate(";4242424242424242=281210100000000?", &ctx(false)),
             ValidationStatus::SyntheticTest
         );
     }

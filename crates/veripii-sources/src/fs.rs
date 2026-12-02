@@ -1,8 +1,9 @@
+use std::collections::VecDeque;
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-use ignore::WalkBuilder;
+use ignore::{Walk, WalkBuilder};
 use veripii_core::{Location, ScanUnit, Source, SourceError};
 
 use crate::binary::{detect_dangerous_binary, is_probably_binary};
@@ -38,7 +39,6 @@ impl Source for FsSource {
             )));
         }
 
-        let mut units = Vec::new();
         let walker = WalkBuilder::new(&self.root)
             .hidden(false)
             .follow_links(false)
@@ -49,30 +49,105 @@ impl Source for FsSource {
             .filter_entry(|entry| !is_ignored_dir_or_file(entry.path()))
             .build();
 
-        for entry_res in walker {
+        Ok(Box::new(FsStreamIter {
+            walker,
+            pending: VecDeque::new(),
+            max_file_size_bytes: self.max_file_size_bytes,
+        }))
+    }
+}
+
+struct FsStreamIter {
+    walker: Walk,
+    pending: VecDeque<Result<ScanUnit, SourceError>>,
+    max_file_size_bytes: u64,
+}
+
+impl Iterator for FsStreamIter {
+    type Item = Result<ScanUnit, SourceError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(item) = self.pending.pop_front() {
+                return Some(item);
+            }
+            let entry_res = self.walker.next()?;
             let entry = match entry_res {
                 Ok(e) => e,
-                Err(e) => {
-                    units.push(Err(SourceError::Config(e.to_string())));
-                    continue;
-                }
+                Err(e) => return Some(Err(SourceError::Config(e.to_string()))),
             };
             if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                 continue;
             }
             let path = entry.path().to_path_buf();
-            match read_path_unit(&path, self.max_file_size_bytes) {
-                Ok(Some(unit)) => units.push(Ok(unit)),
-                Ok(None) => {}
-                Err(e) => units.push(Err(e)),
+            match read_path_units(&path, self.max_file_size_bytes) {
+                Ok(file_units) => {
+                    for u in file_units {
+                        self.pending.push_back(Ok(u));
+                    }
+                }
+                Err(e) => return Some(Err(e)),
             }
         }
-
-        Ok(Box::new(units.into_iter()))
     }
 }
 
-fn read_path_unit(path: &Path, max_bytes: u64) -> Result<Option<ScanUnit>, SourceError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Utf16Encoding {
+    Le,
+    Be,
+}
+
+fn detect_utf16(head: &[u8]) -> Option<Utf16Encoding> {
+    if head.starts_with(&[0xFF, 0xFE]) {
+        return Some(Utf16Encoding::Le);
+    }
+    if head.starts_with(&[0xFE, 0xFF]) {
+        return Some(Utf16Encoding::Be);
+    }
+    if head.len() < 8 {
+        return None;
+    }
+    let pairs = head.len() / 2;
+    let mut even_zero = 0usize;
+    let mut odd_zero = 0usize;
+    for pair in head.as_chunks::<2>().0 {
+        if pair[0] == 0 {
+            even_zero += 1;
+        }
+        if pair[1] == 0 {
+            odd_zero += 1;
+        }
+    }
+    if odd_zero * 10 >= pairs * 4 && even_zero * 10 <= pairs {
+        return Some(Utf16Encoding::Le);
+    }
+    if even_zero * 10 >= pairs * 4 && odd_zero * 10 <= pairs {
+        return Some(Utf16Encoding::Be);
+    }
+    None
+}
+
+fn decode_utf16_bytes(raw: &[u8], enc: Utf16Encoding) -> Option<Vec<u8>> {
+    let body = if raw.starts_with(&[0xFF, 0xFE]) || raw.starts_with(&[0xFE, 0xFF]) {
+        &raw[2..]
+    } else {
+        raw
+    };
+    let units: Vec<u16> = body
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| match enc {
+            Utf16Encoding::Le => u16::from_le_bytes([c[0], c[1]]),
+            Utf16Encoding::Be => u16::from_be_bytes([c[0], c[1]]),
+        })
+        .collect();
+    let decoded = String::from_utf16(&units).ok()?;
+    Some(decoded.into_bytes())
+}
+
+fn read_path_units(path: &Path, chunk_bytes: u64) -> Result<Vec<ScanUnit>, SourceError> {
     let meta = std::fs::metadata(path)?;
     let size = meta.len();
 
@@ -82,7 +157,7 @@ fn read_path_unit(path: &Path, max_bytes: u64) -> Result<Option<ScanUnit>, Sourc
     let head_slice = &head[..n];
 
     if let Some(kind) = detect_dangerous_binary(path, head_slice) {
-        return Ok(Some(ScanUnit::BinaryArtifact {
+        return Ok(vec![ScanUnit::BinaryArtifact {
             location: Location {
                 path: path.to_path_buf(),
                 line: None,
@@ -92,40 +167,124 @@ fn read_path_unit(path: &Path, max_bytes: u64) -> Result<Option<ScanUnit>, Sourc
             },
             detected_kind: kind,
             size_bytes: size,
-        }));
+        }]);
     }
 
-    if size > max_bytes || is_probably_binary(head_slice) {
-        return Ok(None);
+    if let Some(enc) = detect_utf16(head_slice) {
+        let mut raw = Vec::with_capacity(size as usize);
+        raw.extend_from_slice(head_slice);
+        file.read_to_end(&mut raw)?;
+        if let Some(utf8) = decode_utf16_bytes(&raw, enc) {
+            return Ok(vec![ScanUnit::Text {
+                location: Location {
+                    path: path.to_path_buf(),
+                    line: None,
+                    column: None,
+                    commit_oid: None,
+                    is_binary: false,
+                },
+                content: utf8,
+                added_lines: None,
+            }]);
+        }
     }
 
-    let mut content = Vec::with_capacity(size as usize);
-    content.extend_from_slice(head_slice);
-    file.read_to_end(&mut content)?;
+    if is_probably_binary(head_slice) {
+        return Ok(vec![ScanUnit::Skipped {
+            location: Location {
+                path: path.to_path_buf(),
+                line: None,
+                column: None,
+                commit_oid: None,
+                is_binary: true,
+            },
+            reason: "binary".to_string(),
+        }]);
+    }
 
-    Ok(Some(ScanUnit::Text {
-        location: Location {
-            path: path.to_path_buf(),
-            line: None,
-            column: None,
-            commit_oid: None,
-            is_binary: false,
-        },
-        content,
-        added_lines: None,
-    }))
+    if size <= chunk_bytes {
+        let mut content = Vec::with_capacity(size as usize);
+        content.extend_from_slice(head_slice);
+        file.read_to_end(&mut content)?;
+        return Ok(vec![ScanUnit::Text {
+            location: Location {
+                path: path.to_path_buf(),
+                line: None,
+                column: None,
+                commit_oid: None,
+                is_binary: false,
+            },
+            content,
+            added_lines: None,
+        }]);
+    }
+
+    // Large text file: stream line-aligned chunks from the beginning so line numbers stay exact
+    drop(file);
+    let mut reader = BufReader::new(File::open(path)?);
+    let limit = (chunk_bytes as usize).max(1024);
+    let mut out = Vec::new();
+    let mut buf = Vec::with_capacity(limit);
+    let mut chunk_start_line: u32 = 1;
+    let mut current_line: u32 = 1;
+    let mut line_buf = Vec::new();
+
+    loop {
+        line_buf.clear();
+        let bytes_read = reader.read_until(b'\n', &mut line_buf)?;
+        if bytes_read == 0 {
+            break;
+        }
+        if !buf.is_empty() && buf.len() + line_buf.len() > limit {
+            out.push(ScanUnit::Text {
+                location: Location {
+                    path: path.to_path_buf(),
+                    line: Some(chunk_start_line),
+                    column: None,
+                    commit_oid: None,
+                    is_binary: false,
+                },
+                content: std::mem::take(&mut buf),
+                added_lines: None,
+            });
+            chunk_start_line = current_line;
+        }
+        buf.extend_from_slice(&line_buf);
+        current_line = current_line.saturating_add(1);
+    }
+
+    if !buf.is_empty() {
+        out.push(ScanUnit::Text {
+            location: Location {
+                path: path.to_path_buf(),
+                line: Some(chunk_start_line),
+                column: None,
+                commit_oid: None,
+                is_binary: false,
+            },
+            content: buf,
+            added_lines: None,
+        });
+    }
+
+    Ok(out)
 }
 
 pub(crate) fn is_ignored_dir_or_file(path: &Path) -> bool {
+    for comp in path.components() {
+        if let std::path::Component::Normal(os) = comp
+            && let Some(seg) = os.to_str()
+            && matches!(
+                seg,
+                ".git" | "node_modules" | "vendor" | "target" | ".venv" | "__pycache__"
+            )
+        {
+            return true;
+        }
+    }
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    if matches!(
-        name,
-        ".git" | "node_modules" | "vendor" | "target" | ".venv" | "__pycache__"
-    ) {
-        return true;
-    }
     if matches!(
         name,
         "Cargo.lock" | "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml" | "poetry.lock"
@@ -191,8 +350,10 @@ mod tests {
             )
         });
         let has_ignored = units.iter().any(|u| match u {
-            ScanUnit::Text { location, .. } => location.path.ends_with("ignored.txt"),
-            ScanUnit::BinaryArtifact { location, .. } => location.path.ends_with("ignored.txt"),
+            ScanUnit::Text { location, .. }
+            | ScanUnit::DiffLines { location, .. }
+            | ScanUnit::BinaryArtifact { location, .. }
+            | ScanUnit::Skipped { location, .. } => location.path.ends_with("ignored.txt"),
         });
 
         assert!(has_sqlite);
@@ -202,5 +363,73 @@ mod tests {
         )));
         assert!(is_ignored_dir_or_file(Path::new("app.min.js")));
         assert!(is_ignored_dir_or_file(Path::new("bundle.min.css")));
+    }
+
+    #[test]
+    fn p1_1_decodes_utf16_le_and_be_and_reads_large_files_in_chunks() {
+        let dir = tempdir().unwrap();
+
+        // UTF-16LE with BOM
+        let mut utf16_le = vec![0xFF, 0xFE];
+        for u in "card=4532015112830366\n".encode_utf16() {
+            utf16_le.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(dir.path().join("le.txt"), utf16_le).unwrap();
+
+        // UTF-16BE with BOM
+        let mut utf16_be = vec![0xFE, 0xFF];
+        for u in "card=4532015112830366\n".encode_utf16() {
+            utf16_be.extend_from_slice(&u.to_be_bytes());
+        }
+        std::fs::write(dir.path().join("be.txt"), utf16_be).unwrap();
+
+        // Large file > max_bytes (use max_bytes = 512, file ~2KB)
+        let mut large = String::new();
+        for i in 1..=40 {
+            large.push_str(&format!("line {i:03}: clean padding text here\n"));
+        }
+        large.push_str("line 041: card=4532015112830366\n");
+        std::fs::write(dir.path().join("large.txt"), &large).unwrap();
+
+        // Non-text binary file -> must emit ScanUnit::Skipped (not silent)
+        let mut bin = vec![0x00, 0x01, 0x02, 0x03, 0x00, 0xFF, 0xFE, 0x00];
+        bin.extend_from_slice(&[0u8; 64]);
+        std::fs::write(dir.path().join("blob.bin"), bin).unwrap();
+
+        let src = FsSource::new(dir.path(), Some(512));
+        let units: Vec<ScanUnit> = src.stream().unwrap().map(|r| r.unwrap()).collect();
+
+        let has_le = units.iter().any(|u| {
+            matches!(u, ScanUnit::Text { location, content, .. }
+                if location.path.ends_with("le.txt")
+                && String::from_utf8_lossy(content).contains("4532015112830366"))
+        });
+        assert!(has_le, "UTF-16LE file must be decoded and scanned");
+
+        let has_be = units.iter().any(|u| {
+            matches!(u, ScanUnit::Text { location, content, .. }
+                if location.path.ends_with("be.txt")
+                && String::from_utf8_lossy(content).contains("4532015112830366"))
+        });
+        assert!(has_be, "UTF-16BE file must be decoded and scanned");
+
+        let has_large = units.iter().any(|u| {
+            matches!(u, ScanUnit::Text { location, content, .. }
+                if location.path.ends_with("large.txt")
+                && String::from_utf8_lossy(content).contains("4532015112830366"))
+        });
+        assert!(
+            has_large,
+            "large file > max_bytes must be chunked and scanned"
+        );
+
+        let has_skipped = units.iter().any(|u| {
+            matches!(u, ScanUnit::Skipped { location, reason }
+                if location.path.ends_with("blob.bin") && reason == "binary")
+        });
+        assert!(
+            has_skipped,
+            "non-text binary file must emit ScanUnit::Skipped"
+        );
     }
 }
