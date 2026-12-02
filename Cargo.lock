@@ -854,6 +854,7 @@ dependencies = [
  "base64",
  "blake3",
  "bstr",
+ "getrandom",
  "globset",
  "regex",
  "serde",
@@ -877,6 +878,7 @@ dependencies = [
 name = "veripii-rules"
 version = "0.1.0"
 dependencies = [
+ "globset",
  "regex",
  "serde",
  "thiserror",

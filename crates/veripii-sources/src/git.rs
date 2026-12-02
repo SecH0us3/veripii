@@ -22,6 +22,7 @@ const GIT_SAFE_CONFIG_ARGS: &[&str] = &[
 
 pub trait GitBackend: Send + Sync {
     fn verify_commit(&self, repo: &Path, rev: &str) -> Result<String, SourceError>;
+    fn is_single_commit(&self, repo: &Path) -> Result<bool, SourceError>;
     fn merge_base(&self, repo: &Path, base: &str, head: &str) -> Result<String, SourceError>;
     fn log_commits(&self, repo: &Path, range: &str) -> Result<Vec<(String, Vec<u8>)>, SourceError>;
     fn show_commit_patch(&self, repo: &Path, oid: &str) -> Result<Vec<u8>, SourceError>;
@@ -58,6 +59,15 @@ impl GitBackend for CliGitBackend {
             ))),
             Err(e) => Err(e),
         }
+    }
+
+    fn is_single_commit(&self, repo: &Path) -> Result<bool, SourceError> {
+        let out = self.run_git(repo, &["rev-list", "--count", "HEAD"])?;
+        let count = String::from_utf8_lossy(&out)
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0);
+        Ok(count <= 1)
     }
 
     fn merge_base(&self, repo: &Path, base: &str, head: &str) -> Result<String, SourceError> {
@@ -145,13 +155,19 @@ impl Source for GitDiffSource {
     fn stream(
         &self,
     ) -> Result<Box<dyn Iterator<Item = Result<ScanUnit, SourceError>> + Send>, SourceError> {
+        let single_or_new = self.base_ref.is_empty()
+            || (self.base_ref == "HEAD~1" && self.backend.is_single_commit(&self.repo_path)?);
         let units = match self.mode {
             GitDiffMode::PerCommit => {
                 self.backend
-                    .verify_commit(&self.repo_path, &self.base_ref)?;
-                self.backend
                     .verify_commit(&self.repo_path, &self.head_ref)?;
-                let range = format!("{}..{}", self.base_ref, self.head_ref);
+                let range = if single_or_new {
+                    self.head_ref.clone()
+                } else {
+                    self.backend
+                        .verify_commit(&self.repo_path, &self.base_ref)?;
+                    format!("{}..{}", self.base_ref, self.head_ref)
+                };
                 let commits = self.backend.log_commits(&self.repo_path, &range)?;
                 let mut all_units = Vec::new();
                 for (oid, msg) in commits {
@@ -179,13 +195,18 @@ impl Source for GitDiffSource {
             }
             GitDiffMode::NetDiff => {
                 self.backend
-                    .verify_commit(&self.repo_path, &self.base_ref)?;
-                self.backend
                     .verify_commit(&self.repo_path, &self.head_ref)?;
-                let mb =
+                let range = if single_or_new {
+                    const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+                    format!("{EMPTY_TREE}..{}", self.head_ref)
+                } else {
                     self.backend
-                        .merge_base(&self.repo_path, &self.base_ref, &self.head_ref)?;
-                let range = format!("{mb}..{}", self.head_ref);
+                        .verify_commit(&self.repo_path, &self.base_ref)?;
+                    let mb =
+                        self.backend
+                            .merge_base(&self.repo_path, &self.base_ref, &self.head_ref)?;
+                    format!("{mb}..{}", self.head_ref)
+                };
                 let raw = self.backend.diff_patches(&self.repo_path, &[&range])?;
                 let prefix = format!("{}:", self.head_ref);
                 parse_unified_diff(&raw, None, &prefix, &|spec| {
@@ -678,6 +699,11 @@ impl Source for GitHistorySource {
     fn stream(
         &self,
     ) -> Result<Box<dyn Iterator<Item = Result<ScanUnit, SourceError>> + Send>, SourceError> {
+        if let Ok(shallow_raw) = self.run_git(&["rev-parse", "--is-shallow-repository"])
+            && String::from_utf8_lossy(&shallow_raw).trim() == "true"
+        {
+            eprintln!("WARNING: repository is a shallow clone; --all-history scan is incomplete");
+        }
         let mut msg_units = Vec::new();
 
         // 1. Сканируем commit messages всех коммитов (разделитель NUL)
@@ -1113,5 +1139,31 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(30))
             .expect("GitHistorySource::stream deadlocked or timed out on 5000 blobs");
         assert!(count >= 5000, "expected >= 5000 units, got {count}");
+    }
+
+    #[test]
+    fn p1_11_single_commit_repo_and_vendor_dir_in_git() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-b", "main"]);
+        git(repo, &["config", "user.email", "test@example.com"]);
+        git(repo, &["config", "user.name", "Tester"]);
+
+        std::fs::create_dir_all(repo.join("vendor")).unwrap();
+        std::fs::write(repo.join("vendor/lib.rs"), "card=4532015112830366\n").unwrap();
+        std::fs::write(repo.join("app.rs"), "card=4532015112830366\n").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "only commit"]);
+
+        let src = GitDiffSource::new(repo, "HEAD~1", "HEAD", GitDiffMode::PerCommit);
+        let units: Vec<ScanUnit> = src.stream().unwrap().map(|r| r.unwrap()).collect();
+        assert!(
+            units.iter().any(|u| matches!(u, ScanUnit::Text { location, .. } if location.path == Path::new("app.rs"))),
+            "single-commit repo must scan root commit"
+        );
+        assert!(
+            !units.iter().any(|u| matches!(u, ScanUnit::Text { location, .. } if location.path == Path::new("vendor/lib.rs"))),
+            "vendor/lib.rs must be ignored in git just like fs"
+        );
     }
 }

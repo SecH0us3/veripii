@@ -68,9 +68,10 @@ impl<V: Verifier> Verifier for GuardedVerifier<V> {
 
             let budget_exceeded =
                 self.config.max_calls > 0 && st.calls_made >= self.config.max_calls;
-            if budget_exceeded
-                || started.elapsed() >= Duration::from_millis(self.config.total_timeout_ms)
-            {
+            if budget_exceeded {
+                return Err(VerifyError::BudgetExceeded);
+            }
+            if started.elapsed() >= Duration::from_millis(self.config.total_timeout_ms) {
                 return Ok(fallback_decision());
             }
             st.calls_made += 1;
@@ -154,10 +155,11 @@ mod tests {
         assert_eq!(d2.reason_code, ReasonCode::RealData);
         assert_eq!(guarded.inner.0.load(Ordering::SeqCst), 2);
 
-        // 3-й и 4-й уникальные запросы -> превышение бюджета -> FallbackTimeout (p=0.5 -> Warn)
-        let d3 = guarded.verify(&make_req(3)).unwrap();
-        assert_eq!(d3.reason_code, ReasonCode::FallbackTimeout);
-        assert_eq!(d3.p_real_pii, 0.5);
+        // 3-й и 4-й уникальные запросы -> превышение бюджета -> Err(VerifyError::BudgetExceeded)
+        assert!(matches!(
+            guarded.verify(&make_req(3)),
+            Err(VerifyError::BudgetExceeded)
+        ));
         assert_eq!(guarded.inner.0.load(Ordering::SeqCst), 2);
     }
 }

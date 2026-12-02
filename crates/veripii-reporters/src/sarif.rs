@@ -1,5 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
+use std::path::Path;
 
 use serde::Serialize;
 use veripii_core::{Finding, ReportError, Reporter, ScanSummary, Verdict};
@@ -56,8 +57,17 @@ struct SarifResult<'a> {
     level: &'static str,
     message: SarifMessage,
     locations: Vec<SarifLocation>,
+    partial_fingerprints: BTreeMap<&'static str, String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     suppressions: Vec<SarifSuppression>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    properties: Option<SarifProperties>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifProperties {
+    commit_oid: String,
 }
 
 #[derive(Serialize)]
@@ -98,6 +108,32 @@ struct SarifSuppression {
     justification: String,
 }
 
+fn encode_sarif_uri(path: &Path) -> String {
+    let mut cleaned = Vec::new();
+    for comp in path.components() {
+        if comp != std::path::Component::CurDir {
+            cleaned.push(comp.as_os_str().to_string_lossy().into_owned());
+        }
+    }
+    let joined = if cleaned.is_empty() {
+        path.to_string_lossy().into_owned()
+    } else {
+        cleaned.join("/")
+    }
+    .replace('\\', "/");
+
+    let mut encoded = String::with_capacity(joined.len());
+    for byte in joined.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                encoded.push(byte as char)
+            }
+            other => encoded.push_str(&format!("%{other:02X}")),
+        }
+    }
+    encoded
+}
+
 impl<W: Write> Reporter for SarifReporter<W> {
     fn write_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
         self.findings.push(finding.clone());
@@ -123,7 +159,11 @@ impl<W: Write> Reporter for SarifReporter<W> {
                 };
                 let suppressions = match f.verdict {
                     Verdict::Ignored | Verdict::SuppressedByAi => vec![SarifSuppression {
-                        kind: "inSource",
+                        kind: if f.inline_allowed == Some(true) {
+                            "inSource"
+                        } else {
+                            "external"
+                        },
                         justification: f
                             .suppression_reason
                             .clone()
@@ -134,6 +174,12 @@ impl<W: Write> Reporter for SarifReporter<W> {
                 let region = f.location.line.map(|l| SarifRegion {
                     start_line: l.max(1),
                     start_column: f.location.column,
+                });
+                let mut partial_fingerprints = BTreeMap::new();
+                partial_fingerprints
+                    .insert("primaryLocationLineHash", f.redacted.fingerprint.clone());
+                let properties = f.location.commit_oid.as_ref().map(|oid| SarifProperties {
+                    commit_oid: oid.clone(),
                 });
                 SarifResult {
                     rule_id: &f.rule_id,
@@ -147,12 +193,14 @@ impl<W: Write> Reporter for SarifReporter<W> {
                     locations: vec![SarifLocation {
                         physical_location: SarifPhysicalLocation {
                             artifact_location: SarifArtifactLocation {
-                                uri: f.location.path.to_string_lossy().into_owned(),
+                                uri: encode_sarif_uri(&f.location.path),
                             },
                             region,
                         },
                     }],
+                    partial_fingerprints,
                     suppressions,
+                    properties,
                 }
             })
             .collect();
@@ -241,5 +289,47 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&sarif_str).unwrap();
         assert_eq!(parsed["version"], "2.1.0");
         assert_eq!(parsed["runs"][0]["results"][0]["level"], "error");
+    }
+
+    #[test]
+    fn p1_13_sarif_encodes_uri_sets_external_suppression_commit_and_partial_fingerprints() {
+        let secret = SensitiveText::new("alice@acme-corp.io");
+        let f = Finding {
+            rule_id: "contact.email".to_string(),
+            category: CategoryId::CONTACT,
+            verdict: Verdict::SuppressedByAi,
+            location: Location {
+                path: PathBuf::from("./src/my file#1.rs"),
+                line: Some(7),
+                column: Some(2),
+                commit_oid: Some("abc123".to_string()),
+                is_binary: false,
+            },
+            redacted: RedactedMatch::from_raw("contact.email", &secret, false),
+            ai_decision: None,
+            suppression_reason: Some("test_fixture".to_string()),
+            inline_allowed: None,
+        };
+        let mut summary = ScanSummary::default();
+        summary.record_finding(&f);
+        let mut buf = Vec::new();
+        {
+            let mut r = SarifReporter::new(&mut buf);
+            r.write_finding(&f).unwrap();
+            r.finish(&summary).unwrap();
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_str(&String::from_utf8(buf).unwrap()).unwrap();
+        let res = &parsed["runs"][0]["results"][0];
+        assert_eq!(res["suppressions"][0]["kind"], "external");
+        assert_eq!(
+            res["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "src/my%20file%231.rs"
+        );
+        assert_eq!(res["properties"]["commitOid"], "abc123");
+        assert_eq!(
+            res["partialFingerprints"]["primaryLocationLineHash"],
+            f.redacted.fingerprint
+        );
     }
 }

@@ -69,6 +69,9 @@ where
             return Ok((pr.base.sha, pr.head.sha));
         }
         if let (Some(before), Some(after)) = (evt.before, evt.after) {
+            if is_all_zeros_sha(&before) {
+                return Ok((String::new(), after));
+            }
             return Ok((before, after));
         }
         return Err(SourceError::Config(
@@ -87,8 +90,10 @@ where
         }
         if let Some(before) = env_get("CI_COMMIT_BEFORE_SHA")
             && !before.is_empty()
-            && before != "0000000000000000000000000000000000000000"
         {
+            if is_all_zeros_sha(&before) {
+                return Ok((String::new(), head));
+            }
             return Ok((before, head));
         }
         return Err(SourceError::Config(
@@ -100,6 +105,10 @@ where
     Err(SourceError::Config(
         "not running inside recognized CI environment (GitHub Actions / GitLab CI)".to_string(),
     ))
+}
+
+fn is_all_zeros_sha(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b == b'0')
 }
 
 #[cfg(test)]
@@ -136,5 +145,33 @@ mod tests {
                 .unwrap();
         assert_eq!(b, "base999");
         assert_eq!(h, "head888");
+    }
+
+    #[test]
+    fn p1_11_all_zero_before_sha_on_new_branch_is_handled_for_github_and_gitlab() {
+        let mut gh_env = HashMap::new();
+        gh_env.insert("GITHUB_ACTIONS", "true");
+        gh_env.insert("GITHUB_EVENT_PATH", "/tmp/evt.json");
+        let gh_json = r#"{"before":"0000000000000000000000000000000000000000","after":"abc123"}"#;
+        let (b, h) = detect_ci_range_with(
+            |k| gh_env.get(k).map(|s| s.to_string()),
+            |_| Ok(gh_json.to_string()),
+        )
+        .unwrap();
+        assert_eq!(b, "");
+        assert_eq!(h, "abc123");
+
+        let mut gl_env = HashMap::new();
+        gl_env.insert("GITLAB_CI", "true");
+        gl_env.insert(
+            "CI_COMMIT_BEFORE_SHA",
+            "0000000000000000000000000000000000000000",
+        );
+        gl_env.insert("CI_COMMIT_SHA", "def456");
+        let (gb, gh) =
+            detect_ci_range_with(|k| gl_env.get(k).map(|s| s.to_string()), |_| unreachable!())
+                .unwrap();
+        assert_eq!(gb, "");
+        assert_eq!(gh, "def456");
     }
 }

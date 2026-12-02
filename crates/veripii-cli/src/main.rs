@@ -201,9 +201,9 @@ enum ScanTarget {
         base: Option<String>,
         #[arg(long)]
         head: Option<String>,
-        #[arg(long, value_enum, default_value_t = CliGitMode::Commits)]
-        mode: CliGitMode,
-        #[arg(long)]
+        #[arg(long, value_enum)]
+        mode: Option<CliGitMode>,
+        #[arg(long, conflicts_with_all = ["base", "head", "mode"])]
         all_history: bool,
     },
     /// Scan data piped via stdin
@@ -488,7 +488,7 @@ fn resolve_source(
                 let opts = SourceOptions {
                     base_ref: base.clone(),
                     head_ref: head.clone(),
-                    diff_mode: Some((*mode).into()),
+                    diff_mode: Some(mode.unwrap_or(CliGitMode::Commits).into()),
                     ..SourceOptions::default()
                 };
                 let target_str = format!("git://{}", repo.display());

@@ -250,15 +250,20 @@ fn read_path_units(path: &Path, chunk_bytes: u64) -> Result<Vec<ScanUnit>, Sourc
 }
 
 pub(crate) fn is_ignored_dir_or_file(path: &Path) -> bool {
+    for comp in path.components() {
+        if let std::path::Component::Normal(os) = comp
+            && let Some(seg) = os.to_str()
+            && matches!(
+                seg,
+                ".git" | "node_modules" | "vendor" | "target" | ".venv" | "__pycache__"
+            )
+        {
+            return true;
+        }
+    }
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    if matches!(
-        name,
-        ".git" | "node_modules" | "vendor" | "target" | ".venv" | "__pycache__"
-    ) {
-        return true;
-    }
     if matches!(
         name,
         "Cargo.lock" | "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml" | "poetry.lock"

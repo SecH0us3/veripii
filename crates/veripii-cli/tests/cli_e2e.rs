@@ -320,7 +320,7 @@ fn ai_suppresses_test_fixture_and_confirms_prod_even_with_prompt_injection() {
     let sarif: serde_json::Value = serde_json::from_slice(&fix_out.stdout).unwrap();
     assert_eq!(
         sarif["runs"][0]["results"][0]["suppressions"][0]["kind"],
-        "inSource"
+        "external"
     );
 
     // 2. Продакшн CSV с prompt injection -> AI всё равно ставит BLOCK (exit 1)
@@ -883,4 +883,13 @@ fn p1_8_json_keys_iban_with_bank_13_19_pans_and_csv_header_context() {
         stdout.contains("eu.pl_pesel"),
         "CSV header pesel must trigger eu.pl_pesel on line 2: {stdout}"
     );
+}
+
+#[test]
+fn p1_11_all_history_conflicts_with_base_head_and_mode() {
+    let out = Command::new(veripii_bin())
+        .args(["scan", "git", "--all-history", "--base", "main"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
 }

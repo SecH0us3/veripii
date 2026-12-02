@@ -238,35 +238,34 @@ impl ScanEngine {
             });
 
             for (idx, mut item) in uncertain_buffer.into_iter().enumerate() {
-                let within_budget = config.max_ai_calls == 0 || idx < config.max_ai_calls;
-                let verdict = if within_budget {
-                    summary.ai_checked += 1;
-                    let file_path_str = item.finding.location.path.to_string_lossy().to_string();
-                    let req = VerificationRequest {
-                        rule_id: &item.finding.rule_id,
-                        category: &item.finding.category,
-                        file_path: &file_path_str,
-                        context_window: &item.context_window,
-                        context_hash: item.context_hash,
-                    };
-                    match verifier.verify(&req) {
-                        Ok(dec) => {
-                            let v = if dec.p_real_pii >= config.block_threshold {
-                                summary.ai_confirmed += 1;
-                                Verdict::Block
-                            } else if dec.p_real_pii <= config.suppress_threshold {
-                                Verdict::SuppressedByAi
-                            } else {
-                                Verdict::Warn
-                            };
-                            item.finding.ai_decision = Some(dec);
-                            v
-                        }
-                        Err(_) => Verdict::Warn,
+                summary.ai_checked += 1;
+                let file_path_str = item.finding.location.path.to_string_lossy().to_string();
+                let req = VerificationRequest {
+                    rule_id: &item.finding.rule_id,
+                    category: &item.finding.category,
+                    file_path: &file_path_str,
+                    context_window: &item.context_window,
+                    context_hash: item.context_hash,
+                };
+                let verdict = match verifier.verify(&req) {
+                    Ok(dec) => {
+                        let v = if dec.p_real_pii >= config.block_threshold {
+                            summary.ai_confirmed += 1;
+                            Verdict::Block
+                        } else if dec.p_real_pii <= config.suppress_threshold {
+                            Verdict::SuppressedByAi
+                        } else {
+                            Verdict::Warn
+                        };
+                        item.finding.ai_decision = Some(dec);
+                        v
                     }
-                } else {
-                    summary.ai_skipped_budget += 1;
-                    Verdict::Warn
+                    Err(crate::traits::VerifyError::BudgetExceeded) => {
+                        summary.ai_checked = summary.ai_checked.saturating_sub(1);
+                        summary.ai_skipped_budget += 1;
+                        Verdict::Warn
+                    }
+                    Err(_) => Verdict::Warn,
                 };
 
                 item.finding.verdict = verdict;
@@ -1386,5 +1385,95 @@ mod tests {
             25,
             &["social_security".to_string()]
         ));
+    }
+
+    #[test]
+    fn p1_12_single_ai_budget_counter_allows_cached_duplicates() {
+        use crate::model::{ReasonCode, VerificationDecision};
+        use crate::traits::VerifyError;
+        use std::sync::Mutex;
+
+        struct FakeBudgetVerifier {
+            cache: Mutex<HashMap<[u8; 32], VerificationDecision>>,
+            max_calls: usize,
+        }
+        impl Verifier for FakeBudgetVerifier {
+            fn id(&self) -> &'static str {
+                "fake-budget"
+            }
+            fn verify(
+                &self,
+                req: &VerificationRequest<'_>,
+            ) -> Result<VerificationDecision, VerifyError> {
+                let mut cache = self.cache.lock().unwrap();
+                if let Some(d) = cache.get(&req.context_hash) {
+                    return Ok(d.clone());
+                }
+                if cache.len() >= self.max_calls {
+                    return Err(VerifyError::BudgetExceeded);
+                }
+                let d = VerificationDecision {
+                    p_real_pii: 0.95,
+                    reason_code: ReasonCode::RealData,
+                };
+                cache.insert(req.context_hash, d.clone());
+                Ok(d)
+            }
+        }
+
+        // Two identical files (same path & content => same context_hash) + 1 different file
+        let make_unit = |path: &str, email: &str| ScanUnit::Text {
+            location: Location {
+                path: PathBuf::from(path),
+                line: None,
+                column: None,
+                commit_oid: None,
+                is_binary: false,
+            },
+            content: email.as_bytes().to_vec(),
+            added_lines: None,
+        };
+        let src = VecSource(vec![
+            make_unit("src/a.rs", "email=alice@acme-corp.io"),
+            make_unit("src/a.rs", "email=alice@acme-corp.io"),
+            make_unit("src/b.rs", "email=bob@acme-corp.io"),
+        ]);
+        let rule = Rule {
+            id: "contact.email".to_string(),
+            category: CategoryId::CONTACT,
+            description: String::new(),
+            prefilter_literals: vec!["@".to_string()],
+            pattern: Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap(),
+            validator_id: None,
+            context_keywords: vec![],
+            base_verdict: BaseVerdict::Uncertain,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let engine = ScanEngine::new(vec![rule], HashMap::new());
+        let verifier = FakeBudgetVerifier {
+            cache: Mutex::new(HashMap::new()),
+            max_calls: 1,
+        };
+        let cfg = ScanConfig {
+            ai_enabled: true,
+            max_ai_calls: 1,
+            ..ScanConfig::default()
+        };
+        let mut rep = VecReporter::default();
+        let sum = engine
+            .run(&src, &verifier, &SilentProgressSink, &mut rep, &cfg)
+            .unwrap();
+        // Both identical findings in src/a.rs must be confirmed; only src/b.rs hits budget!
+        assert_eq!(
+            sum.ai_confirmed, 2,
+            "cached duplicate must still be verified"
+        );
+        assert_eq!(
+            sum.ai_skipped_budget, 1,
+            "only unique 2nd hash exceeds budget=1"
+        );
     }
 }
