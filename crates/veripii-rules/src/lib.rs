@@ -1270,17 +1270,24 @@ impl RulePack for ContactRulePack {
             Rule {
                 id: "contact.person_full_name".to_string(),
                 category: CategoryId::CONTACT,
-                description: "Popular US & European full name (first + last name)".to_string(),
+                description: "Popular US & European full name (Latin, Cyrillic, Greek; diacritics, hyphens, apostrophes)".to_string(),
                 prefilter_literals: vec![],
                 pattern: Regex::new(
-                    r"\b\p{Lu}\p{Ll}{2,18} (?:(?:van|von|de|del|della|di|du|da|do|dos|das|la|le|der|den) ){0,2}\p{Lu}\p{Ll}{2,20}\b",
+                    r"\b\p{Lu}[\p{Ll}\p{Mn}]{1,20}(?:-\p{Lu}[\p{Ll}\p{Mn}]{1,20})? (?:(?:van|von|de|del|della|degli|di|du|da|do|dos|das|la|le|der|den) ){0,2}(?:(?:[Dd]ell|[DdLlOo])['’])?\p{Lu}(?:[\p{Ll}\p{Mn}]{1,22}|c\p{Lu}[\p{Ll}\p{Mn}]{1,18}|ac\p{Lu}[\p{Ll}\p{Mn}]{1,18})(?:-\p{Lu}[\p{Ll}\p{Mn}]{1,22})?\b",
                 )
                 .unwrap(),
                 validator_id: Some("person_full_name".to_string()),
                 context_keywords: vec![],
                 base_verdict: BaseVerdict::Uncertain,
                 test_cases: RuleTestCases {
-                    positive: vec!["Michael Johnson".to_string(), "Lukas Müller".to_string()],
+                    positive: vec![
+                        "Michael Johnson".to_string(),
+                        "Lukas Müller".to_string(),
+                        "Jean-Pierre Moreau".to_string(),
+                        "Marco D'Angelo".to_string(),
+                        "Елена Соколова".to_string(),
+                        "Νίκος Γεωργίου".to_string(),
+                    ],
                     negative: vec!["Docker Image".to_string()],
                 },
             },

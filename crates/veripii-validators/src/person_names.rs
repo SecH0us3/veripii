@@ -3,8 +3,8 @@ use veripii_core::{ValidationContext, ValidationStatus, Validator};
 pub struct PersonFullNameValidator;
 
 const SURNAME_PARTICLES: &[&str] = &[
-    "da", "das", "de", "del", "della", "den", "der", "di", "do", "dos", "du", "la", "le", "van",
-    "von",
+    "da", "das", "de", "degli", "del", "della", "den", "der", "di", "do", "dos", "du", "la", "le",
+    "van", "von",
 ];
 
 // Strictly sorted ASCII lowercase dictionaries of common US and European given names and surnames.
@@ -654,11 +654,13 @@ const POPULAR_LAST_NAMES: &[&str] = &[
     "almeida",
     "alonso",
     "alvarez",
+    "amico",
     "andersen",
     "anderson",
     "andersson",
     "andre",
     "andrews",
+    "angelo",
     "armstrong",
     "arnaud",
     "arnold",
@@ -720,6 +722,7 @@ const POPULAR_LAST_NAMES: &[&str] = &[
     "cole",
     "coleman",
     "colombo",
+    "connor",
     "conti",
     "cook",
     "cooper",
@@ -762,6 +765,7 @@ const POPULAR_LAST_NAMES: &[&str] = &[
     "fabre",
     "faure",
     "fernandez",
+    "ferrara",
     "ferrari",
     "ferreira",
     "ferrero",
@@ -843,6 +847,7 @@ const POPULAR_LAST_NAMES: &[&str] = &[
     "jackson",
     "jacobs",
     "jaeger",
+    "jager",
     "jansen",
     "janssen",
     "jenkins",
@@ -870,7 +875,9 @@ const POPULAR_LAST_NAMES: &[&str] = &[
     "koch",
     "koehler",
     "koenig",
+    "kohler",
     "koller",
+    "konig",
     "kowalczyk",
     "kowalski",
     "kozlowski",
@@ -880,6 +887,7 @@ const POPULAR_LAST_NAMES: &[&str] = &[
     "krause",
     "krawczyk",
     "krueger",
+    "kruger",
     "kuhn",
     "kumar",
     "kuznetsov",
@@ -900,10 +908,12 @@ const POPULAR_LAST_NAMES: &[&str] = &[
     "lindberg",
     "lindholm",
     "lombardi",
+    "lombardo",
     "long",
     "lopes",
     "lopez",
     "lorenz",
+    "luca",
     "lucas",
     "ludwig",
     "lund",
@@ -911,6 +921,7 @@ const POPULAR_LAST_NAMES: &[&str] = &[
     "macdonald",
     "machado",
     "mack",
+    "macleod",
     "madsen",
     "maier",
     "marchand",
@@ -923,11 +934,13 @@ const POPULAR_LAST_NAMES: &[&str] = &[
     "martins",
     "mason",
     "masson",
+    "matteo",
     "matthews",
     "maurer",
     "mayer",
     "mayr",
     "mazur",
+    "mccarthy",
     "mcdonald",
     "mckay",
     "meier",
@@ -944,12 +957,14 @@ const POPULAR_LAST_NAMES: &[&str] = &[
     "mitchell",
     "moeller",
     "molina",
+    "moller",
     "moore",
     "morales",
     "moreau",
     "moreira",
     "morel",
     "moreno",
+    "moretti",
     "morgan",
     "morin",
     "morris",
@@ -975,12 +990,15 @@ const POPULAR_LAST_NAMES: &[&str] = &[
     "nolan",
     "novak",
     "nowak",
+    "obrien",
     "oliver",
     "olsen",
     "olson",
     "olsson",
+    "oneill",
     "ortega",
     "ortiz",
+    "orto",
     "osborne",
     "otto",
     "owens",
@@ -1028,6 +1046,7 @@ const POPULAR_LAST_NAMES: &[&str] = &[
     "richardson",
     "richter",
     "riley",
+    "rinaldi",
     "rivera",
     "roberts",
     "robertson",
@@ -1055,11 +1074,13 @@ const POPULAR_LAST_NAMES: &[&str] = &[
     "santoro",
     "santos",
     "schaefer",
+    "schafer",
     "schmidt",
     "schmitt",
     "schneider",
     "scholz",
     "schreiber",
+    "schroder",
     "schroeder",
     "schubert",
     "schulte",
@@ -1161,11 +1182,440 @@ const SYNTHETIC_PAIRS: &[(&str, &str)] = &[
     ("max", "mustermann"),
 ];
 
+const POPULAR_CYRILLIC_FIRST_NAMES: &[&str] = &[
+    "александр",
+    "александра",
+    "алексей",
+    "алина",
+    "алиса",
+    "алла",
+    "анастасия",
+    "анатолий",
+    "андрей",
+    "андрій",
+    "анна",
+    "антон",
+    "антонина",
+    "аркадий",
+    "арсен",
+    "артем",
+    "артур",
+    "богдан",
+    "борис",
+    "вадим",
+    "валентин",
+    "валентина",
+    "валерий",
+    "валерия",
+    "василий",
+    "василь",
+    "вера",
+    "вероника",
+    "виктор",
+    "виктория",
+    "виталий",
+    "владимир",
+    "владислав",
+    "владислава",
+    "володимир",
+    "вячеслав",
+    "галина",
+    "геннадий",
+    "георгий",
+    "глеб",
+    "григорий",
+    "даниил",
+    "данил",
+    "дарина",
+    "дарья",
+    "денис",
+    "диана",
+    "дмитрий",
+    "дмитро",
+    "евгений",
+    "евгения",
+    "егор",
+    "екатерина",
+    "елена",
+    "елизавета",
+    "жанна",
+    "зинаида",
+    "зоя",
+    "иван",
+    "игорь",
+    "илья",
+    "инна",
+    "ирина",
+    "карина",
+    "катерина",
+    "кирилл",
+    "константин",
+    "кристина",
+    "ксения",
+    "лариса",
+    "лев",
+    "леонид",
+    "лидия",
+    "лилия",
+    "любовь",
+    "людмила",
+    "макар",
+    "максим",
+    "маргарита",
+    "марина",
+    "мария",
+    "марія",
+    "матвей",
+    "михаил",
+    "михайло",
+    "надежда",
+    "наталия",
+    "наталья",
+    "наталя",
+    "никита",
+    "николай",
+    "нина",
+    "оксана",
+    "олег",
+    "олександр",
+    "олександра",
+    "олексій",
+    "олена",
+    "ольга",
+    "павел",
+    "павло",
+    "петр",
+    "петро",
+    "полина",
+    "роман",
+    "руслан",
+    "светлана",
+    "світлана",
+    "семен",
+    "сергей",
+    "сергій",
+    "софия",
+    "софья",
+    "софія",
+    "станислав",
+    "степан",
+    "таисия",
+    "тамара",
+    "тарас",
+    "татьяна",
+    "тетяна",
+    "тимофей",
+    "тимур",
+    "ульяна",
+    "федор",
+    "филипп",
+    "юлия",
+    "юлія",
+    "юрий",
+    "юрій",
+    "яна",
+    "ярослав",
+    "ігор",
+    "ірина",
+];
+
+const POPULAR_CYRILLIC_LAST_NAMES: &[&str] = &[
+    "абрамов",
+    "алексеев",
+    "андреев",
+    "антонов",
+    "баранов",
+    "белов",
+    "беляев",
+    "богданов",
+    "бойко",
+    "бондаренко",
+    "бондарь",
+    "борисов",
+    "васильев",
+    "виноградов",
+    "власов",
+    "волков",
+    "воробьев",
+    "гаврилов",
+    "герасимов",
+    "голубев",
+    "гончаров",
+    "гончарук",
+    "горбунов",
+    "григорьев",
+    "гусев",
+    "давыдов",
+    "данилов",
+    "дементьев",
+    "денисов",
+    "дмитриев",
+    "дорофеев",
+    "егоров",
+    "емельянов",
+    "ершов",
+    "ефимов",
+    "жуков",
+    "зайцев",
+    "захаров",
+    "иванов",
+    "ильин",
+    "казаков",
+    "калинин",
+    "карпов",
+    "киселев",
+    "климов",
+    "ковалев",
+    "коваленко",
+    "коваль",
+    "ковальчук",
+    "козлов",
+    "колесников",
+    "комаров",
+    "кондратьев",
+    "коновалов",
+    "королев",
+    "костин",
+    "котов",
+    "кравченко",
+    "краснов",
+    "крылов",
+    "кудрявцев",
+    "кузнецов",
+    "кузьмин",
+    "куликов",
+    "лазарев",
+    "ларин",
+    "лебедев",
+    "логинов",
+    "лукин",
+    "макаров",
+    "максимов",
+    "марков",
+    "мартынов",
+    "матвеев",
+    "медведев",
+    "мельников",
+    "мельничук",
+    "миронов",
+    "михайлов",
+    "михеев",
+    "морозов",
+    "муравьев",
+    "назаров",
+    "нестеров",
+    "никитин",
+    "никифоров",
+    "николаев",
+    "новиков",
+    "олейник",
+    "орлов",
+    "осипов",
+    "павленко",
+    "павлов",
+    "панов",
+    "пантелеев",
+    "петренко",
+    "петров",
+    "полищук",
+    "пономарев",
+    "попов",
+    "прокофьев",
+    "романов",
+    "романюк",
+    "руденко",
+    "рыбаков",
+    "рябов",
+    "савельев",
+    "савченко",
+    "самойлов",
+    "сафонов",
+    "семенов",
+    "сергеев",
+    "сидоров",
+    "симонов",
+    "смирнов",
+    "соболев",
+    "соколов",
+    "соловьев",
+    "сорокин",
+    "степанов",
+    "суханов",
+    "тарасов",
+    "терентьев",
+    "тимофеев",
+    "титов",
+    "тихонов",
+    "ткаченко",
+    "ткачук",
+    "третьяков",
+    "трофимов",
+    "ушаков",
+    "федоров",
+    "федотов",
+    "филатов",
+    "филиппов",
+    "фомин",
+    "фролов",
+    "харитонов",
+    "чернов",
+    "чернышев",
+    "шевченко",
+    "шевчук",
+    "шестаков",
+    "широков",
+    "щербаков",
+    "яковлев",
+];
+
+const SYNTHETIC_CYRILLIC_PAIRS: &[(&str, &str)] = &[
+    ("елена", "иванов"),
+    ("иван", "иванов"),
+    ("иван", "петров"),
+    ("мария", "иванов"),
+    ("петр", "петров"),
+    ("петр", "сидоров"),
+];
+
+const POPULAR_GREEK_FIRST_NAMES: &[&str] = &[
+    "αγγελικη",
+    "αγγελοσ",
+    "αθηνα",
+    "αλεξανδρα",
+    "αλεξανδροσ",
+    "αναστασια",
+    "αναστασιοσ",
+    "ανδρεασ",
+    "αννα",
+    "αντωνησ",
+    "αντωνιοσ",
+    "αποστολοσ",
+    "αριστειδησ",
+    "βασιλειοσ",
+    "βασιλησ",
+    "βασιλικη",
+    "γεωργια",
+    "γεωργιοσ",
+    "γιαννησ",
+    "γιωργοσ",
+    "γρηγορησ",
+    "δημητρα",
+    "δημητρησ",
+    "δημητριοσ",
+    "ειρηνη",
+    "ελενη",
+    "ελισαβετ",
+    "εμμανουηλ",
+    "ευαγγελια",
+    "ευαγγελοσ",
+    "ζωη",
+    "ηλιασ",
+    "θεοδωρα",
+    "θεοδωροσ",
+    "θωμασ",
+    "ιωαννα",
+    "ιωαννησ",
+    "κατερινα",
+    "κωνσταντινα",
+    "κωνσταντινοσ",
+    "κωστασ",
+    "μανοσ",
+    "μαρια",
+    "μαρινα",
+    "μαρκοσ",
+    "μιχαηλ",
+    "μιχαλησ",
+    "νικολαοσ",
+    "νικοσ",
+    "παναγιωτα",
+    "παναγιωτησ",
+    "παυλοσ",
+    "πετροσ",
+    "σοφια",
+    "σπυριδων",
+    "σπυροσ",
+    "σταυροσ",
+    "στεφανοσ",
+    "σωτηρησ",
+    "φωτησ",
+    "χαραλαμποσ",
+    "χρηστοσ",
+    "χριστινα",
+];
+
+const POPULAR_GREEK_LAST_NAMES: &[&str] = &[
+    "αγγελοπουλοσ",
+    "αθανασιου",
+    "αλεξιου",
+    "αναγνωστοπουλοσ",
+    "αναστασιου",
+    "ανδρεου",
+    "αντωνιου",
+    "αποστολου",
+    "βασιλειου",
+    "βλαχοσ",
+    "γεωργιαδησ",
+    "γεωργιου",
+    "γιαννακοπουλοσ",
+    "γιαννοπουλοσ",
+    "δαμασκηνοσ",
+    "δημητριαδησ",
+    "δημητριου",
+    "διαμαντησ",
+    "ευαγγελου",
+    "ζαχαριου",
+    "θεοδωριδησ",
+    "θεοδωρου",
+    "ιωαννιδησ",
+    "ιωαννου",
+    "καραγιαννησ",
+    "καραμανησ",
+    "κωνσταντινιδησ",
+    "κωνσταντινου",
+    "λαμπρου",
+    "μακρησ",
+    "μαυριδησ",
+    "μιχαηλιδησ",
+    "μιχαλοπουλοσ",
+    "νικολαιδησ",
+    "νικολαου",
+    "οικονομου",
+    "παναγιωτοπουλοσ",
+    "παναγιωτου",
+    "παπαγεωργιου",
+    "παπαδακησ",
+    "παπαδημητριου",
+    "παπαδοπουλοσ",
+    "παπαιωαννου",
+    "παπακωνσταντινου",
+    "πετριδησ",
+    "πετρου",
+    "πολιτησ",
+    "σαββιδησ",
+    "σιδερησ",
+    "σπυρου",
+    "σταυρου",
+    "στεφανιδησ",
+    "χρηστου",
+    "χριστοδουλου",
+    "χριστοπουλοσ",
+];
+
+const SYNTHETIC_GREEK_PAIRS: &[(&str, &str)] = &[
+    ("γιωργοσ", "παπαδοπουλοσ"),
+    ("ιωαννησ", "παπαδοπουλοσ"),
+    ("μαρια", "παπαδοπουλοσ"),
+];
+
 /// Folds common European Latin diacritics to ASCII lowercase so dictionary lookups
 /// match accented forms (e.g., `José García`, `François Müller`, `Łukasz Żółć`).
+/// Also strips Unicode combining diacritical marks (NFD decomposed text).
 pub fn fold_diacritics_lower(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
+        if ('\u{0300}'..='\u{036F}').contains(&ch) {
+            continue;
+        }
         match ch {
             'A'..='Z' => out.push(ch.to_ascii_lowercase()),
             'a'..='z' => out.push(ch),
@@ -1200,6 +1650,204 @@ pub fn fold_diacritics_lower(s: &str) -> String {
     out
 }
 
+fn normalize_cyrillic_lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ('\u{0300}'..='\u{036F}').contains(&ch) {
+            continue;
+        }
+        match ch {
+            'Ё' | 'ё' => out.push('е'),
+            'Ґ' | 'ґ' => out.push('г'),
+            _ => {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn fold_greek_lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ('\u{0300}'..='\u{036F}').contains(&ch) {
+            continue;
+        }
+        match ch {
+            'Ά' | 'ά' => out.push('α'),
+            'Έ' | 'έ' => out.push('ε'),
+            'Ή' | 'ή' => out.push('η'),
+            'Ί' | 'Ϊ' | 'ί' | 'ϊ' | 'ΐ' => out.push('ι'),
+            'Ό' | 'ό' => out.push('ο'),
+            'Ύ' | 'Ϋ' | 'ύ' | 'ϋ' | 'ΰ' => out.push('υ'),
+            'Ώ' | 'ώ' => out.push('ω'),
+            'ς' | 'Σ' => out.push('σ'),
+            _ => {
+                for lc in ch.to_lowercase() {
+                    out.push(if lc == 'ς' { 'σ' } else { lc });
+                }
+            }
+        }
+    }
+    out
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum NameScript {
+    Latin,
+    Cyrillic,
+    Greek,
+}
+
+fn detect_script(s: &str) -> Option<NameScript> {
+    let mut script = None;
+    for ch in s.chars() {
+        if !ch.is_alphabetic() {
+            continue;
+        }
+        let s_kind = if ch.is_ascii_alphabetic()
+            || ('\u{00C0}'..='\u{024F}').contains(&ch)
+            || ('\u{1E00}'..='\u{1EFF}').contains(&ch)
+        {
+            NameScript::Latin
+        } else if ('\u{0400}'..='\u{04FF}').contains(&ch) {
+            NameScript::Cyrillic
+        } else if ('\u{0370}'..='\u{03FF}').contains(&ch) {
+            NameScript::Greek
+        } else {
+            return None;
+        };
+        match script {
+            None => script = Some(s_kind),
+            Some(prev) if prev != s_kind => return None,
+            _ => {}
+        }
+    }
+    script
+}
+
+fn is_latin_first_name(folded: &str) -> bool {
+    if POPULAR_FIRST_NAMES.binary_search(&folded).is_ok() {
+        return true;
+    }
+    if folded.contains('-') {
+        let segs: Vec<&str> = folded.split('-').collect();
+        return segs.len() == 2
+            && segs
+                .iter()
+                .all(|seg| !seg.is_empty() && POPULAR_FIRST_NAMES.binary_search(seg).is_ok());
+    }
+    false
+}
+
+fn is_single_latin_surname(part: &str) -> bool {
+    if POPULAR_LAST_NAMES.binary_search(&part).is_ok() {
+        return true;
+    }
+    if part.contains('\'') || part.contains('’') {
+        let normalized_apos = part.replace('’', "'");
+        let joined = normalized_apos.replace('\'', "");
+        if POPULAR_LAST_NAMES.binary_search(&joined.as_str()).is_ok() {
+            return true;
+        }
+        for prefix in ["dell'", "d'", "l'", "o'"] {
+            if let Some(rest) = normalized_apos.strip_prefix(prefix)
+                && !rest.is_empty()
+                && POPULAR_LAST_NAMES.binary_search(&rest).is_ok()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_latin_surname(folded: &str) -> bool {
+    if folded.contains('-') {
+        let segs: Vec<&str> = folded.split('-').collect();
+        return segs.len() == 2
+            && segs
+                .iter()
+                .all(|seg| !seg.is_empty() && is_single_latin_surname(seg));
+    }
+    is_single_latin_surname(folded)
+}
+
+fn cyrillic_surname_base(folded: &str) -> Option<&'static str> {
+    if let Ok(idx) = POPULAR_CYRILLIC_LAST_NAMES.binary_search(&folded) {
+        return Some(POPULAR_CYRILLIC_LAST_NAMES[idx]);
+    }
+    for suffix in ["ова", "ева", "ина"] {
+        if folded.ends_with(suffix) {
+            let candidate = folded.strip_suffix('а').unwrap_or(folded);
+            if let Ok(idx) = POPULAR_CYRILLIC_LAST_NAMES.binary_search(&candidate) {
+                return Some(POPULAR_CYRILLIC_LAST_NAMES[idx]);
+            }
+        }
+    }
+    if let Some(stem) = folded.strip_suffix("ская") {
+        let candidate = format!("{stem}ский");
+        if let Ok(idx) = POPULAR_CYRILLIC_LAST_NAMES.binary_search(&candidate.as_str()) {
+            return Some(POPULAR_CYRILLIC_LAST_NAMES[idx]);
+        }
+    }
+    if let Some(stem) = folded.strip_suffix("цкая") {
+        let candidate = format!("{stem}цкий");
+        if let Ok(idx) = POPULAR_CYRILLIC_LAST_NAMES.binary_search(&candidate.as_str()) {
+            return Some(POPULAR_CYRILLIC_LAST_NAMES[idx]);
+        }
+    }
+    if let Some(stem) = folded.strip_suffix("ая") {
+        for ending in ["ый", "ий"] {
+            let candidate = format!("{stem}{ending}");
+            if let Ok(idx) = POPULAR_CYRILLIC_LAST_NAMES.binary_search(&candidate.as_str()) {
+                return Some(POPULAR_CYRILLIC_LAST_NAMES[idx]);
+            }
+        }
+    }
+    None
+}
+
+fn is_cyrillic_surname(folded: &str) -> Option<&'static str> {
+    if let Some(base) = cyrillic_surname_base(folded) {
+        return Some(base);
+    }
+    if folded.contains('-') {
+        let segs: Vec<&str> = folded.split('-').collect();
+        if segs.len() == 2
+            && segs
+                .iter()
+                .all(|seg| !seg.is_empty() && cyrillic_surname_base(seg).is_some())
+        {
+            return cyrillic_surname_base(segs[0]);
+        }
+    }
+    None
+}
+
+fn greek_surname_base(folded: &str) -> Option<&'static str> {
+    if let Ok(idx) = POPULAR_GREEK_LAST_NAMES.binary_search(&folded) {
+        return Some(POPULAR_GREEK_LAST_NAMES[idx]);
+    }
+    if let Some(stem) = folded.strip_suffix("ου") {
+        for ending in ["οσ", "ησ"] {
+            let candidate = format!("{stem}{ending}");
+            if let Ok(idx) = POPULAR_GREEK_LAST_NAMES.binary_search(&candidate.as_str()) {
+                return Some(POPULAR_GREEK_LAST_NAMES[idx]);
+            }
+        }
+    }
+    if folded.ends_with('η') || folded.ends_with('α') {
+        let candidate = format!("{folded}σ");
+        if let Ok(idx) = POPULAR_GREEK_LAST_NAMES.binary_search(&candidate.as_str()) {
+            return Some(POPULAR_GREEK_LAST_NAMES[idx]);
+        }
+    }
+    None
+}
+
 impl Validator for PersonFullNameValidator {
     fn id(&self) -> &'static str {
         "person_full_name"
@@ -1211,29 +1859,85 @@ impl Validator for PersonFullNameValidator {
             return ValidationStatus::Invalid;
         }
 
-        let first = fold_diacritics_lower(parts[0]);
-        let last = fold_diacritics_lower(parts[parts.len() - 1]);
-
-        if POPULAR_FIRST_NAMES.binary_search(&first.as_str()).is_err() {
+        let Some(first_script) = detect_script(parts[0]) else {
+            return ValidationStatus::Invalid;
+        };
+        let Some(last_script) = detect_script(parts[parts.len() - 1]) else {
+            return ValidationStatus::Invalid;
+        };
+        if first_script != last_script {
             return ValidationStatus::Invalid;
         }
 
-        for middle in &parts[1..parts.len() - 1] {
-            let m = fold_diacritics_lower(middle);
-            if SURNAME_PARTICLES.binary_search(&m.as_str()).is_err() {
-                return ValidationStatus::Invalid;
+        match first_script {
+            NameScript::Latin => {
+                let first = fold_diacritics_lower(parts[0]);
+                let last = fold_diacritics_lower(parts[parts.len() - 1]);
+
+                if !is_latin_first_name(&first) {
+                    return ValidationStatus::Invalid;
+                }
+
+                for middle in &parts[1..parts.len() - 1] {
+                    let m = fold_diacritics_lower(middle);
+                    if SURNAME_PARTICLES.binary_search(&m.as_str()).is_err() {
+                        return ValidationStatus::Invalid;
+                    }
+                }
+
+                if !is_latin_surname(&last) {
+                    return ValidationStatus::Invalid;
+                }
+
+                if SYNTHETIC_PAIRS.contains(&(first.as_str(), last.as_str())) {
+                    return ValidationStatus::SyntheticTest;
+                }
+
+                ValidationStatus::Valid
+            }
+            NameScript::Cyrillic => {
+                if parts.len() != 2 {
+                    return ValidationStatus::Invalid;
+                }
+                let first = normalize_cyrillic_lower(parts[0]);
+                let last = normalize_cyrillic_lower(parts[1]);
+
+                if POPULAR_CYRILLIC_FIRST_NAMES
+                    .binary_search(&first.as_str())
+                    .is_err()
+                {
+                    return ValidationStatus::Invalid;
+                }
+                let Some(base_last) = is_cyrillic_surname(&last) else {
+                    return ValidationStatus::Invalid;
+                };
+                if SYNTHETIC_CYRILLIC_PAIRS.contains(&(first.as_str(), base_last)) {
+                    return ValidationStatus::SyntheticTest;
+                }
+                ValidationStatus::Valid
+            }
+            NameScript::Greek => {
+                if parts.len() != 2 {
+                    return ValidationStatus::Invalid;
+                }
+                let first = fold_greek_lower(parts[0]);
+                let last = fold_greek_lower(parts[1]);
+
+                if POPULAR_GREEK_FIRST_NAMES
+                    .binary_search(&first.as_str())
+                    .is_err()
+                {
+                    return ValidationStatus::Invalid;
+                }
+                let Some(base_last) = greek_surname_base(&last) else {
+                    return ValidationStatus::Invalid;
+                };
+                if SYNTHETIC_GREEK_PAIRS.contains(&(first.as_str(), base_last)) {
+                    return ValidationStatus::SyntheticTest;
+                }
+                ValidationStatus::Valid
             }
         }
-
-        if POPULAR_LAST_NAMES.binary_search(&last.as_str()).is_err() {
-            return ValidationStatus::Invalid;
-        }
-
-        if SYNTHETIC_PAIRS.contains(&(first.as_str(), last.as_str())) {
-            return ValidationStatus::SyntheticTest;
-        }
-
-        ValidationStatus::Valid
     }
 }
 
@@ -1249,28 +1953,26 @@ mod tests {
         }
     }
 
+    fn assert_strictly_sorted(name: &str, list: &[&str]) {
+        for w in list.windows(2) {
+            assert!(
+                w[0] < w[1],
+                "{name} out of order or duplicate: {:?} >= {:?}",
+                w[0],
+                w[1]
+            );
+        }
+    }
+
     #[test]
     fn dictionaries_are_sorted_and_unique() {
-        assert!(
-            SURNAME_PARTICLES.windows(2).all(|w| w[0] < w[1]),
-            "SURNAME_PARTICLES must be strictly sorted and unique"
-        );
-        for w in POPULAR_FIRST_NAMES.windows(2) {
-            assert!(
-                w[0] < w[1],
-                "POPULAR_FIRST_NAMES out of order or duplicate: {:?} >= {:?}",
-                w[0],
-                w[1]
-            );
-        }
-        for w in POPULAR_LAST_NAMES.windows(2) {
-            assert!(
-                w[0] < w[1],
-                "POPULAR_LAST_NAMES out of order or duplicate: {:?} >= {:?}",
-                w[0],
-                w[1]
-            );
-        }
+        assert_strictly_sorted("SURNAME_PARTICLES", SURNAME_PARTICLES);
+        assert_strictly_sorted("POPULAR_FIRST_NAMES", POPULAR_FIRST_NAMES);
+        assert_strictly_sorted("POPULAR_LAST_NAMES", POPULAR_LAST_NAMES);
+        assert_strictly_sorted("POPULAR_CYRILLIC_FIRST_NAMES", POPULAR_CYRILLIC_FIRST_NAMES);
+        assert_strictly_sorted("POPULAR_CYRILLIC_LAST_NAMES", POPULAR_CYRILLIC_LAST_NAMES);
+        assert_strictly_sorted("POPULAR_GREEK_FIRST_NAMES", POPULAR_GREEK_FIRST_NAMES);
+        assert_strictly_sorted("POPULAR_GREEK_LAST_NAMES", POPULAR_GREEK_LAST_NAMES);
     }
 
     #[test]
@@ -1280,19 +1982,38 @@ mod tests {
             "Michael Johnson",
             "Sarah Williams",
             "Lukas Müller",
+            "Lukas Mu\u{0308}ller",
+            "Klaus Jäger",
+            "Stefan Weiß",
             "François Lefèvre",
+            "Jean-Pierre Moreau",
+            "Anne-Marie Laurent",
             "José García",
+            "Carlos García-López",
             "Giulia Conti",
+            "Marco D'Angelo",
+            "Marco D'Amico",
+            "Giulia Dell'Orto",
+            "Elena della Costa",
+            "Patrick O'Connor",
+            "Andrew McDonald",
+            "Sarah MacLeod",
+            "Lukas Müller-Schmidt",
             "Łukasz Kowalski",
-            "Jan van Dijk", // Wait: Dijk is not in list, use Jan van Berg / Jan de Vries? Let's test particle with listed surname
             "Johan van Berg",
             "Maria de Silva",
             "Erik Andersson",
             "Dmitry Smirnov",
+            "Дмитрий Смирнов",
+            "Елена Соколова",
+            "Фёдор Волков",
+            "Олександр Коваленко",
+            "Олена Шевченко",
+            "Νίκος Γεωργίου",
+            "Ελένη Παπαδοπούλου",
+            "Κώστας Παπαδάκης",
+            "Μαρία Παπαδάκη",
         ] {
-            if name == "Jan van Dijk" {
-                continue;
-            }
             assert_eq!(
                 v.validate(name, &ctx()),
                 ValidationStatus::Valid,
@@ -1312,6 +2033,9 @@ mod tests {
             "Mario Rossi",
             "Jan Kowalski",
             "Ivan Ivanov",
+            "Иван Иванов",
+            "Мария Иванова",
+            "Γιώργος Παπαδόπουλος",
         ] {
             assert_eq!(
                 v.validate(name, &ctx()),
@@ -1331,6 +2055,9 @@ mod tests {
             "Pull Request",
             "Michael Foo Bar",
             "Michael",
+            "Ivan Смирнов",
+            "Системный Администратор",
+            "Κεντρικό Σύστημα",
         ] {
             assert_eq!(
                 v.validate(phrase, &ctx()),

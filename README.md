@@ -147,7 +147,7 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 | `contact.email` | `contact` | `email` | Email address (filters Retina `@1x/@2x/@3x/@4x` assets) | `WARN` (heuristic-verifiable) |
 | `contact.phone_e164` | `contact` | `phone` | International phone number (E.164) | `WARN` (heuristic-verifiable) |
 | `contact.person_name_field` | `contact` | `name` | Structured personal name / cardholder / FIO field | `WARN` (heuristic-verifiable) |
-| `contact.person_full_name` | `contact` | `name`, `full_name`, `person_name` | Popular US & European full name (first + last name) | `WARN` (heuristic-verifiable) |
+| `contact.person_full_name` | `contact` | `name`, `full_name`, `person_name` | Popular US & European full name (Latin, Cyrillic, Greek; diacritics, hyphens, apostrophes) | `WARN` (heuristic-verifiable) |
 | `contact.imei` | `contact` | `imei` | Mobile device IMEI (15 digits, Luhn, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `contact.vin` | `contact` | `vin` | Vehicle Identification Number (VIN, ISO 3779, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `contact.imsi` | `contact` | `imsi` | Subscriber IMSI (15 digits, valid MCC, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
