@@ -62,6 +62,29 @@ impl<W: Write> Reporter for HtmlReporter<W> {
             _ => "block",
         };
 
+        let trailers_html = if summary.commit_trailers_skipped > 0 {
+            format!(
+                " | Commit trailers skipped: <strong>{}</strong>",
+                summary.commit_trailers_skipped
+            )
+        } else {
+            String::new()
+        };
+        let path_ignored_html = if summary.path_ignored > 0 {
+            let reasons: Vec<String> = summary
+                .path_ignored_by_reason
+                .iter()
+                .map(|(k, v)| format!("{}={v}", escape_html(k)))
+                .collect();
+            format!(
+                " | Path-ignored: <strong>{}</strong> ({})",
+                summary.path_ignored,
+                reasons.join(", ")
+            )
+        } else {
+            String::new()
+        };
+
         writeln!(
             self.writer,
             r#"<!DOCTYPE html>
@@ -85,7 +108,7 @@ impl<W: Write> Reporter for HtmlReporter<W> {
 </head>
 <body>
 <h1>veripii Scan Report <span class="badge {badge_class}">exit={code}</span></h1>
-<p>Units: <strong>{}</strong> | Bytes: <strong>{}</strong> | Hard Block: <strong>{}</strong> | Block: <strong>{}</strong> | Warn: <strong>{}</strong> | AI Checked: <strong>{}</strong> | AI Confirmed: <strong>{}</strong> | Suppressed by AI: <strong>{}</strong> | Ignored: <strong>{}</strong></p>"#,
+<p>Units: <strong>{}</strong> | Bytes: <strong>{}</strong> | Hard Block: <strong>{}</strong> | Block: <strong>{}</strong> | Warn: <strong>{}</strong> | AI Checked: <strong>{}</strong> | AI Confirmed: <strong>{}</strong> | Suppressed by AI: <strong>{}</strong> | Ignored: <strong>{}</strong>{trailers_html}{path_ignored_html}</p>"#,
             summary.units_scanned,
             summary.bytes_scanned,
             summary.hard_blocks,

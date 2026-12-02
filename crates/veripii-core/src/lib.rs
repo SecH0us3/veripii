@@ -12,7 +12,7 @@ pub use model::{
     ScanSummary, ScanUnit, ValidationContext, ValidationStatus, Verdict, VerificationDecision,
     VerificationRequest,
 };
-pub use pipeline::{ScanConfig, ScanEngine};
+pub use pipeline::{NameEmailLineMode, PathIgnoreRule, ScanConfig, ScanEngine};
 pub use sensitive::{RedactedMatch, SensitiveText};
 pub use traits::{
     NoopVerifier, ProgressEvent, ProgressSink, ReportError, Reporter, ReporterFactory,

@@ -34,7 +34,7 @@ impl RulePack for PciRulePack {
                 category: CategoryId::PCI,
                 description: "Payment card Primary Account Number (PAN) validated with Luhn".to_string(),
                 prefilter_literals: vec![],
-                pattern: Regex::new(r"\b[2-6][0-9]{3}(?:[- ]?[0-9]){9,15}\b").unwrap(),
+                pattern: Regex::new(r"\b[2-6](?:[- ]?[0-9]){12,}\b").unwrap(),
                 validator_id: Some("luhn_pan".to_string()),
                 context_keywords: vec!["card", "pan", "visa", "mastercard", "amex", "payment"]
                     .into_iter().map(String::from).collect(),

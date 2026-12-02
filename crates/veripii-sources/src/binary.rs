@@ -1,6 +1,6 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use veripii_core::BinaryKind;
+use veripii_core::{BinaryKind, Location, ScanUnit};
 
 const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
 const PGDUMP_MAGIC: &[u8] = b"PGDMP";
@@ -60,6 +60,141 @@ pub fn detect_dangerous_binary(path: &Path, head: &[u8]) -> Option<BinaryKind> {
 pub fn is_probably_binary(head: &[u8]) -> bool {
     let sample = &head[..head.len().min(8192)];
     sample.contains(&0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Utf16Encoding {
+    Le,
+    Be,
+}
+
+pub(crate) fn detect_utf16(head: &[u8]) -> Option<Utf16Encoding> {
+    if head.starts_with(&[0xFF, 0xFE]) {
+        return Some(Utf16Encoding::Le);
+    }
+    if head.starts_with(&[0xFE, 0xFF]) {
+        return Some(Utf16Encoding::Be);
+    }
+    if head.len() < 8 {
+        return None;
+    }
+    let pairs = head.len() / 2;
+    let mut even_zero = 0usize;
+    let mut odd_zero = 0usize;
+    for pair in head.as_chunks::<2>().0 {
+        if pair[0] == 0 {
+            even_zero += 1;
+        }
+        if pair[1] == 0 {
+            odd_zero += 1;
+        }
+    }
+    if odd_zero * 10 >= pairs * 4 && even_zero * 10 <= pairs {
+        return Some(Utf16Encoding::Le);
+    }
+    if even_zero * 10 >= pairs * 4 && odd_zero * 10 <= pairs {
+        return Some(Utf16Encoding::Be);
+    }
+    None
+}
+
+pub(crate) fn decode_utf16_bytes(raw: &[u8], enc: Utf16Encoding) -> Option<Vec<u8>> {
+    let body = if raw.starts_with(&[0xFF, 0xFE]) || raw.starts_with(&[0xFE, 0xFF]) {
+        &raw[2..]
+    } else {
+        raw
+    };
+    let units: Vec<u16> = body
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| match enc {
+            Utf16Encoding::Le => u16::from_le_bytes([c[0], c[1]]),
+            Utf16Encoding::Be => u16::from_be_bytes([c[0], c[1]]),
+        })
+        .collect();
+    let decoded = String::from_utf16(&units).ok()?;
+    Some(decoded.into_bytes())
+}
+
+pub(crate) fn classify_in_memory_blob(
+    path: PathBuf,
+    commit_oid: Option<String>,
+    payload: Vec<u8>,
+    max_size_bytes: Option<u64>,
+) -> ScanUnit {
+    let size = payload.len() as u64;
+    let head = &payload[..payload.len().min(8192)];
+
+    if let Some(kind) = detect_dangerous_binary(&path, head) {
+        return ScanUnit::BinaryArtifact {
+            location: Location {
+                path,
+                line: None,
+                column: None,
+                commit_oid,
+                is_binary: true,
+            },
+            detected_kind: kind,
+            size_bytes: size,
+        };
+    }
+
+    if let Some(max_bytes) = max_size_bytes
+        && size > max_bytes
+    {
+        return ScanUnit::Skipped {
+            location: Location {
+                path,
+                line: None,
+                column: None,
+                commit_oid,
+                is_binary: false,
+            },
+            reason: "too_large".to_string(),
+        };
+    }
+
+    if let Some(enc) = detect_utf16(head)
+        && let Some(utf8) = decode_utf16_bytes(&payload, enc)
+    {
+        return ScanUnit::Text {
+            location: Location {
+                path,
+                line: None,
+                column: None,
+                commit_oid,
+                is_binary: false,
+            },
+            content: utf8,
+            added_lines: None,
+        };
+    }
+
+    if is_probably_binary(head) {
+        return ScanUnit::Skipped {
+            location: Location {
+                path,
+                line: None,
+                column: None,
+                commit_oid,
+                is_binary: true,
+            },
+            reason: "binary".to_string(),
+        };
+    }
+
+    ScanUnit::Text {
+        location: Location {
+            path,
+            line: None,
+            column: None,
+            commit_oid,
+            is_binary: false,
+        },
+        content: payload,
+        added_lines: None,
+    }
 }
 
 #[cfg(test)]

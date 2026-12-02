@@ -40,6 +40,10 @@ pub enum ConfigError {
     InvalidThreshold(f32),
     #[error("invalid exclude_paths glob '{pattern}': {message}")]
     InvalidGlob { pattern: String, message: String },
+    #[error("path_ignores references unknown rule '{rule_id}'")]
+    UnknownPathIgnoreRule { rule_id: String },
+    #[error("invalid scan.name_email_line '{0}' (expected 'block', 'warn', or 'off')")]
+    InvalidNameEmailLine(String),
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -60,6 +64,19 @@ pub struct ScanSection {
     pub warn_exit_code: Option<bool>,
     pub fail_on_inline_allow: Option<bool>,
     pub exclude_paths: Vec<String>,
+    pub scan_commit_trailers: Option<bool>,
+    pub builtin_path_ignores: Option<bool>,
+    pub path_ignores: Vec<PathIgnoreConfig>,
+    pub name_email_line: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathIgnoreConfig {
+    pub paths: Vec<String>,
+    pub rules: Vec<String>,
+    #[serde(default)]
+    pub reason: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -140,6 +157,12 @@ pub fn validate_config_and_apply(
         })?;
     }
 
+    if let Some(ref mode) = cfg.scan.name_email_line
+        && !matches!(mode.as_str(), "block" | "warn" | "off")
+    {
+        return Err(ConfigError::InvalidNameEmailLine(mode.clone()));
+    }
+
     for (id_str, cat_cfg) in &cfg.categories {
         let default_severity = match cat_cfg.default_severity.as_str() {
             "block" | "hard_block" => Verdict::HardBlock,
@@ -204,6 +227,22 @@ pub fn validate_config_and_apply(
                 negative: r_cfg.negative.clone(),
             },
         });
+    }
+
+    for pi in &cfg.scan.path_ignores {
+        for pattern in &pi.paths {
+            Glob::new(pattern).map_err(|e| ConfigError::InvalidGlob {
+                pattern: pattern.clone(),
+                message: e.to_string(),
+            })?;
+        }
+        for rid in &pi.rules {
+            if !seen_ids.contains(rid) {
+                return Err(ConfigError::UnknownPathIgnoreRule {
+                    rule_id: rid.clone(),
+                });
+            }
+        }
     }
 
     Ok(())

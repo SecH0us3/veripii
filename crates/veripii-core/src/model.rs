@@ -59,6 +59,10 @@ pub enum ScanUnit {
         /// Номера реально добавленных строк (1-based; None = весь файл)
         added_lines: Option<Vec<u32>>,
     },
+    GitMessage {
+        location: Location,
+        content: Vec<u8>,
+    },
     DiffLines {
         location: Location,
         /// (1-based line_no, line_bytes, is_added)
@@ -78,7 +82,7 @@ pub enum ScanUnit {
 impl Drop for ScanUnit {
     fn drop(&mut self) {
         match self {
-            ScanUnit::Text { content, .. } => {
+            ScanUnit::Text { content, .. } | ScanUnit::GitMessage { content, .. } => {
                 zeroize::Zeroize::zeroize(content);
             }
             ScanUnit::DiffLines { lines, .. } => {
@@ -194,8 +198,18 @@ pub struct ScanSummary {
     pub inline_allow_count: usize,
     pub skipped: usize,
     pub skipped_by_reason: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub commit_trailers_skipped: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub path_ignored: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub path_ignored_by_reason: BTreeMap<String, usize>,
     pub scan_errors: usize,
     pub by_category: BTreeMap<String, usize>,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 impl ScanSummary {
@@ -205,6 +219,18 @@ impl ScanSummary {
             .skipped_by_reason
             .entry(reason.to_string())
             .or_insert(0) += 1;
+    }
+
+    pub fn record_commit_trailer_skipped(&mut self, count: usize) {
+        self.commit_trailers_skipped += count;
+    }
+
+    pub fn record_path_ignored(&mut self, reason: &str, count: usize) {
+        self.path_ignored += count;
+        *self
+            .path_ignored_by_reason
+            .entry(reason.to_string())
+            .or_insert(0) += count;
     }
 
     pub fn record_finding(&mut self, finding: &Finding) {

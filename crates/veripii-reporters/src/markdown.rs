@@ -48,7 +48,7 @@ impl<W: Write> Reporter for MarkdownReporter<W> {
         writeln!(self.writer, "# veripii Scan Report\n")?;
         writeln!(
             self.writer,
-            "- **Outcome:** `exit={code}`\n- **Units scanned:** {}\n- **Bytes scanned:** {}\n- **Hard Blocks:** {} | **Blocks:** {} | **Warns:** {} | **AI Checked:** {} | **AI Confirmed:** {} | **Suppressed by AI:** {} | **Ignored:** {}\n",
+            "- **Outcome:** `exit={code}`\n- **Units scanned:** {}\n- **Bytes scanned:** {}\n- **Hard Blocks:** {} | **Blocks:** {} | **Warns:** {} | **AI Checked:** {} | **AI Confirmed:** {} | **Suppressed by AI:** {} | **Ignored:** {}",
             summary.units_scanned,
             summary.bytes_scanned,
             summary.hard_blocks,
@@ -59,6 +59,27 @@ impl<W: Write> Reporter for MarkdownReporter<W> {
             summary.suppressed_by_ai,
             summary.ignored,
         )?;
+        if summary.commit_trailers_skipped > 0 {
+            writeln!(
+                self.writer,
+                "- **Commit trailers skipped:** {}",
+                summary.commit_trailers_skipped
+            )?;
+        }
+        if summary.path_ignored > 0 {
+            let reasons: Vec<String> = summary
+                .path_ignored_by_reason
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            writeln!(
+                self.writer,
+                "- **Path-ignored findings:** {} ({})",
+                summary.path_ignored,
+                reasons.join(", ")
+            )?;
+        }
+        writeln!(self.writer)?;
 
         if self.findings.is_empty() {
             writeln!(self.writer, "_No blocking or warning findings detected._")?;

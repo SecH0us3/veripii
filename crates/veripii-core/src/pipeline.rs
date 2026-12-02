@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -18,6 +18,21 @@ use crate::model::{
 use crate::sensitive::{RedactedMatch, SensitiveText};
 use crate::traits::{ProgressEvent, ProgressSink, Reporter, Source, Validator, Verifier};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NameEmailLineMode {
+    #[default]
+    Block,
+    Warn,
+    Off,
+}
+
+#[derive(Debug, Clone)]
+pub struct PathIgnoreRule {
+    pub paths: Vec<String>,
+    pub rules: Vec<String>,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ScanConfig {
     pub ai_enabled: bool,
@@ -29,6 +44,11 @@ pub struct ScanConfig {
     pub suppress_threshold: f32,
     pub max_ai_calls: usize,
     pub scan_binaries: bool,
+    pub scan_commit_trailers: bool,
+    pub builtin_path_ignores: bool,
+    pub no_path_ignores: bool,
+    pub path_ignores: Vec<PathIgnoreRule>,
+    pub name_email_line: NameEmailLineMode,
     pub effective_flags_summary: Option<String>,
 }
 
@@ -44,9 +64,20 @@ impl Default for ScanConfig {
             suppress_threshold: 0.10,
             max_ai_calls: 500,
             scan_binaries: true,
+            scan_commit_trailers: false,
+            builtin_path_ignores: true,
+            no_path_ignores: false,
+            path_ignores: Vec::new(),
+            name_email_line: NameEmailLineMode::Block,
             effective_flags_summary: None,
         }
     }
+}
+
+struct CompiledPathIgnore {
+    glob_set: GlobSet,
+    rules: HashSet<String>,
+    reason: String,
 }
 
 struct BufferedUncertain {
@@ -61,6 +92,8 @@ struct UnitScanOutput {
     bytes_scanned: u64,
     findings: Vec<Finding>,
     uncertain: Vec<BufferedUncertain>,
+    commit_trailers_skipped: usize,
+    path_ignored_by_reason: BTreeMap<String, usize>,
 }
 
 pub struct ScanEngine {
@@ -148,6 +181,7 @@ impl ScanEngine {
         let mut summary = ScanSummary::default();
         let mut uncertain_buffer: Vec<BufferedUncertain> = Vec::new();
         let exclude_set = build_exclude_globset(&config.exclude_paths)?;
+        let compiled_path_ignores = build_compiled_path_ignores(&config.path_ignores)?;
         let allowlist = PreparedAllowlist::new(&config.custom_synthetic_values);
 
         let effective_flags = config.effective_flags_summary.clone().unwrap_or_else(|| {
@@ -191,6 +225,7 @@ impl ScanEngine {
                 let unit_path = match &unit {
                     ScanUnit::BinaryArtifact { location, .. } => &location.path,
                     ScanUnit::Text { location, .. } => &location.path,
+                    ScanUnit::GitMessage { location, .. } => &location.path,
                     ScanUnit::DiffLines { location, .. } => &location.path,
                     ScanUnit::Skipped { location, .. } => &location.path,
                 };
@@ -214,13 +249,25 @@ impl ScanEngine {
             summary.units_scanned += batch.len() as u64;
 
             let results: Vec<Result<UnitScanOutput, String>> = if batch.len() == 1 {
-                vec![self.scan_single_unit(&batch[0], config, &allowlist, &mut candidate_mask)]
+                vec![self.scan_single_unit(
+                    &batch[0],
+                    config,
+                    &allowlist,
+                    &compiled_path_ignores,
+                    &mut candidate_mask,
+                )]
             } else {
                 batch
                     .par_iter()
                     .map(|unit| {
                         let mut local_mask = vec![false; self.rules.len()];
-                        self.scan_single_unit(unit, config, &allowlist, &mut local_mask)
+                        self.scan_single_unit(
+                            unit,
+                            config,
+                            &allowlist,
+                            &compiled_path_ignores,
+                            &mut local_mask,
+                        )
                     })
                     .collect()
             };
@@ -229,6 +276,10 @@ impl ScanEngine {
                 let out =
                     res.map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
                 summary.bytes_scanned += out.bytes_scanned;
+                summary.record_commit_trailer_skipped(out.commit_trailers_skipped);
+                for (reason, count) in out.path_ignored_by_reason {
+                    summary.record_path_ignored(&reason, count);
+                }
                 progress.emit(ProgressEvent::UnitScanned {
                     current_path: out.unit_path,
                     bytes_delta: out.bytes_scanned,
@@ -321,6 +372,7 @@ impl ScanEngine {
         unit: &ScanUnit,
         config: &ScanConfig,
         allowlist: &PreparedAllowlist,
+        path_ignores: &[CompiledPathIgnore],
         candidate_mask: &mut [bool],
     ) -> Result<UnitScanOutput, String> {
         let mut out = UnitScanOutput::default();
@@ -361,8 +413,25 @@ impl ScanEngine {
                     location,
                     content,
                     added_lines.as_deref(),
+                    false,
                     config,
                     allowlist,
+                    path_ignores,
+                    candidate_mask,
+                    &mut out,
+                )?;
+            }
+            ScanUnit::GitMessage { location, content } => {
+                out.unit_path = location.path.clone();
+                out.bytes_scanned = content.len() as u64;
+                self.scan_text_unit(
+                    location,
+                    content,
+                    None,
+                    true,
+                    config,
+                    allowlist,
+                    path_ignores,
                     candidate_mask,
                     &mut out,
                 )?;
@@ -375,6 +444,7 @@ impl ScanEngine {
                     lines,
                     config,
                     allowlist,
+                    path_ignores,
                     candidate_mask,
                     &mut out,
                 )?;
@@ -390,8 +460,10 @@ impl ScanEngine {
         location: &Location,
         content: &[u8],
         added_lines: Option<&[u32]>,
+        is_git_message: bool,
         config: &ScanConfig,
         allowlist: &PreparedAllowlist,
+        path_ignores: &[CompiledPathIgnore],
         candidate_mask: &mut [bool],
         out: &mut UnitScanOutput,
     ) -> Result<(), String> {
@@ -399,6 +471,14 @@ impl ScanEngine {
             added_lines.map(|lines| lines.iter().copied().collect());
         let base_line = location.line.unwrap_or(1).saturating_sub(1);
         let lines: Vec<&[u8]> = content.split(|&b| b == b'\n').collect();
+        let skippable_trailers = if !config.scan_commit_trailers && is_git_message {
+            let set = compute_skippable_trailer_lines(&lines);
+            out.commit_trailers_skipped += set.len();
+            set
+        } else {
+            HashSet::new()
+        };
+        let mut ignored_email_hashes: HashSet<[u8; 32]> = HashSet::new();
         let header_line =
             (lines.len() > 1 && is_csv_or_tsv_header(&location.path, lines[0])).then_some(lines[0]);
 
@@ -444,6 +524,8 @@ impl ScanEngine {
                     .and_then(parse_inline_allow)
             });
 
+            let skip_trailer_name_email = skippable_trailers.contains(&zero_idx);
+
             self.scan_line_bytes(
                 location,
                 line_no,
@@ -453,8 +535,11 @@ impl ScanEngine {
                 &lines,
                 zero_idx,
                 inline_allow.as_ref(),
+                skip_trailer_name_email,
                 config,
                 allowlist,
+                path_ignores,
+                &mut ignored_email_hashes,
                 candidate_mask,
                 out,
             )?;
@@ -471,8 +556,11 @@ impl ScanEngine {
                             &lines,
                             zero_idx,
                             inline_allow.as_ref(),
+                            skip_trailer_name_email,
                             config,
                             allowlist,
+                            path_ignores,
+                            &mut ignored_email_hashes,
                             candidate_mask,
                             out,
                         )?;
@@ -480,6 +568,7 @@ impl ScanEngine {
                 }
             }
         }
+        emit_bulk_emails_if_needed(location, &ignored_email_hashes, config, out);
         Ok(())
     }
 
@@ -490,10 +579,12 @@ impl ScanEngine {
         lines: &[(u32, Vec<u8>, bool)],
         config: &ScanConfig,
         allowlist: &PreparedAllowlist,
+        path_ignores: &[CompiledPathIgnore],
         candidate_mask: &mut [bool],
         out: &mut UnitScanOutput,
     ) -> Result<(), String> {
         let line_slices: Vec<&[u8]> = lines.iter().map(|(_, l, _)| l.as_slice()).collect();
+        let mut ignored_email_hashes: HashSet<[u8; 32]> = HashSet::new();
         for (idx, (line_no, line_bytes, is_added)) in lines.iter().enumerate() {
             if !*is_added {
                 continue;
@@ -518,8 +609,11 @@ impl ScanEngine {
                 &line_slices,
                 idx,
                 inline_allow.as_ref(),
+                false,
                 config,
                 allowlist,
+                path_ignores,
+                &mut ignored_email_hashes,
                 candidate_mask,
                 out,
             )?;
@@ -536,8 +630,11 @@ impl ScanEngine {
                             &line_slices,
                             idx,
                             inline_allow.as_ref(),
+                            false,
                             config,
                             allowlist,
+                            path_ignores,
+                            &mut ignored_email_hashes,
                             candidate_mask,
                             out,
                         )?;
@@ -545,6 +642,7 @@ impl ScanEngine {
                 }
             }
         }
+        emit_bulk_emails_if_needed(location, &ignored_email_hashes, config, out);
         Ok(())
     }
 
@@ -559,8 +657,11 @@ impl ScanEngine {
         all_lines: &[&[u8]],
         zero_idx: usize,
         inline_allow: Option<&InlineAllow>,
+        skip_trailer_name_email: bool,
         config: &ScanConfig,
         allowlist: &PreparedAllowlist,
+        path_ignores: &[CompiledPathIgnore],
+        ignored_email_hashes: &mut HashSet<[u8; 32]>,
         candidate_mask: &mut [bool],
         out: &mut UnitScanOutput,
     ) -> Result<(), String> {
@@ -574,15 +675,125 @@ impl ScanEngine {
             return Ok(());
         }
 
-        let mut uncertain_rules: HashSet<&str> = HashSet::new();
+        let mut uncertain_hits: Vec<(&str, usize, usize)> = Vec::new();
+        let mut has_other_hard_pii_on_line = false;
 
         for (rule_idx, &is_cand) in candidate_mask.iter().enumerate() {
             if !is_cand {
                 continue;
             }
             let rule = &self.rules[rule_idx];
+            if skip_trailer_name_email && is_name_or_email_rule(&rule.id) {
+                continue;
+            }
             let kw_tokens = &self.rule_context_tokens[rule_idx];
             for m in rule.pattern.find_iter(line_bytes) {
+                if rule.id == "pci.pan"
+                    && rule.validator_id.as_deref() == Some("luhn_pan")
+                    && let Some(validator) = self.validators.get("luhn_pan")
+                {
+                    let ctx = ValidationContext {
+                        line_bytes,
+                        path: &location.path,
+                        has_context_keyword: has_context_keyword_tokens(
+                            line_bytes,
+                            m.start(),
+                            m.end(),
+                            kw_tokens,
+                        ) || header_line.is_some_and(|hdr| {
+                            has_context_keyword_tokens(hdr, 0, hdr.len(), kw_tokens)
+                        }) || prev_line.is_some_and(|prev| {
+                            header_line.is_some()
+                                && has_context_keyword_tokens(prev, 0, prev.len(), kw_tokens)
+                        }),
+                    };
+                    for (sub_start, sub_end, val_status) in extract_pan_submatches(
+                        line_bytes,
+                        m.start(),
+                        m.end(),
+                        validator.as_ref(),
+                        &ctx,
+                    ) {
+                        let raw_str =
+                            String::from_utf8_lossy(&line_bytes[sub_start..sub_end]).into_owned();
+                        let raw_secret = SensitiveText::new(raw_str);
+                        let loc = make_location(location, line_no, sub_start + 1);
+                        let redacted = RedactedMatch::from_raw(
+                            &rule.id,
+                            &raw_secret,
+                            config.unsafe_unredacted,
+                        );
+
+                        if let Some(allow) = inline_allow
+                            && allow.matches_rule(&rule.id)
+                        {
+                            let reason = allow
+                                .reason
+                                .as_deref()
+                                .map(|r| self.sanitize_suppression_reason(r))
+                                .or_else(|| Some("inline veripii:allow".to_string()));
+                            out.findings.push(make_finding(
+                                rule,
+                                Verdict::Ignored,
+                                loc,
+                                redacted,
+                                reason,
+                                Some(true),
+                            ));
+                            continue;
+                        }
+
+                        if allowlist.contains(raw_secret.as_str()) {
+                            out.findings.push(make_finding(
+                                rule,
+                                Verdict::Ignored,
+                                loc,
+                                redacted,
+                                Some("config_allowlist".to_string()),
+                                None,
+                            ));
+                            continue;
+                        }
+
+                        if val_status == ValidationStatus::SyntheticTest {
+                            out.findings.push(make_finding(
+                                rule,
+                                Verdict::Ignored,
+                                loc,
+                                redacted,
+                                Some("synthetic_test_value".to_string()),
+                                None,
+                            ));
+                            continue;
+                        }
+
+                        if !config.no_path_ignores
+                            && let Some((reason, _)) = match_path_ignore(
+                                &location.path,
+                                &rule.id,
+                                config.builtin_path_ignores,
+                                path_ignores,
+                            )
+                        {
+                            *out.path_ignored_by_reason
+                                .entry(reason.to_string())
+                                .or_insert(0) += 1;
+                            continue;
+                        }
+
+                        has_other_hard_pii_on_line = true;
+                        out.findings.push(make_finding(
+                            rule,
+                            Verdict::HardBlock,
+                            loc,
+                            redacted,
+                            None,
+                            None,
+                        ));
+                    }
+                    continue;
+                }
+
                 let raw_str = String::from_utf8_lossy(m.as_bytes()).into_owned();
                 let raw_secret = SensitiveText::new(raw_str);
                 let has_ctx = has_context_keyword_tokens(line_bytes, m.start(), m.end(), kw_tokens)
@@ -659,6 +870,26 @@ impl ScanEngine {
                     continue;
                 }
 
+                if !config.no_path_ignores
+                    && let Some((reason, track_bulk_email)) = match_path_ignore(
+                        &location.path,
+                        &rule.id,
+                        config.builtin_path_ignores,
+                        path_ignores,
+                    )
+                {
+                    *out.path_ignored_by_reason
+                        .entry(reason.to_string())
+                        .or_insert(0) += 1;
+                    if track_bulk_email && rule.id == "contact.email" {
+                        let hash: [u8; 32] =
+                            blake3::hash(raw_secret.as_str().to_ascii_lowercase().as_bytes())
+                                .into();
+                        ignored_email_hashes.insert(hash);
+                    }
+                    continue;
+                }
+
                 let is_hard_block = match rule.base_verdict {
                     BaseVerdict::HardBlockIfValid => true,
                     BaseVerdict::ContextRequired => has_ctx,
@@ -666,6 +897,9 @@ impl ScanEngine {
                 };
 
                 if is_hard_block {
+                    if !is_name_or_email_rule(&rule.id) {
+                        has_other_hard_pii_on_line = true;
+                    }
                     out.findings.push(make_finding(
                         rule,
                         Verdict::HardBlock,
@@ -684,7 +918,7 @@ impl ScanEngine {
                         &location.path,
                     );
                     let finding = make_finding(rule, Verdict::Warn, loc, redacted, None, None);
-                    uncertain_rules.insert(rule.id.as_str());
+                    uncertain_hits.push((rule.id.as_str(), m.start(), m.end()));
                     out.uncertain.push(BufferedUncertain {
                         finding,
                         context_window: ctx_window,
@@ -694,24 +928,39 @@ impl ScanEngine {
             }
         }
 
-        if uncertain_rules.len() >= 2
+        if let Some((cluster_count, all_rules)) = cluster_uncertain_hits(&mut uncertain_hits)
+            && cluster_count >= 2
+            && all_rules.len() >= 2
             && !inline_allow.is_some_and(|a| a.matches_rule("composite.multi_pii_line"))
         {
-            let meta = SensitiveText::new(format!("rules={}", uncertain_rules.len()));
-            out.findings.push(Finding {
-                rule_id: "composite.multi_pii_line".to_string(),
-                category: CategoryId::CONTACT,
-                verdict: Verdict::Block,
-                location: make_location(location, line_no, 1),
-                redacted: RedactedMatch::from_raw(
-                    "composite.multi_pii_line",
-                    &meta,
-                    config.unsafe_unredacted,
-                ),
-                ai_decision: None,
-                suppression_reason: None,
-                inline_allowed: None,
-            });
+            let is_name_email_only =
+                !has_other_hard_pii_on_line && all_rules.iter().all(|r| is_name_or_email_rule(r));
+            let verdict_opt = if is_name_email_only {
+                match config.name_email_line {
+                    NameEmailLineMode::Block => Some(Verdict::Block),
+                    NameEmailLineMode::Warn => Some(Verdict::Warn),
+                    NameEmailLineMode::Off => None,
+                }
+            } else {
+                Some(Verdict::Block)
+            };
+            if let Some(verdict) = verdict_opt {
+                let meta = SensitiveText::new(format!("rules={}", all_rules.len()));
+                out.findings.push(Finding {
+                    rule_id: "composite.multi_pii_line".to_string(),
+                    category: CategoryId::CONTACT,
+                    verdict,
+                    location: make_location(location, line_no, 1),
+                    redacted: RedactedMatch::from_raw(
+                        "composite.multi_pii_line",
+                        &meta,
+                        config.unsafe_unredacted,
+                    ),
+                    ai_decision: None,
+                    suppression_reason: None,
+                    inline_allowed: None,
+                });
+            }
         }
         Ok(())
     }
@@ -1210,6 +1459,281 @@ fn normalize_allowlist_token(s: &str) -> String {
     s.chars().filter(|c| !matches!(c, ' ' | '-')).collect()
 }
 
+/// Splits a `pci.pan` regex match ONLY at spaces/hyphens (never inside a contiguous digit group)
+/// and finds non-overlapping valid/synthetic PAN sequences of 13..=19 digits.
+fn extract_pan_submatches(
+    line_bytes: &[u8],
+    match_start: usize,
+    match_end: usize,
+    validator: &dyn Validator,
+    ctx: &ValidationContext<'_>,
+) -> Vec<(usize, usize, ValidationStatus)> {
+    let slice = &line_bytes[match_start..match_end];
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0;
+    while pos < slice.len() {
+        if slice[pos].is_ascii_digit() {
+            let g_start = pos;
+            while pos < slice.len() && slice[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            groups.push((g_start, pos));
+        } else {
+            pos += 1;
+        }
+    }
+
+    let mut results = Vec::new();
+    let mut i = 0;
+    while i < groups.len() {
+        let first_byte = slice[groups[i].0];
+        if !(b'2'..=b'6').contains(&first_byte) {
+            i += 1;
+            continue;
+        }
+        let mut total_digits = 0usize;
+        let mut best: Option<(usize, ValidationStatus)> = None;
+        for (j, &(g_start, g_end)) in groups.iter().enumerate().skip(i) {
+            let _ = g_start;
+            total_digits += g_end - g_start;
+            if total_digits > 19 {
+                break;
+            }
+            if total_digits >= 13 {
+                let cand_bytes = &slice[groups[i].0..g_end];
+                let cand_str = std::str::from_utf8(cand_bytes).unwrap_or("");
+                let status = validator.validate(cand_str, ctx);
+                if matches!(
+                    status,
+                    ValidationStatus::Valid | ValidationStatus::SyntheticTest
+                ) {
+                    best = Some((j, status));
+                }
+            }
+        }
+        if let Some((best_j, status)) = best {
+            results.push((
+                match_start + groups[i].0,
+                match_start + groups[best_j].1,
+                status,
+            ));
+            i = best_j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    results
+}
+
+fn is_name_or_email_rule(rule_id: &str) -> bool {
+    matches!(
+        rule_id,
+        "contact.email" | "contact.person_full_name" | "contact.person_name_field"
+    )
+}
+
+fn is_trailer_block_annotation(line: &[u8]) -> bool {
+    let trimmed = line.trim_ascii();
+    (trimmed.starts_with(b"(cherry picked from ") && trimmed.ends_with(b")"))
+        || (trimmed.starts_with(b"[") && trimmed.ends_with(b"]"))
+}
+
+fn is_trailer_key_line(line: &[u8]) -> Option<&str> {
+    let colon = line.iter().position(|&b| b == b':')?;
+    if colon == 0 {
+        return None;
+    }
+    let key_bytes = &line[..colon];
+    if !key_bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    {
+        return None;
+    }
+    std::str::from_utf8(key_bytes).ok()
+}
+
+fn is_skippable_trailer_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "signed-off-by"
+            | "co-authored-by"
+            | "reviewed-by"
+            | "acked-by"
+            | "tested-by"
+            | "reported-by"
+    )
+}
+
+fn compute_skippable_trailer_lines(lines: &[&[u8]]) -> HashSet<usize> {
+    let mut result = HashSet::new();
+    let mut end = lines.len();
+    while end > 0 && lines[end - 1].trim_ascii().is_empty() {
+        end -= 1;
+    }
+    if end == 0 {
+        return result;
+    }
+
+    let mut idx = end;
+    while idx > 0 {
+        let line = lines[idx - 1];
+        if line.trim_ascii().is_empty() {
+            break;
+        }
+        if let Some(key) = is_trailer_key_line(line) {
+            if is_skippable_trailer_key(key) {
+                result.insert(idx - 1);
+            }
+            idx -= 1;
+            continue;
+        }
+        if line.starts_with(b" ") || line.starts_with(b"\t") || is_trailer_block_annotation(line) {
+            idx -= 1;
+            continue;
+        }
+        // Non-trailer line in the last paragraph: stop scanning backwards
+        break;
+    }
+    result
+}
+
+fn is_builtin_path_ignore_file(path: &Path) -> Option<bool> {
+    let name = path.file_name()?.to_str()?;
+    let lower = name.to_ascii_lowercase();
+    let bulk_exempt = matches!(
+        lower.as_str(),
+        "authors" | "contributors" | "maintainers" | ".mailmap"
+    );
+    if bulk_exempt
+        || matches!(
+            lower.as_str(),
+            "package.json"
+                | "composer.json"
+                | "cargo.toml"
+                | "pyproject.toml"
+                | "setup.py"
+                | "setup.cfg"
+                | "pom.xml"
+                | "pubspec.yaml"
+                | "codeowners"
+                | "license"
+                | "license.md"
+                | "license.txt"
+                | "notice"
+                | "notice.md"
+                | "notice.txt"
+                | "copying"
+                | "copying.md"
+                | "copying.txt"
+                | "citation.cff"
+        )
+        || (lower.ends_with(".gemspec") && lower.len() > ".gemspec".len())
+    {
+        return Some(bulk_exempt);
+    }
+    None
+}
+
+fn build_compiled_path_ignores(
+    rules: &[PathIgnoreRule],
+) -> Result<Vec<CompiledPathIgnore>, Box<dyn std::error::Error>> {
+    let mut compiled = Vec::with_capacity(rules.len());
+    for entry in rules {
+        let mut builder = GlobSetBuilder::new();
+        for pat in &entry.paths {
+            builder.add(Glob::new(pat)?);
+        }
+        let glob_set = builder.build()?;
+        let reason = if entry.reason.trim().is_empty() {
+            "custom_path_ignore".to_string()
+        } else {
+            entry.reason.clone()
+        };
+        compiled.push(CompiledPathIgnore {
+            glob_set,
+            rules: entry.rules.iter().cloned().collect(),
+            reason,
+        });
+    }
+    Ok(compiled)
+}
+
+fn match_path_ignore<'a>(
+    path: &Path,
+    rule_id: &str,
+    builtin_enabled: bool,
+    custom: &'a [CompiledPathIgnore],
+) -> Option<(&'a str, bool)> {
+    let norm = normalize_path_for_glob(path);
+    let file_name = path.file_name();
+    for entry in custom {
+        if !entry.rules.contains(rule_id) {
+            continue;
+        }
+        let matched = entry.glob_set.is_match(path)
+            || entry.glob_set.is_match(&norm)
+            || file_name.is_some_and(|fnm| entry.glob_set.is_match(fnm));
+        if matched {
+            return Some((entry.reason.as_str(), false));
+        }
+    }
+
+    if builtin_enabled
+        && is_name_or_email_rule(rule_id)
+        && let Some(bulk_exempt) = is_builtin_path_ignore_file(path)
+    {
+        return Some(("builtin_metadata_file", !bulk_exempt));
+    }
+
+    None
+}
+
+fn emit_bulk_emails_if_needed(
+    location: &Location,
+    ignored_email_hashes: &HashSet<[u8; 32]>,
+    config: &ScanConfig,
+    out: &mut UnitScanOutput,
+) {
+    if ignored_email_hashes.len() <= 50 {
+        return;
+    }
+    let meta = SensitiveText::new(format!("emails={}", ignored_email_hashes.len()));
+    out.findings.push(Finding {
+        rule_id: "composite.bulk_emails".to_string(),
+        category: CategoryId::CONTACT,
+        verdict: Verdict::Warn,
+        location: make_location(location, 1, 1),
+        redacted: RedactedMatch::from_raw("composite.bulk_emails", &meta, config.unsafe_unredacted),
+        ai_decision: None,
+        suppression_reason: None,
+        inline_allowed: None,
+    });
+}
+
+fn cluster_uncertain_hits<'a>(
+    hits: &mut Vec<(&'a str, usize, usize)>,
+) -> Option<(usize, HashSet<&'a str>)> {
+    if hits.is_empty() {
+        return None;
+    }
+    hits.sort_by_key(|&(_, start, end)| (start, end));
+    let mut cluster_count = 0usize;
+    let mut cur_end = 0usize;
+    let mut all_rules = HashSet::new();
+
+    for (idx, &(rule_id, start, end)) in hits.iter().enumerate() {
+        all_rules.insert(rule_id);
+        if idx == 0 || start >= cur_end {
+            cluster_count += 1;
+            cur_end = end;
+        } else {
+            cur_end = cur_end.max(end);
+        }
+    }
+    Some((cluster_count, all_rules))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -1242,6 +1766,10 @@ mod tests {
                         location: location.clone(),
                         content: content.clone(),
                         added_lines: added_lines.clone(),
+                    }),
+                    ScanUnit::GitMessage { location, content } => Ok(ScanUnit::GitMessage {
+                        location: location.clone(),
+                        content: content.clone(),
                     }),
                     ScanUnit::DiffLines { location, lines } => Ok(ScanUnit::DiffLines {
                         location: location.clone(),

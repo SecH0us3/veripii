@@ -154,6 +154,25 @@ impl<W: Write> Reporter for HumanReporter<W> {
         } else {
             String::new()
         };
+        let trailers_note = if summary.commit_trailers_skipped > 0 {
+            format!(" trailers_skipped={}", summary.commit_trailers_skipped)
+        } else {
+            String::new()
+        };
+        let path_ignored_note = if summary.path_ignored > 0 {
+            let reasons: Vec<String> = summary
+                .path_ignored_by_reason
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            format!(
+                " path_ignored={} ({})",
+                summary.path_ignored,
+                reasons.join(",")
+            )
+        } else {
+            String::new()
+        };
         let errors_note = if summary.scan_errors > 0 {
             format!(" errors={}", summary.scan_errors)
         } else {
@@ -162,7 +181,7 @@ impl<W: Write> Reporter for HumanReporter<W> {
 
         writeln!(
             self.writer,
-            "Summary: units={} bytes={} hard_block={} block={} warn={} ai_checked={} ai_confirmed={} suppressed_ai={} ignored={} inline_allow={}{}{}{} duration={}ms",
+            "Summary: units={} bytes={} hard_block={} block={} warn={} ai_checked={} ai_confirmed={} suppressed_ai={} ignored={} inline_allow={}{}{}{}{}{} duration={}ms",
             summary.units_scanned,
             summary.bytes_scanned,
             summary.hard_blocks,
@@ -174,6 +193,8 @@ impl<W: Write> Reporter for HumanReporter<W> {
             summary.ignored,
             summary.inline_allow_count,
             skipped_note,
+            trailers_note,
+            path_ignored_note,
             errors_note,
             budget_note,
             summary.duration_ms
