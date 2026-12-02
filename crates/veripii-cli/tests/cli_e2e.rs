@@ -2380,3 +2380,136 @@ fn stage0b_r3_item3_phone_iso_date_prefix_clean_and_real_phones_matched() {
         );
     }
 }
+
+#[test]
+fn stage1_sarif_stable_fingerprints_and_metadata() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("sample.txt");
+
+    let run_sarif = |extra_args: &[&str]| {
+        let mut args = vec!["scan", "fs"];
+        args.extend_from_slice(extra_args);
+        args.push("--format");
+        args.push("sarif");
+        veripii_cmd().args(&args).arg(&file).output().unwrap()
+    };
+
+    let fp_for = |sarif: &serde_json::Value, rule_id: &str, idx: usize| -> String {
+        let matches: Vec<&serde_json::Value> = sarif["runs"][0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["ruleId"] == rule_id)
+            .collect();
+        matches[idx]["partialFingerprints"]["veripii/v1"]
+            .as_str()
+            .expect("missing partialFingerprints[\"veripii/v1\"]")
+            .to_string()
+    };
+
+    // 1. Two runs on the same file produce byte-for-byte identical SARIF
+    std::fs::write(&file, "alice@example.com card=4532015112830366\n").unwrap();
+    let out1 = run_sarif(&[]);
+    let out2 = run_sarif(&[]);
+    assert_eq!(out1.status.code(), Some(1));
+    assert_eq!(
+        out1.stdout, out2.stdout,
+        "two runs on the same file must produce identical SARIF"
+    );
+
+    let sarif1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+    let sarif1_str = String::from_utf8_lossy(&out1.stdout);
+
+    // 6. No raw data, no fp=, no primaryLocationLineHash, rule metadata present
+    assert!(!sarif1_str.contains("4532015112830366"));
+    assert!(!sarif1_str.contains("alice@example.com"));
+    assert!(
+        !sarif1_str.contains("fp="),
+        "SARIF must not contain fp=: {sarif1_str}"
+    );
+    assert!(
+        !sarif1_str.contains("primaryLocationLineHash"),
+        "SARIF must use veripii/v1 instead of primaryLocationLineHash"
+    );
+    let rules = sarif1["runs"][0]["tool"]["driver"]["rules"]
+        .as_array()
+        .unwrap();
+    assert!(!rules.is_empty());
+    for rule in rules {
+        let desc = rule["shortDescription"]["text"].as_str().unwrap_or("");
+        assert!(!desc.is_empty(), "rule missing shortDescription: {rule}");
+        assert!(
+            rule["defaultConfiguration"]["level"].as_str().is_some(),
+            "rule missing defaultConfiguration.level: {rule}"
+        );
+        assert!(
+            rule["properties"]["security-severity"].as_str().is_some(),
+            "rule missing properties.security-severity: {rule}"
+        );
+    }
+
+    let fp_pan_1 = fp_for(&sarif1, "pci.pan", 0);
+
+    // 2. Shifting lines (5 clean lines above) keeps veripii/v1 identical
+    std::fs::write(
+        &file,
+        "clean1\nclean2\nclean3\nclean4\nclean5\nalice@example.com card=4532015112830366\n",
+    )
+    .unwrap();
+    let shifted_sarif: serde_json::Value = serde_json::from_slice(&run_sarif(&[]).stdout).unwrap();
+    let shifted_pan = shifted_sarif["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["ruleId"] == "pci.pan")
+        .unwrap();
+    assert_eq!(
+        shifted_pan["locations"][0]["physicalLocation"]["region"]["startLine"],
+        6
+    );
+    assert_eq!(
+        shifted_pan["partialFingerprints"]["veripii/v1"].as_str(),
+        Some(fp_pan_1.as_str()),
+        "shifting line must not change veripii/v1 fingerprint"
+    );
+
+    // 5. --only card and full run give the exact same veripii/v1 fingerprint for pci.pan
+    let only_card_sarif: serde_json::Value =
+        serde_json::from_slice(&run_sarif(&["--only", "card"]).stdout).unwrap();
+    assert_eq!(
+        fp_for(&only_card_sarif, "pci.pan", 0),
+        fp_pan_1,
+        "--only card and full run must produce the same veripii/v1 fingerprint"
+    );
+
+    // 3. Two identical findings in the same file have different veripii/v1 fingerprints
+    std::fs::write(
+        &file,
+        "alice@example.com card=4532015112830366\nalice@example.com card=4532015112830366\n",
+    )
+    .unwrap();
+    let dup_sarif: serde_json::Value = serde_json::from_slice(&run_sarif(&[]).stdout).unwrap();
+    let fp_dup_0 = fp_for(&dup_sarif, "pci.pan", 0);
+    let fp_dup_1 = fp_for(&dup_sarif, "pci.pan", 1);
+    assert_eq!(fp_dup_0, fp_pan_1);
+    assert_ne!(
+        fp_dup_0, fp_dup_1,
+        "two identical findings in the same file must have distinct fingerprints"
+    );
+
+    // 4. Replacing card with another card of same length or different length keeps fingerprint identical
+    for other_card in [
+        "5425233430109903",    // 16-digit Mastercard
+        "378282246310005",     // 15-digit Amex
+        "4532015112830366120", // 19-digit Visa
+    ] {
+        std::fs::write(&file, format!("alice@example.com card={other_card}\n")).unwrap();
+        let other_sarif: serde_json::Value =
+            serde_json::from_slice(&run_sarif(&[]).stdout).unwrap();
+        assert_eq!(
+            fp_for(&other_sarif, "pci.pan", 0),
+            fp_pan_1,
+            "replacing card with {other_card} must keep veripii/v1 fingerprint identical"
+        );
+    }
+}

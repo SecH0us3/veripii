@@ -15,7 +15,7 @@ use crate::model::{
     BaseVerdict, Finding, Location, Rule, ScanSummary, ScanUnit, ValidationContext,
     ValidationStatus, Verdict, VerificationRequest,
 };
-use crate::sensitive::{RedactedMatch, SensitiveText};
+use crate::sensitive::{RedactedMatch, SensitiveText, hash_redacted_line};
 use crate::traits::{ProgressEvent, ProgressSink, Reporter, Source, Validator, Verifier};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -461,6 +461,7 @@ impl ScanEngine {
                 let rule_id = format!("binary.{}", detected_kind.as_str());
                 if config.is_binary_rule_enabled(&rule_id) {
                     let raw = SensitiveText::new(format!("binary:{}", detected_kind.as_str()));
+                    let kind_str = detected_kind.as_str();
                     out.findings.push(Finding {
                         rule_id,
                         category: CategoryId::BINARY_DUMP,
@@ -474,6 +475,10 @@ impl ScanEngine {
                         ai_decision: None,
                         suppression_reason: None,
                         inline_allowed: None,
+                        redacted_line_hash: Some(hash_redacted_line(&format!("binary:{kind_str}"))),
+                        rule_description: Some(format!(
+                            "Binary data artifact ({kind_str}) that may contain bulk PII/PCI"
+                        )),
                     });
                 }
             }
@@ -595,6 +600,7 @@ impl ScanEngine {
                 && config.is_composite_rule_enabled("composite.pii_table_dump")
             {
                 let meta = SensitiveText::new(format!("pii_cols={pii_cols};rows={data_rows}"));
+                let hdr_hash = hash_redacted_line(&self.redact_line_for_fingerprint(hdr, None));
                 out.findings.push(Finding {
                     rule_id: "composite.pii_table_dump".to_string(),
                     category: CategoryId::CONTACT,
@@ -608,6 +614,10 @@ impl ScanEngine {
                     ai_decision: None,
                     suppression_reason: None,
                     inline_allowed: None,
+                    redacted_line_hash: Some(hdr_hash),
+                    rule_description: Some(
+                        "Tabular dataset (CSV/TSV) containing multiple PII columns".to_string(),
+                    ),
                 });
             }
         }
@@ -649,6 +659,7 @@ impl ScanEngine {
                 zero_idx,
                 inline_allow.as_ref(),
                 skip_trailer_name_email,
+                None,
                 config,
                 allowlist,
                 path_ignores,
@@ -660,6 +671,10 @@ impl ScanEngine {
             if config.decode_base64 {
                 for b64_match in self.base64_re.find_iter(line_bytes) {
                     if let Some(decoded) = try_decode_base64_text(b64_match.as_bytes()) {
+                        let b64_hash = hash_redacted_line(&self.redact_line_for_fingerprint(
+                            line_bytes,
+                            Some((b64_match.start(), b64_match.end())),
+                        ));
                         self.scan_line_bytes(
                             location,
                             line_no,
@@ -670,6 +685,7 @@ impl ScanEngine {
                             zero_idx,
                             inline_allow.as_ref(),
                             skip_trailer_name_email,
+                            Some(&b64_hash),
                             config,
                             allowlist,
                             path_ignores,
@@ -733,6 +749,7 @@ impl ScanEngine {
                 idx,
                 inline_allow.as_ref(),
                 false,
+                None,
                 config,
                 allowlist,
                 path_ignores,
@@ -744,6 +761,10 @@ impl ScanEngine {
             if config.decode_base64 {
                 for b64_match in self.base64_re.find_iter(line_bytes) {
                     if let Some(decoded) = try_decode_base64_text(b64_match.as_bytes()) {
+                        let b64_hash = hash_redacted_line(&self.redact_line_for_fingerprint(
+                            line_bytes,
+                            Some((b64_match.start(), b64_match.end())),
+                        ));
                         self.scan_line_bytes(
                             location,
                             *line_no,
@@ -754,6 +775,7 @@ impl ScanEngine {
                             idx,
                             inline_allow.as_ref(),
                             false,
+                            Some(&b64_hash),
                             config,
                             allowlist,
                             path_ignores,
@@ -781,6 +803,7 @@ impl ScanEngine {
         zero_idx: usize,
         inline_allow: Option<&InlineAllow>,
         skip_trailer_name_email: bool,
+        override_line_hash: Option<&str>,
         config: &ScanConfig,
         allowlist: &PreparedAllowlist,
         path_ignores: &[CompiledPathIgnore],
@@ -797,6 +820,15 @@ impl ScanEngine {
         if !has_any {
             return Ok(());
         }
+
+        let mut cached_line_hash: Option<String> = override_line_hash.map(String::from);
+        let ensure_line_hash = |cache: &mut Option<String>| -> String {
+            cache
+                .get_or_insert_with(|| {
+                    hash_redacted_line(&self.redact_line_for_fingerprint(line_bytes, None))
+                })
+                .clone()
+        };
 
         let mut uncertain_hits: Vec<(&str, usize, usize)> = Vec::new();
         let mut has_other_hard_pii_on_line = false;
@@ -880,6 +912,7 @@ impl ScanEngine {
                                 redacted,
                                 reason,
                                 Some(true),
+                                Some(ensure_line_hash(&mut cached_line_hash)),
                             ));
                             continue;
                         }
@@ -892,6 +925,7 @@ impl ScanEngine {
                                 redacted,
                                 Some("config_allowlist".to_string()),
                                 None,
+                                Some(ensure_line_hash(&mut cached_line_hash)),
                             ));
                             continue;
                         }
@@ -904,6 +938,7 @@ impl ScanEngine {
                                 redacted,
                                 Some("synthetic_test_value".to_string()),
                                 None,
+                                Some(ensure_line_hash(&mut cached_line_hash)),
                             ));
                             continue;
                         }
@@ -930,6 +965,7 @@ impl ScanEngine {
                             redacted,
                             None,
                             None,
+                            Some(ensure_line_hash(&mut cached_line_hash)),
                         ));
                     }
                     continue;
@@ -967,6 +1003,7 @@ impl ScanEngine {
                         redacted,
                         reason,
                         Some(true),
+                        Some(ensure_line_hash(&mut cached_line_hash)),
                     ));
                     continue;
                 }
@@ -980,6 +1017,7 @@ impl ScanEngine {
                         redacted,
                         Some("config_allowlist".to_string()),
                         None,
+                        Some(ensure_line_hash(&mut cached_line_hash)),
                     ));
                     continue;
                 }
@@ -1012,6 +1050,7 @@ impl ScanEngine {
                         redacted,
                         Some("synthetic_test_value".to_string()),
                         None,
+                        Some(ensure_line_hash(&mut cached_line_hash)),
                     ));
                     continue;
                 }
@@ -1053,6 +1092,7 @@ impl ScanEngine {
                         redacted,
                         None,
                         None,
+                        Some(ensure_line_hash(&mut cached_line_hash)),
                     ));
                 } else {
                     let (ctx_window, ctx_hash) = build_context_window(
@@ -1063,7 +1103,15 @@ impl ScanEngine {
                         &rule.id,
                         &location.path,
                     );
-                    let finding = make_finding(rule, Verdict::Warn, loc, redacted, None, None);
+                    let finding = make_finding(
+                        rule,
+                        Verdict::Warn,
+                        loc,
+                        redacted,
+                        None,
+                        None,
+                        Some(ensure_line_hash(&mut cached_line_hash)),
+                    );
                     uncertain_hits.push((rule.id.as_str(), m.start(), m.end()));
                     out.uncertain.push(BufferedUncertain {
                         finding,
@@ -1106,6 +1154,10 @@ impl ScanEngine {
                     ai_decision: None,
                     suppression_reason: None,
                     inline_allowed: None,
+                    redacted_line_hash: Some(ensure_line_hash(&mut cached_line_hash)),
+                    rule_description: Some(
+                        "Multiple PII/contact indicators on the same line".to_string(),
+                    ),
                 });
             }
         }
@@ -1207,6 +1259,26 @@ impl ScanEngine {
             return "inline veripii:allow".to_string();
         }
         truncate_utf8(trimmed, 64).to_string()
+    }
+
+    fn redact_line_for_fingerprint(
+        &self,
+        line_bytes: &[u8],
+        extra_span: Option<(usize, usize)>,
+    ) -> String {
+        let trimmed = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+        let line_str = String::from_utf8_lossy(trimmed);
+        let bytes = line_str.as_bytes();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for pat in &self.all_rule_patterns {
+            for m in pat.find_iter(bytes) {
+                spans.push((m.start(), m.end()));
+            }
+        }
+        if let Some((st, en)) = extra_span {
+            spans.push((st.min(bytes.len()), en.min(bytes.len())));
+        }
+        replace_byte_spans(&line_str, &mut spans, "<REDACTED>")
     }
 }
 
@@ -1470,6 +1542,7 @@ fn make_finding(
     redacted: RedactedMatch,
     suppression_reason: Option<String>,
     inline_allowed: Option<bool>,
+    redacted_line_hash: Option<String>,
 ) -> Finding {
     Finding {
         rule_id: rule.id.clone(),
@@ -1480,6 +1553,8 @@ fn make_finding(
         ai_decision: None,
         suppression_reason,
         inline_allowed,
+        redacted_line_hash,
+        rule_description: Some(rule.description.clone()),
     }
 }
 
@@ -1952,6 +2027,10 @@ fn emit_bulk_emails_if_needed(
         ai_decision: None,
         suppression_reason: None,
         inline_allowed: None,
+        redacted_line_hash: Some(hash_redacted_line("composite.bulk_emails")),
+        rule_description: Some(
+            "Excessive number of distinct email addresses in metadata file".to_string(),
+        ),
     });
 }
 
