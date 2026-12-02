@@ -1,16 +1,20 @@
 name: "veripii PII/PCI Scanner"
-description: "Autonomous offline PII/PCI scanner for Git & CI/CD with native checksums and embedded Decision Model"
+description: "Autonomous offline PII/PCI scanner for Git & CI/CD with native checksums and built-in heuristic verifier"
 branding:
   icon: "shield"
   color: "red"
 
 inputs:
+  version:
+    description: "Release tag to download and verify if veripii is not already installed on PATH"
+    required: false
+    default: "v0.1.0"
   ai:
-    description: "Enable embedded offline AI Decision Model (--ai)"
+    description: "Enable built-in offline heuristic verifier (--ai)"
     required: false
     default: "false"
   format:
-    description: "Output format (human, jsonl, sarif)"
+    description: "Output format (human, jsonl, json, sarif, markdown, html)"
     required: false
     default: "sarif"
   warn-exit-code:
@@ -29,22 +33,51 @@ inputs:
 runs:
   using: "composite"
   steps:
+    - name: Install veripii (if missing)
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if command -v veripii >/dev/null 2>&1; then
+          exit 0
+        fi
+        case "$(uname -m)" in
+          x86_64) ARCH="x86_64-unknown-linux-gnu" ;;
+          aarch64|arm64) ARCH="aarch64-unknown-linux-gnu" ;;
+          *) echo "Unsupported architecture: $(uname -m)" >&2; exit 2 ;;
+        esac
+        TMP_DIR="$(mktemp -d)"
+        PKG="veripii-${INPUT_VERSION}-${ARCH}"
+        BASE_URL="https://github.com/SecH0us3/veripii/releases/download/${INPUT_VERSION}"
+        curl -sSfL -o "${TMP_DIR}/${PKG}.tar.gz" "${BASE_URL}/${PKG}.tar.gz"
+        curl -sSfL -o "${TMP_DIR}/SHA256SUMS.txt" "${BASE_URL}/SHA256SUMS.txt"
+        (cd "${TMP_DIR}" && sha256sum -c SHA256SUMS.txt --ignore-missing)
+        tar -xzf "${TMP_DIR}/${PKG}.tar.gz" -C "${TMP_DIR}"
+        chmod +x "${TMP_DIR}/${PKG}/veripii"
+        echo "${TMP_DIR}/${PKG}" >> "$GITHUB_PATH"
+
     - name: Run veripii CI scan
       id: scan
       shell: bash
+      env:
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_AI: ${{ inputs.ai }}
+        INPUT_WARN_EXIT_CODE: ${{ inputs.warn-exit-code }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
       run: |
         set +e
-        FLAGS=(--format "${{ inputs.format }}")
-        if [ "${{ inputs.ai }}" = "true" ]; then
+        FLAGS=(--format "${INPUT_FORMAT}")
+        if [ "${INPUT_AI}" = "true" ]; then
           FLAGS+=(--ai)
         else
           FLAGS+=(--no-ai)
         fi
-        if [ "${{ inputs.warn-exit-code }}" = "true" ]; then
+        if [ "${INPUT_WARN_EXIT_CODE}" = "true" ]; then
           FLAGS+=(--warn-exit-code)
         fi
-        if [ "${{ inputs.format }}" = "sarif" ]; then
-          veripii "${FLAGS[@]}" scan ci > "${{ inputs.sarif-file }}"
+        if [ "${INPUT_FORMAT}" = "sarif" ]; then
+          veripii "${FLAGS[@]}" scan ci > "${INPUT_SARIF_FILE}"
           EXIT_CODE=$?
         else
           veripii "${FLAGS[@]}" scan ci
@@ -61,4 +94,6 @@ runs:
 
     - name: Enforce veripii exit code
       shell: bash
-      run: exit "${{ steps.scan.outputs.exit_code }}"
+      env:
+        SCAN_EXIT_CODE: ${{ steps.scan.outputs.exit_code }}
+      run: exit "${SCAN_EXIT_CODE}"

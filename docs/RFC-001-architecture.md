@@ -1,10 +1,24 @@
 # RFC-001: Архитектура и план реализации `veripii` — автономного PII/PCI-сканера для Git и CI/CD
 
 > **Рабочее название:** `veripii`  
-> **Статус:** Accepted Architecture RFC (Pre-Implementation)  
+> **Статус:** Implemented (v0.1) — Planned Phase 2+ Items Marked  
 > **Целевой стек:** Rust (2024 edition)  
 > **Лицензия:** Apache-2.0  
 > **Режим работы:** 100% offline при сканировании (`docker run --network none`)
+
+---
+
+## Статус реализации (v0.1)
+
+| Компонент | Статус в v0.1 | Детали |
+| :--- | :--- | :--- |
+| **Multi-Stage Funnel (Pass 1 + Pass 2)** | **Реализовано** | `SourceRegistry` (`stdin`, `fs`, `git`, `ci`), `aho-corasick` + `regex`, нативные чексуммы, `human`/`jsonl`/`json`/`sarif`/`markdown`/`html` репортеры |
+| **Zero-Leak (`zeroize`)** | **Реализовано (с ограничениями)** | `SensitiveText`, `ScanUnit::Text` и Base64-буферы затираются при `drop`; системные/pipe-буферы и `panic = "abort"` описаны в `README.md` |
+| **Harden-CI & Supply-Chain** | **Реализовано** | `#![forbid(unsafe_code)]`, `clippy -D warnings`, `cargo-audit`, `cargo-deny`, SHA-пиннинг Actions/Docker, SBOM + Cosign |
+| **Built-in Verifier (`--ai`)** | **Реализовано (эвристика)** | В v0.1 используется детерминированный взвешенный эвристический скорер (не нейросеть). `models pack` экспериментальный (присоединяет трейлер, но не загружается в рантайме) |
+| **Neural Decision Model (`tract-onnx`/`candle` + `mmap`)** | **План (Phase 2+)** | Запланировано в ADR-5; в v0.1 не реализовано |
+| **`GixBackend` (`gitoxide`)** | **План (Phase 4)** | В v0.1 используется `CliGitBackend` (`git` CLI) |
+| **`rayon` параллелизм, `benches/`, `S3Source`, `RemoteGitSource`** | **План (Phase 3+)** | Параллелизм и `criterion`-бенчмарки запланированы в P3; удалённые источники — далее |
 
 ---
 
@@ -16,7 +30,7 @@
 | **ADR-2** | Формат inline-подавления | `veripii:allow [rule_id]` (`reason="..."` опционален; все подавления фиксируются в аудит-логе и SARIF `suppressions`; строгий режим `--fail-on-inline-allow` для защищённых веток) |
 | **ADR-3** | Классификация low-entropy National IDs | **Context-required**: ID с высоким риском случайных совпадений (PESEL, BSN, SSN без дефисов) получают `HARD_BLOCK` только при наличии контекстного слова, иначе `UNCERTAIN`. High-entropy ID (IBAN, 16-значный PAN, FR NIR) → `HARD_BLOCK` при валидной контрольной сумме |
 | **ADR-4** | Политика Base64 и бинарников | Декодирование Base64 опционально (`--decode-base64`); опасные бинарники (`.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`) и архивы детектируются по magic bytes + расширениям без распаковки |
-| **ADR-5** | Local AI Verifier (Embedded Decision Model) | **Primary (вшитый в бинарник):** компактный non-autoregressive **Decision Model** (энкодер `MiniLM-L6` / `DeBERTa-v3-xsmall` INT8, 20–45 MB) на чистом Rust (`candle` или `tract-onnx`), упакованный через **appended payload + `mmap` + SHA-256** (~50–60 MB итоговый бинарник). **Secondary (внешние веса за `Verifier` trait):** `GLiNER-PII`, `GGUF` LLM или локальный `Clef-flash` |
+| **ADR-5** | Local Verifier (`--ai`) | **v0.1 (реализовано):** встроенный детерминированный взвешенный эвристический скорер (без нейросети). **План (Phase 2+):** компактный non-autoregressive **Decision Model** (`MiniLM-L6` / `DeBERTa-v3-xsmall` INT8) на чистом Rust (`candle` или `tract-onnx`) с **appended payload + `mmap` + SHA-256** и внешними весами за `Verifier` trait |
 | **ADR-6** | Опциональность AI и 2-й проход верификации | Использование встроенной AI-модели полностью опционально (`--ai` / `--no-ai`, `ai.enabled` в `veripii.toml`). При включении AI запускается **отдельным завершающим этапом** после детерминированного сканирования (по накопленному списку `UNCERTAIN`), что снижает пик RAM (веса не загружаются во время обхода Git/ФС) и даёт точный прогресс `M/N` |
 | **ADR-7** | Real-time UX: TTY vs CI, `NO_COLOR` | Прогресс и живые счётчики по категориям выводятся в `stderr` (чтобы `stdout` оставался чистым для `jsonl`/`sarif`). В интерактивном TTY — одноэкранный цветной live-интерфейс; в non-TTY / CI-раннерах — построчный прогресс без `\r`. По умолчанию в CI / non-TTY и при `NO_COLOR` цвета отключены (авто-детекция + `--color auto\|always\|never`) |
 | **ADR-8** | Расширяемость категорий данных | Категории не зашиты жёстким `enum`, а представлены открытым `CategoryId` + `CategoryRegistry` + `RulePack`. Новую категорию (например, `health_phi`, `corp_hr`, `crypto_wallet`) можно добавить декларативно через `veripii.toml` или программно через регистрацию валидатора/пакета правил без правок в core, прогресс-баре или репортерах |

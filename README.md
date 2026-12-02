@@ -4,12 +4,13 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories and CI/CD pipe
 
 ## Key Capabilities
 
-* **Zero-Leak by Construction:** raw PII/PCI values are wrapped in `SensitiveText` (zeroized on drop, never serialized or logged). Output only contains file, line, rule ID, length, and a **keyed BLAKE3** fingerprint (using an ephemeral random key per run by default; set `VERIPII_FINGERPRINT_KEY` for stable cross-run fingerprints; `--unsafe-unredacted` is strictly opt-in).
+* **Zero-Leak by Construction (with Explicit Scope):** raw PII/PCI values are wrapped in `SensitiveText` (zeroized on drop, never serialized or logged). `ScanUnit::Text` file/diff buffers and Base64-decoded buffers are also zeroized on drop. Output only contains file, line, rule ID, length, and a **keyed BLAKE3** fingerprint (using an ephemeral random key per run by default; set `VERIPII_FINGERPRINT_KEY` for stable cross-run fingerprints; `--unsafe-unredacted` is strictly opt-in).
+  * **Limitations:** OS pipe/subprocess (`git`) buffers, regex/formatter temporaries, and release builds compiled with `panic = "abort"` (where destructors do not unwind on panic) cannot guarantee memory erasure.
 * **Multi-Stage Funnel:**
   1. **Sources (`SourceRegistry`):** auto-detection order is `ci` (GitHub Actions / GitLab CI) → `stdin` pipe → `fs` (inside CI, pass explicit `veripii scan -` or `veripii scan stdin` when piping); Unix `stdin` pipe (`cat file | veripii`), filesystem (`.gitignore`-aware + dangerous binary magic-bytes detection for `.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`), Git diff (`--mode commits` per-commit by default like Gitleaks/Betterleaks, plus `net-diff` and `staged`), Git full history (`--all-history` with blob OID deduplication), and auto-detected CI PR/MR (`scan ci` for GitHub Actions / GitLab CI).
   2. **Fast Pre-filter:** SIMD `aho-corasick` + linear-time `regex` (no ReDoS).
   3. **Native Checksums & Synthetic Allowlists:** Visa/MC/Amex/Discover/UnionPay/Mir/JCB/Diners (Luhn), CVV (context-required), IBAN (ISO 7064 mod 97), US ABA routing (3-7-1), US SSN/ITIN, DE Steuer-IdNr & RVNR, FR NIR (incl. `2A`/`2B`), UK NINO, ES DNI/NIE, IT Codice Fiscale, PL PESEL, NL BSN, SE Personnummer, Email, E.164 phones, and inline `veripii:allow [rule_id]`.
-  4. **Optional Embedded AI Decision Model (`--ai` / `--no-ai`):** runs as a dedicated Pass 2 over `UNCERTAIN` findings, outputting calibrated `p_real_pii` + `reason_code`, with prompt-injection sanitization, context-hash cache, call budget, and safe fallback to `WARN`. `HARD_BLOCK` findings can never be downgraded by AI.
+  4. **Optional Built-in Heuristic Verifier (`--ai` / `--no-ai`):** deterministic rule/feature-based weighted scorer (no neural network) running as a dedicated Pass 2 over `UNCERTAIN` findings, outputting a heuristic `p_real_pii` score + `reason_code`, with prompt-injection sanitization, path+context-hash cache, call budget, and safe fallback to `WARN`. `HARD_BLOCK` findings can never be downgraded. `veripii models pack` is experimental and appends a verified trailer without changing the runtime heuristic scorer.
 * **Live Progress (`stderr`):** single-screen colored dashboard in interactive TTYs; throttled line-by-line progress with `NO_COLOR` by default in CI/non-TTY (`--color auto|always|never`).
 
 ## Installation
@@ -39,6 +40,8 @@ Multi-arch (`linux/amd64`, `linux/arm64`) distroless images are published to GHC
 ```bash
 docker run --rm -v "$PWD:/work" -w /work ghcr.io/sech0us3/veripii:latest scan fs .
 ```
+
+> **Note:** The distroless image contains only the static `veripii` binary (no `git`, no `/bin/sh`). Use it for `scan fs` and `stdin` piping. For `scan git` or `scan ci` in containers, run the release binary in an image that provides `git` and a shell (see [templates/gitlab/veripii.gitlab-ci.yml](templates/gitlab/veripii.gitlab-ci.yml)).
 
 ## Usage Examples
 
@@ -94,22 +97,69 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 | `pci.pan` | `pci` | `card`, `pan` | Payment card PAN (Luhn checksum + BIN/length) | `HARD_BLOCK` |
 | `pci.iban` | `pci` | `iban` | International Bank Account Number (ISO 7064 mod 97) | `HARD_BLOCK` |
 | `pci.cvv` | `pci` | `cvv` | Card verification value (CVV/CVC, explicit key-value context) | `HARD_BLOCK` |
-| `pci.us_aba` | `pci` | `aba` | US ABA Routing Transit Number (3-7-1 checksum, context required) | `HARD_BLOCK` |
+| `pci.us_aba` | `pci` | `aba` | US ABA Routing Transit Number (3-7-1 checksum, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `us.ssn_dashed` | `national_id` | `ssn` | US Social Security Number (`XXX-XX-XXXX`) | `HARD_BLOCK` |
-| `us.ssn_plain` | `national_id` | `ssn` | US SSN without dashes (9 digits, context required) | `HARD_BLOCK` |
+| `us.ssn_plain` | `national_id` | `ssn` | US SSN without dashes (9 digits, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `us.itin` | `national_id` | `itin` | US Individual Taxpayer Identification Number | `HARD_BLOCK` |
 | `eu.fr_nir` | `national_id` | `nir` | French NIR / INSEE number (mod 97, incl. `2A`/`2B`) | `HARD_BLOCK` |
 | `eu.it_cf` | `national_id` | `cf` | Italian Codice Fiscale (checksum) | `HARD_BLOCK` |
-| `eu.de_steuer_id` | `national_id` | `steuer` | German Steuer-IdNr (ISO 7064 mod 11,10, context required) | `HARD_BLOCK` |
-| `eu.pl_pesel` | `national_id` | `pesel` | Polish PESEL (checksum, context required) | `HARD_BLOCK` |
-| `eu.nl_bsn` | `national_id` | `bsn` | Dutch BSN (11-proof checksum, context required) | `HARD_BLOCK` |
-| `eu.uk_nino` | `national_id` | `nino` | UK National Insurance Number (NINO) | `HARD_BLOCK` |
-| `eu.es_dni_nie` | `national_id` | `dni`, `nie` | Spanish DNI / NIE (control letter) | `HARD_BLOCK` |
-| `eu.se_personnummer` | `national_id` | `personnummer` | Swedish Personnummer (Luhn) | `HARD_BLOCK` |
-| `contact.email` | `contact` | `email` | Email address (filters Retina `@1x/@2x/@3x/@4x` assets) | `WARN` (AI-verifiable) |
-| `contact.phone_e164` | `contact` | `phone` | International phone number (E.164) | `WARN` (AI-verifiable) |
-| `contact.person_name_field` | `contact` | `name` | Structured personal name / cardholder / FIO field | `WARN` (AI-verifiable) |
-| `binary.dump` | `binary_dump` | `binary` | Magic-bytes binary DB/dump detection (`.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`) | `HARD_BLOCK` |
+| `eu.de_steuer_id` | `national_id` | `steuer` | German Steuer-IdNr (ISO 7064 mod 11,10, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `eu.de_rvnr` | `national_id` | `rvnr` | German Rentenversicherungsnummer (RVNR, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `eu.pl_pesel` | `national_id` | `pesel` | Polish PESEL (checksum, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `eu.nl_bsn` | `national_id` | `bsn` | Dutch BSN (11-proof checksum, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `eu.uk_nino` | `national_id` | `nino` | UK National Insurance Number (NINO, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `eu.es_dni_nie` | `national_id` | `dni`, `nie` | Spanish DNI / NIE (control letter, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `eu.se_personnummer` | `national_id` | `personnummer` | Swedish Personnummer (Luhn, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `contact.email` | `contact` | `email` | Email address (filters Retina `@1x/@2x/@3x/@4x` assets) | `WARN` (heuristic-verifiable) |
+| `contact.phone_e164` | `contact` | `phone` | International phone number (E.164) | `WARN` (heuristic-verifiable) |
+| `contact.person_name_field` | `contact` | `name` | Structured personal name / cardholder / FIO field | `WARN` (heuristic-verifiable) |
+| `binary.sqlite_db`, `binary.pg_dump`, `binary.parquet`, `binary.excel`, `binary.archive`, `binary.database_backup` | `binary_dump` | `binary`, `binary.dump` | Magic-bytes binary DB/dump detection (`.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`) | `HARD_BLOCK` |
+
+## Configuration (`veripii.toml`) & Inline Suppressions (`veripii:allow`)
+
+`veripii` auto-loads `./veripii.toml` if present, or a custom path via `--config <PATH>`. Unknown fields are rejected (`deny_unknown_fields`).
+
+```toml
+[scan]
+ai_enabled = false
+ai_threshold = 0.85          # 0.0..=1.0
+decode_base64 = false
+warn_exit_code = false
+fail_on_inline_allow = false
+exclude_paths = ["tests/fixtures/**", "docs/*.md"]
+
+[allowlist]
+synthetic_values = ["4111-1111-1111-1111"]
+
+[categories.corp_hr]
+display_name = "Corporate HR"
+default_severity = "warn"    # "warn" or "block"
+
+[[rules]]
+id = "corp.employee_id"
+category = "corp_hr"
+description = "Internal employee badge ID"
+prefilter_literals = ["EMP-"]
+pattern = "\\bEMP-[0-9]{6}\\b"
+validator_id = ""            # optional built-in validator ID
+context_keywords = ["employee"]
+base_verdict = "hard_block"  # "hard_block", "context_required", or "uncertain"
+positive = ["employee EMP-123456"]
+negative = ["EMP-123"]
+```
+
+### Inline Suppressions (`veripii:allow`)
+
+Suppress a false positive on the **same line** or the **immediately preceding line** (e.g. a comment):
+
+```text
+# veripii:allow pci.pan reason="synthetic card in unit test"
+let card = "4111111111111111";
+```
+
+* `rule_id` is optional: omitting it suppresses any rule on that line; specifying it scopes suppression to that rule only.
+* `reason="..."` is optional, truncated to 128 chars, and automatically scanned/redacted if it accidentally contains PII/PCI.
+* Pass `--fail-on-inline-allow` in CI to fail with exit code `1` whenever any `veripii:allow` is present.
 
 ## Output Formats
 

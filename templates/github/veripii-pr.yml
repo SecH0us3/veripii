@@ -18,7 +18,21 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Run veripii (no-network, AI enabled)
+      - name: Install veripii (SHA-256 verified)
+        env:
+          VERIPII_VERSION: v0.1.0
+        run: |
+          set -euo pipefail
+          PKG="veripii-${VERIPII_VERSION}-x86_64-unknown-linux-gnu"
+          BASE_URL="https://github.com/SecH0us3/veripii/releases/download/${VERIPII_VERSION}"
+          curl -sSfL -o "${PKG}.tar.gz" "${BASE_URL}/${PKG}.tar.gz"
+          curl -sSfL -o SHA256SUMS.txt "${BASE_URL}/SHA256SUMS.txt"
+          sha256sum -c SHA256SUMS.txt --ignore-missing
+          tar -xzf "${PKG}.tar.gz"
+          sudo install -m 0755 "${PKG}/veripii" /usr/local/bin/veripii
+          rm -rf "${PKG}" "${PKG}.tar.gz" SHA256SUMS.txt
+
+      - name: Run veripii (no-network, heuristic verifier enabled)
         run: |
           set +e
           veripii --ai --format sarif scan ci > veripii.sarif
