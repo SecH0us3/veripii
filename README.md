@@ -95,6 +95,8 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 | Rule ID | Category | `--only` Alias | Validation / Check | Default Verdict |
 | :--- | :--- | :--- | :--- | :--- |
 | `pci.pan` | `pci` | `card`, `pan` | Payment card PAN (Luhn checksum + BIN/length) | `HARD_BLOCK` |
+| `pci.track1` | `pci` | `track`, `track1` | Payment card Track 1 magnetic stripe (ISO/IEC 7813, Luhn + expiry) | `HARD_BLOCK` |
+| `pci.track2` | `pci` | `track`, `track2` | Payment card Track 2 magnetic stripe (ISO/IEC 7813, Luhn + expiry) | `HARD_BLOCK` |
 | `pci.iban` | `pci` | `iban` | International Bank Account Number (ISO 7064 mod 97) | `HARD_BLOCK` |
 | `pci.cvv` | `pci` | `cvv` | Card verification value (CVV/CVC, explicit key-value context) | `HARD_BLOCK` |
 | `pci.us_aba` | `pci` | `aba` | US ABA Routing Transit Number (3-7-1 checksum, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
@@ -110,9 +112,22 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 | `eu.uk_nino` | `national_id` | `nino` | UK National Insurance Number (NINO, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `eu.es_dni_nie` | `national_id` | `dni`, `nie` | Spanish DNI / NIE (control letter, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `eu.se_personnummer` | `national_id` | `personnummer` | Swedish Personnummer (Luhn, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `eu.ch_ahv` | `national_id` | `ahv`, `avs` | Swiss AHV / AVS number (`756.XXXX.XXXX.XX`, EAN-13) | `HARD_BLOCK` |
+| `uk.nhs` | `national_id` | `nhs` | UK NHS number (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `id.mrz_td3` | `national_id` | `mrz`, `passport` | ICAO 9303 TD3 passport machine-readable zone (line 2, 4 check digits) | `HARD_BLOCK` |
+| `ru.snils` | `national_id` | `snils` | Russian SNILS (mod 101, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `ru.inn` | `national_id` | `inn` | Russian individual INN (12 digits, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `ua.rnokpp` | `national_id` | `rnokpp`, `ipn` | Ukrainian RNOKPP / IPN (10 digits, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `kz.iin` | `national_id` | `iin` | Kazakhstan IIN (12 digits, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `ca.sin` | `national_id` | `sin` | Canadian Social Insurance Number (Luhn, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `br.cpf` | `national_id` | `cpf` | Brazilian CPF (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `in.aadhaar` | `national_id` | `aadhaar`, `aadhar` | Indian Aadhaar (Verhoeff checksum, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `contact.email` | `contact` | `email` | Email address (filters Retina `@1x/@2x/@3x/@4x` assets) | `WARN` (heuristic-verifiable) |
 | `contact.phone_e164` | `contact` | `phone` | International phone number (E.164) | `WARN` (heuristic-verifiable) |
 | `contact.person_name_field` | `contact` | `name` | Structured personal name / cardholder / FIO field | `WARN` (heuristic-verifiable) |
+| `contact.imei` | `contact` | `imei` | Mobile device IMEI (15 digits, Luhn, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `composite.multi_pii_line` | `contact` | *(auto)* | Escalation when >= 2 distinct uncertain PII rules match on the same line | `BLOCK` |
+| `composite.pii_table_dump` | `contact` | *(auto)* | CSV/TSV dump with >= 3 PII header columns and >= 3 data rows | `BLOCK` |
 | `binary.sqlite_db`, `binary.pg_dump`, `binary.parquet`, `binary.excel`, `binary.archive`, `binary.database_backup` | `binary_dump` | `binary`, `binary.dump` | Magic-bytes binary DB/dump detection (`.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`) | `HARD_BLOCK` |
 
 ## Configuration (`veripii.toml`) & Inline Suppressions (`veripii:allow`)

@@ -402,6 +402,33 @@ impl ScanEngine {
         let header_line =
             (lines.len() > 1 && is_csv_or_tsv_header(&location.path, lines[0])).then_some(lines[0]);
 
+        if let Some(hdr) = header_line {
+            let pii_cols = count_pii_header_columns(hdr);
+            let data_rows = lines[1..]
+                .iter()
+                .filter(|l| !l.trim_ascii().is_empty())
+                .count();
+            let suppressed =
+                parse_inline_allow(hdr).is_some_and(|a| a.matches_rule("composite.pii_table_dump"));
+            if pii_cols >= 3 && data_rows >= 3 && !suppressed {
+                let meta = SensitiveText::new(format!("pii_cols={pii_cols};rows={data_rows}"));
+                out.findings.push(Finding {
+                    rule_id: "composite.pii_table_dump".to_string(),
+                    category: CategoryId::CONTACT,
+                    verdict: Verdict::Block,
+                    location: make_location(location, 1, 1),
+                    redacted: RedactedMatch::from_raw(
+                        "composite.pii_table_dump",
+                        &meta,
+                        config.unsafe_unredacted,
+                    ),
+                    ai_decision: None,
+                    suppression_reason: None,
+                    inline_allowed: None,
+                });
+            }
+        }
+
         for (zero_idx, &line_bytes) in lines.iter().enumerate() {
             let line_no = base_line + (zero_idx as u32) + 1;
             if let Some(ref set) = added_set
@@ -547,6 +574,8 @@ impl ScanEngine {
             return Ok(());
         }
 
+        let mut uncertain_rules: HashSet<&str> = HashSet::new();
+
         for (rule_idx, &is_cand) in candidate_mask.iter().enumerate() {
             if !is_cand {
                 continue;
@@ -655,6 +684,7 @@ impl ScanEngine {
                         &location.path,
                     );
                     let finding = make_finding(rule, Verdict::Warn, loc, redacted, None, None);
+                    uncertain_rules.insert(rule.id.as_str());
                     out.uncertain.push(BufferedUncertain {
                         finding,
                         context_window: ctx_window,
@@ -662,6 +692,26 @@ impl ScanEngine {
                     });
                 }
             }
+        }
+
+        if uncertain_rules.len() >= 2
+            && !inline_allow.is_some_and(|a| a.matches_rule("composite.multi_pii_line"))
+        {
+            let meta = SensitiveText::new(format!("rules={}", uncertain_rules.len()));
+            out.findings.push(Finding {
+                rule_id: "composite.multi_pii_line".to_string(),
+                category: CategoryId::CONTACT,
+                verdict: Verdict::Block,
+                location: make_location(location, line_no, 1),
+                redacted: RedactedMatch::from_raw(
+                    "composite.multi_pii_line",
+                    &meta,
+                    config.unsafe_unredacted,
+                ),
+                ai_decision: None,
+                suppression_reason: None,
+                inline_allowed: None,
+            });
         }
         Ok(())
     }
@@ -884,6 +934,38 @@ fn is_csv_or_tsv_header(path: &Path, first_line: &[u8]) -> bool {
         .map(|s| s.to_ascii_lowercase());
     matches!(ext.as_deref(), Some("csv" | "tsv"))
         && (first_line.contains(&b',') || first_line.contains(&b'\t'))
+}
+
+fn count_pii_header_columns(header_line: &[u8]) -> usize {
+    let Ok(hdr_str) = header_line.to_str() else {
+        return 0;
+    };
+    let mut seen: HashSet<&'static str> = HashSet::new();
+    for raw_col in hdr_str.split([',', '\t']) {
+        let col = raw_col
+            .trim()
+            .trim_matches(|c| matches!(c, '"' | '\''))
+            .to_ascii_lowercase();
+        let kind = match col.as_str() {
+            "email" | "e_mail" | "mail" => Some("email"),
+            "phone" | "phone_number" | "tel" | "mobile" => Some("phone"),
+            "ssn" | "social_security" | "social_security_number" => Some("ssn"),
+            "dob" | "birth_date" | "date_of_birth" | "birthday" => Some("dob"),
+            "address" | "street" | "street_address" | "postal_code" | "zip" => Some("address"),
+            "first_name" | "last_name" | "full_name" | "fio" | "cardholder" | "name" => {
+                Some("name")
+            }
+            "passport" | "passport_number" => Some("passport"),
+            "snils" | "снилс" => Some("snils"),
+            "inn" | "инн" => Some("inn"),
+            "card" | "pan" | "card_number" | "iban" => Some("pci"),
+            _ => None,
+        };
+        if let Some(k) = kind {
+            seen.insert(k);
+        }
+    }
+    seen.len()
 }
 
 fn is_comment_only_line(line: &[u8]) -> bool {
@@ -1799,5 +1881,115 @@ mod tests {
                 .collect();
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn composite_multi_pii_line_escalates_to_block() {
+        let rules = vec![
+            Rule {
+                id: "contact.email".to_string(),
+                category: CategoryId::CONTACT,
+                description: "email".to_string(),
+                prefilter_literals: vec!["@".to_string()],
+                pattern: Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap(),
+                validator_id: None,
+                context_keywords: vec![],
+                base_verdict: BaseVerdict::Uncertain,
+                test_cases: RuleTestCases {
+                    positive: vec![],
+                    negative: vec![],
+                },
+            },
+            Rule {
+                id: "contact.phone_e164".to_string(),
+                category: CategoryId::CONTACT,
+                description: "phone".to_string(),
+                prefilter_literals: vec!["+".to_string()],
+                pattern: Regex::new(r"\+[1-9][0-9]{7,14}\b").unwrap(),
+                validator_id: None,
+                context_keywords: vec![],
+                base_verdict: BaseVerdict::Uncertain,
+                test_cases: RuleTestCases {
+                    positive: vec![],
+                    negative: vec![],
+                },
+            },
+        ];
+        let src = VecSource(vec![ScanUnit::Text {
+            location: Location {
+                path: PathBuf::from("src/leak.txt"),
+                line: None,
+                column: None,
+                commit_oid: None,
+                is_binary: false,
+            },
+            content: b"user=alice@acme-corp.io phone=+491701234567\n".to_vec(),
+            added_lines: None,
+        }]);
+        let engine = ScanEngine::new(rules, HashMap::new());
+        let mut rep = VecReporter::default();
+        engine
+            .run(
+                &src,
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut rep,
+                &ScanConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            rep.0
+                .iter()
+                .any(|f| f.rule_id == "composite.multi_pii_line" && f.verdict == Verdict::Block),
+            "expected composite.multi_pii_line Block finding, got: {:?}",
+            rep.0
+        );
+    }
+
+    #[test]
+    fn composite_csv_pii_table_dump_detected_as_block() {
+        let src = VecSource(vec![
+            ScanUnit::Text {
+                location: Location {
+                    path: PathBuf::from("export/users.csv"),
+                    line: None,
+                    column: None,
+                    commit_oid: None,
+                    is_binary: false,
+                },
+                content: b"email,phone,full_name,dob\na@x.io,+491701112233,Alice,1990-01-01\nb@x.io,+491701112234,Bob,1991-02-02\nc@x.io,+491701112235,Carol,1992-03-03\n".to_vec(),
+                added_lines: None,
+            },
+            ScanUnit::Text {
+                location: Location {
+                    path: PathBuf::from("export/small.csv"),
+                    line: None,
+                    column: None,
+                    commit_oid: None,
+                    is_binary: false,
+                },
+                content: b"email,phone\na@x.io,+491701112233\n".to_vec(),
+                added_lines: None,
+            },
+        ]);
+        let engine = ScanEngine::new(vec![], HashMap::new());
+        let mut rep = VecReporter::default();
+        engine
+            .run(
+                &src,
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut rep,
+                &ScanConfig::default(),
+            )
+            .unwrap();
+        let dumps: Vec<_> = rep
+            .0
+            .iter()
+            .filter(|f| f.rule_id == "composite.pii_table_dump")
+            .collect();
+        assert_eq!(dumps.len(), 1);
+        assert_eq!(dumps[0].verdict, Verdict::Block);
+        assert_eq!(dumps[0].location.path, Path::new("export/users.csv"));
     }
 }
