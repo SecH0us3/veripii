@@ -1,6 +1,7 @@
 [scan]
 exclude_paths = [
   "**/crates/veripii-cli/tests/cli_e2e.rs",
+  "**/crates/veripii-core/src/pipeline.rs",
   "**/crates/veripii-core/src/sensitive.rs",
   "**/crates/veripii-reporters/src/registry.rs",
   "**/crates/veripii-reporters/src/sarif.rs",

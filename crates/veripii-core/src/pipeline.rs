@@ -326,8 +326,11 @@ impl ScanEngine {
             }
 
             let prev_line = zero_idx.checked_sub(1).and_then(|i| lines.get(i).copied());
-            let inline_allow =
-                parse_inline_allow(line_bytes).or_else(|| prev_line.and_then(parse_inline_allow));
+            let inline_allow = parse_inline_allow(line_bytes).or_else(|| {
+                prev_line
+                    .filter(|l| is_comment_only_line(l))
+                    .and_then(parse_inline_allow)
+            });
 
             self.scan_line_bytes(
                 location,
@@ -522,7 +525,7 @@ impl ScanEngine {
                     reporter.write_finding(&finding)?;
                 } else {
                     let (ctx_window, ctx_hash) =
-                        build_context_window(all_lines, zero_idx, &rule.id);
+                        build_context_window(all_lines, zero_idx, &rule.id, &location.path);
                     let finding = Finding {
                         rule_id: rule.id.clone(),
                         category: rule.category.clone(),
@@ -733,6 +736,49 @@ fn parse_inline_allow(line: &[u8]) -> Option<InlineAllow> {
     Some(InlineAllow { rule_id, reason })
 }
 
+fn is_comment_only_line(line: &[u8]) -> bool {
+    let trimmed = line.trim_ascii_start();
+    trimmed.starts_with(b"//")
+        || trimmed.starts_with(b"#")
+        || trimmed.starts_with(b"--")
+        || trimmed.starts_with(b"/*")
+        || trimmed.starts_with(b"*")
+        || trimmed.starts_with(b"<!--")
+        || trimmed.starts_with(b";")
+        || trimmed.starts_with(b"%")
+}
+
+fn tokenize_identifiers(s: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower_or_digit = false;
+    let mut prev_upper = false;
+    let chars: Vec<char> = s.chars().collect();
+
+    for (idx, &ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            prev_lower_or_digit = false;
+            prev_upper = false;
+            continue;
+        }
+        let is_upper = ch.is_ascii_uppercase();
+        let next_is_lower = chars.get(idx + 1).is_some_and(|n| n.is_ascii_lowercase());
+        if is_upper && (prev_lower_or_digit || (prev_upper && next_is_lower)) && !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+        cur.push(ch.to_ascii_lowercase());
+        prev_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        prev_upper = is_upper;
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
 fn has_context_keyword(
     line_bytes: &[u8],
     match_start: usize,
@@ -744,16 +790,25 @@ fn has_context_keyword(
     }
     let win_start = match_start.saturating_sub(64);
     let win_end = match_end.saturating_add(64).min(line_bytes.len());
-    let lower = String::from_utf8_lossy(&line_bytes[win_start..win_end]).to_ascii_lowercase();
-    keywords
-        .iter()
-        .any(|kw| lower.contains(&kw.to_ascii_lowercase()))
+    let win_text = String::from_utf8_lossy(&line_bytes[win_start..win_end]);
+    let win_tokens = tokenize_identifiers(&win_text);
+    if win_tokens.is_empty() {
+        return false;
+    }
+    keywords.iter().any(|kw| {
+        let kw_tokens = tokenize_identifiers(kw);
+        !kw_tokens.is_empty()
+            && win_tokens
+                .windows(kw_tokens.len())
+                .any(|w| w == kw_tokens.as_slice())
+    })
 }
 
 fn build_context_window(
     lines: &[&[u8]],
     center_idx: usize,
     rule_id: &str,
+    path: &Path,
 ) -> (SensitiveText, [u8; 32]) {
     let start = center_idx.saturating_sub(2);
     let end = (center_idx + 3).min(lines.len());
@@ -773,6 +828,8 @@ fn build_context_window(
     }
     let mut hasher = blake3::Hasher::new();
     hasher.update(rule_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(path.to_string_lossy().as_bytes());
     hasher.update(b"\0");
     hasher.update(buf.as_bytes());
     let hash = *hasher.finalize().as_bytes();
@@ -1072,14 +1129,33 @@ mod tests {
     #[test]
     fn build_context_window_truncates_multibyte_utf8_safely() {
         let cyrillic = format!("x{}", "а".repeat(300));
-        let (ctx_cyr, _) = build_context_window(&[cyrillic.as_bytes()], 0, "contact.email");
+        let (ctx_cyr, _) = build_context_window(
+            &[cyrillic.as_bytes()],
+            0,
+            "contact.email",
+            Path::new("a.rs"),
+        );
         assert!(ctx_cyr.len() <= 512);
         assert_eq!(ctx_cyr.len(), 511);
 
         let emoji = format!("xx{}", "🦀".repeat(150));
-        let (ctx_emoji, _) = build_context_window(&[emoji.as_bytes()], 0, "contact.email");
+        let (ctx_emoji, _) =
+            build_context_window(&[emoji.as_bytes()], 0, "contact.email", Path::new("a.rs"));
         assert!(ctx_emoji.len() <= 512);
         assert_eq!(ctx_emoji.len(), 510);
+    }
+
+    #[test]
+    fn p1_5_ai_cache_key_includes_file_path() {
+        let lines: [&[u8]; 1] = [b"let email = \"alice@acme-corp.io\";"];
+        let (_, hash_test) =
+            build_context_window(&lines, 0, "contact.email", Path::new("tests/a.rs"));
+        let (_, hash_prod) =
+            build_context_window(&lines, 0, "contact.email", Path::new("src/prod.rs"));
+        assert_ne!(
+            hash_test, hash_prod,
+            "AI cache key must differ for identical code in test vs prod paths"
+        );
     }
 
     #[test]
@@ -1181,5 +1257,89 @@ mod tests {
             "./tests/a.rs must be excluded by tests/**"
         );
         assert_eq!(sum.hard_blocks, 0);
+    }
+
+    #[test]
+    fn p1_4_inline_allow_after_code_only_suppresses_that_line() {
+        let content = b"let a = \"4532015112830366\"; // veripii:allow\nlet b = \"4532015112830366\";\n// veripii:allow\nlet c = \"4532015112830366\";\n";
+        let unit = ScanUnit::Text {
+            location: Location {
+                path: PathBuf::from("src/app.rs"),
+                line: None,
+                column: None,
+                commit_oid: None,
+                is_binary: false,
+            },
+            content: content.to_vec(),
+            added_lines: None,
+        };
+        let rule = Rule {
+            id: "pci.pan".to_string(),
+            category: CategoryId::PCI,
+            description: String::new(),
+            prefilter_literals: vec![],
+            pattern: Regex::new(r"4532015112830366").unwrap(),
+            validator_id: None,
+            context_keywords: vec![],
+            base_verdict: BaseVerdict::HardBlockIfValid,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let engine = ScanEngine::new(vec![rule], HashMap::new());
+        let mut rep = VecReporter::default();
+        let sum = engine
+            .run(
+                &VecSource(vec![unit]),
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut rep,
+                &ScanConfig::default(),
+            )
+            .unwrap();
+        // Line 1: Ignored, Line 2: HardBlock, Line 4: Ignored (via comment-only line 3)
+        assert_eq!(sum.ignored, 2);
+        assert_eq!(sum.hard_blocks, 1);
+    }
+
+    #[test]
+    fn p1_7_context_keyword_respects_word_and_camel_case_boundaries() {
+        assert!(!has_context_keyword(
+            b"database_row=121000358",
+            13,
+            22,
+            &["aba".to_string()]
+        ));
+        assert!(!has_context_keyword(
+            b"setting=86095742719",
+            8,
+            19,
+            &["tin".to_string()]
+        ));
+        assert!(has_context_keyword(
+            b"ssn_number=123456780",
+            11,
+            20,
+            &["ssn".to_string()]
+        ));
+        assert!(has_context_keyword(
+            b"userSsn = \"123456780\"",
+            11,
+            20,
+            &["ssn".to_string()]
+        ));
+        assert!(has_context_keyword(
+            br#"{"cvv": "742"}"#,
+            9,
+            12,
+            &["cvv".to_string()]
+        ));
+        assert!(has_context_keyword(
+            b"social_security=123456780",
+            16,
+            25,
+            &["social_security".to_string()]
+        ));
     }
 }

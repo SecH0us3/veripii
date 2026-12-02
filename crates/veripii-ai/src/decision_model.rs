@@ -79,14 +79,24 @@ impl EmbeddedDecisionVerifier {
         let sanitized = sanitize_untrusted_context(req.context_window.as_str());
         let ctx_lower = sanitized.to_ascii_lowercase();
 
-        let is_test_path = TEST_PATH_MARKERS.iter().any(|m| path_lower.contains(m));
-        let is_test_ctx = TEST_CTX_MARKERS.iter().any(|m| ctx_lower.contains(m));
-        let is_doc_path = DOC_PATH_MARKERS.iter().any(|m| path_lower.contains(m));
+        let is_test_path = TEST_PATH_MARKERS
+            .iter()
+            .any(|m| path_has_marker(&path_lower, m));
+        let is_test_ctx = TEST_CTX_MARKERS
+            .iter()
+            .any(|m| ctx_has_marker(&ctx_lower, m));
+        let is_doc_path = DOC_PATH_MARKERS
+            .iter()
+            .any(|m| path_has_marker(&path_lower, m));
         let is_doc_ctx = ctx_lower.contains("// example:") || ctx_lower.contains("/// ");
-        let is_code_id = CODE_ID_MARKERS.iter().any(|m| ctx_lower.contains(m));
+        let is_code_id = CODE_ID_MARKERS
+            .iter()
+            .any(|m| ctx_has_marker(&ctx_lower, m));
         let is_prod_path = !is_test_path
             && !is_doc_path
-            && PROD_PATH_MARKERS.iter().any(|m| path_lower.contains(m));
+            && PROD_PATH_MARKERS
+                .iter()
+                .any(|m| path_has_marker(&path_lower, m));
 
         let is_sql_insert = ctx_lower.contains("insert into");
         let multi_pii_fields = count_pii_field_hints(&ctx_lower) >= 2;
@@ -115,7 +125,11 @@ impl EmbeddedDecisionVerifier {
             logit += 2.0;
         }
 
-        let p_real_pii = 1.0 / (1.0 + (-logit / self.temperature).exp());
+        let mut p_real_pii = 1.0 / (1.0 + (-logit / self.temperature).exp());
+        // Untrusted text markers alone (on non-test/non-doc paths) must never fully suppress (WARN only)
+        if !is_test_path && !is_doc_path {
+            p_real_pii = p_real_pii.max(0.15);
+        }
 
         let reason_code = if is_doc_path || is_doc_ctx {
             ReasonCode::Documentation
@@ -144,6 +158,47 @@ impl Verifier for EmbeddedDecisionVerifier {
     fn verify(&self, req: &VerificationRequest<'_>) -> Result<VerificationDecision, VerifyError> {
         Ok(self.score_request(req))
     }
+}
+
+fn path_has_marker(path_lower: &str, marker: &str) -> bool {
+    if marker.starts_with('.') {
+        return path_lower.ends_with(marker)
+            || path_lower.contains(&format!("{marker}/"))
+            || path_lower.contains(&format!("{marker}\\"));
+    }
+    if marker.ends_with('/') {
+        let dir = marker.trim_end_matches('/');
+        return path_lower.split(['/', '\\']).any(|seg| seg == dir);
+    }
+    path_lower
+        .split(['/', '\\', '.', '_', '-'])
+        .any(|seg| seg == marker || seg == format!("{marker}s"))
+}
+
+fn ctx_has_marker(ctx_lower: &str, marker: &str) -> bool {
+    let starts_alnum = marker
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric());
+    let ends_alnum = marker
+        .bytes()
+        .last()
+        .is_some_and(|b| b.is_ascii_alphanumeric());
+    let mut start = 0;
+    while let Some(rel) = ctx_lower[start..].find(marker) {
+        let idx = start + rel;
+        let end = idx + marker.len();
+        let left_ok =
+            !starts_alnum || idx == 0 || !ctx_lower.as_bytes()[idx - 1].is_ascii_alphanumeric();
+        let right_ok = !ends_alnum
+            || end >= ctx_lower.len()
+            || !ctx_lower.as_bytes()[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
 }
 
 fn count_pii_field_hints(ctx_lower: &str) -> usize {
@@ -225,6 +280,31 @@ mod tests {
             dec.p_real_pii > 0.10 && dec.p_real_pii < 0.85,
             "p={}",
             dec.p_real_pii
+        );
+    }
+
+    #[test]
+    fn p1_6_word_boundaries_prevent_false_suppression_on_substrings_and_text_markers() {
+        // "latest" contains "test", "special" contains "spec" -> must NOT be TestFixture
+        let latest = run_verify("src/latest_orders.csv", "email=alice@acme-corp.io");
+        assert_ne!(latest.reason_code, ReasonCode::TestFixture);
+        assert!(latest.p_real_pii > 0.50, "p={}", latest.p_real_pii);
+
+        let special = run_verify("src/special_users.csv", "email=alice@acme-corp.io");
+        assert_ne!(special.reason_code, ReasonCode::TestFixture);
+        assert!(special.p_real_pii > 0.50, "p={}", special.p_real_pii);
+
+        // "emit(" contains "it(" -> must NOT trigger is_test_ctx
+        let emit_dec = run_verify("src/app.rs", r#"emit("alice@acme-corp.io");"#);
+        assert_ne!(emit_dec.reason_code, ReasonCode::TestFixture);
+        assert!(emit_dec.p_real_pii > 0.10, "p={}", emit_dec.p_real_pii);
+
+        // Untrusted "# dummy" comment in non-test path must NOT fully suppress (only WARN)
+        let dummy_dec = run_verify("src/app.rs", "# dummy\nlet email = \"alice@acme-corp.io\";");
+        assert!(
+            dummy_dec.p_real_pii > 0.10,
+            "untrusted text marker must not cause SUPPRESSED_BY_AI on prod path (p={})",
+            dummy_dec.p_real_pii
         );
     }
 }
