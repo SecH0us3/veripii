@@ -959,6 +959,24 @@ fn count_pii_header_columns(header_line: &[u8]) -> usize {
             "snils" | "снилс" => Some("snils"),
             "inn" | "инн" => Some("inn"),
             "card" | "pan" | "card_number" | "iban" => Some("pci"),
+            "maiden_name" | "mothers_maiden_name" => Some("maiden_name"),
+            "security_answer" | "secret_answer" => Some("security_answer"),
+            "ip_address" | "client_ip" | "user_ip" | "remote_addr" => Some("ip"),
+            "mac_address" | "client_mac" | "device_mac" => Some("mac"),
+            "imsi" => Some("imsi"),
+            "imei" => Some("imei"),
+            "vin" | "vehicle_id" => Some("vin"),
+            "licence_plate" | "license_plate" => Some("licence_plate"),
+            "latitude" | "longitude" | "gps" => Some("geo"),
+            "hiv_status" | "diagnosis" | "blood_type" | "medical_condition" => Some("health"),
+            "ethnicity" | "race" => Some("ethnicity"),
+            "religion" => Some("religion"),
+            "sexual_orientation" => Some("sexual_orientation"),
+            "political_views" => Some("political_views"),
+            "income" | "salary" | "net_worth" | "account_balance" => Some("financial"),
+            "marital_status" | "relationship_status" => Some("marital_status"),
+            "employer" | "occupation" | "job_title" => Some("employment"),
+            "nationality" | "place_of_birth" | "gender" => Some("demographics"),
             _ => None,
         };
         if let Some(k) = kind {
@@ -1991,5 +2009,36 @@ mod tests {
         assert_eq!(dumps.len(), 1);
         assert_eq!(dumps[0].verdict, Verdict::Block);
         assert_eq!(dumps[0].location.path, Path::new("export/users.csv"));
+    }
+
+    #[test]
+    fn hibp_csv_dump_columns_detected_as_block() {
+        let src = VecSource(vec![ScanUnit::Text {
+            location: Location {
+                path: PathBuf::from("export/breach.csv"),
+                line: None,
+                column: None,
+                commit_oid: None,
+                is_binary: false,
+            },
+            content: b"username,income,marital_status,ethnicity,employer\nu1,90000,married,x,Acme\nu2,80000,single,y,Beta\nu3,70000,single,z,Gamma\n".to_vec(),
+            added_lines: None,
+        }]);
+        let engine = ScanEngine::new(vec![], HashMap::new());
+        let mut rep = VecReporter::default();
+        engine
+            .run(
+                &src,
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut rep,
+                &ScanConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            rep.0
+                .iter()
+                .any(|f| f.rule_id == "composite.pii_table_dump" && f.verdict == Verdict::Block)
+        );
     }
 }

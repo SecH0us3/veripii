@@ -2,6 +2,7 @@
 
 pub mod americas_uk;
 pub mod contacts;
+pub mod device_pii;
 pub mod eu_extended;
 pub mod global_id;
 pub mod national_id;
@@ -63,6 +64,13 @@ pub fn default_validators() -> HashMap<String, Arc<dyn Validator>> {
         Arc::new(global_id::ImeiValidator),
         Arc::new(contacts::EmailValidator),
         Arc::new(contacts::PhoneE164Validator),
+        Arc::new(device_pii::VinValidator),
+        Arc::new(device_pii::BankingPinValidator),
+        Arc::new(device_pii::ImsiValidator),
+        Arc::new(device_pii::MacAddressValidator),
+        Arc::new(device_pii::PublicIpv4Validator),
+        Arc::new(device_pii::GpsCoordsValidator),
+        Arc::new(device_pii::DobValidator),
     ];
 
     list.into_iter().map(|v| (v.id().to_string(), v)).collect()

@@ -129,6 +129,29 @@ impl RulePack for PciRulePack {
                     ],
                 },
             },
+            Rule {
+                id: "pci.banking_pin".to_string(),
+                category: CategoryId::PCI,
+                description: "Banking / card PIN with explicit context".to_string(),
+                prefilter_literals: vec!["bank_pin", "card_pin", "atm_pin", "pin_code"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(
+                    r#"(?i)\b(?:bank_pin|card_pin|atm_pin|pin_code)\b["']?\s*[:=]\s*["']?[0-9]{4,6}["']?"#,
+                )
+                .unwrap(),
+                validator_id: Some("banking_pin".to_string()),
+                context_keywords: vec!["bank_pin", "card_pin", "atm_pin", "pin_code"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["bank_pin=7391".to_string()],
+                    negative: vec!["bank_pin=1234".to_string()],
+                },
+            },
         ]
     }
 }
@@ -1023,6 +1046,227 @@ impl RulePack for ContactRulePack {
                     negative: vec!["imei=490154203237519".to_string()],
                 },
             },
+            Rule {
+                id: "contact.vin".to_string(),
+                category: CategoryId::CONTACT,
+                description: "Vehicle Identification Number (VIN, ISO 3779, context required)"
+                    .to_string(),
+                prefilter_literals: vec!["vin", "vehicle_id", "chassis"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(r"\b[A-HJ-NPR-Z0-9]{17}\b").unwrap(),
+                validator_id: Some("vin".to_string()),
+                context_keywords: vec!["vin", "vehicle_id", "chassis"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["vin=1M8GDM9AXKP042788".to_string()],
+                    negative: vec!["vin=1M8GDM9A1KP042788".to_string()],
+                },
+            },
+            Rule {
+                id: "contact.imsi".to_string(),
+                category: CategoryId::CONTACT,
+                description: "Subscriber IMSI (15 digits, valid MCC, context required)".to_string(),
+                prefilter_literals: vec!["imsi"].into_iter().map(String::from).collect(),
+                pattern: Regex::new(r"\b[2-7][0-9]{14}\b").unwrap(),
+                validator_id: Some("imsi".to_string()),
+                context_keywords: vec!["imsi"].into_iter().map(String::from).collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["imsi=310150123456789".to_string()],
+                    negative: vec!["imsi=999150123456789".to_string()],
+                },
+            },
+            Rule {
+                id: "contact.mac_address".to_string(),
+                category: CategoryId::CONTACT,
+                description: "Device MAC address (context required)".to_string(),
+                prefilter_literals: vec!["mac_address", "client_mac", "device_mac", "bssid"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b").unwrap(),
+                validator_id: Some("mac_address".to_string()),
+                context_keywords: vec!["mac_address", "client_mac", "device_mac", "bssid"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["mac_address=A4:5E:60:C1:22:33".to_string()],
+                    negative: vec!["mac_address=00:00:00:00:00:00".to_string()],
+                },
+            },
+            Rule {
+                id: "contact.user_ip".to_string(),
+                category: CategoryId::CONTACT,
+                description: "Routable public IPv4 address with user/client context".to_string(),
+                prefilter_literals: vec![
+                    "client_ip",
+                    "user_ip",
+                    "remote_addr",
+                    "x_forwarded_for",
+                    "ip_address",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                pattern: Regex::new(r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b").unwrap(),
+                validator_id: Some("public_ipv4".to_string()),
+                context_keywords: vec![
+                    "client_ip",
+                    "user_ip",
+                    "remote_addr",
+                    "x_forwarded_for",
+                    "ip_address",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                base_verdict: BaseVerdict::Uncertain,
+                test_cases: RuleTestCases {
+                    positive: vec!["client_ip=8.8.8.8".to_string()],
+                    negative: vec![
+                        "client_ip=192.168.1.10".to_string(),
+                        "client_ip=203.0.113.42".to_string(),
+                    ],
+                },
+            },
+            Rule {
+                id: "contact.gps_location".to_string(),
+                category: CategoryId::CONTACT,
+                description: "Precise GPS coordinates (latitude/longitude)".to_string(),
+                prefilter_literals: vec!["latitude", "longitude", "geo_coords", "gps"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(
+                    r#"(?i)(?:latitude|lat)["']?\s*[:=]\s*["']?-?[0-9]{1,2}\.[0-9]{4,8}["']?[,;\s]+["']?(?:longitude|lon|lng)["']?\s*[:=]\s*["']?-?[0-9]{1,3}\.[0-9]{4,8}["']?"#,
+                )
+                .unwrap(),
+                validator_id: Some("gps_coords".to_string()),
+                context_keywords: vec![],
+                base_verdict: BaseVerdict::Uncertain,
+                test_cases: RuleTestCases {
+                    positive: vec!["latitude=52.520008, longitude=13.404954".to_string()],
+                    negative: vec!["latitude=95.520008, longitude=13.404954".to_string()],
+                },
+            },
+            Rule {
+                id: "contact.dob".to_string(),
+                category: CategoryId::CONTACT,
+                description: "Date of birth field (DOB)".to_string(),
+                prefilter_literals: vec!["date_of_birth", "birth_date", "birthdate", "dob"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(
+                    r#"(?i)\b(?:date_of_birth|birth_date|birthdate|dob)\b["']?\s*[:=]\s*["']?(?:[12][09][0-9]{2}[-/.][01][0-9][-/.][0-3][0-9]|[0-3][0-9][-/.][01][0-9][-/.][12][09][0-9]{2})["']?"#,
+                )
+                .unwrap(),
+                validator_id: Some("dob".to_string()),
+                context_keywords: vec![],
+                base_verdict: BaseVerdict::Uncertain,
+                test_cases: RuleTestCases {
+                    positive: vec!["dob=1985-07-09".to_string()],
+                    negative: vec!["dob=1985-13-09".to_string()],
+                },
+            },
+            Rule {
+                id: "contact.physical_address".to_string(),
+                category: CategoryId::CONTACT,
+                description: "Structured physical / home / billing address field".to_string(),
+                prefilter_literals: vec![
+                    "street_address",
+                    "home_address",
+                    "billing_address",
+                    "shipping_address",
+                    "postal_address",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                pattern: Regex::new(
+                    r#"(?i)\b(?:street_address|home_address|billing_address|shipping_address|postal_address)\b["']?\s*[:=]\s*["'][^"'\r\n]{6,120}["']"#,
+                )
+                .unwrap(),
+                validator_id: None,
+                context_keywords: vec![],
+                base_verdict: BaseVerdict::Uncertain,
+                test_cases: RuleTestCases {
+                    positive: vec![r#"home_address = "221B Baker Street""#.to_string()],
+                    negative: vec!["let x = 1;".to_string()],
+                },
+            },
+            Rule {
+                id: "contact.security_qa".to_string(),
+                category: CategoryId::CONTACT,
+                description: "Mother's maiden name / security question answer".to_string(),
+                prefilter_literals: vec![
+                    "mothers_maiden_name",
+                    "maiden_name",
+                    "security_answer",
+                    "secret_answer",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                pattern: Regex::new(
+                    r#"(?i)\b(?:mothers_maiden_name|maiden_name|security_answer|secret_answer)\b["']?\s*[:=]\s*["'][^"'\r\n]{2,80}["']"#,
+                )
+                .unwrap(),
+                validator_id: None,
+                context_keywords: vec![
+                    "mothers_maiden_name",
+                    "maiden_name",
+                    "security_answer",
+                    "secret_answer",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec![r#"mothers_maiden_name = "Sidorova""#.to_string()],
+                    negative: vec!["let x = 1;".to_string()],
+                },
+            },
+            Rule {
+                id: "contact.special_category_gdpr".to_string(),
+                category: CategoryId::CONTACT,
+                description: "GDPR Art. 9 special category personal data (health, biometric, ethnicity, religion)".to_string(),
+                prefilter_literals: vec![
+                    "hiv_status",
+                    "medical_condition",
+                    "diagnosis",
+                    "icd10",
+                    "blood_type",
+                    "biometric_template",
+                    "voiceprint",
+                    "ethnicity",
+                    "sexual_orientation",
+                    "political_views",
+                    "religion",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                pattern: Regex::new(
+                    r#"(?i)\b(?:hiv_status|medical_condition|diagnosis|icd10|blood_type|biometric_template|voiceprint|ethnicity|sexual_orientation|political_views|religion)\b["']?\s*[:=]\s*["'][^"'\r\n]{2,80}["']"#,
+                )
+                .unwrap(),
+                validator_id: None,
+                context_keywords: vec![],
+                base_verdict: BaseVerdict::Uncertain,
+                test_cases: RuleTestCases {
+                    positive: vec![r#"diagnosis = "Type 2 diabetes""#.to_string()],
+                    negative: vec!["let x = 1;".to_string()],
+                },
+            },
         ]
     }
 }
@@ -1319,6 +1563,16 @@ fn resolve_selector_tokens(
             "ahv" | "avs" => &["eu.ch_ahv"],
             "nhs" => &["uk.nhs"],
             "imei" => &["contact.imei"],
+            "pin" | "banking_pin" => &["pci.banking_pin"],
+            "vin" => &["contact.vin"],
+            "imsi" => &["contact.imsi"],
+            "mac" => &["contact.mac_address"],
+            "ip" => &["contact.user_ip"],
+            "gps" | "geo" => &["contact.gps_location"],
+            "dob" => &["contact.dob"],
+            "address" => &["contact.physical_address"],
+            "security_qa" | "maiden_name" => &["contact.security_qa"],
+            "gdpr_special" | "health" => &["contact.special_category_gdpr"],
             _ => {
                 return Err(format!(
                     "unknown analyzer '{raw_tok}'. Run 'veripii rules list' to see available categories, aliases, and rule IDs."

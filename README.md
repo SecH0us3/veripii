@@ -99,6 +99,7 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 | `pci.track2` | `pci` | `track`, `track2` | Payment card Track 2 magnetic stripe (ISO/IEC 7813, Luhn + expiry) | `HARD_BLOCK` |
 | `pci.iban` | `pci` | `iban` | International Bank Account Number (ISO 7064 mod 97) | `HARD_BLOCK` |
 | `pci.cvv` | `pci` | `cvv` | Card verification value (CVV/CVC, explicit key-value context) | `HARD_BLOCK` |
+| `pci.banking_pin` | `pci` | `pin`, `banking_pin` | Banking / card PIN with explicit context | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `pci.us_aba` | `pci` | `aba` | US ABA Routing Transit Number (3-7-1 checksum, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `us.ssn_dashed` | `national_id` | `ssn` | US Social Security Number (`XXX-XX-XXXX`) | `HARD_BLOCK` |
 | `us.ssn_plain` | `national_id` | `ssn` | US SSN without dashes (9 digits, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
@@ -145,6 +146,15 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 | `contact.phone_e164` | `contact` | `phone` | International phone number (E.164) | `WARN` (heuristic-verifiable) |
 | `contact.person_name_field` | `contact` | `name` | Structured personal name / cardholder / FIO field | `WARN` (heuristic-verifiable) |
 | `contact.imei` | `contact` | `imei` | Mobile device IMEI (15 digits, Luhn, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `contact.vin` | `contact` | `vin` | Vehicle Identification Number (VIN, ISO 3779, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `contact.imsi` | `contact` | `imsi` | Subscriber IMSI (15 digits, valid MCC, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `contact.mac_address` | `contact` | `mac` | Device MAC address (context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `contact.user_ip` | `contact` | `ip` | Routable public IPv4 address with user/client context | `WARN` (heuristic-verifiable) |
+| `contact.gps_location` | `contact` | `gps`, `geo` | Precise GPS coordinates (`latitude`/`longitude`) | `WARN` (heuristic-verifiable) |
+| `contact.dob` | `contact` | `dob` | Date of birth field (DOB) | `WARN` (heuristic-verifiable) |
+| `contact.physical_address` | `contact` | `address` | Structured physical / home / billing address field | `WARN` (heuristic-verifiable) |
+| `contact.security_qa` | `contact` | `security_qa`, `maiden_name` | Mother's maiden name / security question answer (context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `contact.special_category_gdpr` | `contact` | `gdpr_special`, `health` | GDPR Art. 9 special category data (health, biometric, ethnicity, religion) | `WARN` (heuristic-verifiable) |
 | `composite.multi_pii_line` | `contact` | *(auto)* | Escalation when >= 2 distinct uncertain PII rules match on the same line | `BLOCK` |
 | `composite.pii_table_dump` | `contact` | *(auto)* | CSV/TSV dump with >= 3 PII header columns and >= 3 data rows | `BLOCK` |
 | `binary.sqlite_db`, `binary.pg_dump`, `binary.parquet`, `binary.excel`, `binary.archive`, `binary.database_backup` | `binary_dump` | `binary`, `binary.dump` | Magic-bytes binary DB/dump detection (`.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`) | `HARD_BLOCK` |

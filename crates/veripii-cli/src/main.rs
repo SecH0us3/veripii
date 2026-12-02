@@ -609,7 +609,7 @@ fn run_rules_list(explicit_config: Option<&std::path::Path>) -> i32 {
     println!("\nShort aliases (--only):");
     println!("  Regions (--only/--exclude): us, eu, uk, br, cis/ru, ca, in");
     println!(
-        "  Aliases: email, phone, name, imei, card/pan, track/track1/track2, iban, cvv, aba, ssn, itin, npi, mbi/medicare, dea, nir, siren/siret, cf, piva, steuer, rvnr, kvnr, pesel, bsn, btw, nino, dni/nie, nuss/naf, personnummer, mrz/passport, ehic, snils, inn, rnokpp, iin, sin, cpf, cns, cnh, pis/pasep/nit, cnpj, titulo, aadhaar, ahv/avs, nhs, dvla, utr, chi, uk_vat, binary"
+        "  Aliases: email, phone, name, imei, imsi, mac, ip, gps/geo, dob, address, security_qa/maiden_name, gdpr_special/health, vin, card/pan, track/track1/track2, iban, cvv, pin/banking_pin, aba, ssn, itin, npi, mbi/medicare, dea, nir, siren/siret, cf, piva, steuer, rvnr, kvnr, pesel, bsn, btw, nino, dni/nie, nuss/naf, personnummer, mrz/passport, ehic, snils, inn, rnokpp, iin, sin, cpf, cns, cnh, pis/pasep/nit, cnpj, titulo, aadhaar, ahv/avs, nhs, dvla, utr, chi, uk_vat, binary"
     );
     println!("\nRules:");
     for r in rules {
