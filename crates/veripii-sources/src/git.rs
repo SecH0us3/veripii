@@ -481,21 +481,28 @@ impl Iterator for GitPerCommitIter {
             }
             match self.backend.show_commit_patch(&self.repo_path, &oid) {
                 Ok(patch) => {
-                    let mut bin_paths =
+                    let (needs_binary, needs_csv) = patch_needs_metadata(&patch);
+                    let mut bin_paths = if needs_binary {
                         match self.backend.show_commit_binary_paths(&self.repo_path, &oid) {
-                            Ok(p) => p,
+                            Ok(p) => Some(p),
                             Err(e) => {
                                 self.pending.push_back(Err(e));
                                 continue;
                             }
-                        };
-                    let path_oids = match self.backend.show_commit_path_oids(&self.repo_path, &oid)
-                    {
-                        Ok(m) => m,
-                        Err(e) => {
-                            self.pending.push_back(Err(e));
-                            continue;
                         }
+                    } else {
+                        None
+                    };
+                    let path_oids = if needs_binary || needs_csv {
+                        match self.backend.show_commit_path_oids(&self.repo_path, &oid) {
+                            Ok(m) => Some(m),
+                            Err(e) => {
+                                self.pending.push_back(Err(e));
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
                     };
                     let old_prefix = format!("{oid}^:");
                     let prefix = format!("{oid}:");
@@ -504,8 +511,8 @@ impl Iterator for GitPerCommitIter {
                         Some(&oid),
                         Some(&old_prefix),
                         &prefix,
-                        Some(&mut bin_paths),
-                        Some(&path_oids),
+                        bin_paths.as_mut(),
+                        path_oids.as_ref(),
                         &|spec| self.batch_reader.borrow_mut().read_blob(spec),
                     ) {
                         Ok(diff_units) => {
@@ -575,8 +582,17 @@ impl Source for GitDiffSource {
                     (format!("{mb}..{}", self.head_ref), Some(format!("{mb}:")))
                 };
                 let raw = self.backend.diff_patches(&self.repo_path, &[&range])?;
-                let mut bin_paths = self.backend.diff_binary_paths(&self.repo_path, &[&range])?;
-                let path_oids = self.backend.diff_path_oids(&self.repo_path, &[&range])?;
+                let (needs_binary, needs_csv) = patch_needs_metadata(&raw);
+                let mut bin_paths = if needs_binary {
+                    Some(self.backend.diff_binary_paths(&self.repo_path, &[&range])?)
+                } else {
+                    None
+                };
+                let path_oids = if needs_binary || needs_csv {
+                    Some(self.backend.diff_path_oids(&self.repo_path, &[&range])?)
+                } else {
+                    None
+                };
                 let prefix = format!("{}:", self.head_ref);
                 let batch_reader = RefCell::new(self.new_batch_reader());
                 let units = parse_unified_diff_with_bins(
@@ -584,34 +600,66 @@ impl Source for GitDiffSource {
                     None,
                     old_prefix.as_deref(),
                     &prefix,
-                    Some(&mut bin_paths),
-                    Some(&path_oids),
+                    bin_paths.as_mut(),
+                    path_oids.as_ref(),
                     &|spec| batch_reader.borrow_mut().read_blob(spec),
                 )?;
                 Ok(Box::new(units.into_iter().map(Ok)))
             }
             GitDiffMode::Staged => {
                 let raw = self.backend.diff_patches(&self.repo_path, &["--cached"])?;
-                let mut bin_paths = self
-                    .backend
-                    .diff_binary_paths(&self.repo_path, &["--cached"])?;
-                let path_oids = self
-                    .backend
-                    .diff_path_oids(&self.repo_path, &["--cached"])?;
+                let (needs_binary, needs_csv) = patch_needs_metadata(&raw);
+                let mut bin_paths = if needs_binary {
+                    Some(
+                        self.backend
+                            .diff_binary_paths(&self.repo_path, &["--cached"])?,
+                    )
+                } else {
+                    None
+                };
+                let path_oids = if needs_binary || needs_csv {
+                    Some(
+                        self.backend
+                            .diff_path_oids(&self.repo_path, &["--cached"])?,
+                    )
+                } else {
+                    None
+                };
                 let batch_reader = RefCell::new(self.new_batch_reader());
                 let units = parse_unified_diff_with_bins(
                     &raw,
                     None,
                     Some("HEAD:"),
                     ":0:",
-                    Some(&mut bin_paths),
-                    Some(&path_oids),
+                    bin_paths.as_mut(),
+                    path_oids.as_ref(),
                     &|spec| batch_reader.borrow_mut().read_blob(spec),
                 )?;
                 Ok(Box::new(units.into_iter().map(Ok)))
             }
         }
     }
+}
+
+fn patch_needs_metadata(patch: &[u8]) -> (bool, bool) {
+    let mut needs_binary = false;
+    let mut needs_csv = false;
+    for raw_line in patch.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.starts_with(b"Binary files ") && line.ends_with(b" differ") {
+            needs_binary = true;
+        } else if let Some(rest) = line.strip_prefix(b"+++ ")
+            && let Ok(decoded) = unescape_git_path(rest)
+            && let Some(rel) = decoded.strip_prefix("b/")
+            && is_csv_or_tsv_path(Path::new(rel))
+        {
+            needs_csv = true;
+        }
+        if needs_binary && needs_csv {
+            break;
+        }
+    }
+    (needs_binary, needs_csv)
 }
 
 fn trim_ascii_whitespace(bytes: &[u8]) -> &[u8] {
@@ -1613,13 +1661,19 @@ mod tests {
     use super::*;
     use veripii_core::BinaryKind;
 
-    fn git(repo: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .arg("-C")
+    const GIT_NULL_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+    fn test_git_cmd(repo: &Path) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
             .arg(repo)
-            .args(args)
-            .status()
-            .unwrap();
+            .env("GIT_CONFIG_GLOBAL", GIT_NULL_CONFIG)
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        cmd
+    }
+
+    fn git(repo: &Path, args: &[&str]) {
+        let status = test_git_cmd(repo).args(args).status().unwrap();
         assert!(status.success(), "git {:?} failed", args);
     }
 
@@ -1951,9 +2005,7 @@ mod tests {
         let repo = dir.path();
         git(repo, &["init", "-b", "main"]);
 
-        let mut child = Command::new("git")
-            .arg("-C")
-            .arg(repo)
+        let mut child = test_git_cmd(repo)
             .args(["fast-import", "--quiet"])
             .stdin(Stdio::piped())
             .spawn()
@@ -2240,9 +2292,7 @@ mod tests {
             &["tag", "-a", "v1-inner", "-m", "inner card 4532015112830366"],
         );
         let inner_oid = String::from_utf8(
-            Command::new("git")
-                .arg("-C")
-                .arg(repo)
+            test_git_cmd(repo)
                 .args(["rev-parse", "refs/tags/v1-inner"])
                 .output()
                 .unwrap()
@@ -2357,9 +2407,7 @@ mod tests {
         git(repo, &["add", "."]);
         git(repo, &["commit", "-m", "init"]);
 
-        let oid_out = Command::new("git")
-            .args(["-C"])
-            .arg(repo)
+        let oid_out = test_git_cmd(repo)
             .args(["rev-parse", "HEAD:a.txt"])
             .output()
             .unwrap();
@@ -2415,6 +2463,48 @@ mod tests {
         assert!(
             u16_unit.is_some(),
             "merge commit must yield decoded u16.txt"
+        );
+    }
+
+    #[test]
+    fn stage1_commit1_100_plain_text_commits_spawns_one_git_per_commit() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-b", "main"]);
+        git(repo, &["config", "user.email", "test@example.com"]);
+        git(repo, &["config", "user.name", "Tester"]);
+
+        std::fs::write(repo.join("f.txt"), "base\n").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "base"]);
+
+        let base_out = test_git_cmd(repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(base_out.status.success());
+        let base_oid = String::from_utf8_lossy(&base_out.stdout).trim().to_string();
+
+        for i in 0..100 {
+            std::fs::write(repo.join("f.txt"), format!("line {i}\n")).unwrap();
+            git(repo, &["add", "."]);
+            git(repo, &["commit", "-m", &format!("commit {i}")]);
+        }
+
+        let spawn_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let src = GitDiffSource::new_with_spawn_counter(
+            repo,
+            base_oid,
+            "HEAD",
+            GitDiffMode::PerCommit,
+            std::sync::Arc::clone(&spawn_count),
+        );
+        let units: Vec<ScanUnit> = src.stream().unwrap().map(|r| r.unwrap()).collect();
+        let spawns = spawn_count.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(units.len() >= 100);
+        assert!(
+            spawns <= 110,
+            "expected ~1 git spawn per plain-text commit (<= 110 for 100 commits), got {spawns}"
         );
     }
 }

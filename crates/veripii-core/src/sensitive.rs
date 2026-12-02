@@ -94,6 +94,36 @@ impl RedactedMatch {
     }
 }
 
+/// Computes a deterministic BLAKE3 hex digest of a line after all sensitive spans
+/// have been replaced with `<REDACTED>`.
+pub fn hash_redacted_line(redacted_line: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"veripii:line:v1\0");
+    hasher.update(redacted_line.as_bytes());
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Computes a deterministic, length-independent SARIF `partialFingerprints["veripii/v1"]`
+/// value from rule ID, normalized path, 0-based occurrence index in the file, and the
+/// redacted line hash.
+pub fn stable_sarif_fingerprint(
+    rule_id: &str,
+    normalized_path: &str,
+    occurrence_index: usize,
+    redacted_line_hash: &str,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"veripii:fp:v1\0");
+    hasher.update(rule_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(normalized_path.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(occurrence_index.to_string().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(redacted_line_hash.as_bytes());
+    hasher.finalize().to_hex()[..32].to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +161,20 @@ mod tests {
             m.fingerprint, unkeyed_fp,
             "fingerprint must use keyed BLAKE3, not unkeyed hash"
         );
+    }
+
+    #[test]
+    fn stage1_stable_sarif_fingerprint_is_independent_of_raw_hash() {
+        let raw = "4532015112830366";
+        let line_hash = hash_redacted_line("card=<REDACTED>");
+        let fp0 = stable_sarif_fingerprint("pci.pan", "src/pay.rs", 0, &line_hash);
+        let fp0_again = stable_sarif_fingerprint("pci.pan", "src/pay.rs", 0, &line_hash);
+        let fp1 = stable_sarif_fingerprint("pci.pan", "src/pay.rs", 1, &line_hash);
+        assert_eq!(fp0, fp0_again);
+        assert_ne!(fp0, fp1);
+
+        let raw_hash = blake3::hash(raw.as_bytes()).to_hex().to_string();
+        assert_ne!(fp0, raw_hash[..32]);
+        assert!(!fp0.contains(&raw_hash[..16]));
     }
 }

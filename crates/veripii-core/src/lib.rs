@@ -13,7 +13,7 @@ pub use model::{
     VerificationRequest,
 };
 pub use pipeline::{NameEmailLineMode, PathIgnoreRule, ScanConfig, ScanEngine};
-pub use sensitive::{RedactedMatch, SensitiveText};
+pub use sensitive::{RedactedMatch, SensitiveText, hash_redacted_line, stable_sarif_fingerprint};
 pub use traits::{
     NoopVerifier, ProgressEvent, ProgressSink, ReportError, Reporter, ReporterFactory,
     ReporterOptions, ReporterRegistry, RulePack, SilentProgressSink, Source, SourceDescriptor,

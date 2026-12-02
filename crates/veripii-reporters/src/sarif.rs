@@ -1,9 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::Path;
 
 use serde::Serialize;
-use veripii_core::{Finding, ReportError, Reporter, ScanSummary, Verdict};
+use veripii_core::{
+    BaseVerdict, Finding, ReportError, Reporter, ScanSummary, Verdict, hash_redacted_line,
+    stable_sarif_fingerprint,
+};
 
 pub struct SarifReporter<W: Write> {
     writer: W,
@@ -63,8 +66,23 @@ struct SarifDriver<'a> {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SarifRule<'a> {
     id: &'a str,
+    short_description: SarifMessage,
+    default_configuration: SarifRuleConfiguration,
+    properties: SarifRuleProperties,
+}
+
+#[derive(Serialize)]
+struct SarifRuleConfiguration {
+    level: &'static str,
+}
+
+#[derive(Serialize)]
+struct SarifRuleProperties {
+    #[serde(rename = "security-severity")]
+    security_severity: &'static str,
 }
 
 #[derive(Serialize)]
@@ -125,19 +143,23 @@ struct SarifSuppression {
     justification: String,
 }
 
-fn encode_sarif_uri(path: &Path) -> String {
+fn normalize_sarif_path(path: &Path) -> String {
     let mut cleaned = Vec::new();
     for comp in path.components() {
         if comp != std::path::Component::CurDir {
             cleaned.push(comp.as_os_str().to_string_lossy().into_owned());
         }
     }
-    let joined = if cleaned.is_empty() {
+    if cleaned.is_empty() {
         path.to_string_lossy().into_owned()
     } else {
         cleaned.join("/")
     }
-    .replace('\\', "/");
+    .replace('\\', "/")
+}
+
+fn encode_sarif_uri(path: &Path) -> String {
+    let joined = normalize_sarif_path(path);
 
     let mut encoded = String::with_capacity(joined.len());
     for byte in joined.bytes() {
@@ -151,6 +173,38 @@ fn encode_sarif_uri(path: &Path) -> String {
     encoded
 }
 
+fn verdict_to_sarif_level(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::HardBlock | Verdict::Block => "error",
+        Verdict::Warn => "warning",
+        Verdict::SuppressedByAi | Verdict::Ignored => "note",
+    }
+}
+
+fn verdict_to_security_severity(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::HardBlock => "9.0",
+        Verdict::Block => "7.0",
+        Verdict::Warn => "4.0",
+        Verdict::SuppressedByAi | Verdict::Ignored => "1.0",
+    }
+}
+
+fn base_verdict_to_sarif_level(bv: BaseVerdict) -> &'static str {
+    match bv {
+        BaseVerdict::HardBlockIfValid | BaseVerdict::ContextRequired => "error",
+        BaseVerdict::Uncertain => "warning",
+    }
+}
+
+fn base_verdict_to_security_severity(bv: BaseVerdict) -> &'static str {
+    match bv {
+        BaseVerdict::HardBlockIfValid => "9.0",
+        BaseVerdict::ContextRequired => "7.0",
+        BaseVerdict::Uncertain => "4.0",
+    }
+}
+
 impl<W: Write> Reporter for SarifReporter<W> {
     fn write_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
         self.findings.push(finding.clone());
@@ -158,22 +212,74 @@ impl<W: Write> Reporter for SarifReporter<W> {
     }
 
     fn finish(&mut self, summary: &ScanSummary) -> Result<(), ReportError> {
-        let mut rule_ids = BTreeSet::new();
-        for f in &self.findings {
-            rule_ids.insert(f.rule_id.as_str());
+        struct SarifRuleMeta {
+            best_verdict: Verdict,
+            base_verdict: Option<BaseVerdict>,
+            category: String,
+            description: Option<String>,
         }
 
-        let rules = rule_ids.into_iter().map(|id| SarifRule { id }).collect();
+        let mut rule_meta: BTreeMap<&str, SarifRuleMeta> = BTreeMap::new();
+        for f in &self.findings {
+            let desc = f
+                .rule_description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            rule_meta
+                .entry(f.rule_id.as_str())
+                .and_modify(|meta| {
+                    if f.verdict < meta.best_verdict {
+                        meta.best_verdict = f.verdict;
+                    }
+                    if meta.base_verdict.is_none() {
+                        meta.base_verdict = f.rule_base_verdict;
+                    }
+                    if meta.description.is_none() {
+                        meta.description = desc.clone();
+                    }
+                })
+                .or_insert_with(|| SarifRuleMeta {
+                    best_verdict: f.verdict,
+                    base_verdict: f.rule_base_verdict,
+                    category: f.category.to_string(),
+                    description: desc,
+                });
+        }
 
+        let rules = rule_meta
+            .into_iter()
+            .map(|(id, meta)| {
+                let (level, security_severity) = match meta.base_verdict {
+                    Some(bv) => (
+                        base_verdict_to_sarif_level(bv),
+                        base_verdict_to_security_severity(bv),
+                    ),
+                    None => (
+                        verdict_to_sarif_level(meta.best_verdict),
+                        verdict_to_security_severity(meta.best_verdict),
+                    ),
+                };
+                SarifRule {
+                    id,
+                    short_description: SarifMessage {
+                        text: meta
+                            .description
+                            .unwrap_or_else(|| format!("VeriPII rule {id} ({})", meta.category)),
+                    },
+                    default_configuration: SarifRuleConfiguration { level },
+                    properties: SarifRuleProperties { security_severity },
+                }
+            })
+            .collect();
+
+        let mut occ_counts: HashMap<(&str, String, String), usize> = HashMap::new();
         let results = self
             .findings
             .iter()
             .map(|f| {
-                let level = match f.verdict {
-                    Verdict::HardBlock | Verdict::Block => "error",
-                    Verdict::Warn => "warning",
-                    Verdict::SuppressedByAi | Verdict::Ignored => "note",
-                };
+                let level = verdict_to_sarif_level(f.verdict);
                 let suppressions = match f.verdict {
                     Verdict::Ignored | Verdict::SuppressedByAi => vec![SarifSuppression {
                         kind: if f.inline_allowed == Some(true) {
@@ -192,9 +298,21 @@ impl<W: Write> Reporter for SarifReporter<W> {
                     start_line: l.max(1),
                     start_column: f.location.column,
                 });
+                let norm_path = normalize_sarif_path(&f.location.path);
+                let line_hash = f
+                    .redacted_line_hash
+                    .clone()
+                    .unwrap_or_else(|| hash_redacted_line(&f.rule_id));
+                let occ_entry = occ_counts
+                    .entry((f.rule_id.as_str(), norm_path.clone(), line_hash.clone()))
+                    .or_insert(0);
+                let occ_idx = *occ_entry;
+                *occ_entry += 1;
                 let mut partial_fingerprints = BTreeMap::new();
-                partial_fingerprints
-                    .insert("primaryLocationLineHash", f.redacted.fingerprint.clone());
+                partial_fingerprints.insert(
+                    "veripii/v1",
+                    stable_sarif_fingerprint(&f.rule_id, &norm_path, occ_idx, &line_hash),
+                );
                 let properties = f.location.commit_oid.as_ref().map(|oid| SarifProperties {
                     commit_oid: oid.clone(),
                 });
@@ -202,10 +320,7 @@ impl<W: Write> Reporter for SarifReporter<W> {
                     rule_id: &f.rule_id,
                     level,
                     message: SarifMessage {
-                        text: format!(
-                            "Potential {} finding [len={}, fp={}]",
-                            f.category, f.redacted.length, f.redacted.fingerprint
-                        ),
+                        text: format!("Potential {} finding ({})", f.category, f.rule_id),
                     },
                     locations: vec![SarifLocation {
                         physical_location: SarifPhysicalLocation {
@@ -280,6 +395,11 @@ mod tests {
             ai_decision: None,
             suppression_reason: None,
             inline_allowed: None,
+            redacted_line_hash: Some(hash_redacted_line("card=<REDACTED>")),
+            rule_description: Some(
+                "Payment card Primary Account Number (PAN) validated with Luhn".to_string(),
+            ),
+            rule_base_verdict: Some(BaseVerdict::HardBlockIfValid),
         }
     }
 
@@ -337,6 +457,9 @@ mod tests {
             ai_decision: None,
             suppression_reason: Some("test_fixture".to_string()),
             inline_allowed: None,
+            redacted_line_hash: Some(hash_redacted_line("email=<REDACTED>")),
+            rule_description: Some("Email address".to_string()),
+            rule_base_verdict: Some(BaseVerdict::Uncertain),
         };
         let mut summary = ScanSummary::default();
         summary.record_finding(&f);
@@ -346,8 +469,10 @@ mod tests {
             r.write_finding(&f).unwrap();
             r.finish(&summary).unwrap();
         }
-        let parsed: serde_json::Value =
-            serde_json::from_str(&String::from_utf8(buf).unwrap()).unwrap();
+        let buf_str = String::from_utf8(buf).unwrap();
+        assert!(!buf_str.contains("fp="));
+        assert!(!buf_str.contains("primaryLocationLineHash"));
+        let parsed: serde_json::Value = serde_json::from_str(&buf_str).unwrap();
         let res = &parsed["runs"][0]["results"][0];
         assert_eq!(res["suppressions"][0]["kind"], "external");
         assert_eq!(
@@ -355,10 +480,13 @@ mod tests {
             "src/my%20file%231.rs"
         );
         assert_eq!(res["properties"]["commitOid"], "abc123");
-        assert_eq!(
-            res["partialFingerprints"]["primaryLocationLineHash"],
-            f.redacted.fingerprint
+        let expected_fp = stable_sarif_fingerprint(
+            "contact.email",
+            "src/my file#1.rs",
+            0,
+            f.redacted_line_hash.as_deref().unwrap(),
         );
+        assert_eq!(res["partialFingerprints"]["veripii/v1"], expected_fp);
     }
 
     #[test]

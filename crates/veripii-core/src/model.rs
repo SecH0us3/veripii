@@ -192,6 +192,12 @@ pub struct Finding {
     pub suppression_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inline_allowed: Option<bool>,
+    #[serde(skip)]
+    pub redacted_line_hash: Option<String>,
+    #[serde(skip)]
+    pub rule_description: Option<String>,
+    #[serde(skip)]
+    pub rule_base_verdict: Option<BaseVerdict>,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -315,6 +321,9 @@ mod tests {
             ai_decision: None,
             suppression_reason: None,
             inline_allowed: if inline_allowed { Some(true) } else { None },
+            redacted_line_hash: None,
+            rule_description: None,
+            rule_base_verdict: None,
         }
     }
 
