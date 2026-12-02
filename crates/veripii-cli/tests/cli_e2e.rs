@@ -769,3 +769,25 @@ fn ai_threshold_controls_confirmation_cutoff_and_validates_range() {
     assert_eq!(invalid.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("--ai-threshold"));
 }
+
+#[test]
+fn p0_6_inline_allow_reason_never_leaks_secret_across_all_formats() {
+    let payload = b"card = 4532015112830366 // veripii:allow reason=customer 4532015112830366\n";
+    for fmt in ["human", "jsonl", "json", "sarif", "markdown", "html"] {
+        let mut child = Command::new(veripii_bin())
+            .args(["--format", fmt, "scan", "stdin", "--name", "src/app.rs"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(payload).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "format={fmt} should exit 0");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains("4532015112830366"),
+            "PII leaked in format={fmt} output: {stdout}"
+        );
+    }
+}

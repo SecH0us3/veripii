@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use base64::Engine as _;
 use bstr::ByteSlice;
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -89,6 +89,7 @@ impl ScanEngine {
             Some(
                 AhoCorasickBuilder::new()
                     .ascii_case_insensitive(true)
+                    .match_kind(MatchKind::Standard)
                     .build(&literals)
                     .expect("valid prefilter literals"),
             )
@@ -397,7 +398,8 @@ impl ScanEngine {
                         ai_decision: None,
                         suppression_reason: allow
                             .reason
-                            .clone()
+                            .as_deref()
+                            .map(|r| self.sanitize_suppression_reason(r))
                             .or_else(|| Some("inline veripii:allow".to_string())),
                         inline_allowed: Some(true),
                     };
@@ -535,7 +537,7 @@ impl ScanEngine {
         }
 
         if let Some(ref ac) = self.prefilter_ac {
-            for m in ac.find_iter(line_bytes) {
+            for m in ac.find_overlapping_iter(line_bytes) {
                 let rule_idx = self.prefilter_rule_map[m.pattern().as_usize()];
                 if seen.insert(rule_idx) {
                     indices.push(rule_idx);
@@ -545,6 +547,116 @@ impl ScanEngine {
 
         indices
     }
+
+    fn sanitize_suppression_reason(&self, raw: &str) -> String {
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let bytes = raw.as_bytes();
+        for rule in &self.rules {
+            for m in rule.pattern.find_iter(bytes) {
+                spans.push((m.start(), m.end()));
+            }
+        }
+        // Also mask any long digit run (>= 4 digits) or email-like token containing '@'
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i - start >= 4 {
+                    spans.push((start, i));
+                }
+            } else {
+                i += 1;
+            }
+        }
+        for (tok_start, tok) in split_whitespace_byte_spans(raw) {
+            if tok.contains('@') {
+                spans.push((tok_start, tok_start + tok.len()));
+            }
+        }
+
+        let redacted = replace_byte_spans(raw, &mut spans, "[REDACTED]");
+        let trimmed = redacted.trim();
+        if trimmed.is_empty() {
+            return "inline veripii:allow".to_string();
+        }
+        truncate_utf8(trimmed, 64).to_string()
+    }
+}
+
+fn split_whitespace_byte_spans(s: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut in_word = false;
+    let mut start = 0;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_whitespace() {
+            if in_word {
+                out.push((start, &s[start..idx]));
+                in_word = false;
+            }
+        } else if !in_word {
+            start = idx;
+            in_word = true;
+        }
+    }
+    if in_word {
+        out.push((start, &s[start..]));
+    }
+    out
+}
+
+fn replace_byte_spans(s: &str, spans: &mut [(usize, usize)], replacement: &str) -> String {
+    if spans.is_empty() {
+        return s.to_string();
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for &(st, en) in spans.iter() {
+        if st >= en {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && st <= last.1
+        {
+            last.1 = last.1.max(en);
+            continue;
+        }
+        merged.push((st, en));
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0;
+    for (st, en) in merged {
+        let mut s_idx = st.min(s.len());
+        let mut e_idx = en.min(s.len());
+        while s_idx > cursor && !s.is_char_boundary(s_idx) {
+            s_idx -= 1;
+        }
+        while e_idx < s.len() && !s.is_char_boundary(e_idx) {
+            e_idx += 1;
+        }
+        if s_idx > cursor {
+            out.push_str(&s[cursor..s_idx]);
+        }
+        out.push_str(replacement);
+        cursor = e_idx;
+    }
+    if cursor < s.len() {
+        out.push_str(&s[cursor..]);
+    }
+    out
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    &s[..idx]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -949,5 +1061,44 @@ mod tests {
 
         let near = "pesel=800";
         assert!(has_context_keyword(near.as_bytes(), 6, 9, &kws));
+    }
+
+    #[test]
+    fn p0_8_overlapping_and_duplicate_prefilter_literals_activate_all_rules() {
+        let mk_rule = |id: &str, lit: &str| Rule {
+            id: id.to_string(),
+            category: CategoryId::CONTACT,
+            description: String::new(),
+            prefilter_literals: vec![lit.to_string()],
+            pattern: Regex::new("a").unwrap(),
+            validator_id: None,
+            context_keywords: Vec::new(),
+            base_verdict: BaseVerdict::Uncertain,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let engine = ScanEngine::new(
+            vec![
+                mk_rule("r1", "@"),
+                mk_rule("r2", "@"),
+                mk_rule("r3", "abc"),
+                mk_rule("r4", "abcdef"),
+            ],
+            HashMap::new(),
+        );
+
+        let same = engine.candidate_rule_indices(b"user@example.com");
+        assert!(
+            same.contains(&0) && same.contains(&1),
+            "duplicate literal '@' must trigger both rules: {same:?}"
+        );
+
+        let nested = engine.candidate_rule_indices(b"abcdef");
+        assert!(
+            nested.contains(&2) && nested.contains(&3),
+            "nested literals 'abc' & 'abcdef' must trigger both rules: {nested:?}"
+        );
     }
 }

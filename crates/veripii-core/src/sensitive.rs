@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use serde::Serialize;
 use zeroize::Zeroize;
 
@@ -44,9 +46,33 @@ pub struct RedactedMatch {
     pub preview: Option<String>,
 }
 
+static FINGERPRINT_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+
+fn process_fingerprint_key() -> &'static [u8; 32] {
+    FINGERPRINT_KEY.get_or_init(|| {
+        if let Ok(env_key) = std::env::var("VERIPII_FINGERPRINT_KEY")
+            && !env_key.is_empty()
+        {
+            return blake3::derive_key("veripii-fingerprint-key-v1", env_key.as_bytes());
+        }
+        let mut key = [0u8; 32];
+        getrandom::fill(&mut key).expect("OS CSPRNG failure generating fingerprint key");
+        key
+    })
+}
+
 impl RedactedMatch {
     pub fn from_raw(rule_id: &str, raw: &SensitiveText, unsafe_unredacted: bool) -> Self {
-        let mut hasher = blake3::Hasher::new();
+        Self::from_raw_keyed(rule_id, raw, unsafe_unredacted, process_fingerprint_key())
+    }
+
+    pub fn from_raw_keyed(
+        rule_id: &str,
+        raw: &SensitiveText,
+        unsafe_unredacted: bool,
+        key: &[u8; 32],
+    ) -> Self {
+        let mut hasher = blake3::Hasher::new_keyed(key);
         hasher.update(rule_id.as_bytes());
         hasher.update(b"\0");
         hasher.update(raw.as_str().as_bytes());
@@ -92,5 +118,18 @@ mod tests {
 
         let json = serde_json::to_string(&m1).unwrap();
         assert!(!json.contains("4532015112830366"));
+    }
+
+    #[test]
+    fn p0_7_fingerprint_is_keyed_and_not_plain_unkeyed_blake3() {
+        let secret = SensitiveText::new("4532015112830366");
+        let m = RedactedMatch::from_raw("pci.pan", &secret, false);
+        let mut plain = blake3::Hasher::new();
+        plain.update(b"pci.pan\x004532015112830366");
+        let unkeyed_fp = plain.finalize().to_hex()[..16].to_string();
+        assert_ne!(
+            m.fingerprint, unkeyed_fp,
+            "fingerprint must use keyed BLAKE3, not unkeyed hash"
+        );
     }
 }

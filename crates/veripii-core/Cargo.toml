@@ -12,6 +12,7 @@ aho-corasick.workspace = true
 base64.workspace = true
 blake3.workspace = true
 bstr.workspace = true
+getrandom.workspace = true
 globset.workspace = true
 regex.workspace = true
 serde.workspace = true
