@@ -310,4 +310,26 @@ VERIPII_BIN="${BAD_BIN}" \
 [ -z "$(awk -F= '$1=="findings"{print $2}' "${GH_OUT_SARIF_ERR}")" ] || fail "sarif error: expected empty findings"
 pass "scan wrapper: scanner exit 2 with --format sarif -> exit_code=2 and empty report_path"
 
+# Scanner exits 0, 1, or 3 with empty SARIF output -> exit_code=2 and empty report_path/findings
+for empty_rc in 0 1 3; do
+  EMPTY_BIN="${WORK}/empty_sarif_${empty_rc}"
+  cat > "${EMPTY_BIN}" <<EOF
+#!/usr/bin/env bash
+exit ${empty_rc}
+EOF
+  chmod +x "${EMPTY_BIN}"
+  GH_OUT_EMPTY="${WORK}/gh_out_empty_${empty_rc}.txt"
+  SARIF_EMPTY_FILE="${WORK}/sarif_empty_${empty_rc}.sarif"
+  : > "${GH_OUT_EMPTY}"
+  VERIPII_BIN="${EMPTY_BIN}" \
+    INPUT_FORMAT="sarif" \
+    INPUT_SARIF_FILE="${SARIF_EMPTY_FILE}" \
+    GITHUB_OUTPUT="${GH_OUT_EMPTY}" \
+    "${SCAN_WRAPPER}" scan fs "${SCAN_FILE}" >/dev/null
+  [ "$(awk -F= '$1=="exit_code"{print $2}' "${GH_OUT_EMPTY}")" = "2" ] || fail "empty sarif (rc=${empty_rc}): expected exit_code=2"
+  [ -z "$(awk -F= '$1=="report_path"{print $2}' "${GH_OUT_EMPTY}")" ] || fail "empty sarif (rc=${empty_rc}): expected empty report_path"
+  [ -z "$(awk -F= '$1=="findings"{print $2}' "${GH_OUT_EMPTY}")" ] || fail "empty sarif (rc=${empty_rc}): expected empty findings"
+done
+pass "scan wrapper: empty SARIF on exit 0/1/3 -> exit_code=2 and empty report_path/findings"
+
 echo "All ${PASS} action script tests passed."

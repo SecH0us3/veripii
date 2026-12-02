@@ -138,6 +138,9 @@ if [ "${INPUT_FORMAT}" = "sarif" ]; then
       REPORT_PATH="${INPUT_SARIF_FILE}"
       FINDINGS="$(parse_findings_count "sarif" "${INPUT_SARIF_FILE}")"
     else
+      if [ "${EXIT_CODE}" -eq 0 ] || [ "${EXIT_CODE}" -eq 1 ] || [ "${EXIT_CODE}" -eq 3 ]; then
+        EXIT_CODE=2
+      fi
       REPORT_PATH=""
       FINDINGS=""
     fi
