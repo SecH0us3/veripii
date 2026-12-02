@@ -123,7 +123,7 @@ pub struct GitDiffSource {
     base_ref: String,
     head_ref: String,
     mode: GitDiffMode,
-    backend: Box<dyn GitBackend>,
+    backend: std::sync::Arc<dyn GitBackend>,
 }
 
 impl GitDiffSource {
@@ -138,7 +138,57 @@ impl GitDiffSource {
             base_ref: base_ref.into(),
             head_ref: head_ref.into(),
             mode,
-            backend: Box::new(CliGitBackend),
+            backend: std::sync::Arc::new(CliGitBackend),
+        }
+    }
+}
+
+struct GitPerCommitIter {
+    repo_path: PathBuf,
+    backend: std::sync::Arc<dyn GitBackend>,
+    commits: std::vec::IntoIter<(String, Vec<u8>)>,
+    pending: std::collections::VecDeque<Result<ScanUnit, SourceError>>,
+}
+
+impl Iterator for GitPerCommitIter {
+    type Item = Result<ScanUnit, SourceError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(item) = self.pending.pop_front() {
+                return Some(item);
+            }
+            let (oid, msg) = self.commits.next()?;
+            let msg_trimmed = trim_ascii_whitespace(&msg);
+            if !msg_trimmed.is_empty() {
+                self.pending.push_back(Ok(ScanUnit::Text {
+                    location: Location {
+                        path: PathBuf::from("<commit-message>"),
+                        line: None,
+                        column: None,
+                        commit_oid: Some(oid.clone()),
+                        is_binary: false,
+                    },
+                    content: msg_trimmed.to_vec(),
+                    added_lines: None,
+                }));
+            }
+            match self.backend.show_commit_patch(&self.repo_path, &oid) {
+                Ok(patch) => {
+                    let prefix = format!("{oid}:");
+                    match parse_unified_diff(&patch, Some(&oid), &prefix, &|spec| {
+                        self.backend.read_blob(&self.repo_path, spec)
+                    }) {
+                        Ok(diff_units) => {
+                            for u in diff_units {
+                                self.pending.push_back(Ok(u));
+                            }
+                        }
+                        Err(e) => self.pending.push_back(Err(e)),
+                    }
+                }
+                Err(e) => self.pending.push_back(Err(e)),
+            }
         }
     }
 }
@@ -157,7 +207,7 @@ impl Source for GitDiffSource {
     ) -> Result<Box<dyn Iterator<Item = Result<ScanUnit, SourceError>> + Send>, SourceError> {
         let single_or_new = self.base_ref.is_empty()
             || (self.base_ref == "HEAD~1" && self.backend.is_single_commit(&self.repo_path)?);
-        let units = match self.mode {
+        match self.mode {
             GitDiffMode::PerCommit => {
                 self.backend
                     .verify_commit(&self.repo_path, &self.head_ref)?;
@@ -169,29 +219,12 @@ impl Source for GitDiffSource {
                     format!("{}..{}", self.base_ref, self.head_ref)
                 };
                 let commits = self.backend.log_commits(&self.repo_path, &range)?;
-                let mut all_units = Vec::new();
-                for (oid, msg) in commits {
-                    let msg_trimmed = trim_ascii_whitespace(&msg);
-                    if !msg_trimmed.is_empty() {
-                        all_units.push(ScanUnit::Text {
-                            location: Location {
-                                path: PathBuf::from("<commit-message>"),
-                                line: None,
-                                column: None,
-                                commit_oid: Some(oid.clone()),
-                                is_binary: false,
-                            },
-                            content: msg_trimmed.to_vec(),
-                            added_lines: None,
-                        });
-                    }
-                    let patch = self.backend.show_commit_patch(&self.repo_path, &oid)?;
-                    let prefix = format!("{oid}:");
-                    all_units.extend(parse_unified_diff(&patch, Some(&oid), &prefix, &|spec| {
-                        self.backend.read_blob(&self.repo_path, spec)
-                    })?);
-                }
-                all_units
+                Ok(Box::new(GitPerCommitIter {
+                    repo_path: self.repo_path.clone(),
+                    backend: std::sync::Arc::clone(&self.backend),
+                    commits: commits.into_iter(),
+                    pending: std::collections::VecDeque::new(),
+                }))
             }
             GitDiffMode::NetDiff => {
                 self.backend
@@ -209,19 +242,19 @@ impl Source for GitDiffSource {
                 };
                 let raw = self.backend.diff_patches(&self.repo_path, &[&range])?;
                 let prefix = format!("{}:", self.head_ref);
-                parse_unified_diff(&raw, None, &prefix, &|spec| {
+                let units = parse_unified_diff(&raw, None, &prefix, &|spec| {
                     self.backend.read_blob(&self.repo_path, spec)
-                })?
+                })?;
+                Ok(Box::new(units.into_iter().map(Ok)))
             }
             GitDiffMode::Staged => {
                 let raw = self.backend.diff_patches(&self.repo_path, &["--cached"])?;
-                parse_unified_diff(&raw, None, ":", &|spec| {
+                let units = parse_unified_diff(&raw, None, ":", &|spec| {
                     self.backend.read_blob(&self.repo_path, spec)
-                })?
+                })?;
+                Ok(Box::new(units.into_iter().map(Ok)))
             }
-        };
-
-        Ok(Box::new(units.into_iter().map(Ok)))
+        }
     }
 }
 

@@ -7,6 +7,7 @@ use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use base64::Engine as _;
 use bstr::ByteSlice;
 use globset::{Glob, GlobSet, GlobSetBuilder};
+use rayon::prelude::*;
 use regex::bytes::{Regex, RegexSet};
 
 use crate::category::CategoryId;
@@ -52,6 +53,14 @@ struct BufferedUncertain {
     finding: Finding,
     context_window: SensitiveText,
     context_hash: [u8; 32],
+}
+
+#[derive(Default)]
+struct UnitScanOutput {
+    unit_path: PathBuf,
+    bytes_scanned: u64,
+    findings: Vec<Finding>,
+    uncertain: Vec<BufferedUncertain>,
 }
 
 pub struct ScanEngine {
@@ -140,7 +149,6 @@ impl ScanEngine {
         let mut uncertain_buffer: Vec<BufferedUncertain> = Vec::new();
         let exclude_set = build_exclude_globset(&config.exclude_paths)?;
         let allowlist = PreparedAllowlist::new(&config.custom_synthetic_values);
-        let mut candidate_mask = vec![false; self.rules.len()];
 
         let effective_flags = config.effective_flags_summary.clone().unwrap_or_else(|| {
             format!(
@@ -161,118 +169,81 @@ impl ScanEngine {
             effective_flags,
         });
 
-        let iter = source.stream()?;
-        for unit_res in iter {
-            let unit = match unit_res {
-                Ok(u) => u,
-                Err(e) => {
-                    eprintln!("scan error: {e}");
-                    summary.scan_errors += 1;
-                    continue;
-                }
-            };
-            let unit_path = match &unit {
-                ScanUnit::BinaryArtifact { location, .. } => &location.path,
-                ScanUnit::Text { location, .. } => &location.path,
-                ScanUnit::DiffLines { location, .. } => &location.path,
-                ScanUnit::Skipped { location, .. } => &location.path,
-            };
-            if let Some(ref set) = exclude_set {
-                let norm = normalize_path_for_glob(unit_path);
-                if set.is_match(unit_path) || set.is_match(&norm) {
-                    continue;
-                }
-            }
-            if matches!(unit, ScanUnit::Skipped { .. }) {
-                if let ScanUnit::Skipped { reason, .. } = &unit {
-                    summary.record_skipped(reason);
-                }
-                continue;
-            }
-            summary.units_scanned += 1;
+        const PARALLEL_BATCH_SIZE: usize = 32;
+        let mut iter = source.stream()?;
+        let mut batch: Vec<ScanUnit> = Vec::with_capacity(PARALLEL_BATCH_SIZE);
+        let mut candidate_mask = vec![false; self.rules.len()];
 
-            match &unit {
-                ScanUnit::BinaryArtifact {
-                    location,
-                    detected_kind,
-                    size_bytes,
-                } => {
-                    summary.bytes_scanned += *size_bytes;
-                    progress.emit(ProgressEvent::UnitScanned {
-                        current_path: location.path.clone(),
-                        bytes_delta: *size_bytes,
-                    });
-                    if !config.scan_binaries {
+        loop {
+            batch.clear();
+            while batch.len() < PARALLEL_BATCH_SIZE {
+                let Some(unit_res) = iter.next() else {
+                    break;
+                };
+                let unit = match unit_res {
+                    Ok(u) => u,
+                    Err(e) => {
+                        eprintln!("scan error: {e}");
+                        summary.scan_errors += 1;
                         continue;
                     }
-                    let raw = SensitiveText::new(format!("binary:{}", detected_kind.as_str()));
-                    let finding = Finding {
-                        rule_id: format!("binary.{}", detected_kind.as_str()),
-                        category: CategoryId::BINARY_DUMP,
-                        verdict: Verdict::HardBlock,
-                        location: location.clone(),
-                        redacted: RedactedMatch::from_raw(
-                            "binary.artifact",
-                            &raw,
-                            config.unsafe_unredacted,
-                        ),
-                        ai_decision: None,
-                        suppression_reason: None,
-                        inline_allowed: None,
-                    };
-                    progress.emit(ProgressEvent::FindingDetected {
-                        category: finding.category.clone(),
-                        verdict: finding.verdict,
-                    });
+                };
+                let unit_path = match &unit {
+                    ScanUnit::BinaryArtifact { location, .. } => &location.path,
+                    ScanUnit::Text { location, .. } => &location.path,
+                    ScanUnit::DiffLines { location, .. } => &location.path,
+                    ScanUnit::Skipped { location, .. } => &location.path,
+                };
+                if let Some(ref set) = exclude_set {
+                    let norm = normalize_path_for_glob(unit_path);
+                    if set.is_match(unit_path) || set.is_match(&norm) {
+                        continue;
+                    }
+                }
+                if let ScanUnit::Skipped { reason, .. } = &unit {
+                    summary.record_skipped(reason);
+                    continue;
+                }
+                batch.push(unit);
+            }
+
+            if batch.is_empty() {
+                break;
+            }
+
+            summary.units_scanned += batch.len() as u64;
+
+            let results: Vec<Result<UnitScanOutput, String>> = if batch.len() == 1 {
+                vec![self.scan_single_unit(&batch[0], config, &allowlist, &mut candidate_mask)]
+            } else {
+                batch
+                    .par_iter()
+                    .map(|unit| {
+                        let mut local_mask = vec![false; self.rules.len()];
+                        self.scan_single_unit(unit, config, &allowlist, &mut local_mask)
+                    })
+                    .collect()
+            };
+
+            for res in results {
+                let out =
+                    res.map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+                summary.bytes_scanned += out.bytes_scanned;
+                progress.emit(ProgressEvent::UnitScanned {
+                    current_path: out.unit_path,
+                    bytes_delta: out.bytes_scanned,
+                });
+                for finding in out.findings {
+                    if finding.verdict == Verdict::HardBlock {
+                        progress.emit(ProgressEvent::FindingDetected {
+                            category: finding.category.clone(),
+                            verdict: Verdict::HardBlock,
+                        });
+                    }
                     summary.record_finding(&finding);
                     reporter.write_finding(&finding)?;
                 }
-                ScanUnit::Text {
-                    location,
-                    content,
-                    added_lines,
-                } => {
-                    let bytes_len = content.len() as u64;
-                    summary.bytes_scanned += bytes_len;
-                    progress.emit(ProgressEvent::UnitScanned {
-                        current_path: location.path.clone(),
-                        bytes_delta: bytes_len,
-                    });
-
-                    self.scan_text_unit(
-                        location,
-                        content,
-                        added_lines.as_deref(),
-                        config,
-                        &allowlist,
-                        &mut candidate_mask,
-                        progress,
-                        reporter,
-                        &mut summary,
-                        &mut uncertain_buffer,
-                    )?;
-                }
-                ScanUnit::DiffLines { location, lines } => {
-                    let bytes_len: u64 = lines.iter().map(|(_, l, _)| l.len() as u64 + 1).sum();
-                    summary.bytes_scanned += bytes_len;
-                    progress.emit(ProgressEvent::UnitScanned {
-                        current_path: location.path.clone(),
-                        bytes_delta: bytes_len,
-                    });
-
-                    self.scan_diff_lines_unit(
-                        location,
-                        lines,
-                        config,
-                        &allowlist,
-                        &mut candidate_mask,
-                        progress,
-                        reporter,
-                        &mut summary,
-                        &mut uncertain_buffer,
-                    )?;
-                }
-                ScanUnit::Skipped { .. } => {}
+                uncertain_buffer.extend(out.uncertain);
             }
         }
 
@@ -345,6 +316,74 @@ impl ScanEngine {
         Ok(summary)
     }
 
+    fn scan_single_unit(
+        &self,
+        unit: &ScanUnit,
+        config: &ScanConfig,
+        allowlist: &PreparedAllowlist,
+        candidate_mask: &mut [bool],
+    ) -> Result<UnitScanOutput, String> {
+        let mut out = UnitScanOutput::default();
+        match unit {
+            ScanUnit::BinaryArtifact {
+                location,
+                detected_kind,
+                size_bytes,
+            } => {
+                out.unit_path = location.path.clone();
+                out.bytes_scanned = *size_bytes;
+                if config.scan_binaries {
+                    let raw = SensitiveText::new(format!("binary:{}", detected_kind.as_str()));
+                    out.findings.push(Finding {
+                        rule_id: format!("binary.{}", detected_kind.as_str()),
+                        category: CategoryId::BINARY_DUMP,
+                        verdict: Verdict::HardBlock,
+                        location: location.clone(),
+                        redacted: RedactedMatch::from_raw(
+                            "binary.artifact",
+                            &raw,
+                            config.unsafe_unredacted,
+                        ),
+                        ai_decision: None,
+                        suppression_reason: None,
+                        inline_allowed: None,
+                    });
+                }
+            }
+            ScanUnit::Text {
+                location,
+                content,
+                added_lines,
+            } => {
+                out.unit_path = location.path.clone();
+                out.bytes_scanned = content.len() as u64;
+                self.scan_text_unit(
+                    location,
+                    content,
+                    added_lines.as_deref(),
+                    config,
+                    allowlist,
+                    candidate_mask,
+                    &mut out,
+                )?;
+            }
+            ScanUnit::DiffLines { location, lines } => {
+                out.unit_path = location.path.clone();
+                out.bytes_scanned = lines.iter().map(|(_, l, _)| l.len() as u64 + 1).sum();
+                self.scan_diff_lines_unit(
+                    location,
+                    lines,
+                    config,
+                    allowlist,
+                    candidate_mask,
+                    &mut out,
+                )?;
+            }
+            ScanUnit::Skipped { .. } => {}
+        }
+        Ok(out)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn scan_text_unit(
         &self,
@@ -354,11 +393,8 @@ impl ScanEngine {
         config: &ScanConfig,
         allowlist: &PreparedAllowlist,
         candidate_mask: &mut [bool],
-        progress: &dyn ProgressSink,
-        reporter: &mut dyn Reporter,
-        summary: &mut ScanSummary,
-        uncertain_buffer: &mut Vec<BufferedUncertain>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+        out: &mut UnitScanOutput,
+    ) -> Result<(), String> {
         let added_set: Option<HashSet<u32>> =
             added_lines.map(|lines| lines.iter().copied().collect());
         let base_line = location.line.unwrap_or(1).saturating_sub(1);
@@ -393,10 +429,7 @@ impl ScanEngine {
                 config,
                 allowlist,
                 candidate_mask,
-                progress,
-                reporter,
-                summary,
-                uncertain_buffer,
+                out,
             )?;
 
             if config.decode_base64 {
@@ -414,10 +447,7 @@ impl ScanEngine {
                             config,
                             allowlist,
                             candidate_mask,
-                            progress,
-                            reporter,
-                            summary,
-                            uncertain_buffer,
+                            out,
                         )?;
                     }
                 }
@@ -434,11 +464,8 @@ impl ScanEngine {
         config: &ScanConfig,
         allowlist: &PreparedAllowlist,
         candidate_mask: &mut [bool],
-        progress: &dyn ProgressSink,
-        reporter: &mut dyn Reporter,
-        summary: &mut ScanSummary,
-        uncertain_buffer: &mut Vec<BufferedUncertain>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+        out: &mut UnitScanOutput,
+    ) -> Result<(), String> {
         let line_slices: Vec<&[u8]> = lines.iter().map(|(_, l, _)| l.as_slice()).collect();
         for (idx, (line_no, line_bytes, is_added)) in lines.iter().enumerate() {
             if !*is_added {
@@ -467,10 +494,7 @@ impl ScanEngine {
                 config,
                 allowlist,
                 candidate_mask,
-                progress,
-                reporter,
-                summary,
-                uncertain_buffer,
+                out,
             )?;
 
             if config.decode_base64 {
@@ -488,10 +512,7 @@ impl ScanEngine {
                             config,
                             allowlist,
                             candidate_mask,
-                            progress,
-                            reporter,
-                            summary,
-                            uncertain_buffer,
+                            out,
                         )?;
                     }
                 }
@@ -514,11 +535,8 @@ impl ScanEngine {
         config: &ScanConfig,
         allowlist: &PreparedAllowlist,
         candidate_mask: &mut [bool],
-        progress: &dyn ProgressSink,
-        reporter: &mut dyn Reporter,
-        summary: &mut ScanSummary,
-        uncertain_buffer: &mut Vec<BufferedUncertain>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+        out: &mut UnitScanOutput,
+    ) -> Result<(), String> {
         let has_any = self.fill_candidate_mask_with_context(
             line_bytes,
             prev_line.filter(|_| header_line.is_some()),
@@ -559,33 +577,32 @@ impl ScanEngine {
                         .as_deref()
                         .map(|r| self.sanitize_suppression_reason(r))
                         .or_else(|| Some("inline veripii:allow".to_string()));
-                    let finding =
-                        make_finding(rule, Verdict::Ignored, loc, redacted, reason, Some(true));
-                    summary.record_finding(&finding);
-                    reporter.write_finding(&finding)?;
+                    out.findings.push(make_finding(
+                        rule,
+                        Verdict::Ignored,
+                        loc,
+                        redacted,
+                        reason,
+                        Some(true),
+                    ));
                     continue;
                 }
 
                 if allowlist.contains(raw_secret.as_str()) {
-                    let finding = make_finding(
+                    out.findings.push(make_finding(
                         rule,
                         Verdict::Ignored,
                         loc,
                         redacted,
                         Some("config_allowlist".to_string()),
                         None,
-                    );
-                    summary.record_finding(&finding);
-                    reporter.write_finding(&finding)?;
+                    ));
                     continue;
                 }
 
                 let val_status = if let Some(ref vid) = rule.validator_id {
                     let validator = self.validators.get(vid).ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("rule '{}' references unknown validator '{vid}'", rule.id),
-                        )
+                        format!("rule '{}' references unknown validator '{vid}'", rule.id)
                     })?;
                     let ctx = ValidationContext {
                         line_bytes,
@@ -602,16 +619,14 @@ impl ScanEngine {
                 }
 
                 if val_status == ValidationStatus::SyntheticTest {
-                    let finding = make_finding(
+                    out.findings.push(make_finding(
                         rule,
                         Verdict::Ignored,
                         loc,
                         redacted,
                         Some("synthetic_test_value".to_string()),
                         None,
-                    );
-                    summary.record_finding(&finding);
-                    reporter.write_finding(&finding)?;
+                    ));
                     continue;
                 }
 
@@ -622,13 +637,14 @@ impl ScanEngine {
                 };
 
                 if is_hard_block {
-                    let finding = make_finding(rule, Verdict::HardBlock, loc, redacted, None, None);
-                    progress.emit(ProgressEvent::FindingDetected {
-                        category: finding.category.clone(),
-                        verdict: Verdict::HardBlock,
-                    });
-                    summary.record_finding(&finding);
-                    reporter.write_finding(&finding)?;
+                    out.findings.push(make_finding(
+                        rule,
+                        Verdict::HardBlock,
+                        loc,
+                        redacted,
+                        None,
+                        None,
+                    ));
                 } else {
                     let (ctx_window, ctx_hash) = build_context_window(
                         all_lines,
@@ -639,7 +655,7 @@ impl ScanEngine {
                         &location.path,
                     );
                     let finding = make_finding(rule, Verdict::Warn, loc, redacted, None, None);
-                    uncertain_buffer.push(BufferedUncertain {
+                    out.uncertain.push(BufferedUncertain {
                         finding,
                         context_window: ctx_window,
                         context_hash: ctx_hash,
@@ -1732,5 +1748,54 @@ mod tests {
             "512-byte context window must center on match in long lines, got: {}",
             captured[0]
         );
+    }
+
+    #[test]
+    fn p3_2_parallel_scan_preserves_deterministic_finding_order() {
+        let mut units = Vec::new();
+        for i in 0..50 {
+            units.push(ScanUnit::Text {
+                location: Location {
+                    path: PathBuf::from(format!("src/file_{i:02}.rs")),
+                    line: None,
+                    column: None,
+                    commit_oid: None,
+                    is_binary: false,
+                },
+                content: format!("let email_{i} = \"user.{i}@acme-corp.io\";\n").into_bytes(),
+                added_lines: None,
+            });
+        }
+        let src = VecSource(units);
+        let rule = Rule {
+            id: "contact.email".to_string(),
+            category: CategoryId::CONTACT,
+            description: "email".to_string(),
+            prefilter_literals: vec!["@".to_string()],
+            pattern: Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap(),
+            validator_id: None,
+            context_keywords: vec![],
+            base_verdict: BaseVerdict::Uncertain,
+            test_cases: RuleTestCases {
+                positive: vec![],
+                negative: vec![],
+            },
+        };
+        let engine = ScanEngine::new(vec![rule], HashMap::new());
+        let cfg = ScanConfig::default();
+
+        let expected: Vec<String> = (0..50).map(|i| format!("src/file_{i:02}.rs")).collect();
+        for _ in 0..3 {
+            let mut rep = VecReporter::default();
+            engine
+                .run(&src, &NoopVerifier, &SilentProgressSink, &mut rep, &cfg)
+                .unwrap();
+            let actual: Vec<String> = rep
+                .0
+                .iter()
+                .map(|f| f.location.path.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(actual, expected);
+        }
     }
 }

@@ -1,8 +1,9 @@
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-use ignore::WalkBuilder;
+use ignore::{Walk, WalkBuilder};
 use veripii_core::{Location, ScanUnit, Source, SourceError};
 
 use crate::binary::{detect_dangerous_binary, is_probably_binary};
@@ -38,7 +39,6 @@ impl Source for FsSource {
             )));
         }
 
-        let mut units = Vec::new();
         let walker = WalkBuilder::new(&self.root)
             .hidden(false)
             .follow_links(false)
@@ -49,25 +49,46 @@ impl Source for FsSource {
             .filter_entry(|entry| !is_ignored_dir_or_file(entry.path()))
             .build();
 
-        for entry_res in walker {
+        Ok(Box::new(FsStreamIter {
+            walker,
+            pending: VecDeque::new(),
+            max_file_size_bytes: self.max_file_size_bytes,
+        }))
+    }
+}
+
+struct FsStreamIter {
+    walker: Walk,
+    pending: VecDeque<Result<ScanUnit, SourceError>>,
+    max_file_size_bytes: u64,
+}
+
+impl Iterator for FsStreamIter {
+    type Item = Result<ScanUnit, SourceError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(item) = self.pending.pop_front() {
+                return Some(item);
+            }
+            let entry_res = self.walker.next()?;
             let entry = match entry_res {
                 Ok(e) => e,
-                Err(e) => {
-                    units.push(Err(SourceError::Config(e.to_string())));
-                    continue;
-                }
+                Err(e) => return Some(Err(SourceError::Config(e.to_string()))),
             };
             if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                 continue;
             }
             let path = entry.path().to_path_buf();
             match read_path_units(&path, self.max_file_size_bytes) {
-                Ok(mut file_units) => units.extend(file_units.drain(..).map(Ok)),
-                Err(e) => units.push(Err(e)),
+                Ok(file_units) => {
+                    for u in file_units {
+                        self.pending.push_back(Ok(u));
+                    }
+                }
+                Err(e) => return Some(Err(e)),
             }
         }
-
-        Ok(Box::new(units.into_iter()))
     }
 }
 
