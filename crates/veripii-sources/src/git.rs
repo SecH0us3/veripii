@@ -6,7 +6,10 @@ use std::thread::JoinHandle;
 
 use veripii_core::{GitDiffMode, Location, ScanUnit, Source, SourceError};
 
-use crate::binary::{classify_in_memory_blob, detect_dangerous_binary};
+use crate::binary::{
+    classify_in_memory_blob, decode_utf16_bytes, detect_dangerous_binary, detect_utf16,
+    is_probably_binary,
+};
 use crate::fs::is_ignored_dir_or_file;
 
 const GIT_SAFE_CONFIG_ARGS: &[&str] = &[
@@ -167,7 +170,7 @@ impl Iterator for GitPerCommitIter {
             let (oid, msg) = self.commits.next()?;
             let msg_trimmed = trim_ascii_whitespace(&msg);
             if !msg_trimmed.is_empty() {
-                self.pending.push_back(Ok(ScanUnit::Text {
+                self.pending.push_back(Ok(ScanUnit::GitMessage {
                     location: Location {
                         path: PathBuf::from("<commit-message>"),
                         line: None,
@@ -176,15 +179,19 @@ impl Iterator for GitPerCommitIter {
                         is_binary: false,
                     },
                     content: msg_trimmed.to_vec(),
-                    added_lines: None,
                 }));
             }
             match self.backend.show_commit_patch(&self.repo_path, &oid) {
                 Ok(patch) => {
+                    let old_prefix = format!("{oid}^:");
                     let prefix = format!("{oid}:");
-                    match parse_unified_diff(&patch, Some(&oid), &prefix, &|spec| {
-                        self.backend.read_blob(&self.repo_path, spec)
-                    }) {
+                    match parse_unified_diff(
+                        &patch,
+                        Some(&oid),
+                        Some(&old_prefix),
+                        &prefix,
+                        &|spec| self.backend.read_blob(&self.repo_path, spec),
+                    ) {
                         Ok(diff_units) => {
                             for u in diff_units {
                                 self.pending.push_back(Ok(u));
@@ -239,27 +246,28 @@ impl Source for GitDiffSource {
                         && self.backend.is_single_commit(&self.repo_path)?);
                 self.backend
                     .verify_commit(&self.repo_path, &self.head_ref)?;
-                let range = if single_or_new {
+                let (range, old_prefix) = if single_or_new {
                     const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-                    format!("{EMPTY_TREE}..{}", self.head_ref)
+                    (format!("{EMPTY_TREE}..{}", self.head_ref), None)
                 } else {
                     self.backend
                         .verify_commit(&self.repo_path, &self.base_ref)?;
                     let mb =
                         self.backend
                             .merge_base(&self.repo_path, &self.base_ref, &self.head_ref)?;
-                    format!("{mb}..{}", self.head_ref)
+                    (format!("{mb}..{}", self.head_ref), Some(format!("{mb}:")))
                 };
                 let raw = self.backend.diff_patches(&self.repo_path, &[&range])?;
                 let prefix = format!("{}:", self.head_ref);
-                let units = parse_unified_diff(&raw, None, &prefix, &|spec| {
-                    self.backend.read_blob(&self.repo_path, spec)
-                })?;
+                let units =
+                    parse_unified_diff(&raw, None, old_prefix.as_deref(), &prefix, &|spec| {
+                        self.backend.read_blob(&self.repo_path, spec)
+                    })?;
                 Ok(Box::new(units.into_iter().map(Ok)))
             }
             GitDiffMode::Staged => {
                 let raw = self.backend.diff_patches(&self.repo_path, &["--cached"])?;
-                let units = parse_unified_diff(&raw, None, ":", &|spec| {
+                let units = parse_unified_diff(&raw, None, Some("HEAD:"), ":", &|spec| {
                     self.backend.read_blob(&self.repo_path, spec)
                 })?;
                 Ok(Box::new(units.into_iter().map(Ok)))
@@ -361,6 +369,7 @@ fn parse_hunk_header(line: &[u8]) -> Option<(u32, u32, u32)> {
 fn parse_unified_diff(
     raw: &[u8],
     commit_oid: Option<&str>,
+    old_blob_rev_prefix: Option<&str>,
     blob_rev_prefix: &str,
     read_blob: &dyn Fn(&str) -> Result<Vec<u8>, SourceError>,
 ) -> Result<Vec<ScanUnit>, SourceError> {
@@ -456,6 +465,8 @@ fn parse_unified_diff(
             && let Some(without_suffix) = rest.strip_suffix(b" differ")
             && let Some(and_pos) = without_suffix.windows(5).rposition(|w| w == b" and ")
         {
+            let src_raw = &without_suffix[..and_pos];
+            let src_decoded = unescape_git_path(src_raw)?;
             let dst_raw = &without_suffix[and_pos + 5..];
             let decoded = unescape_git_path(dst_raw)?;
             if decoded == "/dev/null" {
@@ -472,12 +483,30 @@ fn parse_unified_diff(
             }
             let rev_spec = format!("{blob_rev_prefix}{rel}");
             let blob = read_blob(&rev_spec)?;
-            units.push(classify_in_memory_blob(
-                p,
-                commit_oid.map(String::from),
-                blob,
-                None,
-            ));
+            let mut unit = classify_in_memory_blob(p, commit_oid.map(String::from), blob, None);
+            if let ScanUnit::Text {
+                content: ref new_bytes,
+                added_lines: ref mut added_out,
+                ..
+            } = unit
+                && src_decoded != "/dev/null"
+                && let Some(old_rel) = src_decoded.strip_prefix("a/")
+                && let Some(old_prefix) = old_blob_rev_prefix
+                && let Ok(old_blob) = read_blob(&format!("{old_prefix}{old_rel}"))
+            {
+                let old_head = &old_blob[..old_blob.len().min(8192)];
+                let old_decoded = if let Some(enc) = detect_utf16(old_head) {
+                    decode_utf16_bytes(&old_blob, enc)
+                } else if !is_probably_binary(old_head) {
+                    Some(old_blob)
+                } else {
+                    None
+                };
+                if let Some(old_bytes) = old_decoded {
+                    *added_out = Some(compute_added_line_numbers(&old_bytes, new_bytes));
+                }
+            }
+            units.push(unit);
             continue;
         }
         if let Some((old_cnt, new_start, new_cnt)) = parse_hunk_header(line) {
@@ -781,6 +810,108 @@ fn drain_cat_file_rest(
     Ok(())
 }
 
+fn split_lines_no_cr(bytes: &[u8]) -> Vec<&[u8]> {
+    bytes
+        .split(|&b| b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+        .collect()
+}
+
+fn compute_added_line_numbers(old: &[u8], new: &[u8]) -> Vec<u32> {
+    let old_lines = split_lines_no_cr(old);
+    let new_lines = split_lines_no_cr(new);
+
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+
+    let mut suffix = 0usize;
+    while suffix + prefix < old_lines.len()
+        && suffix + prefix < new_lines.len()
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+    let n = old_mid.len();
+    let m = new_mid.len();
+    if m == 0 {
+        return Vec::new();
+    }
+    if n == 0 || n.saturating_mul(m) > 4_000_000 {
+        return (prefix..prefix + m).map(|i| (i + 1) as u32).collect();
+    }
+
+    let mut dp = vec![0usize; (n + 1) * (m + 1)];
+    let stride = m + 1;
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i * stride + j] = if old_mid[i] == new_mid[j] {
+                dp[(i + 1) * stride + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+            };
+        }
+    }
+
+    let mut added = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if old_mid[i] == new_mid[j] {
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
+            i += 1;
+        } else {
+            added.push((prefix + j + 1) as u32);
+            j += 1;
+        }
+    }
+    while j < m {
+        added.push((prefix + j + 1) as u32);
+        j += 1;
+    }
+    added
+}
+
+fn parse_raw_tag_object(raw: &[u8]) -> (Option<String>, Option<String>, Option<String>, &[u8]) {
+    let (headers_raw, body_raw) = if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
+        (&raw[..pos], &raw[pos + 2..])
+    } else if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        (&raw[..pos], &raw[pos + 4..])
+    } else {
+        (raw, &[][..])
+    };
+
+    let mut target_oid = None;
+    let mut target_type = None;
+    let mut tag_name = None;
+
+    for raw_line in headers_raw.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if let Some(rest) = line.strip_prefix(b"object ") {
+            target_oid = Some(String::from_utf8_lossy(trim_ascii_whitespace(rest)).to_string());
+        } else if let Some(rest) = line.strip_prefix(b"type ") {
+            target_type = Some(String::from_utf8_lossy(trim_ascii_whitespace(rest)).to_string());
+        } else if let Some(rest) = line.strip_prefix(b"tag ") {
+            tag_name = Some(String::from_utf8_lossy(trim_ascii_whitespace(rest)).to_string());
+        }
+    }
+
+    (
+        target_oid,
+        target_type,
+        tag_name,
+        trim_ascii_whitespace(body_raw),
+    )
+}
+
 impl Source for GitHistorySource {
     fn name(&self) -> &'static str {
         "git-history"
@@ -801,7 +932,7 @@ impl Source for GitHistorySource {
         for (oid, msg) in parse_nul_commit_log(&log_raw) {
             let msg_trimmed = trim_ascii_whitespace(&msg);
             if !msg_trimmed.is_empty() {
-                msg_units.push(ScanUnit::Text {
+                msg_units.push(ScanUnit::GitMessage {
                     location: Location {
                         path: PathBuf::from("<commit-message>"),
                         line: None,
@@ -810,50 +941,58 @@ impl Source for GitHistorySource {
                         is_binary: false,
                     },
                     content: msg_trimmed.to_vec(),
-                    added_lines: None,
                 });
             }
         }
 
-        // 1б. Сканируем сообщения аннотированных тегов
-        if let Ok(tags_raw) = self.run_git(&[
+        // 1б. Сканируем сообщения аннотированных тегов (включая вложенные теги)
+        let tags_raw = self.run_git(&[
             "for-each-ref",
             "refs/tags",
-            "--format=%(objecttype)%00%(objectname)%00%(refname:short)%00%(contents)%00",
-        ]) {
-            let mut parts = tags_raw.split(|&b| b == 0);
-            while let Some(obj_type_bytes) = parts.next() {
-                let obj_type = trim_ascii_whitespace(obj_type_bytes);
-                let Some(oid_bytes) = parts.next() else {
-                    break;
-                };
-                let Some(name_bytes) = parts.next() else {
-                    break;
-                };
-                let Some(body_bytes) = parts.next() else {
-                    break;
-                };
-                if obj_type != b"tag" {
-                    continue;
-                }
-                let msg_trimmed = trim_ascii_whitespace(body_bytes);
-                if msg_trimmed.is_empty() {
-                    continue;
-                }
-                let tag_oid = String::from_utf8_lossy(trim_ascii_whitespace(oid_bytes)).to_string();
-                let tag_name =
-                    String::from_utf8_lossy(trim_ascii_whitespace(name_bytes)).to_string();
-                msg_units.push(ScanUnit::Text {
+            "--format=%(objecttype)%00%(objectname)%00%(refname:short)%00",
+        ])?;
+        let mut tag_queue: VecDeque<(String, String)> = VecDeque::new();
+        let mut visited_tag_oids: HashSet<String> = HashSet::new();
+        let mut parts = tags_raw.split(|&b| b == 0);
+        while let Some(obj_type_bytes) = parts.next() {
+            let obj_type = trim_ascii_whitespace(obj_type_bytes);
+            let Some(oid_bytes) = parts.next() else {
+                break;
+            };
+            let Some(name_bytes) = parts.next() else {
+                break;
+            };
+            if obj_type != b"tag" {
+                continue;
+            }
+            let tag_oid = String::from_utf8_lossy(trim_ascii_whitespace(oid_bytes)).to_string();
+            let tag_name = String::from_utf8_lossy(trim_ascii_whitespace(name_bytes)).to_string();
+            if visited_tag_oids.insert(tag_oid.clone()) {
+                tag_queue.push_back((tag_oid, tag_name));
+            }
+        }
+
+        while let Some((tag_oid, display_name)) = tag_queue.pop_front() {
+            let raw_tag = self.run_git(&["cat-file", "tag", &tag_oid])?;
+            let (target_oid, target_type, header_tag_name, body) = parse_raw_tag_object(&raw_tag);
+            let name = header_tag_name.unwrap_or(display_name);
+            if !body.is_empty() {
+                msg_units.push(ScanUnit::GitMessage {
                     location: Location {
-                        path: PathBuf::from(format!("<tag-message:{tag_name}>")),
+                        path: PathBuf::from(format!("<tag-message:{name}>")),
                         line: None,
                         column: None,
                         commit_oid: Some(tag_oid),
                         is_binary: false,
                     },
-                    content: msg_trimmed.to_vec(),
-                    added_lines: None,
+                    content: body.to_vec(),
                 });
+            }
+            if target_type.as_deref() == Some("tag")
+                && let Some(next_oid) = target_oid
+                && visited_tag_oids.insert(next_oid.clone())
+            {
+                tag_queue.push_back((next_oid.clone(), next_oid));
             }
         }
 
@@ -1055,7 +1194,7 @@ mod tests {
         assert!(has_old_ssn);
 
         let has_msg_pan = units.iter().any(|u| match u {
-            ScanUnit::Text {
+            ScanUnit::GitMessage {
                 location, content, ..
             } => {
                 location.path == Path::new("<commit-message>")
@@ -1132,7 +1271,7 @@ mod tests {
         assert_eq!(decoded, "b/файл.txt");
 
         let bad_diff = b"diff --git a/x b/x\n--- a/x\n+++ i/x\n@@ -0,0 +1,1 @@\n+hi\n";
-        let err = match parse_unified_diff(bad_diff, None, ":", &|_| Ok(Vec::new())) {
+        let err = match parse_unified_diff(bad_diff, None, None, ":", &|_| Ok(Vec::new())) {
             Err(e) => e,
             Ok(_) => panic!("expected SourceError::Git for unrecognized +++ header"),
         };
@@ -1190,9 +1329,9 @@ mod tests {
 
         let msg_unit = units
             .iter()
-            .find(|u| matches!(u, ScanUnit::Text { location, .. } if location.path == Path::new("<commit-message>")))
+            .find(|u| matches!(u, ScanUnit::GitMessage { location, .. } if location.path == Path::new("<commit-message>")))
             .expect("commit message must be scanned");
-        let ScanUnit::Text {
+        let ScanUnit::GitMessage {
             content: msg_bytes, ..
         } = msg_unit
         else {
@@ -1347,7 +1486,7 @@ mod tests {
     #[test]
     fn p3_8_diff_at_high_line_number_does_not_pad_empty_lines() {
         let diff = b"diff --git a/big.txt b/big.txt\n--- a/big.txt\n+++ b/big.txt\n@@ -100000,1 +100000,2 @@\n context\n+card=4532015112830366\n";
-        let units = parse_unified_diff(diff, None, "HEAD:", &|_| Ok(Vec::new())).unwrap();
+        let units = parse_unified_diff(diff, None, None, "HEAD:", &|_| Ok(Vec::new())).unwrap();
         assert_eq!(units.len(), 1);
         match &units[0] {
             ScanUnit::DiffLines { lines, .. } => {
@@ -1506,7 +1645,7 @@ mod tests {
         assert!(
             units5.iter().any(|u| matches!(
                 u,
-                ScanUnit::Text { location, content, .. }
+                ScanUnit::GitMessage { location, content, .. }
                     if location.path.to_string_lossy().starts_with("<tag-message:")
                         && String::from_utf8_lossy(content).contains("4532015112830366")
             )),
@@ -1535,6 +1674,64 @@ mod tests {
                 ScanUnit::DiffLines { location, .. } if location.path == Path::new("outside.txt")
             )),
             "diff.relative=true with --repo sub must still scan outside.txt"
+        );
+    }
+
+    #[test]
+    fn stage0_review_items_3_and_4_tag_errors_and_nested_tags() {
+        // Item 4: nested annotated tag (outer tag -> inner tag, inner ref deleted)
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-b", "main"]);
+        git(repo, &["config", "user.email", "test@example.com"]);
+        git(repo, &["config", "user.name", "Tester"]);
+        std::fs::write(repo.join("a.txt"), "ok\n").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "init"]);
+
+        git(
+            repo,
+            &["tag", "-a", "v1-inner", "-m", "inner card 4532015112830366"],
+        );
+        let inner_oid = String::from_utf8(
+            Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(["rev-parse", "refs/tags/v1-inner"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let inner_oid = inner_oid.trim();
+        git(
+            repo,
+            &["tag", "-a", "v1-outer", inner_oid, "-m", "clean outer tag"],
+        );
+        git(repo, &["tag", "-d", "v1-inner"]);
+
+        let hist = GitHistorySource::new(repo, None);
+        let units: Vec<ScanUnit> = hist.stream().unwrap().map(|r| r.unwrap()).collect();
+        assert!(
+            units.iter().any(|u| match u {
+                ScanUnit::GitMessage { content, .. } => {
+                    String::from_utf8_lossy(content).contains("4532015112830366")
+                }
+                _ => false,
+            }),
+            "nested annotated tag message must be scanned even when inner ref is deleted"
+        );
+
+        // Item 3: broken tag ref must return Err rather than silently succeeding
+        std::fs::write(
+            repo.join(".git/refs/tags/broken"),
+            "0000000000000000000000000000000000000000\n",
+        )
+        .unwrap();
+        let err_res = GitHistorySource::new(repo, None).stream();
+        assert!(
+            err_res.is_err(),
+            "corrupted tag ref must return an error, not silently succeed"
         );
     }
 }

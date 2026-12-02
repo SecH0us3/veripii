@@ -31,6 +31,23 @@ struct SarifLog<'a> {
 struct SarifRun<'a> {
     tool: SarifTool<'a>,
     results: Vec<SarifResult<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    properties: Option<SarifRunProperties<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifRunProperties<'a> {
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    commit_trailers_skipped: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    path_ignored: usize,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    path_ignored_by_reason: &'a BTreeMap<String, usize>,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Serialize)]
@@ -140,7 +157,7 @@ impl<W: Write> Reporter for SarifReporter<W> {
         Ok(())
     }
 
-    fn finish(&mut self, _summary: &ScanSummary) -> Result<(), ReportError> {
+    fn finish(&mut self, summary: &ScanSummary) -> Result<(), ReportError> {
         let mut rule_ids = BTreeSet::new();
         for f in &self.findings {
             rule_ids.insert(f.rule_id.as_str());
@@ -205,6 +222,16 @@ impl<W: Write> Reporter for SarifReporter<W> {
             })
             .collect();
 
+        let run_properties = if summary.commit_trailers_skipped > 0 || summary.path_ignored > 0 {
+            Some(SarifRunProperties {
+                commit_trailers_skipped: summary.commit_trailers_skipped,
+                path_ignored: summary.path_ignored,
+                path_ignored_by_reason: &summary.path_ignored_by_reason,
+            })
+        } else {
+            None
+        };
+
         let log = SarifLog {
             schema: "https://json.schemastore.org/sarif-2.1.0.json",
             version: "2.1.0",
@@ -217,6 +244,7 @@ impl<W: Write> Reporter for SarifReporter<W> {
                     },
                 },
                 results,
+                properties: run_properties,
             }],
         };
 
@@ -330,6 +358,57 @@ mod tests {
         assert_eq!(
             res["partialFingerprints"]["primaryLocationLineHash"],
             f.redacted.fingerprint
+        );
+    }
+
+    #[test]
+    fn stage0_review_item6_reports_show_path_ignored_and_trailers_skipped() {
+        let mut summary = ScanSummary::default();
+        summary.record_commit_trailer_skipped(2);
+        summary.record_path_ignored("builtin_metadata_file", 3);
+
+        let mut sarif_buf = Vec::new();
+        {
+            let mut r = SarifReporter::new(&mut sarif_buf);
+            r.finish(&summary).unwrap();
+        }
+        let sarif_json: serde_json::Value =
+            serde_json::from_str(&String::from_utf8(sarif_buf).unwrap()).unwrap();
+        assert_eq!(
+            sarif_json["runs"][0]["properties"]["commitTrailersSkipped"],
+            2
+        );
+        assert_eq!(sarif_json["runs"][0]["properties"]["pathIgnored"], 3);
+        assert_eq!(
+            sarif_json["runs"][0]["properties"]["pathIgnoredByReason"]["builtin_metadata_file"],
+            3
+        );
+
+        let mut md_buf = Vec::new();
+        {
+            let mut r = crate::MarkdownReporter::new(&mut md_buf, false, false, false, false);
+            r.finish(&summary).unwrap();
+        }
+        let md_str = String::from_utf8(md_buf).unwrap();
+        assert!(md_str.contains("2"), "markdown must show trailers_skipped");
+        assert!(
+            md_str.contains("builtin_metadata_file=3"),
+            "markdown must show path_ignored: {md_str}"
+        );
+
+        let mut html_buf = Vec::new();
+        {
+            let mut r = crate::HtmlReporter::new(&mut html_buf, false, false, false, false);
+            r.finish(&summary).unwrap();
+        }
+        let html_str = String::from_utf8(html_buf).unwrap();
+        assert!(
+            html_str.contains("builtin_metadata_file=3"),
+            "html must show path_ignored: {html_str}"
+        );
+        assert!(
+            html_str.contains("Commit trailers skipped: <strong>2</strong>"),
+            "html must show commit_trailers_skipped: {html_str}"
         );
     }
 }

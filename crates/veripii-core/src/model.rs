@@ -59,6 +59,10 @@ pub enum ScanUnit {
         /// Номера реально добавленных строк (1-based; None = весь файл)
         added_lines: Option<Vec<u32>>,
     },
+    GitMessage {
+        location: Location,
+        content: Vec<u8>,
+    },
     DiffLines {
         location: Location,
         /// (1-based line_no, line_bytes, is_added)
@@ -78,7 +82,7 @@ pub enum ScanUnit {
 impl Drop for ScanUnit {
     fn drop(&mut self) {
         match self {
-            ScanUnit::Text { content, .. } => {
+            ScanUnit::Text { content, .. } | ScanUnit::GitMessage { content, .. } => {
                 zeroize::Zeroize::zeroize(content);
             }
             ScanUnit::DiffLines { lines, .. } => {

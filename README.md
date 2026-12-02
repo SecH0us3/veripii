@@ -158,8 +158,9 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 | `contact.physical_address` | `contact` | `address` | Structured physical / home / billing address field | `WARN` (heuristic-verifiable) |
 | `contact.security_qa` | `contact` | `security_qa`, `maiden_name` | Mother's maiden name / security question answer (context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `contact.special_category_gdpr` | `contact` | `gdpr_special`, `health` | GDPR Art. 9 special category data (health, biometric, ethnicity, religion) | `WARN` (heuristic-verifiable) |
-| `composite.multi_pii_line` | `contact` | *(auto)* | Escalation when >= 2 distinct uncertain PII rules match on the same line | `BLOCK` |
+| `composite.multi_pii_line` | `contact` | *(auto)* | Escalation when >= 2 distinct non-overlapping uncertain PII rules match on the same line (configurable via `name_email_line` when only name + email) | `BLOCK` |
 | `composite.pii_table_dump` | `contact` | *(auto)* | CSV/TSV dump with >= 3 PII header columns and >= 3 data rows | `BLOCK` |
+| `composite.bulk_emails` | `contact` | *(auto)* | > 50 distinct email addresses in a built-in path-ignored metadata file (except `AUTHORS`, `CONTRIBUTORS`, `MAINTAINERS`, `.mailmap`) | `WARN` |
 | `binary.sqlite_db`, `binary.pg_dump`, `binary.parquet`, `binary.excel`, `binary.archive`, `binary.database_backup` | `binary_dump` | `binary`, `binary.dump` | Magic-bytes binary DB/dump detection (`.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`) | `HARD_BLOCK` |
 
 ## Configuration (`veripii.toml`) & Inline Suppressions (`veripii:allow`)
@@ -193,6 +194,27 @@ context_keywords = ["employee"]
 base_verdict = "hard_block"  # "hard_block", "context_required", or "uncertain"
 positive = ["employee EMP-123456"]
 negative = ["EMP-123"]
+```
+
+### Path Ignores, Commit Trailers, and Name+Email Lines
+
+By default, `veripii` reduces false-positive blocks in two common developer workflows while still scanning for payment cards, national IDs, phones, and other high-risk data:
+
+* **Built-in metadata file list (`builtin_path_ignores = true`):** disables only `contact.email`, `contact.person_full_name`, and `contact.person_name_field` in files matching (case-insensitively by basename): `package.json`, `composer.json`, `Cargo.toml`, `pyproject.toml`, `setup.py`, `setup.cfg`, `*.gemspec`, `pom.xml`, `pubspec.yaml`, `AUTHORS`, `CONTRIBUTORS`, `MAINTAINERS`, `CODEOWNERS`, `.mailmap`, `LICENSE` (`.md`/`.txt`), `NOTICE` (`.md`/`.txt`), `COPYING` (`.md`/`.txt`), and `CITATION.cff`. If more than 50 distinct emails appear in one of these files (except `AUTHORS`, `CONTRIBUTORS`, `MAINTAINERS`, and `.mailmap`), `veripii` emits a single `WARN` (`composite.bulk_emails`). Disable via `builtin_path_ignores = false` or `--no-path-ignores`.
+* **Git commit/tag trailers (`scan_commit_trailers = false`):** skips name/email detection in trailing `Signed-off-by`, `Co-authored-by`, `Reviewed-by`, `Acked-by`, `Tested-by`, and `Reported-by` lines of commit and tag messages. Enable via `scan_commit_trailers = true` or `--scan-commit-trailers`.
+* **Name + email on one line (`name_email_line = "block"`):** controls `composite.multi_pii_line` when only name and email appear on a line (`"block"`, `"warn"`, or `"off"`). Overridden by `--name-email-line`.
+
+```toml
+# stage0-config-example
+[scan]
+scan_commit_trailers = false
+builtin_path_ignores = true
+name_email_line = "warn"     # "block", "warn", or "off"
+
+[[scan.path_ignores]]
+paths = ["fixtures/**/*.json", "AUTHORS.local"]
+rules = ["contact.email", "contact.person_full_name"]
+reason = "synthetic contributor fixtures"
 ```
 
 ### Inline Suppressions (`veripii:allow`)

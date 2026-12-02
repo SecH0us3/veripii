@@ -1414,3 +1414,180 @@ reason = "fixture"
         .unwrap();
     assert_eq!(fail_skip.status.code(), Some(2));
 }
+
+#[test]
+fn stage0_review_item1_cherry_pick_and_bracket_trailers() {
+    let git = |repo: &std::path::Path, args: &[&str]| {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {:?} failed", args);
+    };
+
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "user.name", "Tester"]);
+    std::fs::write(repo.join("a.txt"), "ok\n").unwrap();
+    git(repo, &["add", "."]);
+    git(
+        repo,
+        &[
+            "commit",
+            "-m",
+            "x\n\nSigned-off-by: Michael Johnson <mj@acme-corp.io>\n(cherry picked from commit 0123456789abcdef0123456789abcdef01234567)",
+        ],
+    );
+    let out1 = veripii_cmd()
+        .args(["scan", "git", "--repo"])
+        .arg(repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "Signed-off-by before cherry-pick line must be skipped: {}",
+        String::from_utf8_lossy(&out1.stdout)
+    );
+
+    std::fs::write(repo.join("b.txt"), "ok2\n").unwrap();
+    git(repo, &["add", "."]);
+    git(
+        repo,
+        &[
+            "commit",
+            "-m",
+            "y\n\nSigned-off-by: Michael Johnson <mj@acme-corp.io>\n[alice: backported]",
+        ],
+    );
+    let out2 = veripii_cmd()
+        .args(["scan", "git", "--repo"])
+        .arg(repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "Signed-off-by before [name: note] line must be skipped: {}",
+        String::from_utf8_lossy(&out2.stdout)
+    );
+}
+
+#[test]
+fn stage0_review_item2_utf16_git_diff_scans_only_added_lines() {
+    let git = |repo: &std::path::Path, args: &[&str]| {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {:?} failed", args);
+    };
+    let write_utf16_le = |path: &std::path::Path, text: &str| {
+        let mut bytes = vec![0xFF, 0xFE];
+        for u in text.encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(path, bytes).unwrap();
+    };
+
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "user.name", "Tester"]);
+
+    write_utf16_le(&repo.join("u.txt"), "card=4532015112830366\n");
+    git(repo, &["add", "u.txt"]);
+    git(repo, &["commit", "-m", "add utf16 with card"]);
+
+    // Initial commit (new UTF-16 file) must still detect line 1
+    let init_out = veripii_cmd()
+        .args(["scan", "git", "--repo"])
+        .arg(repo)
+        .output()
+        .unwrap();
+    assert_eq!(init_out.status.code(), Some(1));
+
+    // Second commit appends a clean line 2; line 1 is unchanged -> must be clean
+    write_utf16_le(&repo.join("u.txt"), "card=4532015112830366\nclean line\n");
+    git(repo, &["add", "u.txt"]);
+    git(repo, &["commit", "-m", "append clean line"]);
+
+    let diff_out = veripii_cmd()
+        .args(["scan", "git", "--repo"])
+        .arg(repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        diff_out.status.code(),
+        Some(0),
+        "unchanged UTF-16 line 1 must not trigger on clean line 2 diff: {}",
+        String::from_utf8_lossy(&diff_out.stdout)
+    );
+}
+
+#[test]
+fn stage0_review_item5_stdin_commit_message_name_does_not_skip_trailers() {
+    let mut cmd = veripii_cmd()
+        .args(["scan", "stdin", "--name", "<commit-message>"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    cmd.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"Signed-off-by: Michael Johnson <michael@acme-corp.io>\n")
+        .unwrap();
+    let out = cmd.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdin with --name '<commit-message>' must NOT skip trailers: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn stage0_review_item7_readme_stage0_config_example_passes_config_check() {
+    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let readme = std::fs::read_to_string(workspace_root.join("README.md")).unwrap();
+    let marker = "```toml\n# stage0-config-example\n";
+    let start = readme
+        .find(marker)
+        .expect("README.md must contain stage0-config-example TOML block")
+        + "```toml\n".len();
+    let end = readme[start..]
+        .find("\n```")
+        .expect("stage0-config-example TOML block must be closed")
+        + start;
+    let snippet = &readme[start..end];
+
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("veripii.toml");
+    std::fs::write(&cfg_path, snippet).unwrap();
+
+    let out = veripii_cmd()
+        .args(["--config"])
+        .arg(&cfg_path)
+        .args(["config", "check"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "README stage0-config-example failed `config check`: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

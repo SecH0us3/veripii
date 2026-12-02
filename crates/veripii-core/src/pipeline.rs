@@ -225,6 +225,7 @@ impl ScanEngine {
                 let unit_path = match &unit {
                     ScanUnit::BinaryArtifact { location, .. } => &location.path,
                     ScanUnit::Text { location, .. } => &location.path,
+                    ScanUnit::GitMessage { location, .. } => &location.path,
                     ScanUnit::DiffLines { location, .. } => &location.path,
                     ScanUnit::Skipped { location, .. } => &location.path,
                 };
@@ -412,6 +413,22 @@ impl ScanEngine {
                     location,
                     content,
                     added_lines.as_deref(),
+                    false,
+                    config,
+                    allowlist,
+                    path_ignores,
+                    candidate_mask,
+                    &mut out,
+                )?;
+            }
+            ScanUnit::GitMessage { location, content } => {
+                out.unit_path = location.path.clone();
+                out.bytes_scanned = content.len() as u64;
+                self.scan_text_unit(
+                    location,
+                    content,
+                    None,
+                    true,
                     config,
                     allowlist,
                     path_ignores,
@@ -443,6 +460,7 @@ impl ScanEngine {
         location: &Location,
         content: &[u8],
         added_lines: Option<&[u32]>,
+        is_git_message: bool,
         config: &ScanConfig,
         allowlist: &PreparedAllowlist,
         path_ignores: &[CompiledPathIgnore],
@@ -453,14 +471,13 @@ impl ScanEngine {
             added_lines.map(|lines| lines.iter().copied().collect());
         let base_line = location.line.unwrap_or(1).saturating_sub(1);
         let lines: Vec<&[u8]> = content.split(|&b| b == b'\n').collect();
-        let skippable_trailers =
-            if !config.scan_commit_trailers && is_commit_or_tag_message(&location.path) {
-                let set = compute_skippable_trailer_lines(&lines);
-                out.commit_trailers_skipped += set.len();
-                set
-            } else {
-                HashSet::new()
-            };
+        let skippable_trailers = if !config.scan_commit_trailers && is_git_message {
+            let set = compute_skippable_trailer_lines(&lines);
+            out.commit_trailers_skipped += set.len();
+            set
+        } else {
+            HashSet::new()
+        };
         let mut ignored_email_hashes: HashSet<[u8; 32]> = HashSet::new();
         let header_line =
             (lines.len() > 1 && is_csv_or_tsv_header(&location.path, lines[0])).then_some(lines[0]);
@@ -1515,9 +1532,10 @@ fn is_name_or_email_rule(rule_id: &str) -> bool {
     )
 }
 
-fn is_commit_or_tag_message(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    s == "<commit-message>" || s.starts_with("<tag-message")
+fn is_trailer_block_annotation(line: &[u8]) -> bool {
+    let trimmed = line.trim_ascii();
+    (trimmed.starts_with(b"(cherry picked from ") && trimmed.ends_with(b")"))
+        || (trimmed.starts_with(b"[") && trimmed.ends_with(b"]"))
 }
 
 fn is_trailer_key_line(line: &[u8]) -> Option<&str> {
@@ -1570,7 +1588,7 @@ fn compute_skippable_trailer_lines(lines: &[&[u8]]) -> HashSet<usize> {
             idx -= 1;
             continue;
         }
-        if line.starts_with(b" ") || line.starts_with(b"\t") {
+        if line.starts_with(b" ") || line.starts_with(b"\t") || is_trailer_block_annotation(line) {
             idx -= 1;
             continue;
         }
@@ -1748,6 +1766,10 @@ mod tests {
                         location: location.clone(),
                         content: content.clone(),
                         added_lines: added_lines.clone(),
+                    }),
+                    ScanUnit::GitMessage { location, content } => Ok(ScanUnit::GitMessage {
+                        location: location.clone(),
+                        content: content.clone(),
                     }),
                     ScanUnit::DiffLines { location, lines } => Ok(ScanUnit::DiffLines {
                         location: location.clone(),
