@@ -16,7 +16,7 @@ if [ -z "${INSTALL_DIR}" ]; then
   exit 2
 fi
 
-if ! printf '%s\n' "${INPUT_VERSION}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+if [[ ! "${INPUT_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
   echo "Invalid INPUT_VERSION format: '${INPUT_VERSION}' (expected vX.Y.Z or vX.Y.Z-suffix)" >&2
   exit 2
 fi

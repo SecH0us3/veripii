@@ -78,6 +78,9 @@ while [ "$#" -gt 0 ]; do
     *) URL="$1"; shift ;;
   esac
 done
+if [ -n "${MOCK_CURL_LOG:-}" ]; then
+  printf '%s\n' "${URL}" >> "${MOCK_CURL_LOG}"
+fi
 EXPECTED_PREFIX="https://github.com/SecH0us3/veripii/releases/download/${MOCK_EXPECT_TAG:-v0.2.0}/"
 if [ "${URL#${EXPECTED_PREFIX}}" = "${URL}" ]; then
   echo "mock curl: unexpected URL ${URL} (expected prefix ${EXPECTED_PREFIX})" >&2
@@ -203,15 +206,19 @@ for pair in "Darwin x86_64" "FreeBSD x86_64"; do
 done
 pass "installer: unsupported OS/arch -> exit 2"
 
-# Test 8: Invalid INPUT_VERSION format -> exit 2
-for bad_ver in "0.2.0" "v1.2" "v0.2.0/../evil" ""; do
+# Test 8: Invalid INPUT_VERSION format (including multiline) -> exit 2 without calling curl
+MULTILINE_VER=$'v0.1.0\nx'
+CURL_LOG="${WORK}/curl_calls.log"
+: > "${CURL_LOG}"
+for bad_ver in "0.2.0" "v1.2" "v0.2.0/../evil" "" "${MULTILINE_VER}"; do
   set +e
-  INPUT_VERSION="${bad_ver}" INSTALL_DIR="${WORK}/inst8" run_installer >/dev/null 2>&1
+  MOCK_CURL_LOG="${CURL_LOG}" INPUT_VERSION="${bad_ver}" INSTALL_DIR="${WORK}/inst8" run_installer >/dev/null 2>&1
   RC=$?
   set -e
   [ "${RC}" -eq 2 ] || fail "Test 8 (version='${bad_ver}'): expected exit 2, got ${RC}"
 done
-pass "installer: invalid INPUT_VERSION -> exit 2"
+[ ! -s "${CURL_LOG}" ] || fail "Test 8: curl must not be called for invalid INPUT_VERSION"
+pass "installer: invalid/multiline INPUT_VERSION -> exit 2 without calling curl"
 
 # --- Scan wrapper tests (scripts/run-action-scan.sh) ---
 if [ -n "${VERIPII_TEST_BIN:-}" ]; then
@@ -288,5 +295,19 @@ VERIPII_BIN="${BAD_BIN}" \
 [ "$(awk -F= '$1=="exit_code"{print $2}' "${GH_OUT_BAD}")" = "2" ] || fail "unparseable output: expected exit_code=2"
 [ -z "$(awk -F= '$1=="findings"{print $2}' "${GH_OUT_BAD}")" ] || fail "unparseable output: expected empty findings, not 0"
 pass "scan wrapper: unparseable output -> empty findings (not 0)"
+
+# Scanner exits 2 with --format sarif -> exit_code=2 and empty report_path/findings
+GH_OUT_SARIF_ERR="${WORK}/gh_out_sarif_err.txt"
+SARIF_ERR_FILE="${WORK}/sarif_err.sarif"
+: > "${GH_OUT_SARIF_ERR}"
+VERIPII_BIN="${BAD_BIN}" \
+  INPUT_FORMAT="sarif" \
+  INPUT_SARIF_FILE="${SARIF_ERR_FILE}" \
+  GITHUB_OUTPUT="${GH_OUT_SARIF_ERR}" \
+  "${SCAN_WRAPPER}" scan fs "${SCAN_FILE}" >/dev/null
+[ "$(awk -F= '$1=="exit_code"{print $2}' "${GH_OUT_SARIF_ERR}")" = "2" ] || fail "sarif error: expected exit_code=2"
+[ -z "$(awk -F= '$1=="report_path"{print $2}' "${GH_OUT_SARIF_ERR}")" ] || fail "sarif error: expected empty report_path"
+[ -z "$(awk -F= '$1=="findings"{print $2}' "${GH_OUT_SARIF_ERR}")" ] || fail "sarif error: expected empty findings"
+pass "scan wrapper: scanner exit 2 with --format sarif -> exit_code=2 and empty report_path"
 
 echo "All ${PASS} action script tests passed."

@@ -134,12 +134,12 @@ if [ "${INPUT_FORMAT}" = "sarif" ]; then
   else
     "${VERIPII_BIN}" "${FLAGS[@]}" "${SCAN_ARGS[@]}" > "${INPUT_SARIF_FILE}"
     EXIT_CODE=$?
-    if [ -f "${INPUT_SARIF_FILE}" ]; then
+    if [ "${EXIT_CODE}" -ne 2 ] && [ -s "${INPUT_SARIF_FILE}" ]; then
       REPORT_PATH="${INPUT_SARIF_FILE}"
       FINDINGS="$(parse_findings_count "sarif" "${INPUT_SARIF_FILE}")"
     else
-      EXIT_CODE=2
       REPORT_PATH=""
+      FINDINGS=""
     fi
   fi
 else
