@@ -105,4 +105,6 @@ jobs:
           category: betterleaks
 
       - name: Enforce Betterleaks exit code
-        run: exit "${{ steps.scan.outputs.exit_code }}"
+        env:
+          SCAN_EXIT_CODE: ${{ steps.scan.outputs.exit_code }}
+        run: exit "${SCAN_EXIT_CODE}"

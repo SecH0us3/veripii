@@ -6,12 +6,15 @@ on:
 
 permissions:
   contents: read
-  security-events: write
 
 jobs:
   pii-pci-scan:
     name: Offline PII/PCI Scan (Per-Commit)
     runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      # Required to upload SARIF results to GitHub Code Scanning
+      security-events: write
     steps:
       - name: Checkout full PR history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -24,11 +27,17 @@ jobs:
         run: |
           set -euo pipefail
           PKG="veripii-${VERIPII_VERSION}-x86_64-unknown-linux-gnu"
+          ARCHIVE="${PKG}.tar.gz"
           BASE_URL="https://github.com/SecH0us3/veripii/releases/download/${VERIPII_VERSION}"
-          curl -sSfL -o "${PKG}.tar.gz" "${BASE_URL}/${PKG}.tar.gz"
+          curl -sSfL -o "${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
           curl -sSfL -o SHA256SUMS.txt "${BASE_URL}/SHA256SUMS.txt"
-          sha256sum -c SHA256SUMS.txt --ignore-missing
-          tar -xzf "${PKG}.tar.gz"
+          EXPECTED_SHA="$(awk -v f="${ARCHIVE}" 'NF >= 2 && $2 == f { print $1; exit }' SHA256SUMS.txt)"
+          if [ -z "${EXPECTED_SHA}" ]; then
+            echo "Missing checksum for ${ARCHIVE} in SHA256SUMS.txt" >&2
+            exit 2
+          fi
+          echo "${EXPECTED_SHA}  ${ARCHIVE}" | sha256sum -c -
+          tar -xzf "${ARCHIVE}"
           sudo install -m 0755 "${PKG}/veripii" /usr/local/bin/veripii
           rm -rf "${PKG}" "${PKG}.tar.gz" SHA256SUMS.txt
 

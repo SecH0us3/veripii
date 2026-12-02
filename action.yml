@@ -1,12 +1,12 @@
 name: "veripii PII/PCI Scanner"
-description: "Autonomous offline PII/PCI scanner for Git & CI/CD with native checksums and built-in heuristic verifier"
+description: "Autonomous offline PII/PCI scanner for Git & CI/CD with Cosign-verified releases and built-in heuristic verifier"
 branding:
   icon: "shield"
   color: "red"
 
 inputs:
   version:
-    description: "Release tag to download and verify if veripii is not already installed on PATH"
+    description: "Release tag to download and verify"
     required: false
     default: "v0.1.0"
   ai:
@@ -16,51 +16,54 @@ inputs:
   format:
     description: "Output format (human, jsonl, json, sarif, markdown, html)"
     required: false
-    default: "sarif"
+    default: "human"
   warn-exit-code:
     description: "Return exit code 3 when WARN findings are present"
     required: false
     default: "false"
   upload-sarif:
-    description: "Upload SARIF report to GitHub Code Scanning"
+    description: "Upload SARIF report to GitHub Code Scanning (requires format=sarif and security-events: write)"
     required: false
-    default: "true"
+    default: "false"
   sarif-file:
     description: "Path to write SARIF output when format=sarif"
     required: false
     default: "veripii.sarif"
 
+outputs:
+  exit-code:
+    description: "Exit code returned by veripii"
+    value: ${{ steps.scan.outputs.exit_code }}
+  findings:
+    description: "Number of active findings (hard_block + block + warn)"
+    value: ${{ steps.scan.outputs.findings }}
+  report-path:
+    description: "Path to generated report file (when format=sarif), or empty"
+    value: ${{ steps.scan.outputs.report_path }}
+
 runs:
   using: "composite"
   steps:
-    - name: Install veripii (if missing)
+    - name: Install Cosign
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+    - name: Install and verify veripii release
+      id: install
       shell: bash
       env:
+        ACTION_PATH: ${{ github.action_path }}
         INPUT_VERSION: ${{ inputs.version }}
+        INSTALL_DIR: ${{ runner.temp }}/veripii-bin
       run: |
         set -euo pipefail
-        if command -v veripii >/dev/null 2>&1; then
-          exit 0
-        fi
-        case "$(uname -m)" in
-          x86_64) ARCH="x86_64-unknown-linux-gnu" ;;
-          aarch64|arm64) ARCH="aarch64-unknown-linux-gnu" ;;
-          *) echo "Unsupported architecture: $(uname -m)" >&2; exit 2 ;;
-        esac
-        TMP_DIR="$(mktemp -d)"
-        PKG="veripii-${INPUT_VERSION}-${ARCH}"
-        BASE_URL="https://github.com/SecH0us3/veripii/releases/download/${INPUT_VERSION}"
-        curl -sSfL -o "${TMP_DIR}/${PKG}.tar.gz" "${BASE_URL}/${PKG}.tar.gz"
-        curl -sSfL -o "${TMP_DIR}/SHA256SUMS.txt" "${BASE_URL}/SHA256SUMS.txt"
-        (cd "${TMP_DIR}" && sha256sum -c SHA256SUMS.txt --ignore-missing)
-        tar -xzf "${TMP_DIR}/${PKG}.tar.gz" -C "${TMP_DIR}"
-        chmod +x "${TMP_DIR}/${PKG}/veripii"
-        echo "${TMP_DIR}/${PKG}" >> "$GITHUB_PATH"
+        VERIPII_BIN="$("${ACTION_PATH}/scripts/install-verified-release.sh")"
+        echo "veripii_bin=${VERIPII_BIN}" >> "$GITHUB_OUTPUT"
 
     - name: Run veripii CI scan
       id: scan
       shell: bash
       env:
+        VERIPII_BIN: ${{ steps.install.outputs.veripii_bin }}
         INPUT_FORMAT: ${{ inputs.format }}
         INPUT_AI: ${{ inputs.ai }}
         INPUT_WARN_EXIT_CODE: ${{ inputs.warn-exit-code }}
@@ -76,14 +79,32 @@ runs:
         if [ "${INPUT_WARN_EXIT_CODE}" = "true" ]; then
           FLAGS+=(--warn-exit-code)
         fi
+
+        REPORT_PATH=""
+        OUT_TMP="$(mktemp)"
+        trap 'rm -f "${OUT_TMP}"' EXIT
+
         if [ "${INPUT_FORMAT}" = "sarif" ]; then
-          veripii "${FLAGS[@]}" scan ci > "${INPUT_SARIF_FILE}"
+          "${VERIPII_BIN}" "${FLAGS[@]}" scan ci > "${INPUT_SARIF_FILE}"
           EXIT_CODE=$?
+          REPORT_PATH="${INPUT_SARIF_FILE}"
+          FINDINGS="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d.get("runs",[{}])[0].get("results",[])))' "${INPUT_SARIF_FILE}" 2>/dev/null || echo 0)"
         else
-          veripii "${FLAGS[@]}" scan ci
-          EXIT_CODE=$?
+          "${VERIPII_BIN}" "${FLAGS[@]}" scan ci | tee "${OUT_TMP}"
+          EXIT_CODE=${PIPESTATUS[0]}
+          if [ "${INPUT_FORMAT}" = "json" ]; then
+            FINDINGS="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); s=d.get("summary",{}); print(int(s.get("hard_blocks",0))+int(s.get("blocks",0))+int(s.get("warns",0)))' "${OUT_TMP}" 2>/dev/null || echo 0)"
+          elif [ "${INPUT_FORMAT}" = "jsonl" ]; then
+            FINDINGS="$(grep -c '"type":"finding"' "${OUT_TMP}" || true)"
+          else
+            FINDINGS="$(sed -n 's/.*hard_block=\([0-9]*\) block=\([0-9]*\) warn=\([0-9]*\).*/\1 \2 \3/p' "${OUT_TMP}" | tail -n1 | awk '{print $1+$2+$3}')"
+            FINDINGS="${FINDINGS:-0}"
+          fi
         fi
+
         echo "exit_code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+        echo "findings=${FINDINGS}" >> "$GITHUB_OUTPUT"
+        echo "report_path=${REPORT_PATH}" >> "$GITHUB_OUTPUT"
         exit 0
 
     - name: Upload SARIF to GitHub Code Scanning

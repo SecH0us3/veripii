@@ -52,22 +52,37 @@ jobs:
             os: ubuntu-24.04 # LTS glibc compatibility for Linux binaries
             archive: tar.gz
             ext: ""
+            rustflags: ""
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm # LTS glibc compatibility for Linux binaries
             archive: tar.gz
             ext: ""
+            rustflags: ""
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            archive: tar.gz
+            ext: ""
+            rustflags: "-C target-feature=+crt-static"
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            ext: ""
+            rustflags: "-C target-feature=+crt-static"
           - target: aarch64-apple-darwin
             os: macos-26
             archive: tar.gz
             ext: ""
+            rustflags: ""
           - target: x86_64-pc-windows-msvc
             os: windows-2025
             archive: zip
             ext: ".exe"
+            rustflags: ""
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
             archive: zip
             ext: ".exe"
+            rustflags: ""
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -84,16 +99,21 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --locked --target "${{ matrix.target }}" --bin veripii
+        env:
+          TARGET: ${{ matrix.target }}
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo build --release --locked --target "${TARGET}" --bin veripii
 
       - name: Package Unix archive and checksum
         if: matrix.archive == 'tar.gz'
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          PKG_DIR="veripii-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          PKG_DIR="veripii-${GITHUB_REF_NAME}-${TARGET}"
           mkdir -p "stage/${PKG_DIR}" dist
-          cp "target/${{ matrix.target }}/release/veripii" "stage/${PKG_DIR}/"
+          cp "target/${TARGET}/release/veripii" "stage/${PKG_DIR}/"
           cp LICENSE README.md "stage/${PKG_DIR}/"
           tar -czf "dist/${PKG_DIR}.tar.gz" -C stage "${PKG_DIR}"
           if command -v sha256sum >/dev/null 2>&1; then
@@ -105,11 +125,13 @@ jobs:
       - name: Package Windows archive and checksum
         if: matrix.archive == 'zip'
         shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           $ErrorActionPreference = "Stop"
-          $pkgDir = "veripii-$($env:GITHUB_REF_NAME)-${{ matrix.target }}"
+          $pkgDir = "veripii-$($env:GITHUB_REF_NAME)-$($env:TARGET)"
           New-Item -ItemType Directory -Force -Path "stage/$pkgDir", "dist" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/veripii.exe" "stage/$pkgDir/"
+          Copy-Item "target/$($env:TARGET)/release/veripii.exe" "stage/$pkgDir/"
           Copy-Item "LICENSE", "README.md" "stage/$pkgDir/"
           $zipName = "$pkgDir.zip"
           Compress-Archive -Path "stage/$pkgDir" -DestinationPath "dist/$zipName"
@@ -238,7 +260,9 @@ jobs:
 
       - name: Sign container image with Cosign (keyless OIDC)
         shell: bash
+        env:
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
           IMAGE_NAME="$(echo "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-          cosign sign --yes "${IMAGE_NAME}@${{ steps.push.outputs.digest }}"
+          cosign sign --yes "${IMAGE_NAME}@${IMAGE_DIGEST}"
