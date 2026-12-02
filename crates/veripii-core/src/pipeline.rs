@@ -316,6 +316,8 @@ impl ScanEngine {
             added_lines.map(|lines| lines.iter().copied().collect());
         let base_line = location.line.unwrap_or(1).saturating_sub(1);
         let lines: Vec<&[u8]> = content.split(|&b| b == b'\n').collect();
+        let header_line =
+            (lines.len() > 1 && is_csv_or_tsv_header(&location.path, lines[0])).then_some(lines[0]);
 
         for (zero_idx, &line_bytes) in lines.iter().enumerate() {
             let line_no = base_line + (zero_idx as u32) + 1;
@@ -336,6 +338,8 @@ impl ScanEngine {
                 location,
                 line_no,
                 line_bytes,
+                prev_line,
+                header_line,
                 &lines,
                 zero_idx,
                 inline_allow.as_ref(),
@@ -353,6 +357,8 @@ impl ScanEngine {
                             location,
                             line_no,
                             &decoded,
+                            prev_line,
+                            header_line,
                             &lines,
                             zero_idx,
                             inline_allow.as_ref(),
@@ -375,6 +381,8 @@ impl ScanEngine {
         location: &Location,
         line_no: u32,
         line_bytes: &[u8],
+        prev_line: Option<&[u8]>,
+        header_line: Option<&[u8]>,
         all_lines: &[&[u8]],
         zero_idx: usize,
         inline_allow: Option<&InlineAllow>,
@@ -384,7 +392,11 @@ impl ScanEngine {
         summary: &mut ScanSummary,
         uncertain_buffer: &mut Vec<BufferedUncertain>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let candidate_rules = self.candidate_rule_indices(line_bytes);
+        let candidate_rules = self.candidate_rule_indices_with_context(
+            line_bytes,
+            prev_line.filter(|_| header_line.is_some()),
+            header_line,
+        );
         if candidate_rules.is_empty() {
             return Ok(());
         }
@@ -395,7 +407,14 @@ impl ScanEngine {
                 let raw_str = String::from_utf8_lossy(m.as_bytes()).into_owned();
                 let raw_secret = SensitiveText::new(raw_str);
                 let has_ctx =
-                    has_context_keyword(line_bytes, m.start(), m.end(), &rule.context_keywords);
+                    has_context_keyword(line_bytes, m.start(), m.end(), &rule.context_keywords)
+                        || header_line.is_some_and(|hdr| {
+                            has_context_keyword(hdr, 0, hdr.len(), &rule.context_keywords)
+                        })
+                        || prev_line.is_some_and(|prev| {
+                            header_line.is_some()
+                                && has_context_keyword(prev, 0, prev.len(), &rule.context_keywords)
+                        });
 
                 if let Some(allow) = inline_allow
                     && allow.matches_rule(&rule.id)
@@ -456,16 +475,18 @@ impl ScanEngine {
                 }
 
                 let val_status = if let Some(ref vid) = rule.validator_id {
-                    if let Some(validator) = self.validators.get(vid) {
-                        let ctx = ValidationContext {
-                            line_bytes,
-                            path: &location.path,
-                            has_context_keyword: has_ctx,
-                        };
-                        validator.validate(raw_secret.as_str(), &ctx)
-                    } else {
-                        ValidationStatus::Valid
-                    }
+                    let validator = self.validators.get(vid).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("rule '{}' references unknown validator '{vid}'", rule.id),
+                        )
+                    })?;
+                    let ctx = ValidationContext {
+                        line_bytes,
+                        path: &location.path,
+                        has_context_keyword: has_ctx,
+                    };
+                    validator.validate(raw_secret.as_str(), &ctx)
                 } else {
                     ValidationStatus::Valid
                 };
@@ -547,7 +568,17 @@ impl ScanEngine {
         Ok(())
     }
 
+    #[cfg(test)]
     fn candidate_rule_indices(&self, line_bytes: &[u8]) -> Vec<usize> {
+        self.candidate_rule_indices_with_context(line_bytes, None, None)
+    }
+
+    fn candidate_rule_indices_with_context(
+        &self,
+        line_bytes: &[u8],
+        prev_line: Option<&[u8]>,
+        header_line: Option<&[u8]>,
+    ) -> Vec<usize> {
         let mut seen = HashSet::new();
         let mut indices = Vec::new();
 
@@ -558,10 +589,15 @@ impl ScanEngine {
         }
 
         if let Some(ref ac) = self.prefilter_ac {
-            for m in ac.find_overlapping_iter(line_bytes) {
-                let rule_idx = self.prefilter_rule_map[m.pattern().as_usize()];
-                if seen.insert(rule_idx) {
-                    indices.push(rule_idx);
+            for slice in [Some(line_bytes), prev_line, header_line]
+                .into_iter()
+                .flatten()
+            {
+                for m in ac.find_overlapping_iter(slice) {
+                    let rule_idx = self.prefilter_rule_map[m.pattern().as_usize()];
+                    if seen.insert(rule_idx) {
+                        indices.push(rule_idx);
+                    }
                 }
             }
         }
@@ -734,6 +770,15 @@ fn parse_inline_allow(line: &[u8]) -> Option<InlineAllow> {
     }
 
     Some(InlineAllow { rule_id, reason })
+}
+
+fn is_csv_or_tsv_header(path: &Path, first_line: &[u8]) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    matches!(ext.as_deref(), Some("csv" | "tsv"))
+        && (first_line.contains(&b',') || first_line.contains(&b'\t'))
 }
 
 fn is_comment_only_line(line: &[u8]) -> bool {

@@ -845,3 +845,42 @@ fn p1_1_skipped_binary_reports_count_and_fail_on_skipped_exits_2() {
         .unwrap();
     assert_eq!(fail_out.status.code(), Some(2));
 }
+
+#[test]
+fn p1_8_json_keys_iban_with_bank_13_19_pans_and_csv_header_context() {
+    let dir = tempfile::tempdir().unwrap();
+    // 1. JSON {"cvv": "742"} & {"full_name": "Ivan Petrov"}
+    // 2. IBAN with spaces + BANK
+    // 3. 13-digit Visa (4000123456786) & 19-digit UnionPay (6221260000000000018)
+    let json_payload = r#"{"cvv": "742", "full_name": "Ivan Petrov", "iban": "PL61 1090 1014 0000 0712 1981 2874 BANK", "v13": "4000123456788", "up19": "6221260000000000019"}"#;
+    std::fs::write(dir.path().join("data.json"), json_payload).unwrap();
+
+    // 4. CSV with header `pesel` on line 1 and value on line 2
+    std::fs::write(
+        dir.path().join("users.csv"),
+        "name,pesel\nJan,90010112349\n",
+    )
+    .unwrap();
+
+    let out = Command::new(veripii_bin())
+        .args(["scan", "fs", dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("pci.cvv"), "JSON cvv missing: {stdout}");
+    assert!(
+        stdout.contains("contact.person_name_field"),
+        "JSON full_name missing: {stdout}"
+    );
+    assert!(stdout.contains("pci.iban"), "IBAN+BANK missing: {stdout}");
+    assert_eq!(
+        stdout.matches("pci.pan").count(),
+        2,
+        "13-digit and 19-digit PANs must both be detected: {stdout}"
+    );
+    assert!(
+        stdout.contains("eu.pl_pesel"),
+        "CSV header pesel must trigger eu.pl_pesel on line 2: {stdout}"
+    );
+}

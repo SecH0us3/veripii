@@ -139,8 +139,8 @@ impl Validator for IbanMod97Validator {
     }
 
     fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
-        let s = normalize_alnum(candidate);
-        if s.len() < 15 || s.len() > 34 {
+        let mut s = normalize_alnum(candidate);
+        if s.len() < 15 {
             return ValidationStatus::Invalid;
         }
         let bytes = s.as_bytes();
@@ -152,11 +152,24 @@ impl Validator for IbanMod97Validator {
             return ValidationStatus::Invalid;
         }
         let country = &s[..2];
-        if let Some(expected_len) = iban_country_length(country) {
-            if s.len() != expected_len {
-                return ValidationStatus::Invalid;
+        let Some(expected_len) = iban_country_length(country) else {
+            return ValidationStatus::Invalid;
+        };
+        if s.len() > expected_len && candidate.chars().any(|c| c.is_whitespace()) {
+            let mut trimmed = candidate.trim();
+            while let Some((head, _tail)) = trimmed.rsplit_once(char::is_whitespace) {
+                let head_norm = normalize_alnum(head);
+                if head_norm.len() == expected_len {
+                    s = head_norm;
+                    break;
+                }
+                if head_norm.len() < expected_len {
+                    break;
+                }
+                trimmed = head.trim_end();
             }
-        } else {
+        }
+        if s.len() != expected_len || s.len() > 34 {
             return ValidationStatus::Invalid;
         }
         if !s[4..].bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -250,6 +263,29 @@ fn iban_country_length(country: &str) -> Option<usize> {
         "AE" => Some(23),
         "GB" => Some(22),
         "UA" => Some(29),
+        "BI" => Some(27),
+        "DJ" => Some(27),
+        "EG" => Some(29),
+        "FK" => Some(18),
+        "FO" => Some(18),
+        "GL" => Some(18),
+        "HN" => Some(28),
+        "IQ" => Some(23),
+        "LY" => Some(25),
+        "MN" => Some(20),
+        "NI" => Some(28),
+        "OM" => Some(23),
+        "RU" => Some(33),
+        "SC" => Some(31),
+        "SD" => Some(18),
+        "SO" => Some(23),
+        "ST" => Some(25),
+        "SV" => Some(28),
+        "TL" => Some(23),
+        "VA" => Some(22),
+        "VG" => Some(24),
+        "XK" => Some(20),
+        "YE" => Some(30),
         _ => None,
     }
 }
@@ -336,6 +372,23 @@ mod tests {
         let v = IbanMod97Validator;
         assert_eq!(
             v.validate("PL61 1090 1014 0000 0712 1981 2874", &ctx(false)),
+            ValidationStatus::Valid
+        );
+        // P1-8: IBAN with trailing word + missing SWIFT countries (XK, VA, VG)
+        assert_eq!(
+            v.validate("PL61 1090 1014 0000 0712 1981 2874 BANK", &ctx(false)),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            v.validate("XK051212012345678906", &ctx(false)),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            v.validate("VA59001123000012345678", &ctx(false)),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            v.validate("VG96VPVG0000012345678901", &ctx(false)),
             ValidationStatus::Valid
         );
         assert_eq!(

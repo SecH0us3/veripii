@@ -34,7 +34,7 @@ impl RulePack for PciRulePack {
                 category: CategoryId::PCI,
                 description: "Payment card Primary Account Number (PAN) validated with Luhn".to_string(),
                 prefilter_literals: vec![],
-                pattern: Regex::new(r"\b(?:[2-6][0-9]{3}(?:[- ]?[0-9]{4}){3}|3[47][0-9]{2}[- ]?[0-9]{6}[- ]?[0-9]{5}|3(?:0[0-5]|[689][0-9])[0-9]{11})\b").unwrap(),
+                pattern: Regex::new(r"\b[2-6][0-9]{3}(?:[- ]?[0-9]){9,15}\b").unwrap(),
                 validator_id: Some("luhn_pan".to_string()),
                 context_keywords: vec!["card", "pan", "visa", "mastercard", "amex", "payment"]
                     .into_iter().map(String::from).collect(),
@@ -65,7 +65,7 @@ impl RulePack for PciRulePack {
                 description: "Card verification value (CVV/CVC) with explicit context".to_string(),
                 prefilter_literals: vec!["cvv", "cvc", "cvv2", "cvc2", "security_code", "card_code"]
                     .into_iter().map(String::from).collect(),
-                pattern: Regex::new(r#"(?i)\b(?:cvv2?|cvc2?|security[_ -]?code|card[_ -]?code)\b\s*[:=]\s*["']?[0-9]{3,4}["']?"#).unwrap(),
+                pattern: Regex::new(r#"(?i)\b(?:cvv2?|cvc2?|security[_ -]?code|card[_ -]?code)\b["']?\s*[:=]\s*["']?[0-9]{3,4}["']?"#).unwrap(),
                 validator_id: Some("cvv_context".to_string()),
                 context_keywords: vec!["cvv", "cvc", "cvv2", "cvc2", "security_code", "card_code"]
                     .into_iter().map(String::from).collect(),
@@ -344,7 +344,7 @@ impl RulePack for ContactRulePack {
                 description: "Structured personal name / cardholder / FIO field".to_string(),
                 prefilter_literals: vec!["first_name", "full_name", "cardholder", "fio"]
                     .into_iter().map(String::from).collect(),
-                pattern: Regex::new(r#"(?i)\b(?:first_name|full_name|cardholder|fio)\b\s*[:=]\s*["'][^"'\r\n]{3,60}["']"#).unwrap(),
+                pattern: Regex::new(r#"(?i)\b(?:first_name|full_name|cardholder|fio)\b["']?\s*[:=]\s*["'][^"'\r\n]{3,60}["']"#).unwrap(),
                 validator_id: None,
                 context_keywords: vec![],
                 base_verdict: BaseVerdict::Uncertain,

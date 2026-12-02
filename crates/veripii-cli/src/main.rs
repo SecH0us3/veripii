@@ -16,7 +16,7 @@ use veripii_core::{
 use veripii_reporters::{
     ColorChoice, DefaultReporterRegistry, create_progress_sink, should_use_color,
 };
-use veripii_rules::config::{VeripiiConfig, apply_config};
+use veripii_rules::config::VeripiiConfig;
 use veripii_sources::{DefaultSourceRegistry, GitHistorySource};
 
 #[derive(Parser)]
@@ -539,7 +539,10 @@ fn load_effective_rules(
             VeripiiConfig::default()
         }
     };
-    apply_config(&cfg, &mut cats, &mut rules).map_err(|e| e.to_string())?;
+    let validators = veripii_validators::default_validators();
+    let known: std::collections::HashSet<&str> = validators.keys().map(String::as_str).collect();
+    veripii_rules::config::validate_config_and_apply(&cfg, &mut cats, &mut rules, Some(&known))
+        .map_err(|e| e.to_string())?;
     Ok((cfg, cats, rules))
 }
 

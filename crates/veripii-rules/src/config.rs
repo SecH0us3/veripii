@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
+use globset::Glob;
 use regex::bytes::Regex;
 use serde::Deserialize;
 use thiserror::Error;
@@ -22,16 +23,27 @@ pub enum ConfigError {
     },
     #[error("rule '{rule_id}' references unknown category '{category}'")]
     UnknownCategory { rule_id: String, category: String },
+    #[error("rule '{rule_id}' references unknown validator '{validator_id}'")]
+    UnknownValidator {
+        rule_id: String,
+        validator_id: String,
+    },
+    #[error("duplicate rule id '{0}'")]
+    DuplicateRuleId(String),
     #[error("invalid severity '{0}' (expected 'block' or 'warn')")]
     InvalidSeverity(String),
     #[error(
         "invalid base_verdict '{0}' (expected 'hard_block', 'context_required', or 'uncertain')"
     )]
     InvalidBaseVerdict(String),
+    #[error("invalid scan.ai_threshold '{0}' (expected finite number in 0.0..=1.0)")]
+    InvalidThreshold(f32),
+    #[error("invalid exclude_paths glob '{pattern}': {message}")]
+    InvalidGlob { pattern: String, message: String },
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct VeripiiConfig {
     pub scan: ScanSection,
     pub allowlist: AllowlistSection,
@@ -40,7 +52,7 @@ pub struct VeripiiConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ScanSection {
     pub ai_enabled: Option<bool>,
     pub ai_threshold: Option<f32>,
@@ -51,12 +63,13 @@ pub struct ScanSection {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AllowlistSection {
     pub synthetic_values: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CategoryConfig {
     pub display_name: String,
     #[serde(default = "default_warn_str")]
@@ -68,6 +81,7 @@ fn default_warn_str() -> String {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CustomRuleConfig {
     pub id: String,
     pub category: String,
@@ -80,16 +94,12 @@ pub struct CustomRuleConfig {
     pub validator_id: Option<String>,
     #[serde(default)]
     pub context_keywords: Vec<String>,
-    #[serde(default = "default_base_verdict_str")]
-    pub base_verdict: String,
+    #[serde(default)]
+    pub base_verdict: Option<String>,
     #[serde(default)]
     pub positive: Vec<String>,
     #[serde(default)]
     pub negative: Vec<String>,
-}
-
-fn default_base_verdict_str() -> String {
-    "uncertain".to_string()
 }
 
 impl VeripiiConfig {
@@ -108,6 +118,28 @@ pub fn apply_config(
     cats: &mut DefaultCategoryRegistry,
     rules: &mut Vec<Rule>,
 ) -> Result<(), ConfigError> {
+    validate_config_and_apply(cfg, cats, rules, None)
+}
+
+pub fn validate_config_and_apply(
+    cfg: &VeripiiConfig,
+    cats: &mut DefaultCategoryRegistry,
+    rules: &mut Vec<Rule>,
+    known_validators: Option<&HashSet<&str>>,
+) -> Result<(), ConfigError> {
+    if let Some(thr) = cfg.scan.ai_threshold
+        && (!thr.is_finite() || !(0.0..=1.0).contains(&thr))
+    {
+        return Err(ConfigError::InvalidThreshold(thr));
+    }
+
+    for pattern in &cfg.scan.exclude_paths {
+        Glob::new(pattern).map_err(|e| ConfigError::InvalidGlob {
+            pattern: pattern.clone(),
+            message: e.to_string(),
+        })?;
+    }
+
     for (id_str, cat_cfg) in &cfg.categories {
         let default_severity = match cat_cfg.default_severity.as_str() {
             "block" | "hard_block" => Verdict::HardBlock,
@@ -121,23 +153,41 @@ pub fn apply_config(
         });
     }
 
+    let mut seen_ids: HashSet<String> = rules.iter().map(|r| r.id.clone()).collect();
+
     for r_cfg in &cfg.rules {
+        if !seen_ids.insert(r_cfg.id.clone()) {
+            return Err(ConfigError::DuplicateRuleId(r_cfg.id.clone()));
+        }
         let cat_id = CategoryId::new(r_cfg.category.clone());
-        if cats.get(&cat_id).is_none() {
+        let Some(cat_meta) = cats.get(&cat_id) else {
             return Err(ConfigError::UnknownCategory {
                 rule_id: r_cfg.id.clone(),
                 category: r_cfg.category.clone(),
+            });
+        };
+        if let Some(ref vid) = r_cfg.validator_id
+            && let Some(known) = known_validators
+            && !known.contains(vid.as_str())
+        {
+            return Err(ConfigError::UnknownValidator {
+                rule_id: r_cfg.id.clone(),
+                validator_id: vid.clone(),
             });
         }
         let pattern = Regex::new(&r_cfg.pattern).map_err(|source| ConfigError::Regex {
             rule_id: r_cfg.id.clone(),
             source,
         })?;
-        let base_verdict = match r_cfg.base_verdict.as_str() {
-            "hard_block" => BaseVerdict::HardBlockIfValid,
-            "context_required" => BaseVerdict::ContextRequired,
-            "uncertain" => BaseVerdict::Uncertain,
-            other => return Err(ConfigError::InvalidBaseVerdict(other.to_string())),
+        let base_verdict = match r_cfg.base_verdict.as_deref() {
+            Some("hard_block") => BaseVerdict::HardBlockIfValid,
+            Some("context_required") => BaseVerdict::ContextRequired,
+            Some("uncertain") => BaseVerdict::Uncertain,
+            Some(other) => return Err(ConfigError::InvalidBaseVerdict(other.to_string())),
+            None => match cat_meta.default_severity {
+                Verdict::HardBlock | Verdict::Block => BaseVerdict::HardBlockIfValid,
+                _ => BaseVerdict::Uncertain,
+            },
         };
 
         rules.push(Rule {
@@ -229,5 +279,52 @@ pattern = "abc"
             apply_config(&cfg2, &mut cats, &mut rules),
             Err(ConfigError::UnknownCategory { .. })
         ));
+    }
+
+    #[test]
+    fn p1_10_rejects_typos_bad_threshold_bad_glob_unknown_validator_and_duplicates() {
+        // Unknown field (typo exclude_path)
+        let typo = "[scan]\nexclude_path = [\"tests/**\"]\n";
+        assert!(VeripiiConfig::from_toml_str(typo).is_err());
+
+        // Bad ai_threshold
+        let bad_thr = "[scan]\nai_threshold = 7.0\n";
+        let cfg_thr = VeripiiConfig::from_toml_str(bad_thr).unwrap();
+        let (mut cats, mut rules) = load_default_rules_and_categories();
+        assert!(matches!(
+            apply_config(&cfg_thr, &mut cats, &mut rules),
+            Err(ConfigError::InvalidThreshold(_))
+        ));
+
+        // Bad glob
+        let bad_glob = "[scan]\nexclude_paths = [\"[a\"]\n";
+        let cfg_glob = VeripiiConfig::from_toml_str(bad_glob).unwrap();
+        assert!(matches!(
+            apply_config(&cfg_glob, &mut cats, &mut rules),
+            Err(ConfigError::InvalidGlob { .. })
+        ));
+
+        // Unknown validator_id
+        let bad_val = "[[rules]]\nid = \"x.y\"\ncategory = \"pci\"\npattern = \"abc\"\nvalidator_id = \"nope\"\n";
+        let cfg_val = VeripiiConfig::from_toml_str(bad_val).unwrap();
+        let known: HashSet<&str> = ["luhn_pan"].into_iter().collect();
+        assert!(matches!(
+            validate_config_and_apply(&cfg_val, &mut cats, &mut rules, Some(&known)),
+            Err(ConfigError::UnknownValidator { .. })
+        ));
+
+        // Duplicate rule id + default_severity inheritance
+        let dup = "[[rules]]\nid = \"pci.pan\"\ncategory = \"pci\"\npattern = \"abc\"\n";
+        let cfg_dup = VeripiiConfig::from_toml_str(dup).unwrap();
+        assert!(matches!(
+            apply_config(&cfg_dup, &mut cats, &mut rules),
+            Err(ConfigError::DuplicateRuleId(_))
+        ));
+
+        let inherit = "[categories.custom]\ndisplay_name = \"Custom\"\ndefault_severity = \"block\"\n[[rules]]\nid = \"custom.one\"\ncategory = \"custom\"\npattern = \"abc\"\n";
+        let cfg_inh = VeripiiConfig::from_toml_str(inherit).unwrap();
+        apply_config(&cfg_inh, &mut cats, &mut rules).unwrap();
+        let r = rules.iter().find(|r| r.id == "custom.one").unwrap();
+        assert_eq!(r.base_verdict, BaseVerdict::HardBlockIfValid);
     }
 }
