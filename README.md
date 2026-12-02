@@ -103,6 +103,9 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 | `us.ssn_dashed` | `national_id` | `ssn` | US Social Security Number (`XXX-XX-XXXX`) | `HARD_BLOCK` |
 | `us.ssn_plain` | `national_id` | `ssn` | US SSN without dashes (9 digits, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `us.itin` | `national_id` | `itin` | US Individual Taxpayer Identification Number | `HARD_BLOCK` |
+| `us.npi` | `national_id` | `npi` | US National Provider Identifier (NPI, Luhn 80840, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `us.mbi` | `national_id` | `mbi`, `medicare` | US Medicare Beneficiary Identifier (MBI, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `us.dea` | `national_id` | `dea` | US DEA registration number (checksum, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `eu.fr_nir` | `national_id` | `nir` | French NIR / INSEE number (mod 97, incl. `2A`/`2B`) | `HARD_BLOCK` |
 | `eu.fr_siren` | `national_id` | `siren`, `siret` | French SIREN / SIRET (Luhn, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `eu.it_cf` | `national_id` | `cf` | Italian Codice Fiscale (checksum) | `HARD_BLOCK` |
@@ -119,10 +122,11 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 | `eu.se_personnummer` | `national_id` | `personnummer` | Swedish Personnummer (Luhn, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `eu.ch_ahv` | `national_id` | `ahv`, `avs` | Swiss AHV / AVS number (`756.XXXX.XXXX.XX`, EAN-13) | `HARD_BLOCK` |
 | `eu.ehic` | `national_id` | `ehic` | European Health Insurance Card (EHIC, ISO 7812 Luhn) | `HARD_BLOCK` |
-| `uk.nhs` | `national_id` | `nhs` | UK NHS number (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `uk.nhs` | `national_id` | `nhs` | UK NHS / NI H&C number (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `uk.driving_licence` | `national_id` | `dvla` | UK DVLA driving licence number (context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `uk.utr` | `national_id` | `utr` | UK HMRC Unique Taxpayer Reference (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `uk.chi` | `national_id` | `chi` | UK Scotland CHI number (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `uk.vat` | `national_id` | `uk_vat` | UK VAT registration number (`GB` + mod 97) | `HARD_BLOCK` |
 | `id.mrz_td3` | `national_id` | `mrz`, `passport` | ICAO 9303 TD3 passport machine-readable zone (line 2, 4 check digits) | `HARD_BLOCK` |
 | `id.mrz_td1` | `national_id` | `mrz`, `mrz_td1` | ICAO 9303 TD1 ID card machine-readable zone (line 2, check digits) | `HARD_BLOCK` |
 | `ru.snils` | `national_id` | `snils` | Russian SNILS (mod 101, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
@@ -131,6 +135,11 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 | `kz.iin` | `national_id` | `iin` | Kazakhstan IIN (12 digits, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `ca.sin` | `national_id` | `sin` | Canadian Social Insurance Number (Luhn, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `br.cpf` | `national_id` | `cpf` | Brazilian CPF (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `br.cns` | `national_id` | `cns` | Brazilian Cartao Nacional de Saude (CNS, mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `br.cnh` | `national_id` | `cnh` | Brazilian Driver Licence (CNH, mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `br.pis` | `national_id` | `pis`, `pasep`, `nit` | Brazilian PIS / PASEP / NIT (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `br.cnpj` | `national_id` | `cnpj` | Brazilian CNPJ (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `br.titulo_eleitor` | `national_id` | `titulo`, `titulo_eleitor` | Brazilian Titulo de Eleitor (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `in.aadhaar` | `national_id` | `aadhaar`, `aadhar` | Indian Aadhaar (Verhoeff checksum, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `contact.email` | `contact` | `email` | Email address (filters Retina `@1x/@2x/@3x/@4x` assets) | `WARN` (heuristic-verifiable) |
 | `contact.phone_e164` | `contact` | `phone` | International phone number (E.164) | `WARN` (heuristic-verifiable) |
@@ -229,7 +238,8 @@ Options:
       --config <PATH>         Path to TOML config file (auto-loads ./veripii.toml if present)
       --max-ai-calls <N>      Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
       --ai-threshold <FLOAT>  Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
-      --only <LIST>           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+      --only <LIST>           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+      --exclude <LIST>        Comma-separated list of analyzers to exclude: categories, rule IDs, region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed   Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
       --fail-on-skipped       Exit with code 2 if any files were skipped (e.g. non-text binary files)
   -h, --help                  Print help
@@ -280,7 +290,8 @@ Options:
       --config <PATH>         Path to TOML config file (auto-loads ./veripii.toml if present)
       --max-ai-calls <N>      Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
       --ai-threshold <FLOAT>  Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
-      --only <LIST>           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+      --only <LIST>           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+      --exclude <LIST>        Comma-separated list of analyzers to exclude: categories, rule IDs, region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed   Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
       --fail-on-skipped       Exit with code 2 if any files were skipped (e.g. non-text binary files)
   -h, --help                  Print help
@@ -314,7 +325,8 @@ Options:
       --config <PATH>         Path to TOML config file (auto-loads ./veripii.toml if present)
       --max-ai-calls <N>      Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
       --ai-threshold <FLOAT>  Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
-      --only <LIST>           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+      --only <LIST>           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+      --exclude <LIST>        Comma-separated list of analyzers to exclude: categories, rule IDs, region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed   Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
       --fail-on-skipped       Exit with code 2 if any files were skipped (e.g. non-text binary files)
   -h, --help                  Print help
@@ -349,7 +361,8 @@ Options:
       --config <PATH>         Path to TOML config file (auto-loads ./veripii.toml if present)
       --max-ai-calls <N>      Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
       --ai-threshold <FLOAT>  Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
-      --only <LIST>           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+      --only <LIST>           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+      --exclude <LIST>        Comma-separated list of analyzers to exclude: categories, rule IDs, region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed   Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
       --fail-on-skipped       Exit with code 2 if any files were skipped (e.g. non-text binary files)
   -h, --help                  Print help

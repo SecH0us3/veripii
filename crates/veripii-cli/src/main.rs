@@ -96,9 +96,13 @@ struct GlobalOpts {
     #[arg(long, value_name = "FLOAT", global = true)]
     ai_threshold: Option<f32>,
 
-    /// Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
+    /// Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn). Omit to run all analyzers
     #[arg(long, value_name = "LIST", value_delimiter = ',', global = true)]
     only: Vec<String>,
+
+    /// Comma-separated list of analyzers to exclude: categories, rule IDs, region groups (us,eu,uk,br,cis), or short aliases
+    #[arg(long, value_name = "LIST", value_delimiter = ',', global = true)]
+    exclude: Vec<String>,
 
     /// Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
     #[arg(long, global = true)]
@@ -311,14 +315,18 @@ fn run(cli: Cli) -> i32 {
         }
     };
 
-    let (rules, scan_binaries) =
-        match veripii_rules::filter_rules_by_only(all_rules, &cats, &cli.global.only) {
-            Ok(res) => res,
-            Err(msg) => {
-                eprintln!("error: {msg}");
-                return 2;
-            }
-        };
+    let (rules, scan_binaries) = match veripii_rules::filter_rules_by_only_and_exclude(
+        all_rules,
+        &cats,
+        &cli.global.only,
+        &cli.global.exclude,
+    ) {
+        Ok(res) => res,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return 2;
+        }
+    };
 
     let registry = DefaultSourceRegistry::default();
     let source = match resolve_source(&registry, &cli.command) {
@@ -599,8 +607,9 @@ fn run_rules_list(explicit_config: Option<&std::path::Path>) -> i32 {
         println!("  {:<14} {}", c.id.as_str(), c.display_name);
     }
     println!("\nShort aliases (--only):");
+    println!("  Regions (--only/--exclude): us, eu, uk, br, cis/ru, ca, in");
     println!(
-        "  email, phone, name, imei, card/pan, track/track1/track2, iban, cvv, aba, ssn, itin, nir, siren/siret, cf, piva, steuer, rvnr, kvnr, pesel, bsn, btw, nino, dni/nie, nuss/naf, personnummer, mrz/passport, ehic, snils, inn, rnokpp, iin, sin, cpf, aadhaar, ahv/avs, nhs, dvla, utr, chi, binary"
+        "  Aliases: email, phone, name, imei, card/pan, track/track1/track2, iban, cvv, aba, ssn, itin, npi, mbi/medicare, dea, nir, siren/siret, cf, piva, steuer, rvnr, kvnr, pesel, bsn, btw, nino, dni/nie, nuss/naf, personnummer, mrz/passport, ehic, snils, inn, rnokpp, iin, sin, cpf, cns, cnh, pis/pasep/nit, cnpj, titulo, aadhaar, ahv/avs, nhs, dvla, utr, chi, uk_vat, binary"
     );
     println!("\nRules:");
     for r in rules {

@@ -940,3 +940,27 @@ fn p2_3_readme_help_blocks_match_live_cli_output() {
         );
     }
 }
+
+#[test]
+fn cli_exclude_flag_skips_excluded_rules() {
+    let mut cmd = Command::new(veripii_bin())
+        .args(["--exclude", "email", "scan", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    cmd.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"email=alice@acme-corp.io card=4532015112830366\n")
+        .unwrap();
+    let out = cmd.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("pci.pan"), "expected pci.pan:\n{stdout}");
+    assert!(
+        !stdout.contains("contact.email"),
+        "contact.email must be excluded:\n{stdout}"
+    );
+}

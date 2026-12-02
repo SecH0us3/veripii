@@ -1142,15 +1142,68 @@ pub fn filter_rules_by_only(
     cats: &DefaultCategoryRegistry,
     only_tokens: &[String],
 ) -> Result<(Vec<Rule>, bool), String> {
-    if only_tokens.is_empty() {
-        return Ok((all_rules, true));
+    filter_rules_by_only_and_exclude(all_rules, cats, only_tokens, &[])
+}
+
+pub fn filter_rules_by_only_and_exclude(
+    all_rules: Vec<Rule>,
+    cats: &DefaultCategoryRegistry,
+    only_tokens: &[String],
+    exclude_tokens: &[String],
+) -> Result<(Vec<Rule>, bool), String> {
+    let (selected_cats, selected_ids, mut scan_binaries) = if only_tokens.is_empty() {
+        (None, None, true)
+    } else {
+        let (cats_set, ids_set, bin) = resolve_selector_tokens(&all_rules, cats, only_tokens)?;
+        (Some(cats_set), Some(ids_set), bin)
+    };
+
+    let (excluded_cats, excluded_ids, excl_bin) = if exclude_tokens.is_empty() {
+        (
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+            false,
+        )
+    } else {
+        resolve_selector_tokens(&all_rules, cats, exclude_tokens)?
+    };
+    if excl_bin {
+        scan_binaries = false;
     }
 
+    let filtered = all_rules
+        .into_iter()
+        .filter(|r| {
+            let cat_lower = r.category.as_str().to_ascii_lowercase();
+            let included = match (&selected_cats, &selected_ids) {
+                (Some(sc), Some(si)) => sc.contains(&cat_lower) || si.contains(&r.id),
+                _ => true,
+            };
+            let excluded = excluded_cats.contains(&cat_lower) || excluded_ids.contains(&r.id);
+            included && !excluded
+        })
+        .collect();
+
+    Ok((filtered, scan_binaries))
+}
+
+fn resolve_selector_tokens(
+    all_rules: &[Rule],
+    cats: &DefaultCategoryRegistry,
+    tokens: &[String],
+) -> Result<
+    (
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+        bool,
+    ),
+    String,
+> {
     let mut selected_categories = std::collections::HashSet::new();
     let mut selected_rule_ids = std::collections::HashSet::new();
-    let mut scan_binaries = false;
+    let mut mentions_binary = false;
 
-    for raw_tok in only_tokens {
+    for raw_tok in tokens {
         let tok = raw_tok.trim().to_ascii_lowercase();
         if tok.is_empty() {
             continue;
@@ -1172,7 +1225,7 @@ pub fn filter_rules_by_only(
                 | "binary.database_backup"
         ) {
             selected_categories.insert("binary_dump".to_string());
-            scan_binaries = true;
+            mentions_binary = true;
             continue;
         }
 
@@ -1187,6 +1240,30 @@ pub fn filter_rules_by_only(
 
         if let Some(matched) = all_rules.iter().find(|r| r.id.eq_ignore_ascii_case(&tok)) {
             selected_rule_ids.insert(matched.id.clone());
+            continue;
+        }
+
+        let region_prefixes: &[&str] = match tok.as_str() {
+            "us" => &["us."],
+            "eu" => &["eu."],
+            "uk" => &["uk."],
+            "br" => &["br."],
+            "cis" | "ru" => &["ru.", "ua.", "kz."],
+            "ca" => &["ca."],
+            "in" => &["in."],
+            _ => &[],
+        };
+        if !region_prefixes.is_empty() {
+            for r in all_rules {
+                if region_prefixes.iter().any(|p| r.id.starts_with(p)) {
+                    selected_rule_ids.insert(r.id.clone());
+                }
+            }
+            if tok == "us" {
+                selected_rule_ids.insert("pci.us_aba".to_string());
+            } else if tok == "uk" {
+                selected_rule_ids.insert("eu.uk_nino".to_string());
+            }
             continue;
         }
 
@@ -1254,15 +1331,7 @@ pub fn filter_rules_by_only(
         }
     }
 
-    let filtered = all_rules
-        .into_iter()
-        .filter(|r| {
-            selected_categories.contains(&r.category.as_str().to_ascii_lowercase())
-                || selected_rule_ids.contains(&r.id)
-        })
-        .collect();
-
-    Ok((filtered, scan_binaries))
+    Ok((selected_categories, selected_rule_ids, mentions_binary))
 }
 
 #[cfg(test)]
@@ -1321,5 +1390,41 @@ mod tests {
                 filter_rules_by_only(rules.clone(), &cats, &[tok.into()]).unwrap();
             assert!(scan_bin, "{tok} must enable binary scanning");
         }
+    }
+
+    #[test]
+    fn filter_rules_supports_exclude_and_region_aliases() {
+        let (cats, rules) = load_default_rules_and_categories();
+
+        let (br_only, bin_br) =
+            filter_rules_by_only_and_exclude(rules.clone(), &cats, &["br".into()], &[]).unwrap();
+        assert!(!bin_br);
+        assert!(br_only.iter().any(|r| r.id == "br.cpf"));
+        assert!(br_only.iter().any(|r| r.id == "br.cns"));
+        assert!(br_only.iter().all(|r| r.id.starts_with("br.")));
+
+        let (uk_only, _) =
+            filter_rules_by_only_and_exclude(rules.clone(), &cats, &["uk".into()], &[]).unwrap();
+        assert!(uk_only.iter().any(|r| r.id == "uk.nhs"));
+        assert!(uk_only.iter().any(|r| r.id == "eu.uk_nino"));
+        assert!(uk_only.iter().any(|r| r.id == "uk.vat"));
+
+        let (no_br_cis, bin_after_excl) = filter_rules_by_only_and_exclude(
+            rules.clone(),
+            &cats,
+            &[],
+            &["br".into(), "cis".into(), "binary".into()],
+        )
+        .unwrap();
+        assert!(!bin_after_excl);
+        assert!(!no_br_cis.iter().any(|r| r.id.starts_with("br.")));
+        assert!(!no_br_cis.iter().any(|r| r.id.starts_with("ru.")));
+        assert!(no_br_cis.iter().any(|r| r.id == "pci.pan"));
+
+        let (nat_no_us, _) =
+            filter_rules_by_only_and_exclude(rules, &cats, &["national_id".into()], &["us".into()])
+                .unwrap();
+        assert!(!nat_no_us.iter().any(|r| r.id.starts_with("us.")));
+        assert!(nat_no_us.iter().any(|r| r.id == "eu.fr_nir"));
     }
 }
