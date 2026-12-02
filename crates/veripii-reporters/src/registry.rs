@@ -221,6 +221,7 @@ mod tests {
             rule_description: Some(
                 "Payment card Primary Account Number (PAN) validated with Luhn".to_string(),
             ),
+            rule_base_verdict: Some(veripii_core::BaseVerdict::HardBlockIfValid),
         }
     }
 

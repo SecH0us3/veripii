@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde::Serialize;
 use veripii_core::{
-    Finding, ReportError, Reporter, ScanSummary, Verdict, hash_redacted_line,
+    BaseVerdict, Finding, ReportError, Reporter, ScanSummary, Verdict, hash_redacted_line,
     stable_sarif_fingerprint,
 };
 
@@ -190,6 +190,21 @@ fn verdict_to_security_severity(verdict: Verdict) -> &'static str {
     }
 }
 
+fn base_verdict_to_sarif_level(bv: BaseVerdict) -> &'static str {
+    match bv {
+        BaseVerdict::HardBlockIfValid | BaseVerdict::ContextRequired => "error",
+        BaseVerdict::Uncertain => "warning",
+    }
+}
+
+fn base_verdict_to_security_severity(bv: BaseVerdict) -> &'static str {
+    match bv {
+        BaseVerdict::HardBlockIfValid => "9.0",
+        BaseVerdict::ContextRequired => "7.0",
+        BaseVerdict::Uncertain => "4.0",
+    }
+}
+
 impl<W: Write> Reporter for SarifReporter<W> {
     fn write_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
         self.findings.push(finding.clone());
@@ -197,7 +212,14 @@ impl<W: Write> Reporter for SarifReporter<W> {
     }
 
     fn finish(&mut self, summary: &ScanSummary) -> Result<(), ReportError> {
-        let mut rule_meta: BTreeMap<&str, (Verdict, String, Option<String>)> = BTreeMap::new();
+        struct SarifRuleMeta {
+            best_verdict: Verdict,
+            base_verdict: Option<BaseVerdict>,
+            category: String,
+            description: Option<String>,
+        }
+
+        let mut rule_meta: BTreeMap<&str, SarifRuleMeta> = BTreeMap::new();
         for f in &self.findings {
             let desc = f
                 .rule_description
@@ -207,30 +229,48 @@ impl<W: Write> Reporter for SarifReporter<W> {
                 .map(str::to_string);
             rule_meta
                 .entry(f.rule_id.as_str())
-                .and_modify(|(best_verdict, _, existing_desc)| {
-                    if f.verdict < *best_verdict {
-                        *best_verdict = f.verdict;
+                .and_modify(|meta| {
+                    if f.verdict < meta.best_verdict {
+                        meta.best_verdict = f.verdict;
                     }
-                    if existing_desc.is_none() {
-                        *existing_desc = desc.clone();
+                    if meta.base_verdict.is_none() {
+                        meta.base_verdict = f.rule_base_verdict;
+                    }
+                    if meta.description.is_none() {
+                        meta.description = desc.clone();
                     }
                 })
-                .or_insert_with(|| (f.verdict, f.category.to_string(), desc));
+                .or_insert_with(|| SarifRuleMeta {
+                    best_verdict: f.verdict,
+                    base_verdict: f.rule_base_verdict,
+                    category: f.category.to_string(),
+                    description: desc,
+                });
         }
 
         let rules = rule_meta
             .into_iter()
-            .map(|(id, (verdict, category, desc))| SarifRule {
-                id,
-                short_description: SarifMessage {
-                    text: desc.unwrap_or_else(|| format!("VeriPII rule {id} ({category})")),
-                },
-                default_configuration: SarifRuleConfiguration {
-                    level: verdict_to_sarif_level(verdict),
-                },
-                properties: SarifRuleProperties {
-                    security_severity: verdict_to_security_severity(verdict),
-                },
+            .map(|(id, meta)| {
+                let (level, security_severity) = match meta.base_verdict {
+                    Some(bv) => (
+                        base_verdict_to_sarif_level(bv),
+                        base_verdict_to_security_severity(bv),
+                    ),
+                    None => (
+                        verdict_to_sarif_level(meta.best_verdict),
+                        verdict_to_security_severity(meta.best_verdict),
+                    ),
+                };
+                SarifRule {
+                    id,
+                    short_description: SarifMessage {
+                        text: meta
+                            .description
+                            .unwrap_or_else(|| format!("VeriPII rule {id} ({})", meta.category)),
+                    },
+                    default_configuration: SarifRuleConfiguration { level },
+                    properties: SarifRuleProperties { security_severity },
+                }
             })
             .collect();
 
@@ -359,6 +399,7 @@ mod tests {
             rule_description: Some(
                 "Payment card Primary Account Number (PAN) validated with Luhn".to_string(),
             ),
+            rule_base_verdict: Some(BaseVerdict::HardBlockIfValid),
         }
     }
 
@@ -418,6 +459,7 @@ mod tests {
             inline_allowed: None,
             redacted_line_hash: Some(hash_redacted_line("email=<REDACTED>")),
             rule_description: Some("Email address".to_string()),
+            rule_base_verdict: Some(BaseVerdict::Uncertain),
         };
         let mut summary = ScanSummary::default();
         summary.record_finding(&f);

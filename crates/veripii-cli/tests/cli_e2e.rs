@@ -7,14 +7,26 @@ fn veripii_bin() -> &'static str {
     env!("CARGO_BIN_EXE_veripii")
 }
 
+const GIT_NULL_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
 fn veripii_cmd() -> Command {
     let mut cmd = Command::new(veripii_bin());
-    cmd.env_remove("GITHUB_ACTIONS")
+    cmd.env("GIT_CONFIG_GLOBAL", GIT_NULL_CONFIG)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GITHUB_ACTIONS")
         .env_remove("GITLAB_CI")
         .env_remove("GITHUB_EVENT_PATH")
         .env_remove("CI_MERGE_REQUEST_DIFF_BASE_SHA")
         .env_remove("CI_COMMIT_BEFORE_SHA")
         .env_remove("CI_COMMIT_SHA");
+    cmd
+}
+
+fn git_cmd(dir: &std::path::Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", GIT_NULL_CONFIG)
+        .env("GIT_CONFIG_NOSYSTEM", "1");
     cmd
 }
 
@@ -138,12 +150,7 @@ fn scan_git_per_commit_catches_intermediate_commit_leak() {
     let repo = dir.path();
 
     let run_git = |args: &[&str]| {
-        let st = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .status()
-            .unwrap();
+        let st = git_cmd(repo).args(args).status().unwrap();
         assert!(st.success());
     };
 
@@ -184,12 +191,7 @@ fn scan_git_all_history_catches_old_commit_and_sqlite_dump() {
     let repo = dir.path();
 
     let run_git = |args: &[&str]| {
-        let st = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .status()
-            .unwrap();
+        let st = git_cmd(repo).args(args).status().unwrap();
         assert!(st.success());
     };
 
@@ -1025,12 +1027,7 @@ fn stage0_item1_pci_pan_trailing_digits_and_consecutive_cards() {
 #[test]
 fn stage0_item9_commit_trailers_skipped_by_default() {
     let git = |repo: &std::path::Path, args: &[&str]| {
-        let st = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .status()
-            .unwrap();
+        let st = git_cmd(repo).args(args).status().unwrap();
         assert!(st.success(), "git {:?} failed", args);
     };
     let dir = tempdir().unwrap();
@@ -1270,12 +1267,7 @@ fn stage0_item13_name_email_line_modes() {
 #[test]
 fn stage0_extra_edge_cases_path_ignores_trailers_and_fail_on_skipped() {
     let git = |repo: &std::path::Path, args: &[&str]| {
-        let st = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .status()
-            .unwrap();
+        let st = git_cmd(repo).args(args).status().unwrap();
         assert!(st.success(), "git {:?} failed", args);
     };
 
@@ -1418,12 +1410,7 @@ reason = "fixture"
 #[test]
 fn stage0_review_item1_cherry_pick_and_bracket_trailers() {
     let git = |repo: &std::path::Path, args: &[&str]| {
-        let st = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .status()
-            .unwrap();
+        let st = git_cmd(repo).args(args).status().unwrap();
         assert!(st.success(), "git {:?} failed", args);
     };
 
@@ -1480,12 +1467,7 @@ fn stage0_review_item1_cherry_pick_and_bracket_trailers() {
 #[test]
 fn stage0_review_item2_utf16_git_diff_scans_only_added_lines() {
     let git = |repo: &std::path::Path, args: &[&str]| {
-        let st = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .status()
-            .unwrap();
+        let st = git_cmd(repo).args(args).status().unwrap();
         assert!(st.success(), "git {:?} failed", args);
     };
     let write_utf16_le = |path: &std::path::Path, text: &str| {
@@ -1678,12 +1660,7 @@ fn stage0b_items_1_2_3_10_22_rules_and_validators() {
 #[test]
 fn stage0b_items_4_5_6_csv_and_git_fs_parity() {
     let git = |repo: &std::path::Path, args: &[&str]| {
-        let st = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .status()
-            .unwrap();
+        let st = git_cmd(repo).args(args).status().unwrap();
         assert!(st.success(), "git {:?} failed", args);
     };
 
@@ -1776,12 +1753,7 @@ fn stage0b_items_4_5_6_csv_and_git_fs_parity() {
 #[test]
 fn stage0b_items_7_8_9_13_16_19_20() {
     let git = |repo: &std::path::Path, args: &[&str]| {
-        let st = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .status()
-            .unwrap();
+        let st = git_cmd(repo).args(args).status().unwrap();
         assert!(st.success(), "git {:?} failed", args);
     };
 
@@ -2025,12 +1997,7 @@ fn stage0b_r2_items_1_2_inline_allow_and_zero_leak_warning() {
 #[test]
 fn stage0b_r2_items_3_4_git_deleted_binary_and_staged_colon_filename() {
     let git = |repo: &std::path::Path, args: &[&str]| {
-        let st = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .status()
-            .unwrap();
+        let st = git_cmd(repo).args(args).status().unwrap();
         assert!(st.success(), "git {:?} failed", args);
     };
 
@@ -2107,12 +2074,7 @@ fn stage0b_r2_items_3_4_git_deleted_binary_and_staged_colon_filename() {
 #[test]
 fn stage0b_r2_items_5_7_8_9_keywords_csv_phone_cyrillic() {
     let git = |repo: &std::path::Path, args: &[&str]| {
-        let st = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .status()
-            .unwrap();
+        let st = git_cmd(repo).args(args).status().unwrap();
         assert!(st.success(), "git {:?} failed", args);
     };
     let run_stdin = |payload: &[u8]| {
@@ -2206,11 +2168,7 @@ fn stage0b_r2_items_5_7_8_9_keywords_csv_phone_cyrillic() {
 #[test]
 fn stage0b_r3_item1_newline_in_filename_does_not_hide_findings() {
     let git = |dir: &std::path::Path, args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .unwrap();
+        let out = git_cmd(dir).args(args).output().unwrap();
         assert!(
             out.status.success(),
             "git {:?} failed: {}",
@@ -2512,4 +2470,124 @@ fn stage1_sarif_stable_fingerprints_and_metadata() {
             "replacing card with {other_card} must keep veripii/v1 fingerprint identical"
         );
     }
+}
+
+#[test]
+fn stage1_r2_item1_sarif_fingerprint_redacts_overlapping_names() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("names.txt");
+
+    let run_sarif = |content: &str, extra_args: &[&str]| -> serde_json::Value {
+        std::fs::write(&file, content).unwrap();
+        let mut args = vec!["scan", "fs"];
+        args.extend_from_slice(extra_args);
+        args.push("--format");
+        args.push("sarif");
+        let out = veripii_cmd().args(&args).arg(&file).output().unwrap();
+        assert!(
+            matches!(out.status.code(), Some(0) | Some(1)),
+            "unexpected exit code: {:?} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let fp_for = |sarif: &serde_json::Value, rule_id: &str| -> String {
+        sarif["runs"][0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["ruleId"] == rule_id)
+            .unwrap_or_else(|| panic!("missing result for {rule_id}: {sarif}"))
+            ["partialFingerprints"]["veripii/v1"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // 1. "Contact Michael Johnson" vs "Contact Michael Thompson"
+    let s1 = run_sarif("Contact Michael Johnson\n", &[]);
+    let s2 = run_sarif("Contact Michael Thompson\n", &[]);
+    assert_eq!(
+        fp_for(&s1, "contact.person_full_name"),
+        fp_for(&s2, "contact.person_full_name"),
+        "changing last name after capitalized word must not change fingerprint"
+    );
+
+    // 2. "Client Michael Johnson today" vs "Client Michael Peterson today"
+    let s3 = run_sarif("Client Michael Johnson today\n", &[]);
+    let s4 = run_sarif("Client Michael Peterson today\n", &[]);
+    assert_eq!(
+        fp_for(&s3, "contact.person_full_name"),
+        fp_for(&s4, "contact.person_full_name"),
+        "changing last name in sentence must not change fingerprint"
+    );
+
+    // 3. Card + overlapping name on the same line: changing last name must not change card fingerprint
+    // both with --only card and without --only
+    let c1 = run_sarif("Contact Michael Johnson card=4532015112830366\n", &[]);
+    let c2 = run_sarif("Contact Michael Thompson card=4532015112830366\n", &[]);
+    let c3 = run_sarif(
+        "Contact Michael Johnson card=4532015112830366\n",
+        &["--only", "card"],
+    );
+    let c4 = run_sarif(
+        "Contact Michael Thompson card=4532015112830366\n",
+        &["--only", "card"],
+    );
+    let fp_c1 = fp_for(&c1, "pci.pan");
+    assert_eq!(fp_c1, fp_for(&c2, "pci.pan"));
+    assert_eq!(fp_c1, fp_for(&c3, "pci.pan"));
+    assert_eq!(fp_c1, fp_for(&c4, "pci.pan"));
+}
+
+#[test]
+fn stage1_r2_item4_sarif_rule_level_and_severity_from_rule_not_finding() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("sin.txt");
+
+    let run_sarif = |content: &str| -> serde_json::Value {
+        std::fs::write(&file, content).unwrap();
+        let out = veripii_cmd()
+            .args(["scan", "fs", "--format", "sarif"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let with_ctx = run_sarif("SIN: 130692544\n");
+    let without_ctx = run_sarif("sin(130692544)\n");
+
+    let rule_meta = |sarif: &serde_json::Value| -> (String, String) {
+        let rule = sarif["runs"][0]["tool"]["driver"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "ca.sin")
+            .expect("ca.sin rule must be present");
+        (
+            rule["defaultConfiguration"]["level"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+            rule["properties"]["security-severity"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        )
+    };
+
+    assert_eq!(with_ctx["runs"][0]["results"][0]["level"], "error");
+    assert_eq!(without_ctx["runs"][0]["results"][0]["level"], "warning");
+    assert_eq!(
+        rule_meta(&with_ctx),
+        ("error".to_string(), "7.0".to_string())
+    );
+    assert_eq!(
+        rule_meta(&without_ctx),
+        ("error".to_string(), "7.0".to_string()),
+        "ca.sin rule metadata must come from the rule definition, not finding verdict"
+    );
 }

@@ -479,6 +479,7 @@ impl ScanEngine {
                         rule_description: Some(format!(
                             "Binary data artifact ({kind_str}) that may contain bulk PII/PCI"
                         )),
+                        rule_base_verdict: Some(BaseVerdict::HardBlockIfValid),
                     });
                 }
             }
@@ -618,6 +619,7 @@ impl ScanEngine {
                     rule_description: Some(
                         "Tabular dataset (CSV/TSV) containing multiple PII columns".to_string(),
                     ),
+                    rule_base_verdict: Some(BaseVerdict::ContextRequired),
                 });
             }
         }
@@ -1158,6 +1160,7 @@ impl ScanEngine {
                     rule_description: Some(
                         "Multiple PII/contact indicators on the same line".to_string(),
                     ),
+                    rule_base_verdict: Some(BaseVerdict::ContextRequired),
                 });
             }
         }
@@ -1228,8 +1231,19 @@ impl ScanEngine {
         let mut spans: Vec<(usize, usize)> = Vec::new();
         let bytes = raw.as_bytes();
         for pat in &self.all_rule_patterns {
-            for m in pat.find_iter(bytes) {
+            let mut search_pos = 0usize;
+            while search_pos <= bytes.len() {
+                let Some(m) = pat.find_at(bytes, search_pos) else {
+                    break;
+                };
                 spans.push((m.start(), m.end()));
+                let next_pos_default = m.end().max(search_pos + 1);
+                search_pos = m
+                    .as_bytes()
+                    .iter()
+                    .position(|&b| b == b' ')
+                    .map(|sp| (m.start() + sp + 1).max(search_pos + 1))
+                    .unwrap_or(next_pos_default);
             }
         }
         // Also mask any long digit run (>= 4 digits) or email-like token containing '@'
@@ -1271,8 +1285,19 @@ impl ScanEngine {
         let bytes = line_str.as_bytes();
         let mut spans: Vec<(usize, usize)> = Vec::new();
         for pat in &self.all_rule_patterns {
-            for m in pat.find_iter(bytes) {
+            let mut search_pos = 0usize;
+            while search_pos <= bytes.len() {
+                let Some(m) = pat.find_at(bytes, search_pos) else {
+                    break;
+                };
                 spans.push((m.start(), m.end()));
+                let next_pos_default = m.end().max(search_pos + 1);
+                search_pos = m
+                    .as_bytes()
+                    .iter()
+                    .position(|&b| b == b' ')
+                    .map(|sp| (m.start() + sp + 1).max(search_pos + 1))
+                    .unwrap_or(next_pos_default);
             }
         }
         if let Some((st, en)) = extra_span {
@@ -1555,6 +1580,7 @@ fn make_finding(
         inline_allowed,
         redacted_line_hash,
         rule_description: Some(rule.description.clone()),
+        rule_base_verdict: Some(rule.base_verdict),
     }
 }
 
@@ -2031,6 +2057,7 @@ fn emit_bulk_emails_if_needed(
         rule_description: Some(
             "Excessive number of distinct email addresses in metadata file".to_string(),
         ),
+        rule_base_verdict: Some(BaseVerdict::Uncertain),
     });
 }
 

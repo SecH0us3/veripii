@@ -196,6 +196,8 @@ pub struct Finding {
     pub redacted_line_hash: Option<String>,
     #[serde(skip)]
     pub rule_description: Option<String>,
+    #[serde(skip)]
+    pub rule_base_verdict: Option<BaseVerdict>,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -321,6 +323,7 @@ mod tests {
             inline_allowed: if inline_allowed { Some(true) } else { None },
             redacted_line_hash: None,
             rule_description: None,
+            rule_base_verdict: None,
         }
     }
 

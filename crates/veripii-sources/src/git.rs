@@ -1661,13 +1661,19 @@ mod tests {
     use super::*;
     use veripii_core::BinaryKind;
 
-    fn git(repo: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .arg("-C")
+    const GIT_NULL_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+    fn test_git_cmd(repo: &Path) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
             .arg(repo)
-            .args(args)
-            .status()
-            .unwrap();
+            .env("GIT_CONFIG_GLOBAL", GIT_NULL_CONFIG)
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        cmd
+    }
+
+    fn git(repo: &Path, args: &[&str]) {
+        let status = test_git_cmd(repo).args(args).status().unwrap();
         assert!(status.success(), "git {:?} failed", args);
     }
 
@@ -1999,9 +2005,7 @@ mod tests {
         let repo = dir.path();
         git(repo, &["init", "-b", "main"]);
 
-        let mut child = Command::new("git")
-            .arg("-C")
-            .arg(repo)
+        let mut child = test_git_cmd(repo)
             .args(["fast-import", "--quiet"])
             .stdin(Stdio::piped())
             .spawn()
@@ -2288,9 +2292,7 @@ mod tests {
             &["tag", "-a", "v1-inner", "-m", "inner card 4532015112830366"],
         );
         let inner_oid = String::from_utf8(
-            Command::new("git")
-                .arg("-C")
-                .arg(repo)
+            test_git_cmd(repo)
                 .args(["rev-parse", "refs/tags/v1-inner"])
                 .output()
                 .unwrap()
@@ -2405,9 +2407,7 @@ mod tests {
         git(repo, &["add", "."]);
         git(repo, &["commit", "-m", "init"]);
 
-        let oid_out = Command::new("git")
-            .args(["-C"])
-            .arg(repo)
+        let oid_out = test_git_cmd(repo)
             .args(["rev-parse", "HEAD:a.txt"])
             .output()
             .unwrap();
@@ -2478,9 +2478,7 @@ mod tests {
         git(repo, &["add", "."]);
         git(repo, &["commit", "-m", "base"]);
 
-        let base_out = Command::new("git")
-            .args(["-C"])
-            .arg(repo)
+        let base_out = test_git_cmd(repo)
             .args(["rev-parse", "HEAD"])
             .output()
             .unwrap();
