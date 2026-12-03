@@ -121,12 +121,14 @@ jobs:
 
       - name: Build release binary (native)
         if: matrix.container_build == false
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: cargo build --release --locked --target "${TARGET}" --bin veripii
 
       - name: Build static musl release binary in pinned Alpine container
         if: matrix.container_build == true
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: |

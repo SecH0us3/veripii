@@ -533,4 +533,15 @@ if grep -qF "GITHUB_EVENT_PATH=" "${VERIFY_WF}"; then
 fi
 pass "verify-release.yml: uses GitLab extractor and writes directly to GITHUB_EVENT_PATH"
 
+# Release workflow check: native Windows/Unix build step uses shell: bash so "${TARGET}" expands on Windows
+awk '
+  { sub(/\r$/, "") }
+  /^[ ]*- name: Build release binary \(native\)$/ { in_step = 1; next }
+  in_step && /^[ ]*- name:/ { in_step = 0 }
+  in_step && /^[ ]*shell:[ ]*bash$/ { found = 1 }
+  END { if (!found) exit 1 }
+' "${ROOT_DIR}/.github/workflows/release.yml" \
+  || fail "release.yml: Build release binary (native) must specify shell: bash"
+pass "release.yml: Build release binary (native) uses shell: bash"
+
 echo "All ${PASS} action script tests passed."
