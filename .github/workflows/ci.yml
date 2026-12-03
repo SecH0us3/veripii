@@ -155,8 +155,77 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build veripii binary for script tests
+        shell: bash
         run: cargo build --locked --bin veripii
 
       - name: Run action script tests
         shell: bash
         run: bash scripts/test-action-scripts.sh
+
+  windows-release-build:
+    name: Build Windows Release (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-2025
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ci-release-${{ matrix.target }}
+
+      - name: Build and package Windows release archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION_TAG: ci
+          ARCHIVE_FORMAT: zip
+        run: bash scripts/build-release-archive.sh
+
+      - name: Unpack Windows archive and smoke-test veripii.exe
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION_TAG: ci
+        run: |
+          set -euo pipefail
+          PKG_DIR="veripii-${VERSION_TAG}-${TARGET}"
+          ZIP_NAME="${PKG_DIR}.zip"
+          (cd dist && sha256sum -c "${ZIP_NAME}.sha256")
+          EXTRACT_TMP="$(mktemp -d)"
+          trap 'rm -rf "${EXTRACT_TMP}"' EXIT
+          PS_BIN=""
+          if command -v pwsh >/dev/null 2>&1; then
+            PS_BIN="pwsh"
+          elif command -v powershell.exe >/dev/null 2>&1; then
+            PS_BIN="powershell.exe"
+          fi
+          if [ -n "${PS_BIN}" ]; then
+            SRC_ARG="dist/${ZIP_NAME}"
+            DST_ARG="${EXTRACT_TMP}"
+            if command -v cygpath >/dev/null 2>&1; then
+              SRC_ARG="$(cygpath -w "dist/${ZIP_NAME}")"
+              DST_ARG="$(cygpath -w "${EXTRACT_TMP}")"
+            fi
+            VERIPII_ZIP_SRC="${SRC_ARG}" \
+            VERIPII_ZIP_DST="${DST_ARG}" \
+              "${PS_BIN}" -NoProfile -Command '$ErrorActionPreference = "Stop"; Expand-Archive -LiteralPath $env:VERIPII_ZIP_SRC -DestinationPath $env:VERIPII_ZIP_DST -Force'
+          else
+            unzip -q "dist/${ZIP_NAME}" -d "${EXTRACT_TMP}"
+          fi
+          [ -f "${EXTRACT_TMP}/${PKG_DIR}/veripii.exe" ] || { echo "Missing ${EXTRACT_TMP}/${PKG_DIR}/veripii.exe" >&2; exit 1; }
+          "${EXTRACT_TMP}/${PKG_DIR}/veripii.exe" --version

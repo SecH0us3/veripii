@@ -533,6 +533,128 @@ if grep -qF "GITHUB_EVENT_PATH=" "${VERIFY_WF}"; then
 fi
 pass "verify-release.yml: uses GitLab extractor and writes directly to GITHUB_EVENT_PATH"
 
+# Release & CI workflow checks: fail-fast: false, shared packaging script, Windows builds, and explicit shell: bash
+RELEASE_WF="${ROOT_DIR}/.github/workflows/release.yml"
+CI_WF="${ROOT_DIR}/.github/workflows/ci.yml"
+ACTION_FILE="${ROOT_DIR}/action.yml"
+
+awk '
+  { sub(/\r$/, "") }
+  /^  build-binaries:/ { in_job = 1; next }
+  in_job && /^  [a-zA-Z0-9_-]+:/ { in_job = 0 }
+  in_job && /^[ ]*fail-fast:[ ]*false$/ { ff = 1 }
+  in_job && /scripts\/build-release-archive\.sh/ { shared++ }
+  /^  (release|docker):/ { need_job = 1; next }
+  need_job && /^  [a-zA-Z0-9_-]+:/ { need_job = 0 }
+  need_job && /needs:[ ]*\[validate-tag, build-binaries\]/ { needs_ok++ }
+  need_job && /(always\(\)|continue-on-error:[ ]*true)/ { bad_cond = 1 }
+  END {
+    if (!ff) { print "missing fail-fast: false in release.yml build-binaries" > "/dev/stderr"; exit 1 }
+    if (shared < 2) { print "release.yml must use scripts/build-release-archive.sh for native and musl packaging" > "/dev/stderr"; exit 1 }
+    if (needs_ok != 2) { print "release and docker jobs must both require build-binaries" > "/dev/stderr"; exit 1 }
+    if (bad_cond) { print "release/docker must not bypass build-binaries failures" > "/dev/stderr"; exit 1 }
+  }
+' "${RELEASE_WF}" || fail "release.yml invariant check failed"
+
+grep -qF "x86_64-pc-windows-msvc" "${CI_WF}" || fail "ci.yml missing x86_64-pc-windows-msvc release build"
+grep -qF "windows-2025" "${CI_WF}" || fail "ci.yml missing windows-2025"
+grep -qF "aarch64-pc-windows-msvc" "${CI_WF}" || fail "ci.yml missing aarch64-pc-windows-msvc release build"
+grep -qF "windows-11-arm" "${CI_WF}" || fail "ci.yml missing windows-11-arm"
+grep -qF "scripts/build-release-archive.sh" "${CI_WF}" || fail "ci.yml must use scripts/build-release-archive.sh"
+grep -qE 'veripii\.exe"? --version' "${CI_WF}" || fail "ci.yml must verify veripii.exe --version after unpack"
+
+check_windows_shells() {
+  local file="$1"
+  local mode="$2"
+  awk -v mode="${mode}" '
+    { sub(/\r$/, "") }
+    function check_step() {
+      if (in_step && step_run && step_shell != "bash") {
+        printf "%s:%s run step without shell: bash (got %s)\n", FILENAME, step_name, (step_shell == "" ? "<none>" : step_shell) > "/dev/stderr"
+        bad = 1
+      }
+      in_step = 0; step_run = 0; step_shell = ""; step_name = ""
+    }
+    mode == "workflow" && /^  [a-zA-Z0-9_-]+:/ {
+      check_step()
+      job = $1
+      sub(/:$/, "", job)
+      in_win_job = (job == "build-binaries" || job == "action-scripts-test" || job == "windows-release-build" || job == "verify-action")
+      next
+    }
+    mode == "action" && /^  steps:/ { in_win_job = 1; next }
+    in_win_job && /^[ ]*- name:[ ]*/ {
+      check_step()
+      in_step = 1
+      step_name = $0
+      sub(/^[ ]*- name:[ ]*/, "", step_name)
+      next
+    }
+    in_step && /^[ ]*shell:[ ]*/ {
+      step_shell = $0
+      sub(/^[ ]*shell:[ ]*/, "", step_shell)
+      next
+    }
+    in_step && /^[ ]*run:[ ]*/ {
+      step_run = 1
+      next
+    }
+    END {
+      check_step()
+      if (bad) exit 1
+    }
+  ' "${file}" || fail "Windows shell audit failed in ${file}"
+}
+
+check_windows_shells "${RELEASE_WF}" "workflow"
+check_windows_shells "${CI_WF}" "workflow"
+check_windows_shells "${VERIFY_WF}" "workflow"
+check_windows_shells "${ACTION_FILE}" "action"
+pass "workflows & action: fail-fast: false, shared build script, Windows builds, and explicit shell: bash"
+
+# Test: scripts/build-release-archive.sh --package-only produces valid archives & SHA-256 format
+BUILD_PKG_SCRIPT="${ROOT_DIR}/scripts/build-release-archive.sh"
+PKG_WORK="${WORK}/pkg_test"
+mkdir -p "${PKG_WORK}/target/x86_64-unknown-linux-gnu/release" "${PKG_WORK}/target/x86_64-pc-windows-msvc/release"
+printf 'license\n' > "${PKG_WORK}/LICENSE"
+printf 'readme\n' > "${PKG_WORK}/README.md"
+printf '#!/usr/bin/env bash\necho "veripii test"\n' > "${PKG_WORK}/target/x86_64-unknown-linux-gnu/release/veripii"
+printf 'fake-exe\n' > "${PKG_WORK}/target/x86_64-pc-windows-msvc/release/veripii.exe"
+chmod +x "${PKG_WORK}/target/x86_64-unknown-linux-gnu/release/veripii"
+
+(
+  cd "${PKG_WORK}"
+  TARGET="x86_64-unknown-linux-gnu" VERSION_TAG="v0.2.0-rc.2" ARCHIVE_FORMAT="tar.gz" \
+    bash "${BUILD_PKG_SCRIPT}" --package-only
+)
+TGZ_NAME="veripii-v0.2.0-rc.2-x86_64-unknown-linux-gnu.tar.gz"
+[ -s "${PKG_WORK}/dist/${TGZ_NAME}" ] || fail "build-release-archive: missing tar.gz"
+grep -Eq "^[0-9a-f]{64}  veripii-v0\\.2\\.0-rc\\.2-x86_64-unknown-linux-gnu\\.tar\\.gz$" "${PKG_WORK}/dist/${TGZ_NAME}.sha256" \
+  || fail "build-release-archive: invalid tar.gz sha256 line: $(cat "${PKG_WORK}/dist/${TGZ_NAME}.sha256")"
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd "${PKG_WORK}/dist" && sha256sum -c "${TGZ_NAME}.sha256" >/dev/null) || fail "build-release-archive: tar.gz sha256sum check failed"
+else
+  (cd "${PKG_WORK}/dist" && shasum -a 256 -c "${TGZ_NAME}.sha256" >/dev/null) || fail "build-release-archive: tar.gz shasum check failed"
+fi
+
+if command -v pwsh >/dev/null 2>&1 || command -v powershell.exe >/dev/null 2>&1 || command -v zip >/dev/null 2>&1; then
+  (
+    cd "${PKG_WORK}"
+    TARGET="x86_64-pc-windows-msvc" VERSION_TAG="v0.2.0-rc.2" ARCHIVE_FORMAT="zip" \
+      bash "${BUILD_PKG_SCRIPT}" --package-only
+  )
+  ZIP_NAME="veripii-v0.2.0-rc.2-x86_64-pc-windows-msvc.zip"
+  [ -s "${PKG_WORK}/dist/${ZIP_NAME}" ] || fail "build-release-archive: missing zip"
+  grep -Eq "^[0-9a-f]{64}  veripii-v0\\.2\\.0-rc\\.2-x86_64-pc-windows-msvc\\.zip$" "${PKG_WORK}/dist/${ZIP_NAME}.sha256" \
+    || fail "build-release-archive: invalid zip sha256 line: $(cat "${PKG_WORK}/dist/${ZIP_NAME}.sha256")"
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "${PKG_WORK}/dist" && sha256sum -c "${ZIP_NAME}.sha256" >/dev/null) || fail "build-release-archive: zip sha256sum check failed"
+  else
+    (cd "${PKG_WORK}/dist" && shasum -a 256 -c "${ZIP_NAME}.sha256" >/dev/null) || fail "build-release-archive: zip shasum check failed"
+  fi
+fi
+pass "build-release-archive: packages tar.gz/zip with verified SHA-256 format"
+
 # --- Stage 3 Action, Summary, GitLab Template, and PR Comment Tests ---
 RENDER_SUMMARY="${ROOT_DIR}/scripts/render-github-summary.sh"
 POST_COMMENT="${ROOT_DIR}/scripts/post-pr-comment.sh"
