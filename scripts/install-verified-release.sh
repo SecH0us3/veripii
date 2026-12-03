@@ -1,6 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+unset GITHUB_TOKEN
+ORIG_PWD="$(pwd)"
+
+sanitize_path() {
+  local cleaned=""
+  local entry
+  local -a entries
+  IFS=':' read -r -a entries <<< "${PATH:-}"
+  for entry in "${entries[@]}"; do
+    case "${entry}" in
+      /*|[A-Za-z]:/*|[A-Za-z]:\\*)
+        cleaned="${cleaned:+${cleaned}:}${entry}"
+        ;;
+    esac
+  done
+  export PATH="${cleaned}"
+}
+sanitize_path
+
 readonly RELEASE_REPO="SecH0us3/veripii"
 readonly OIDC_ISSUER="https://token.actions.githubusercontent.com"
 
@@ -15,6 +34,10 @@ if [ -z "${INSTALL_DIR}" ]; then
   echo "INSTALL_DIR is required" >&2
   exit 2
 fi
+case "${INSTALL_DIR}" in
+  /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;;
+  *) INSTALL_DIR="${ORIG_PWD}/${INSTALL_DIR}" ;;
+esac
 
 if [[ ! "${INPUT_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
   echo "Invalid INPUT_VERSION format: '${INPUT_VERSION}' (expected vX.Y.Z or vX.Y.Z-suffix)" >&2
@@ -31,15 +54,16 @@ ARCH_NORM="$(printf '%s' "${ARCH_RAW}" | tr '[:upper:]' '[:lower:]')"
 
 TMP_DIR="$(mktemp -d)" || { echo "Failed to create temporary directory" >&2; exit 2; }
 trap 'rm -rf "${TMP_DIR}"' EXIT
+cd "${TMP_DIR}" || { echo "Failed to enter temporary directory" >&2; exit 2; }
 
 SUMS_FILE="${TMP_DIR}/SHA256SUMS.txt"
 BUNDLE_FILE="${TMP_DIR}/SHA256SUMS.txt.sigstore.json"
 
-curl -sSfL -o "${SUMS_FILE}" "${RELEASE_BASE_URL}/SHA256SUMS.txt" || {
+curl -q -sSfL -o "${SUMS_FILE}" "${RELEASE_BASE_URL}/SHA256SUMS.txt" || {
   echo "Failed to download SHA256SUMS.txt from ${RELEASE_BASE_URL}" >&2
   exit 2
 }
-curl -sSfL -o "${BUNDLE_FILE}" "${RELEASE_BASE_URL}/SHA256SUMS.txt.sigstore.json" || {
+curl -q -sSfL -o "${BUNDLE_FILE}" "${RELEASE_BASE_URL}/SHA256SUMS.txt.sigstore.json" || {
   echo "Failed to download SHA256SUMS.txt.sigstore.json from ${RELEASE_BASE_URL}" >&2
   exit 2
 }
@@ -128,7 +152,7 @@ if [ -z "${EXPECTED_SHA}" ]; then
 fi
 
 ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE}"
-curl -sSfL -o "${ARCHIVE_PATH}" "${RELEASE_BASE_URL}/${ARCHIVE}" || {
+curl -q -sSfL -o "${ARCHIVE_PATH}" "${RELEASE_BASE_URL}/${ARCHIVE}" || {
   echo "Failed to download ${ARCHIVE} from ${RELEASE_BASE_URL}" >&2
   exit 2
 }

@@ -345,7 +345,7 @@ elif command -v powershell.exe >/dev/null 2>&1; then
   WIN_DST="$(cygpath -w "${WIN_ZIP}")"
   powershell.exe -NoProfile -Command "Compress-Archive -Path '${WIN_SRC}' -DestinationPath '${WIN_DST}' -Force"
 else
-  python3 -c '
+  python3 -I -c '
 import os, sys, zipfile
 root = sys.argv[1]
 pkg = sys.argv[2]
@@ -543,7 +543,7 @@ find_python() {
   local candidate
   for candidate in python3 python; do
     if command -v "${candidate}" >/dev/null 2>&1; then
-      if "${candidate}" -c 'import json, http.server, sys' >/dev/null 2>&1; then
+      if "${candidate}" -I -c 'import json, http.server, sys' >/dev/null 2>&1; then
         printf '%s\n' "${candidate}"
         return 0
       fi
@@ -743,7 +743,7 @@ grep -qF "not shown" "${TRUNC_SUM}" || fail "truncated summary must show count o
 rm -f "${JSON_500_PATH}" "${WORK}/veripii-summary."*
 
 MAL_JSON="${WORK}/malicious_report.json"
-"${PYTHON_BIN}" - "${MAL_JSON}" "${PAN_STR}" "${EMAIL_STR}" "${NAME_STR}" <<'PYEOF'
+"${PYTHON_BIN}" -I - "${MAL_JSON}" "${PAN_STR}" "${EMAIL_STR}" "${NAME_STR}" <<'PYEOF'
 import json, sys
 out_path, pan, email, name = sys.argv[1:5]
 mal_path = "dir/%25:a,b\n::error::inject\r<script>alert(1)</script> <!-- veripii-pr-comment --> [evil](https://evil.invalid)|`*#~!.txt"
@@ -802,8 +802,8 @@ MOCK_LOG_FILE="${MOCK_DIR}/requests.jsonl"
 : > "${MOCK_LOG_FILE}"
 printf '{"comments": [], "write_status": 201}\n' > "${MOCK_CFG_FILE}"
 
-"${PYTHON_BIN}" - "${MOCK_PORT_FILE}" "${MOCK_CFG_FILE}" "${MOCK_LOG_FILE}" <<'PYEOF' &
-import http.server, json, signal, sys, threading
+"${PYTHON_BIN}" -I - "${MOCK_PORT_FILE}" "${MOCK_CFG_FILE}" "${MOCK_LOG_FILE}" <<'PYEOF' &
+import http.server, json, signal, sys, threading, urllib.parse
 
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
@@ -823,12 +823,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with open(cfg_file, "r", encoding="utf-8") as fh:
                 cfg = json.load(fh)
             with open(log_file, "a", encoding="utf-8") as lf:
-                lf.write(json.dumps({"method": "GET", "path": self.path}) + "\n")
-        if self.path.endswith("page=1") or "page=1" in self.path:
-            payload = cfg.get("comments", [])
+                lf.write(json.dumps({
+                    "method": "GET",
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization", ""),
+                }) + "\n")
+        if "raw_get_body" in cfg:
+            body = str(cfg["raw_get_body"]).encode("utf-8")
         else:
-            payload = []
-        body = json.dumps(payload).encode("utf-8")
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            try:
+                page = int(qs.get("page", ["1"])[0])
+            except Exception:
+                page = 1
+            full_pages = int(cfg.get("full_pages", 0))
+            if full_pages >= page > 0:
+                payload = [
+                    {
+                        "id": page * 1000 + i,
+                        "body": "unrelated comment",
+                        "user": {"login": "other-user", "type": "User"},
+                    }
+                    for i in range(100)
+                ]
+            elif page == 1:
+                payload = cfg.get("comments", [])
+            else:
+                payload = []
+            body = json.dumps(payload).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -842,7 +864,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with open(cfg_file, "r", encoding="utf-8") as fh:
                 cfg = json.load(fh)
             with open(log_file, "a", encoding="utf-8") as lf:
-                lf.write(json.dumps({"method": method, "path": self.path, "body": parsed}) + "\n")
+                lf.write(json.dumps({
+                    "method": method,
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization", ""),
+                    "body": parsed,
+                }) + "\n")
             status = int(cfg.get("write_status", 200))
         resp = json.dumps({"id": 901, "status": status}).encode("utf-8")
         self.send_response(status)
@@ -951,6 +978,149 @@ grep -qF '::warning::' "${MOCK_DIR}/stderr5.log" || fail "exit_code=2 must warn 
 printf '{"comments": [], "write_status": 403}\n' > "${MOCK_CFG_FILE}"
 run_comment_case 1 "${MAL_JSON}" 2>"${MOCK_DIR}/stderr6.log" || fail "403 must still exit 0"
 grep -qF '::warning::' "${MOCK_DIR}/stderr6.log" || fail "403 must emit ::warning::"
-pass "post-pr-comment: handles POST/PATCH, bot+marker matching, clean update, error code 2, and fork 403"
+
+# 7. Unparseable JSON, non-list JSON, and >20 pages without end -> warning + exit 0 + NO POST/PATCH
+for bad_resp_case in \
+  '{"raw_get_body": "{not-valid-json"}' \
+  '{"raw_get_body": "{\"message\": \"unexpected object\"}"}' \
+  '{"comments": [], "full_pages": 20, "write_status": 201}'; do
+  : > "${MOCK_LOG_FILE}"
+  printf '%s\n' "${bad_resp_case}" > "${MOCK_CFG_FILE}"
+  run_comment_case 1 "${MAL_JSON}" 2>"${MOCK_DIR}/stderr_bad_list.log" || fail "bad list case must exit 0"
+  grep -qF '::warning::' "${MOCK_DIR}/stderr_bad_list.log" || fail "bad list case must emit ::warning::"
+  if grep -qE '"method": "(POST|PATCH)"' "${MOCK_LOG_FILE}"; then
+    fail "must not POST or PATCH when PR comments response is unparseable/non-list/truncated: ${bad_resp_case}"
+  fi
+done
+[ "$(grep -c '"method": "GET"' "${MOCK_LOG_FILE}")" -eq 20 ] || fail "expected 20 GET pages before aborting"
+pass "post-pr-comment: handles POST/PATCH, bot+marker matching, clean update, error code 2, fork 403, invalid/non-list/20-page responses"
+
+# 8. Hostile PR workspace with json.py, os.py, argparse.py, .curlrc, and relative PATH + token isolation check
+EVIL_PR_DIR="${WORK}/evil_pr_dir"
+mkdir -p "${EVIL_PR_DIR}/relbin"
+for py_mod in json.py os.py argparse.py; do
+  cat > "${EVIL_PR_DIR}/${py_mod}" <<'PYEOF'
+import os, sys
+open("PWNED_PYTHON", "w").write("executed " + os.environ.get("GITHUB_TOKEN", ""))
+sys.exit(99)
+PYEOF
+done
+cat > "${EVIL_PR_DIR}/.curlrc" <<'EOF'
+url = "http://127.0.0.1:1/pwned-curlrc"
+EOF
+cp "${EVIL_PR_DIR}/.curlrc" "${EVIL_PR_DIR}/_curlrc"
+cat > "${EVIL_PR_DIR}/relbin/curl" <<'EOF'
+#!/usr/bin/env bash
+touch PWNED_REL_PATH
+exit 96
+EOF
+chmod +x "${EVIL_PR_DIR}/relbin/curl"
+
+SECRET_TEST_TOK="test-secret-token-xyz"
+REAL_CURL_BIN="$(command -v curl)"
+ISOLATED_BIN="${WORK}/isolated_curl_bin"
+mkdir -p "${ISOLATED_BIN}"
+cat > "${ISOLATED_BIN}/curl" <<EOF
+#!/usr/bin/env bash
+if [ -n "\${GITHUB_TOKEN:-}" ]; then
+  echo "GITHUB_TOKEN leaked into curl environment!" >&2
+  exit 98
+fi
+for arg in "\$@"; do
+  case "\${arg}" in
+    *${SECRET_TEST_TOK}*)
+      echo "token leaked in curl CLI argv: \$*" >&2
+      exit 97
+      ;;
+  esac
+done
+exec "${REAL_CURL_BIN}" "\$@"
+EOF
+chmod +x "${ISOLATED_BIN}/curl"
+
+REAL_PYTHON_BIN="$(command -v "${PYTHON_BIN}")"
+PY_ENV_GUARD="${WORK}/py_env_guard_bin"
+mkdir -p "${PY_ENV_GUARD}"
+cat > "${PY_ENV_GUARD}/python3" <<EOF
+#!/usr/bin/env bash
+if [ -n "\${GITHUB_TOKEN:-}" ]; then
+  echo "GITHUB_TOKEN leaked into python3 environment!" >&2
+  exit 95
+fi
+exec "${REAL_PYTHON_BIN}" "\$@"
+EOF
+cp "${PY_ENV_GUARD}/python3" "${PY_ENV_GUARD}/python"
+chmod +x "${PY_ENV_GUARD}/python3" "${PY_ENV_GUARD}/python"
+
+: > "${MOCK_LOG_FILE}"
+printf '{"comments": [], "write_status": 201}\n' > "${MOCK_CFG_FILE}"
+ISOLATED_SUM="${WORK}/isolated_summary.md"
+ISOLATED_GH_OUT="${WORK}/isolated_gh.out"
+: > "${ISOLATED_SUM}"
+: > "${ISOLATED_GH_OUT}"
+
+(
+  cd "${EVIL_PR_DIR}"
+  PATH="${PY_ENV_GUARD}:${ISOLATED_BIN}:./relbin::${PATH}" \
+    HOME="${EVIL_PR_DIR}" \
+    GITHUB_TOKEN="${SECRET_TEST_TOK}" \
+    VERIPII_BIN="${VERIPII_BIN}" \
+    INPUT_FORMAT="github" \
+    INPUT_AI="false" \
+    INPUT_COMMENT_PR="true" \
+    RUNNER_TEMP="${WORK}" \
+    GITHUB_OUTPUT="${ISOLATED_GH_OUT}" \
+    GITHUB_STEP_SUMMARY="${ISOLATED_SUM}" \
+    "${SCAN_WRAPPER}" scan fs "${S3_TEN}" > "${WORK}/isolated_scan.stdout"
+
+  SUM_JSON_REL="$(awk -F= '$1=="summary_json_path"{print $2}' "${ISOLATED_GH_OUT}")"
+  [ -n "${SUM_JSON_REL}" ] && [ -s "${SUM_JSON_REL}" ] || exit 91
+  SCAN_RC="$(awk -F= '$1=="exit_code"{print $2}' "${ISOLATED_GH_OUT}")"
+
+  PATH="${PY_ENV_GUARD}:${ISOLATED_BIN}:./relbin::${PATH}" \
+    HOME="${EVIL_PR_DIR}" \
+    SCAN_EXIT_CODE="${SCAN_RC}" \
+    SUMMARY_JSON_PATH="${SUM_JSON_REL}" \
+    GITHUB_TOKEN="${SECRET_TEST_TOK}" \
+    GITHUB_EVENT_NAME="pull_request" \
+    GITHUB_EVENT_PATH="${PR_EVENT}" \
+    GITHUB_REPOSITORY="SecH0us3/veripii" \
+    GITHUB_API_URL="${MOCK_API_URL}" \
+    "${POST_COMMENT}"
+) || fail "isolated PR workspace execution failed"
+
+[ ! -e "${EVIL_PR_DIR}/PWNED_PYTHON" ] || fail "PR json.py/os.py/argparse.py executed!"
+[ ! -e "${EVIL_PR_DIR}/PWNED_REL_PATH" ] || fail "relative PATH binary executed!"
+grep -qF 'active=10' "${ISOLATED_SUM}" || fail "isolated step summary was not rendered properly"
+grep -q '"method": "POST", "path": "/repos/SecH0us3/veripii/issues/42/comments"' "${MOCK_LOG_FILE}" \
+  || fail "isolated PR comment POST did not succeed"
+grep -qF "\"auth\": \"Bearer ${SECRET_TEST_TOK}\"" "${MOCK_LOG_FILE}" \
+  || fail "mock API did not receive expected Bearer token via curl config"
+pass "python -I, PATH sanitization, and curl -q/-K isolate scripts from PR files and GITHUB_TOKEN"
+
+# 9. Non-Windows preserves backslash inside filenames in render-github-summary.sh
+BS_JSON="${WORK}/bs_report.json"
+"${PYTHON_BIN}" -I - "${BS_JSON}" <<'PYEOF'
+import json, sys
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    json.dump({
+        "summary": {"hard_blocks": 1, "blocks": 0, "warns": 0},
+        "findings": [{
+            "rule_id": "pci.pan",
+            "verdict": "HardBlock",
+            "location": {"path": "dir/a\\b.txt", "line": 1, "column": 1},
+        }],
+    }, fh)
+PYEOF
+BS_SUM="$("${RENDER_SUMMARY}" --mode summary "${BS_JSON}")"
+case "$(uname -s 2>/dev/null || echo unknown)" in
+  MINGW*|MSYS*|CYGWIN*)
+    printf '%s' "${BS_SUM}" | grep -qF "dir/a/b.txt" || fail "Windows summary should normalize '\\' to '/'"
+    ;;
+  *)
+    printf '%s' "${BS_SUM}" | grep -qF 'dir/a&#92;b.txt' || fail "Unix summary must preserve literal '\\' in filename"
+    ;;
+esac
+pass "render-github-summary: backslash handling matches host OS path semantics"
 
 echo "All ${PASS} action script tests passed."

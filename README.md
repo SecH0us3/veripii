@@ -345,7 +345,10 @@ Select the primary output format written to `stdout` via `--format <FORMAT>` (li
 | **GitHub** | `github` | GitHub Actions workflow annotations (`::error` / `::warning`, capped at 10 each sorted by severity, always redacted) |
 | **GitLab Code Quality** | `gitlab-codequality` | GitLab Code Quality JSON array (`blocker` / `critical` / `minor`, deterministic `veripii/v1`-derived fingerprints, relative `/` paths, always redacted) |
 
-> **Notes on `--report` and filenames:** Duplicate `--report` targets or unwritable paths exit with code `2` and leave no partial or stale output file under the requested name. Consistent with all existing formats, PII embedded in filenames themselves is not redacted, while control characters and format markup are escaped.
+> **Notes on `--report` and filenames:**
+> - `--report` rejects symlink targets (neither the symlink nor its target is replaced or deleted) and rejects duplicate destinations resolved by file identity (including case-insensitive aliases and hardlinks or symlinks).
+> - After CLI argument parsing, any error exiting with code `2` removes stale pre-existing files at valid, non-duplicate `--report` destinations while leaving invalid destinations (directories, symlinks, duplicates, or unwritable paths) untouched.
+> - Consistent with all existing formats, PII embedded in filenames themselves is not redacted, while control characters and format markup are escaped.
 
 ## CLI Reference (`--help`)
 

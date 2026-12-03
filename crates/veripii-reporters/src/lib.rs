@@ -95,10 +95,13 @@ fn strip_cwd_prefix(path: &Path) -> std::borrow::Cow<'_, str> {
     path.to_string_lossy()
 }
 
-/// Normalizes a path for display by stripping cwd prefixes, converting `\` to `/`, and dropping `./` segments.
-pub(crate) fn normalize_display_path(path: &Path) -> String {
-    let raw = strip_cwd_prefix(path);
-    let slash = raw.replace('\\', "/");
+/// Normalizes a path string for display by dropping `./` segments and converting `\` to `/` only on Windows.
+pub(crate) fn normalize_display_path_str(raw: &str, is_windows: bool) -> String {
+    let slash: std::borrow::Cow<'_, str> = if is_windows {
+        std::borrow::Cow::Owned(raw.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
     let has_leading_slash = slash.starts_with('/');
     let parts: Vec<&str> = slash
         .split('/')
@@ -108,7 +111,7 @@ pub(crate) fn normalize_display_path(path: &Path) -> String {
         return if has_leading_slash {
             "/".to_string()
         } else {
-            slash
+            slash.into_owned()
         };
     }
     let joined = parts.join("/");
@@ -119,11 +122,21 @@ pub(crate) fn normalize_display_path(path: &Path) -> String {
     }
 }
 
-/// Normalizes a path to a relative forward-slash path without leading `./` or drive prefixes.
-pub(crate) fn normalize_relative_path(path: &Path) -> String {
+/// Normalizes a path for display by stripping cwd prefixes, dropping `./` segments, and converting `\` to `/` only on Windows.
+pub(crate) fn normalize_display_path(path: &Path) -> String {
     let raw = strip_cwd_prefix(path);
-    let mut s = raw.replace('\\', "/");
-    if s.len() >= 3
+    normalize_display_path_str(&raw, cfg!(windows))
+}
+
+/// Normalizes a path string to a relative forward-slash path, converting `\` and stripping drive prefixes only on Windows.
+pub(crate) fn normalize_relative_path_str(raw: &str, is_windows: bool) -> String {
+    let mut s = if is_windows {
+        raw.replace('\\', "/")
+    } else {
+        raw.to_string()
+    };
+    if is_windows
+        && s.len() >= 3
         && s.as_bytes()[0].is_ascii_alphabetic()
         && s.as_bytes()[1] == b':'
         && s.as_bytes()[2] == b'/'
@@ -138,5 +151,36 @@ pub(crate) fn normalize_relative_path(path: &Path) -> String {
         s.trim_start_matches('/').to_string()
     } else {
         parts.join("/")
+    }
+}
+
+/// Normalizes a path to a relative forward-slash path without leading `./`, converting `\` and drive prefixes only on Windows.
+pub(crate) fn normalize_relative_path(path: &Path) -> String {
+    let raw = strip_cwd_prefix(path);
+    normalize_relative_path_str(&raw, cfg!(windows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_display_path_str, normalize_relative_path_str};
+
+    #[test]
+    fn backslash_is_converted_only_on_windows() {
+        assert_eq!(
+            normalize_display_path_str(r".\dir\a\b.txt", true),
+            "dir/a/b.txt"
+        );
+        assert_eq!(
+            normalize_relative_path_str(r"C:\repo\dir\a.txt", true),
+            "repo/dir/a.txt"
+        );
+        assert_eq!(
+            normalize_display_path_str(r"./dir/a\b.txt", false),
+            r"dir/a\b.txt"
+        );
+        assert_eq!(
+            normalize_relative_path_str(r"./dir/a\b.txt", false),
+            r"dir/a\b.txt"
+        );
     }
 }

@@ -211,7 +211,7 @@ mod tests {
                 true,
             ),
             mk_finding(
-                r".\db\users.sqlite",
+                "./db/users.sqlite",
                 Verdict::Block,
                 None,
                 "binary.sqlite_db",
@@ -278,6 +278,7 @@ mod tests {
             let p = item["location"]["path"].as_str().unwrap();
             assert!(!p.starts_with("./"));
             assert!(!p.starts_with('/'));
+            #[cfg(windows)]
             assert!(!p.contains('\\'));
             assert!(item["location"]["lines"]["begin"].as_u64().unwrap() >= 1);
             assert!(item["description"].is_string());
@@ -290,5 +291,26 @@ mod tests {
         assert_eq!(items[2]["location"]["path"], "db/users.sqlite");
         assert_eq!(items[2]["location"]["lines"]["begin"], 1);
         assert_eq!(items[3]["severity"], "minor");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gitlab_codequality_preserves_backslash_on_unix() {
+        let mut buf = Vec::new();
+        {
+            let mut r = GitlabCodeQualityReporter::new(&mut buf);
+            r.write_finding(&mk_finding(
+                r"./dir/a\b.txt",
+                Verdict::Warn,
+                Some(2),
+                "contact.email",
+                "alice@acme-corp.io",
+                false,
+            ))
+            .unwrap();
+            r.finish(&ScanSummary::default()).unwrap();
+        }
+        let arr: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(arr[0]["location"]["path"], r"dir/a\b.txt");
     }
 }

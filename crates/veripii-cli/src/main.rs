@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -327,19 +327,31 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> i32 {
     if let Some(Commands::Rules { action }) = &cli.command {
-        return match action {
+        let code = match action {
             RulesAction::Check => run_config_check(cli.global.config.as_deref()),
             RulesAction::List => run_rules_list(cli.global.config.as_deref()),
         };
+        if code == 2 {
+            cleanup_reports_on_early_exit2(&cli.global.reports);
+        }
+        return code;
     }
     if let Some(Commands::Config {
         action: ConfigAction::Check,
     }) = cli.command
     {
-        return run_config_check(cli.global.config.as_deref());
+        let code = run_config_check(cli.global.config.as_deref());
+        if code == 2 {
+            cleanup_reports_on_early_exit2(&cli.global.reports);
+        }
+        return code;
     }
     if let Some(Commands::Models { action }) = cli.command {
-        return run_models_cmd(action);
+        let code = run_models_cmd(action);
+        if code == 2 {
+            cleanup_reports_on_early_exit2(&cli.global.reports);
+        }
+        return code;
     }
     if let Some(Commands::Completions { shell }) = cli.command {
         let mut cmd = Cli::command();
@@ -347,6 +359,37 @@ fn run(cli: Cli) -> i32 {
         return 0;
     }
 
+    let reporter_registry = DefaultReporterRegistry::default();
+    let mut staged_reports = match prepare_staged_reports(&cli.global.reports, &reporter_registry) {
+        Ok(reports) => reports,
+        Err(msg) => {
+            eprintln!("report error: {msg}");
+            return 2;
+        }
+    };
+
+    let code = run_scan_with_reports(cli, &reporter_registry, &mut staged_reports);
+    if code == 2 {
+        cleanup_failed_reports(&mut staged_reports);
+    }
+    code
+}
+
+fn cleanup_reports_on_early_exit2(raw_specs: &[String]) {
+    if raw_specs.is_empty() {
+        return;
+    }
+    let registry = DefaultReporterRegistry::default();
+    if let Ok(mut staged) = prepare_staged_reports(raw_specs, &registry) {
+        cleanup_failed_reports(&mut staged);
+    }
+}
+
+fn run_scan_with_reports(
+    cli: Cli,
+    reporter_registry: &DefaultReporterRegistry,
+    staged_reports: &mut [StagedReport],
+) -> i32 {
     let (file_cfg, cats, all_rules) = match load_effective_rules(cli.global.config.as_deref()) {
         Ok(res) => res,
         Err(msg) => {
@@ -513,15 +556,6 @@ fn run(cli: Cli) -> i32 {
     let color_choice: ColorChoice = cli.global.color.into();
     let progress = create_progress_sink(cli.global.quiet, color_choice);
 
-    let reporter_registry = DefaultReporterRegistry::default();
-    let mut staged_reports = match prepare_staged_reports(&cli.global.reports, &reporter_registry) {
-        Ok(reports) => reports,
-        Err(msg) => {
-            eprintln!("report error: {msg}");
-            return 2;
-        }
-    };
-
     let verifier: Box<dyn Verifier> = if ai_enabled {
         Box::new(GuardedVerifier::new(
             EmbeddedDecisionVerifier::default(),
@@ -582,7 +616,7 @@ fn run(cli: Cli) -> i32 {
         let mut reporters: Vec<Box<dyn Reporter + '_>> =
             Vec::with_capacity(1 + staged_reports.len());
         reporters.push(primary);
-        for staged in &staged_reports {
+        for staged in staged_reports.iter() {
             let shared = staged
                 .writer
                 .as_ref()
@@ -605,8 +639,7 @@ fn run(cli: Cli) -> i32 {
 
     match scan_result {
         Ok(Ok(summary)) => {
-            if let Err(msg) = commit_staged_reports(&mut staged_reports) {
-                cleanup_failed_reports(&mut staged_reports);
+            if let Err(msg) = commit_staged_reports(staged_reports) {
                 eprintln!("report error: {msg}");
                 return 2;
             }
@@ -617,12 +650,10 @@ fn run(cli: Cli) -> i32 {
             )
         }
         Ok(Err(e)) => {
-            cleanup_failed_reports(&mut staged_reports);
             eprintln!("scan error: {e}");
             2
         }
         Err(msg) => {
-            cleanup_failed_reports(&mut staged_reports);
             eprintln!("{msg}");
             2
         }
@@ -656,35 +687,32 @@ struct StagedReport {
     writer: Option<Arc<Mutex<BufWriter<File>>>>,
 }
 
-fn canonical_report_key(dest: &Path) -> Result<PathBuf, String> {
-    if dest.as_os_str().is_empty() {
-        return Err("empty report path".to_string());
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ReportFileId {
+    #[cfg(unix)]
+    Unix { dev: u64, ino: u64 },
+    #[cfg(not(unix))]
+    Canonical(PathBuf),
+}
+
+fn file_identity(path: &Path) -> Result<ReportFileId, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("cannot access report path '{}': {e}", path.display()))?;
+        Ok(ReportFileId::Unix {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
     }
-    let abs = if dest.is_absolute() {
-        dest.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| format!("failed to resolve current directory: {e}"))?
-            .join(dest)
-    };
-    if abs.is_dir() {
-        return Err(format!("report path '{}' is a directory", dest.display()));
-    }
-    if abs.exists() {
-        return abs
+    #[cfg(not(unix))]
+    {
+        let canon = path
             .canonicalize()
-            .map_err(|e| format!("cannot access report path '{}': {e}", dest.display()));
+            .map_err(|e| format!("cannot access report path '{}': {e}", path.display()))?;
+        Ok(ReportFileId::Canonical(canon))
     }
-    let file_name = abs
-        .file_name()
-        .ok_or_else(|| format!("invalid report file path '{}'", dest.display()))?;
-    let parent = abs
-        .parent()
-        .ok_or_else(|| format!("invalid parent directory for '{}'", dest.display()))?;
-    let canon_parent = parent
-        .canonicalize()
-        .map_err(|e| format!("cannot access report directory '{}': {e}", parent.display()))?;
-    Ok(canon_parent.join(file_name))
 }
 
 fn create_temp_file_near(dest: &Path, idx: usize) -> Result<(PathBuf, File), String> {
@@ -721,66 +749,161 @@ fn create_temp_file_near(dest: &Path, idx: usize) -> Result<(PathBuf, File), Str
     ))
 }
 
+struct ValidatedCandidate {
+    staged: StagedReport,
+    file_id: ReportFileId,
+    pre_existing: bool,
+}
+
 fn prepare_staged_reports(
     raw_specs: &[String],
     registry: &DefaultReporterRegistry,
 ) -> Result<Vec<StagedReport>, String> {
-    let mut parsed = Vec::with_capacity(raw_specs.len());
-    let mut seen_keys = HashSet::new();
+    let mut candidates: Vec<ValidatedCandidate> = Vec::with_capacity(raw_specs.len());
+    let mut created_probes: Vec<PathBuf> = Vec::new();
+    let mut id_counts: HashMap<ReportFileId, usize> = HashMap::new();
+    let mut first_error: Option<String> = None;
+    let mut set_err = |msg: String| {
+        if first_error.is_none() {
+            first_error = Some(msg);
+        }
+    };
 
-    for spec in raw_specs {
-        let (fmt_raw, path_raw) = spec
-            .split_once('=')
-            .ok_or_else(|| format!("invalid --report '{spec}': expected FORMAT=PATH"))?;
+    for (idx, spec) in raw_specs.iter().enumerate() {
+        let Some((fmt_raw, path_raw)) = spec.split_once('=') else {
+            set_err(format!("invalid --report '{spec}': expected FORMAT=PATH"));
+            continue;
+        };
         let fmt = fmt_raw.trim().to_ascii_lowercase();
         if fmt.is_empty() {
-            return Err(format!("invalid --report '{spec}': empty format"));
+            set_err(format!("invalid --report '{spec}': empty format"));
+            continue;
         }
         if path_raw.is_empty() {
-            return Err(format!("invalid --report '{spec}': empty path"));
+            set_err(format!("invalid --report '{spec}': empty path"));
+            continue;
         }
         if registry
             .create(&fmt, Box::new(std::io::sink()), &ReporterOptions::default())
             .is_err()
         {
-            return Err(format!("unknown report format '{fmt}' in --report"));
+            set_err(format!("unknown report format '{fmt}' in --report"));
+            continue;
         }
+
         let dest = PathBuf::from(path_raw);
-        let key = canonical_report_key(&dest)?;
-        if !seen_keys.insert(key) {
-            return Err(format!(
+        let (file_id, pre_existing) = match std::fs::symlink_metadata(&dest) {
+            Ok(lmeta) => {
+                if lmeta.file_type().is_symlink() {
+                    set_err(format!(
+                        "report path '{}' is a symlink (symlinks are not allowed as --report targets)",
+                        dest.display()
+                    ));
+                    continue;
+                }
+                if lmeta.is_dir() {
+                    set_err(format!("report path '{}' is a directory", dest.display()));
+                    continue;
+                }
+                if !lmeta.file_type().is_file() {
+                    set_err(format!(
+                        "report path '{}' is not a regular file",
+                        dest.display()
+                    ));
+                    continue;
+                }
+                if let Err(e) = OpenOptions::new().write(true).open(&dest) {
+                    set_err(format!(
+                        "cannot write report file '{}': {e}",
+                        dest.display()
+                    ));
+                    continue;
+                }
+                match file_identity(&dest) {
+                    Ok(fid) => (fid, true),
+                    Err(e) => {
+                        set_err(e);
+                        continue;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match OpenOptions::new().write(true).create_new(true).open(&dest) {
+                    Ok(probe) => {
+                        drop(probe);
+                        created_probes.push(dest.clone());
+                        match file_identity(&dest) {
+                            Ok(fid) => (fid, false),
+                            Err(err) => {
+                                set_err(err);
+                                continue;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        set_err(format!(
+                            "cannot create report file '{}': {err}",
+                            dest.display()
+                        ));
+                        continue;
+                    }
+                }
+            }
+            Err(e) => {
+                set_err(format!(
+                    "cannot access report path '{}': {e}",
+                    dest.display()
+                ));
+                continue;
+            }
+        };
+
+        let count_entry = id_counts.entry(file_id.clone()).or_insert(0);
+        *count_entry += 1;
+        if *count_entry > 1 {
+            set_err(format!(
                 "duplicate --report destination file '{}'",
                 dest.display()
             ));
+            continue;
         }
-        if dest.exists() {
-            OpenOptions::new()
-                .write(true)
-                .open(&dest)
-                .map_err(|e| format!("cannot write report file '{}': {e}", dest.display()))?;
-        }
-        parsed.push((fmt, dest));
-    }
 
-    let mut staged: Vec<StagedReport> = Vec::with_capacity(parsed.len());
-    for (idx, (format, dest)) in parsed.into_iter().enumerate() {
-        match create_temp_file_near(&dest, idx) {
-            Ok((tmp_path, file)) => staged.push(StagedReport {
-                format,
+        let (tmp_path, file) = match create_temp_file_near(&dest, idx) {
+            Ok(pair) => pair,
+            Err(err) => {
+                set_err(err);
+                continue;
+            }
+        };
+
+        candidates.push(ValidatedCandidate {
+            staged: StagedReport {
+                format: fmt,
                 dest,
                 tmp_path,
                 writer: Some(Arc::new(Mutex::new(BufWriter::new(file)))),
-            }),
-            Err(err) => {
-                for item in &mut staged {
-                    item.writer.take();
-                    let _ = std::fs::remove_file(&item.tmp_path);
-                }
-                return Err(err);
+            },
+            file_id,
+            pre_existing,
+        });
+    }
+
+    for probe in &created_probes {
+        let _ = std::fs::remove_file(probe);
+    }
+
+    if let Some(err) = first_error {
+        for cand in &mut candidates {
+            cand.staged.writer.take();
+            let _ = std::fs::remove_file(&cand.staged.tmp_path);
+            if cand.pre_existing && id_counts.get(&cand.file_id).copied().unwrap_or(0) == 1 {
+                let _ = std::fs::remove_file(&cand.staged.dest);
             }
         }
+        return Err(err);
     }
-    Ok(staged)
+
+    Ok(candidates.into_iter().map(|c| c.staged).collect())
 }
 
 fn commit_staged_reports(staged: &mut [StagedReport]) -> Result<(), String> {

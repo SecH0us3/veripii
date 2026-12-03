@@ -3098,6 +3098,345 @@ fn stage3_report_flag_writes_multiple_reports_and_errors_cleanly() {
                 .unwrap();
             assert_eq!(ro_res.status.code(), Some(2));
             let _ = std::fs::set_permissions(&ro_out, std::fs::Permissions::from_mode(0o644));
+            assert_eq!(std::fs::read_to_string(&ro_out).unwrap(), "keep");
         }
     }
+}
+
+#[test]
+fn stage3_report_exit2_cleans_stale_files_and_preserves_invalid_targets() {
+    let dir = tempdir().unwrap();
+    let pan_str = ["45320151", "12830366"].concat();
+    let clean = dir.path().join("clean.txt");
+    std::fs::write(&clean, format!("ok\ncard={pan_str}\n")).unwrap();
+
+    // 1. Missing --config after valid --report removes pre-existing valid report
+    let stale_cfg = dir.path().join("stale_cfg.json");
+    std::fs::write(&stale_cfg, "STALE_CFG").unwrap();
+    let out_cfg = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--config",
+            "does_not_exist.toml",
+            "--report",
+            "json=stale_cfg.json",
+            "scan",
+            "fs",
+            "clean.txt",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_cfg.status.code(), Some(2));
+    assert!(
+        !stale_cfg.exists(),
+        "stale report must be removed when --config fails with exit 2"
+    );
+
+    // 2. Second --report unwritable (missing parent dir) removes first stale report
+    let stale_unw = dir.path().join("stale_unw.json");
+    std::fs::write(&stale_unw, "STALE_UNW").unwrap();
+    let out_unw = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--report",
+            "json=stale_unw.json",
+            "--report",
+            "sarif=missing_dir/out.sarif",
+            "scan",
+            "fs",
+            "clean.txt",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_unw.status.code(), Some(2));
+    assert!(
+        !stale_unw.exists(),
+        "first valid stale report must be removed when second --report fails"
+    );
+    assert!(!dir.path().join("missing_dir").exists());
+
+    // 3. Second --report is a directory -> removes first stale report, keeps directory
+    let stale_dir_case = dir.path().join("stale_dir_case.json");
+    let sub_dir = dir.path().join("sub_dir");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    std::fs::write(&stale_dir_case, "STALE_DIR").unwrap();
+    let out_dir_case = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--report",
+            "json=stale_dir_case.json",
+            "--report",
+            "sarif=sub_dir",
+            "scan",
+            "fs",
+            "clean.txt",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_dir_case.status.code(), Some(2));
+    assert!(!stale_dir_case.exists());
+    assert!(sub_dir.is_dir(), "directory target must not be removed");
+
+    // 4. Pre-existing duplicate destination pair -> both are part of invalid duplicate, keep intact
+    let dup_existing = dir.path().join("dup_existing.json");
+    std::fs::write(&dup_existing, "KEEP_DUP").unwrap();
+    let out_dup = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--report",
+            "json=dup_existing.json",
+            "--report",
+            "sarif=./dup_existing.json",
+            "scan",
+            "fs",
+            "clean.txt",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_dup.status.code(), Some(2));
+    assert_eq!(
+        std::fs::read_to_string(&dup_existing).unwrap(),
+        "KEEP_DUP",
+        "duplicate target must remain untouched"
+    );
+
+    // 5. Second --report is read-only pre-existing file (non-root Unix) -> removes first, keeps read-only
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ro_probe = dir.path().join("ro_perm_probe");
+        std::fs::write(&ro_probe, "x").unwrap();
+        std::fs::set_permissions(&ro_probe, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let can_bypass = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&ro_probe)
+            .is_ok();
+        let _ = std::fs::set_permissions(&ro_probe, std::fs::Permissions::from_mode(0o644));
+        if !can_bypass {
+            let stale_first = dir.path().join("stale_first.json");
+            let ro_second = dir.path().join("ro_second.sarif");
+            std::fs::write(&stale_first, "STALE_FIRST").unwrap();
+            std::fs::write(&ro_second, "KEEP_RO").unwrap();
+            std::fs::set_permissions(&ro_second, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let res = veripii_cmd()
+                .current_dir(dir.path())
+                .args([
+                    "--report",
+                    "json=stale_first.json",
+                    "--report",
+                    "sarif=ro_second.sarif",
+                    "scan",
+                    "fs",
+                    "clean.txt",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(res.status.code(), Some(2));
+            assert!(
+                !stale_first.exists(),
+                "valid stale report must be removed when second report lacks write permissions"
+            );
+            let _ = std::fs::set_permissions(&ro_second, std::fs::Permissions::from_mode(0o644));
+            assert_eq!(std::fs::read_to_string(&ro_second).unwrap(), "KEEP_RO");
+        }
+    }
+}
+
+#[test]
+fn stage3_report_duplicate_detection_by_file_identity_and_symlinks() {
+    let dir = tempdir().unwrap();
+    let clean = dir.path().join("clean.txt");
+    std::fs::write(&clean, "clean line\n").unwrap();
+
+    // Case-insensitive duplicate detection (e.g. APFS on macOS, NTFS on Windows)
+    let case_probe_upper = dir.path().join("CaseProbeTmp.txt");
+    let case_probe_lower = dir.path().join("caseprobetmp.txt");
+    std::fs::write(&case_probe_upper, "x").unwrap();
+    let is_case_insensitive = case_probe_lower.exists();
+    let _ = std::fs::remove_file(&case_probe_upper);
+
+    if is_case_insensitive {
+        // Neither exists -> exit 2, zero leftover empty/temp files
+        let out_new = veripii_cmd()
+            .current_dir(dir.path())
+            .args([
+                "--report",
+                "json=Ca.json",
+                "--report",
+                "sarif=ca.json",
+                "scan",
+                "fs",
+                "clean.txt",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out_new.status.code(), Some(2));
+        assert!(
+            !dir.path().join("Ca.json").exists() && !dir.path().join("ca.json").exists(),
+            "case-insensitive duplicate probe must leave no empty file behind"
+        );
+
+        // Pre-existing Ca.json -> exit 2, Ca.json preserved as invalid duplicate target
+        std::fs::write(dir.path().join("Ca.json"), "KEEP_CA").unwrap();
+        let out_ex = veripii_cmd()
+            .current_dir(dir.path())
+            .args([
+                "--report",
+                "json=Ca.json",
+                "--report",
+                "sarif=ca.json",
+                "scan",
+                "fs",
+                "clean.txt",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out_ex.status.code(), Some(2));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("Ca.json")).unwrap(),
+            "KEEP_CA"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let real_dir = dir.path().join("real_dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let dir_link = dir.path().join("dir_link");
+        symlink(&real_dir, &dir_link).unwrap();
+
+        // Nonexistent target accessed both via symlinked parent dir and real parent dir -> exit 2, clean
+        let out_sl_parent = veripii_cmd()
+            .current_dir(dir.path())
+            .args([
+                "--report",
+                "json=dir_link/new.json",
+                "--report",
+                "sarif=real_dir/new.json",
+                "scan",
+                "fs",
+                "clean.txt",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out_sl_parent.status.code(), Some(2));
+        assert!(!real_dir.join("new.json").exists());
+
+        // Pre-existing hardlink duplicate -> exit 2, both hardlinks untouched
+        let h1 = dir.path().join("h1.json");
+        let h2 = dir.path().join("h2.json");
+        std::fs::write(&h1, "KEEP_HL").unwrap();
+        std::fs::hard_link(&h1, &h2).unwrap();
+        let out_hl = veripii_cmd()
+            .current_dir(dir.path())
+            .args([
+                "--report",
+                "json=h1.json",
+                "--report",
+                "sarif=h2.json",
+                "scan",
+                "fs",
+                "clean.txt",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out_hl.status.code(), Some(2));
+        assert_eq!(std::fs::read_to_string(&h1).unwrap(), "KEEP_HL");
+        assert_eq!(std::fs::read_to_string(&h2).unwrap(), "KEEP_HL");
+
+        // Direct symlink target (live & dangling) -> rejected with exit 2, never replaced or deleted
+        let target_file = dir.path().join("sym_target.json");
+        std::fs::write(&target_file, "KEEP_SYM_TARGET").unwrap();
+        let sym_file = dir.path().join("sym_out.json");
+        symlink(&target_file, &sym_file).unwrap();
+
+        let valid_stale = dir.path().join("valid_before_sym.json");
+        std::fs::write(&valid_stale, "STALE").unwrap();
+
+        let out_sym = veripii_cmd()
+            .current_dir(dir.path())
+            .args([
+                "--report",
+                "json=valid_before_sym.json",
+                "--report",
+                "sarif=sym_out.json",
+                "scan",
+                "fs",
+                "clean.txt",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out_sym.status.code(), Some(2));
+        assert!(
+            std::fs::symlink_metadata(&sym_file)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink target must remain a symlink (never replaced)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target_file).unwrap(),
+            "KEEP_SYM_TARGET"
+        );
+        assert!(
+            !valid_stale.exists(),
+            "valid stale report paired with symlink error must be removed"
+        );
+
+        let dangling = dir.path().join("dangling_out.json");
+        symlink(dir.path().join("does_not_exist.json"), &dangling).unwrap();
+        let out_dang = veripii_cmd()
+            .current_dir(dir.path())
+            .args([
+                "--report",
+                "json=dangling_out.json",
+                "scan",
+                "fs",
+                "clean.txt",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out_dang.status.code(), Some(2));
+        assert!(
+            std::fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stage3_unix_preserves_backslash_in_filenames() {
+    let dir = tempdir().unwrap();
+    let pan_str = ["45320151", "12830366"].concat();
+    let sub = dir.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let file_with_bs = sub.join(r"a\b.txt");
+    std::fs::write(&file_with_bs, format!("card={pan_str}\n")).unwrap();
+
+    let gh = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["--format", "github", "scan", "fs", "./sub"])
+        .output()
+        .unwrap();
+    assert_eq!(gh.status.code(), Some(1));
+    let gh_str = String::from_utf8_lossy(&gh.stdout);
+    assert!(
+        gh_str.contains(r"file=sub/a\b.txt,"),
+        "expected literal backslash preserved in github output, got: {gh_str}"
+    );
+    assert!(gh_str.contains(r"in sub/a\b.txt:1"));
+
+    let cq = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["--format", "gitlab-codequality", "scan", "fs", "./sub"])
+        .output()
+        .unwrap();
+    assert_eq!(cq.status.code(), Some(1));
+    let arr: serde_json::Value = serde_json::from_slice(&cq.stdout).unwrap();
+    assert_eq!(arr[0]["location"]["path"], r"sub/a\b.txt");
 }

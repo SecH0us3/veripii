@@ -1,6 +1,24 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
+unset GITHUB_TOKEN
+
+sanitize_path() {
+  local cleaned=""
+  local entry
+  local -a entries
+  IFS=':' read -r -a entries <<< "${PATH:-}"
+  for entry in "${entries[@]}"; do
+    case "${entry}" in
+      /*|[A-Za-z]:/*|[A-Za-z]:\\*)
+        cleaned="${cleaned:+${cleaned}:}${entry}"
+        ;;
+    esac
+  done
+  export PATH="${cleaned}"
+}
+sanitize_path
+
 : "${VERIPII_BIN:?VERIPII_BIN is required}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

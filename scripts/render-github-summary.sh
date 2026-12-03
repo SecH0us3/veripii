@@ -1,11 +1,86 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+unset GITHUB_TOKEN
+ORIG_PWD="$(pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+sanitize_path() {
+  local cleaned=""
+  local entry
+  local -a entries
+  IFS=':' read -r -a entries <<< "${PATH:-}"
+  for entry in "${entries[@]}"; do
+    case "${entry}" in
+      /*|[A-Za-z]:/*|[A-Za-z]:\\*)
+        cleaned="${cleaned:+${cleaned}:}${entry}"
+        ;;
+    esac
+  done
+  export PATH="${cleaned}"
+}
+sanitize_path
+
+HAS_BASE_DIR=0
+EXPECT_VAL=0
+PASS_THROUGH=0
+ARGS=()
+for arg in "$@"; do
+  if [ "${EXPECT_VAL}" -eq 1 ]; then
+    ARGS+=("${arg}")
+    EXPECT_VAL=0
+    continue
+  fi
+  if [ "${PASS_THROUGH}" -eq 0 ]; then
+    case "${arg}" in
+      --)
+        PASS_THROUGH=1
+        ARGS+=("${arg}")
+        continue
+        ;;
+      --base-dir)
+        HAS_BASE_DIR=1
+        ARGS+=("${arg}")
+        EXPECT_VAL=1
+        continue
+        ;;
+      --base-dir=*)
+        HAS_BASE_DIR=1
+        ARGS+=("${arg}")
+        continue
+        ;;
+      --mode|--max-bytes|--existing-bytes)
+        ARGS+=("${arg}")
+        EXPECT_VAL=1
+        continue
+        ;;
+      --mode=*|--max-bytes=*|--existing-bytes=*|--count-findings|-h|--help)
+        ARGS+=("${arg}")
+        continue
+        ;;
+    esac
+  fi
+  case "${arg}" in
+    /*|[A-Za-z]:/*|[A-Za-z]:\\*)
+      ARGS+=("${arg}")
+      ;;
+    *)
+      ARGS+=("${ORIG_PWD}/${arg}")
+      ;;
+  esac
+done
+
+if [ "${HAS_BASE_DIR}" -eq 0 ]; then
+  ARGS+=("--base-dir" "${ORIG_PWD}")
+fi
+
+cd "${SCRIPT_DIR}"
+
 find_python() {
   local candidate
   for candidate in python3 python; do
     if command -v "${candidate}" >/dev/null 2>&1; then
-      if "${candidate}" -c 'import json, sys' >/dev/null 2>&1; then
+      if "${candidate}" -I -c 'import json, sys' >/dev/null 2>&1; then
         printf '%s\n' "${candidate}"
         return 0
       fi
@@ -19,7 +94,7 @@ PYTHON_BIN="$(find_python)" || {
   exit 2
 }
 
-exec "${PYTHON_BIN}" - "$@" <<'PYEOF'
+exec "${PYTHON_BIN}" -I - ${ARGS[@]+"${ARGS[@]}"} <<'PYEOF'
 import argparse
 import json
 import os
@@ -82,10 +157,10 @@ def escape_md_html(text: str) -> str:
     return "".join(out)
 
 
-def normalize_display_path(raw_path: str) -> str:
+def normalize_display_path(raw_path: str, base_dir: str) -> str:
     if raw_path.startswith("<") and raw_path.endswith(">"):
         return raw_path
-    cwd = os.getcwd()
+    cwd = base_dir
     try:
         canon_cwd = os.path.realpath(cwd)
     except OSError:
@@ -105,7 +180,7 @@ def normalize_display_path(raw_path: str) -> str:
                     candidate = rel2
             except ValueError:
                 pass
-    slash = candidate.replace("\\", "/")
+    slash = candidate.replace("\\", "/") if os.name == "nt" else candidate
     has_leading_slash = slash.startswith("/")
     parts = [seg for seg in slash.split("/") if seg not in ("", ".")]
     if not parts:
@@ -127,7 +202,7 @@ def truncate_utf8_bytes(s: str, max_bytes: int) -> str:
     return raw[:max_bytes].decode("utf-8", errors="ignore")
 
 
-def active_findings_and_counts(data: dict) -> tuple[list[dict], int, int, int]:
+def active_findings_and_counts(data: dict, base_dir: str) -> tuple[list[dict], int, int, int]:
     raw_findings = data.get("findings") or []
     active = []
     hb = b = w = 0
@@ -142,7 +217,7 @@ def active_findings_and_counts(data: dict) -> tuple[list[dict], int, int, int]:
         else:
             w += 1
         loc = f.get("location") or {}
-        path = normalize_display_path(str(loc.get("path") or ""))
+        path = normalize_display_path(str(loc.get("path") or ""), base_dir)
         line = loc.get("line")
         col = loc.get("column")
         rule_id = str(f.get("rule_id") or "")
@@ -173,12 +248,12 @@ def active_findings_and_counts(data: dict) -> tuple[list[dict], int, int, int]:
     return active, hb, b, w
 
 
-def render_markdown(mode: str, data: dict, max_bytes: int, existing_bytes: int) -> str:
+def render_markdown(mode: str, data: dict, max_bytes: int, existing_bytes: int, base_dir: str) -> str:
     budget = max(0, max_bytes - max(0, existing_bytes))
     if budget == 0:
         return ""
 
-    active, hb, b, w = active_findings_and_counts(data)
+    active, hb, b, w = active_findings_and_counts(data, base_dir)
     total = len(active)
     err_total = hb + b
 
@@ -266,6 +341,7 @@ def main() -> int:
     parser.add_argument("--mode", choices=["summary", "comment"], default="summary")
     parser.add_argument("--max-bytes", type=int, default=None)
     parser.add_argument("--existing-bytes", type=int, default=0)
+    parser.add_argument("--base-dir", default=os.getcwd(), help="Base working directory for path normalization")
     parser.add_argument("--count-findings", action="store_true", help="Print active findings count and exit")
     args = parser.parse_args()
 
@@ -273,7 +349,7 @@ def main() -> int:
         data = json.load(fh)
 
     if args.count_findings:
-        _, hb, b, w = active_findings_and_counts(data)
+        _, hb, b, w = active_findings_and_counts(data, args.base_dir)
         print(hb + b + w)
         return 0
 
@@ -281,7 +357,7 @@ def main() -> int:
     if max_bytes is None:
         max_bytes = DEFAULT_COMMENT_MAX_BYTES if args.mode == "comment" else DEFAULT_SUMMARY_MAX_BYTES
 
-    rendered = render_markdown(args.mode, data, max_bytes, args.existing_bytes)
+    rendered = render_markdown(args.mode, data, max_bytes, args.existing_bytes, args.base_dir)
     sys.stdout.buffer.write(rendered.encode("utf-8"))
     return 0
 
