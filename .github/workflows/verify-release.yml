@@ -1,0 +1,170 @@
+name: Verify Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag to verify (e.g. v0.2.0-rc.1 or v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify-action:
+    name: Verify Action (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+          - macos-26
+          - windows-2025
+          - windows-11-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Prepare clean commit and push event for scan ci
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "veripii-verify"
+          git config user.email "verify@example.invalid"
+          BEFORE_SHA="$(git rev-parse HEAD)"
+          printf 'hello clean release verification\n' > verify_clean.txt
+          git add verify_clean.txt
+          git commit -m "test: clean file for release verification"
+          AFTER_SHA="$(git rev-parse HEAD)"
+          [ -n "${GITHUB_EVENT_PATH:-}" ] || { echo "GITHUB_EVENT_PATH is not set" >&2; exit 2; }
+          printf '{"before":"%s","after":"%s"}\n' "${BEFORE_SHA}" "${AFTER_SHA}" > "${GITHUB_EVENT_PATH}"
+
+      - name: Run Action on clean commit
+        id: clean_scan
+        uses: ./
+        with:
+          version: ${{ inputs.version }}
+          format: human
+          upload-sarif: "false"
+
+      - name: Assert clean scan outputs
+        shell: bash
+        env:
+          CLEAN_EXIT: ${{ steps.clean_scan.outputs.exit-code }}
+          CLEAN_FINDINGS: ${{ steps.clean_scan.outputs.findings }}
+        run: |
+          set -euo pipefail
+          [ "${CLEAN_EXIT}" = "0" ] || { echo "Expected exit-code=0, got '${CLEAN_EXIT}'" >&2; exit 1; }
+          [ "${CLEAN_FINDINGS}" = "0" ] || { echo "Expected findings=0, got '${CLEAN_FINDINGS}'" >&2; exit 1; }
+
+      - name: Prepare synthetic card commit and push event for scan ci
+        shell: bash
+        run: |
+          set -euo pipefail
+          BEFORE_SHA="$(git rev-parse HEAD)"
+          printf 'card=%s%s\n' "45320151" "12830366" > verify_card.txt
+          git add verify_card.txt
+          git commit -m "test: synthetic card for release verification"
+          AFTER_SHA="$(git rev-parse HEAD)"
+          [ -n "${GITHUB_EVENT_PATH:-}" ] || { echo "GITHUB_EVENT_PATH is not set" >&2; exit 2; }
+          printf '{"before":"%s","after":"%s"}\n' "${BEFORE_SHA}" "${AFTER_SHA}" > "${GITHUB_EVENT_PATH}"
+
+      - name: Run Action on synthetic card commit (expect exit 1)
+        id: card_scan
+        continue-on-error: true
+        uses: ./
+        with:
+          version: ${{ inputs.version }}
+          format: sarif
+          upload-sarif: "false"
+          sarif-file: verify-card.sarif
+
+      - name: Assert synthetic card scan outputs and SARIF file
+        shell: bash
+        env:
+          CARD_EXIT: ${{ steps.card_scan.outputs.exit-code }}
+          CARD_FINDINGS: ${{ steps.card_scan.outputs.findings }}
+          CARD_REPORT: ${{ steps.card_scan.outputs.report-path }}
+        run: |
+          set -euo pipefail
+          [ "${CARD_EXIT}" = "1" ] || { echo "Expected exit-code=1, got '${CARD_EXIT}'" >&2; exit 1; }
+          [ -n "${CARD_FINDINGS}" ] && [ "${CARD_FINDINGS}" -ge 1 ] || { echo "Expected findings >= 1, got '${CARD_FINDINGS}'" >&2; exit 1; }
+          [ "${CARD_REPORT}" = "verify-card.sarif" ] || { echo "Expected report-path=verify-card.sarif, got '${CARD_REPORT}'" >&2; exit 1; }
+          [ -s "verify-card.sarif" ] || { echo "Expected non-empty verify-card.sarif" >&2; exit 1; }
+
+  verify-alpine-musl:
+    name: Verify musl Binary in Alpine (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Download and verify musl release binary
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INSTALL_DIR: ${{ runner.temp }}/veripii-musl
+        run: |
+          set -euo pipefail
+          BIN="$(bash scripts/install-verified-release.sh)"
+          docker run --rm \
+            --entrypoint "" \
+            -v "${BIN}:/usr/local/bin/veripii:ro" \
+            alpine/git:v2.47.2@sha256:062a01ad7a0eb17cff382bc5e26086b4d710e56dfdfdf001109a49b6d9bd378c \
+            /usr/local/bin/veripii --version
+
+  verify-gitlab-template:
+    name: Verify GitLab Template Install in Alpine
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run GitLab template install steps in pinned alpine/git container
+        env:
+          VERIPII_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          IMAGE="$(bash scripts/extract-gitlab-install.sh --image)"
+          INSTALL_SCRIPT="${RUNNER_TEMP}/gitlab-install.sh"
+          {
+            bash scripts/extract-gitlab-install.sh --script
+            printf '\nveripii --version\n'
+          } > "${INSTALL_SCRIPT}"
+          chmod 0644 "${INSTALL_SCRIPT}"
+          docker run --rm \
+            --entrypoint "" \
+            -w /tmp \
+            -e VERIPII_VERSION="${VERIPII_VERSION}" \
+            -v "${INSTALL_SCRIPT}:/run-gitlab-install.sh:ro" \
+            "${IMAGE}" \
+            sh -eu /run-gitlab-install.sh
+
+  verify-docker-signature:
+    name: Verify Docker Image Cosign Signature
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Verify GHCR image signature
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          IMAGE_TAG="${INPUT_VERSION#v}"
+          IMAGE_NAME="$(echo "ghcr.io/${REPO}" | tr '[:upper:]' '[:lower:]')"
+          cosign verify \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            --certificate-identity "https://github.com/${REPO}/.github/workflows/release.yml@refs/tags/${INPUT_VERSION}" \
+            "${IMAGE_NAME}:${IMAGE_TAG}"

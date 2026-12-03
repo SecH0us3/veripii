@@ -162,16 +162,34 @@ if [ "${EXT}" = "tar.gz" ]; then
     exit 2
   }
 else
-  if command -v unzip >/dev/null 2>&1; then
+  if command -v powershell.exe >/dev/null 2>&1; then
+    WIN_ARCHIVE_PATH="${ARCHIVE_PATH}"
+    WIN_TMP_DIR="${TMP_DIR}"
+    if command -v cygpath >/dev/null 2>&1; then
+      WIN_ARCHIVE_PATH="$(cygpath -w "${ARCHIVE_PATH}")"
+      WIN_TMP_DIR="$(cygpath -w "${TMP_DIR}")"
+    fi
+    VERIPII_ZIP_SRC="${WIN_ARCHIVE_PATH}" \
+    VERIPII_ZIP_DST="${WIN_TMP_DIR}" \
+      powershell.exe -NoProfile -Command '$ErrorActionPreference = "Stop"; Expand-Archive -LiteralPath $env:VERIPII_ZIP_SRC -DestinationPath $env:VERIPII_ZIP_DST -Force' || {
+        echo "Failed to extract ${ARCHIVE}" >&2
+        exit 2
+      }
+  elif command -v unzip >/dev/null 2>&1; then
     unzip -q "${ARCHIVE_PATH}" -d "${TMP_DIR}" || {
       echo "Failed to extract ${ARCHIVE}" >&2
       exit 2
     }
+  elif command -v pwsh >/dev/null 2>&1; then
+    VERIPII_ZIP_SRC="${ARCHIVE_PATH}" \
+    VERIPII_ZIP_DST="${TMP_DIR}" \
+      pwsh -NoProfile -Command '$ErrorActionPreference = "Stop"; Expand-Archive -LiteralPath $env:VERIPII_ZIP_SRC -DestinationPath $env:VERIPII_ZIP_DST -Force' || {
+        echo "Failed to extract ${ARCHIVE}" >&2
+        exit 2
+      }
   else
-    powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '${ARCHIVE_PATH}' -DestinationPath '${TMP_DIR}' -Force" || {
-      echo "Failed to extract ${ARCHIVE}" >&2
-      exit 2
-    }
+    echo "Neither powershell.exe, unzip, nor pwsh is available to extract ${ARCHIVE}" >&2
+    exit 2
   fi
 fi
 
