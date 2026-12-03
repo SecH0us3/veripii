@@ -533,4 +533,424 @@ if grep -qF "GITHUB_EVENT_PATH=" "${VERIFY_WF}"; then
 fi
 pass "verify-release.yml: uses GitLab extractor and writes directly to GITHUB_EVENT_PATH"
 
+# --- Stage 3 Action, Summary, GitLab Template, and PR Comment Tests ---
+RENDER_SUMMARY="${ROOT_DIR}/scripts/render-github-summary.sh"
+POST_COMMENT="${ROOT_DIR}/scripts/post-pr-comment.sh"
+GITLAB_TPL_FILE="${ROOT_DIR}/templates/gitlab/veripii.gitlab-ci.yml"
+ACTION_FILE="${ROOT_DIR}/action.yml"
+
+find_python() {
+  local candidate
+  for candidate in python3 python; do
+    if command -v "${candidate}" >/dev/null 2>&1; then
+      if "${candidate}" -c 'import json, http.server, sys' >/dev/null 2>&1; then
+        printf '%s\n' "${candidate}"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+PYTHON_BIN="$(find_python)" || fail "Python 3 is required for Stage 3 script tests"
+
+# Check action.yml Variant A invariants and GitLab template invariants
+grep -qF 'default: "v0.1.0"' "${ACTION_FILE}" || fail "action.yml must keep default version v0.1.0"
+grep -qF 'default: "human"' "${ACTION_FILE}" || fail "action.yml must keep default format human"
+grep -qF "comment-pr:" "${ACTION_FILE}" || fail "action.yml must define comment-pr input"
+if grep -qF "pull_request_target" "${ROOT_DIR}/.github/workflows/"*.yml; then
+  fail "workflows must not use pull_request_target"
+fi
+if grep -qE '^[ ]*sarif:[ ]*veripii\.sarif' "${GITLAB_TPL_FILE}"; then
+  fail "GitLab template must not contain reports:sarif"
+fi
+grep -qF "when: always" "${GITLAB_TPL_FILE}" || fail "GitLab template must keep when: always"
+pass "action.yml & GitLab template: Variant A defaults and GitLab artifact settings preserved"
+
+# Legacy binary compatibility + strict failure on Stage 3 formats/--report without fallback
+OLD_BIN="${WORK}/old_veripii_v010"
+cat > "${OLD_BIN}" <<'EOF'
+#!/usr/bin/env bash
+for arg in "$@"; do
+  if [ "$arg" = "--help" ] || [ "$arg" = "-h" ]; then
+    cat <<'HELP'
+Usage: veripii [OPTIONS] [COMMAND]
+
+Options:
+      --format <FORMAT>  Output format [default: human] [possible values: human, jsonl, json, sarif, markdown, html]
+      --no-ai            Disable AI
+  -h, --help             Print help
+HELP
+    exit 0
+  fi
+done
+for arg in "$@"; do
+  if [ "$arg" = "--report" ]; then
+    echo "error: unexpected argument '--report'" >&2
+    exit 2
+  fi
+done
+echo "[WARN] contact.email (contact) sample.txt:1 [len=18, fp=1234567890abcdef]"
+echo "Summary: units=1 bytes=20 hard_block=0 block=0 warn=1 ai_checked=0 ai_confirmed=0 suppressed_ai=0 ignored=0 inline_allow=0 duration=1ms"
+echo "Outcome: exit=0 (reason: 1 warn findings)"
+exit 0
+EOF
+chmod +x "${OLD_BIN}"
+
+# Legacy defaults (human, no comment-pr) keep working unchanged on old binary
+GH_OLD_DEF="${WORK}/gh_old_default.txt"
+: > "${GH_OLD_DEF}"
+VERIPII_BIN="${OLD_BIN}" \
+  INPUT_FORMAT="human" \
+  INPUT_COMMENT_PR="false" \
+  GITHUB_OUTPUT="${GH_OLD_DEF}" \
+  "${SCAN_WRAPPER}" scan fs "${SCAN_FILE}" >/dev/null
+[ "$(awk -F= '$1=="exit_code"{print $2}' "${GH_OLD_DEF}")" = "0" ] || fail "legacy binary + default human failed"
+[ "$(awk -F= '$1=="findings"{print $2}' "${GH_OLD_DEF}")" = "1" ] || fail "legacy binary + default human findings mismatch"
+
+# Stage 3 features against old binary must exit 2 with clear error and no fallback
+for case_pair in \
+  "github:false" \
+  "gitlab-codequality:false" \
+  "human:true"; do
+  FMT_P="${case_pair%%:*}"
+  CPR_P="${case_pair##*:}"
+  GH_OLD_ERR="${WORK}/gh_old_${FMT_P}_${CPR_P}.txt"
+  ERR_LOG="${WORK}/old_err_${FMT_P}_${CPR_P}.log"
+  : > "${GH_OLD_ERR}"
+  VERIPII_BIN="${OLD_BIN}" \
+    INPUT_FORMAT="${FMT_P}" \
+    INPUT_COMMENT_PR="${CPR_P}" \
+    RUNNER_TEMP="${WORK}" \
+    GITHUB_OUTPUT="${GH_OLD_ERR}" \
+    "${SCAN_WRAPPER}" scan fs "${SCAN_FILE}" >/dev/null 2>"${ERR_LOG}"
+  [ "$(awk -F= '$1=="exit_code"{print $2}' "${GH_OLD_ERR}")" = "2" ] \
+    || fail "old binary (${case_pair}): expected exit_code=2"
+  grep -qi "does not support" "${ERR_LOG}" \
+    || fail "old binary (${case_pair}): expected clear unsupported error message"
+done
+pass "scan wrapper: legacy binary works with defaults and rejects unsupported Stage 3 options with exit 2"
+
+# Stage 3 real binary + Action format=github across 0, 10, 11, and 500 findings
+PAN_STR="45320151""12830366"
+EMAIL_STR="alice@acme-corp.io"
+NAME_STR="Michael Johnson"
+
+S3_ZERO="${WORK}/s3_zero.txt"
+printf 'fn clean() {}\n' > "${S3_ZERO}"
+S3_TEN="${WORK}/s3_ten.txt"
+: > "${S3_TEN}"
+for _ in $(seq 1 10); do
+  printf 'card=%s\n' "${PAN_STR}" >> "${S3_TEN}"
+done
+S3_ELEVEN="${WORK}/s3_eleven.txt"
+: > "${S3_ELEVEN}"
+for _ in $(seq 1 11); do
+  printf 'card=%s\n' "${PAN_STR}" >> "${S3_ELEVEN}"
+done
+S3_PRIORITY="${WORK}/s3_priority.txt"
+: > "${S3_PRIORITY}"
+for _ in $(seq 1 10); do
+  printf '%s %s\n' "${NAME_STR}" "${EMAIL_STR}" >> "${S3_PRIORITY}"
+done
+printf 'card=%s\n' "${PAN_STR}" >> "${S3_PRIORITY}"
+S3_FIVEHUNDRED="${WORK}/s3_500.txt"
+: > "${S3_FIVEHUNDRED}"
+for _ in $(seq 1 250); do
+  printf '%s card=%s\n' "${EMAIL_STR}" "${PAN_STR}" >> "${S3_FIVEHUNDRED}"
+done
+
+run_github_case() {
+  local label="$1"
+  local target_file="$2"
+  local exp_rc="$3"
+  local exp_cnt="$4"
+  local gh_out="${WORK}/gh_s3_${label}.out"
+  local gh_sum="${WORK}/gh_s3_${label}.summary.md"
+  local stdout_f="${WORK}/gh_s3_${label}.stdout"
+  : > "${gh_out}"
+  : > "${gh_sum}"
+  VERIPII_BIN="${VERIPII_BIN}" \
+    INPUT_FORMAT="github" \
+    INPUT_AI="false" \
+    INPUT_COMMENT_PR="true" \
+    RUNNER_TEMP="${WORK}" \
+    GITHUB_OUTPUT="${gh_out}" \
+    GITHUB_STEP_SUMMARY="${gh_sum}" \
+    "${SCAN_WRAPPER}" scan fs "${target_file}" > "${stdout_f}" 2>/dev/null
+  local got_rc got_cnt sum_json
+  got_rc="$(awk -F= '$1=="exit_code"{print $2}' "${gh_out}")"
+  got_cnt="$(awk -F= '$1=="findings"{print $2}' "${gh_out}")"
+  sum_json="$(awk -F= '$1=="summary_json_path"{print $2}' "${gh_out}")"
+  [ "${got_rc}" = "${exp_rc}" ] || fail "github (${label}): expected exit_code=${exp_rc}, got '${got_rc}'"
+  [ "${got_cnt}" = "${exp_cnt}" ] || fail "github (${label}): expected findings=${exp_cnt}, got '${got_cnt}'"
+  [ -n "${sum_json}" ] && [ -s "${sum_json}" ] || fail "github (${label}): missing summary_json_path"
+  if grep -qF "${PAN_STR}" "${stdout_f}" || grep -qF "${PAN_STR}" "${gh_sum}"; then
+    fail "github (${label}): raw card leaked into annotations or summary!"
+  fi
+  if grep -qF "${EMAIL_STR}" "${stdout_f}" || grep -qF "${EMAIL_STR}" "${gh_sum}"; then
+    fail "github (${label}): raw email leaked into annotations or summary!"
+  fi
+  if grep -qF "${NAME_STR}" "${stdout_f}" || grep -qF "${NAME_STR}" "${gh_sum}"; then
+    fail "github (${label}): raw name leaked into annotations or summary!"
+  fi
+}
+
+run_github_case "0" "${S3_ZERO}" "0" "0"
+grep -qF "No PII/PCI findings detected." "${WORK}/gh_s3_0.summary.md" \
+  || fail "github (0): summary should state clean"
+
+run_github_case "10" "${S3_TEN}" "1" "10"
+[ "$(grep -c '^::error ' "${WORK}/gh_s3_10.stdout")" -eq 10 ] || fail "github (10): expected 10 ::error annotations"
+
+run_github_case "11" "${S3_ELEVEN}" "1" "11"
+[ "$(grep -c '^::error ' "${WORK}/gh_s3_11.stdout")" -eq 10 ] || fail "github (11): expected 10 ::error annotations"
+
+run_github_case "priority" "${S3_PRIORITY}" "1" "31"
+[ "$(grep -c '^::error ' "${WORK}/gh_s3_priority.stdout")" -eq 10 ] || fail "github (priority): expected 10 ::error annotations"
+[ "$(grep -c '^::warning ' "${WORK}/gh_s3_priority.stdout")" -eq 10 ] || fail "github (priority): expected 10 ::warning annotations"
+grep -q '^::error .*\[HARD_BLOCK\] pci\.pan' "${WORK}/gh_s3_priority.stdout" \
+  || fail "github (priority): expected HardBlock prioritized into top 10 errors"
+
+run_github_case "500" "${S3_FIVEHUNDRED}" "1" "500"
+[ "$(grep -c '^::error ' "${WORK}/gh_s3_500.stdout")" -eq 10 ] || fail "github (500): expected 10 ::error annotations"
+[ "$(grep -c '^::warning ' "${WORK}/gh_s3_500.stdout")" -eq 10 ] || fail "github (500): expected 10 ::warning annotations"
+grep -qF 'active=500' "${WORK}/gh_s3_500.summary.md" || fail "github (500): summary missing active=500"
+
+# Also check gitlab-codequality findings count in run-action-scan.sh on 0 and 500
+for gq_case in "0:${S3_ZERO}:0" "500:${S3_FIVEHUNDRED}:1"; do
+  GQ_EXP="${gq_case%%:*}"
+  REST="${gq_case#*:}"
+  GQ_FILE="${REST%%:*}"
+  GQ_RC="${REST##*:}"
+  GH_GQ="${WORK}/gh_gq_${GQ_EXP}.out"
+  : > "${GH_GQ}"
+  VERIPII_BIN="${VERIPII_BIN}" \
+    INPUT_FORMAT="gitlab-codequality" \
+    GITHUB_OUTPUT="${GH_GQ}" \
+    "${SCAN_WRAPPER}" scan fs "${GQ_FILE}" >/dev/null 2>/dev/null
+  [ "$(awk -F= '$1=="exit_code"{print $2}' "${GH_GQ}")" = "${GQ_RC}" ] || fail "gitlab-codequality (${GQ_EXP}): bad exit_code"
+  [ "$(awk -F= '$1=="findings"{print $2}' "${GH_GQ}")" = "${GQ_EXP}" ] || fail "gitlab-codequality (${GQ_EXP}): bad findings count"
+done
+pass "scan wrapper: github & gitlab-codequality handle 0, 10, 11, and 500 findings with zero leaks"
+
+# Summary 1 MiB limit truncation test + malicious filename escaping in summary and comment
+JSON_500_PATH="$(awk -F= '$1=="summary_json_path"{print $2}' "${WORK}/gh_s3_500.out")"
+TRUNC_SUM="${WORK}/trunc_summary.md"
+"${RENDER_SUMMARY}" --mode summary --existing-bytes 1047800 "${JSON_500_PATH}" > "${TRUNC_SUM}"
+TRUNC_BYTES="$(wc -c < "${TRUNC_SUM}" | tr -d '[:space:]')"
+[ "${TRUNC_BYTES}" -le 776 ] || fail "summary 1 MiB cap exceeded: remaining=776, got=${TRUNC_BYTES}"
+grep -qF "not shown" "${TRUNC_SUM}" || fail "truncated summary must show count of omitted findings"
+rm -f "${JSON_500_PATH}" "${WORK}/veripii-summary."*
+
+MAL_JSON="${WORK}/malicious_report.json"
+"${PYTHON_BIN}" - "${MAL_JSON}" "${PAN_STR}" "${EMAIL_STR}" "${NAME_STR}" <<'PYEOF'
+import json, sys
+out_path, pan, email, name = sys.argv[1:5]
+mal_path = "dir/%25:a,b\n::error::inject\r<script>alert(1)</script> <!-- veripii-pr-comment --> [evil](https://evil.invalid)|`*#~!.txt"
+report = {
+    "tool": {"name": "veripii", "version": "0.2.0"},
+    "summary": {"hard_blocks": 1, "blocks": 1, "warns": 1},
+    "findings": [
+        {
+            "rule_id": "pci.pan",
+            "verdict": "HardBlock",
+            "location": {"path": mal_path, "line": 4, "column": 1},
+            "redacted": {"length": len(pan), "fingerprint": "0123456789abcdef", "preview": pan},
+        },
+        {
+            "rule_id": "contact.email",
+            "verdict": "Warn",
+            "location": {"path": mal_path, "line": 5, "column": 1},
+            "redacted": {"length": len(email), "fingerprint": "fedcba9876543210", "preview": email},
+        },
+        {
+            "rule_id": "composite.multi_pii_line",
+            "verdict": "Block",
+            "location": {"path": mal_path, "line": None, "column": None},
+            "redacted": {"length": len(name), "fingerprint": "1111222233334444", "preview": name},
+        },
+    ],
+}
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(report, fh)
+PYEOF
+
+MAL_MD="${WORK}/mal_summary.md"
+MAL_CMT="${WORK}/mal_comment.md"
+"${RENDER_SUMMARY}" --mode summary "${MAL_JSON}" > "${MAL_MD}"
+"${RENDER_SUMMARY}" --mode comment "${MAL_JSON}" > "${MAL_CMT}"
+for f_chk in "${MAL_MD}" "${MAL_CMT}"; do
+  for forbidden in "${PAN_STR}" "${EMAIL_STR}" "${NAME_STR}" "<script>" "[evil](https://evil.invalid)"; do
+    if grep -qF "${forbidden}" "${f_chk}"; then
+      fail "malicious/PII sequence '${forbidden}' leaked unescaped in ${f_chk}"
+    fi
+  done
+  grep -qF "&lt;script&gt;" "${f_chk}" || fail "HTML tags must be escaped in ${f_chk}"
+  grep -qF '&#92;n&#58;&#58;error&#58;&#58;inject' "${f_chk}" || fail "newlines/colons must be escaped in ${f_chk}"
+  grep -qF '&#91;evil&#93;&#40;https&#58;/evil.invalid&#41;&#124;&#96;' "${f_chk}" || fail "Markdown syntax must be escaped in ${f_chk}"
+done
+# Hidden marker may appear ONLY once (line 1 of comment), never inside table cells
+[ "$(grep -c '<!-- veripii-pr-comment -->' "${MAL_CMT}")" -eq 1 ] || fail "PR comment marker count must be 1"
+pass "summary & comment renderer: enforces 1 MiB cap, escapes HTML/Markdown/newlines, zero PII leak"
+
+# PR comment tests against local Python mock HTTP server
+MOCK_DIR="${WORK}/mock_github_api"
+mkdir -p "${MOCK_DIR}"
+MOCK_PORT_FILE="${MOCK_DIR}/port.txt"
+MOCK_CFG_FILE="${MOCK_DIR}/config.json"
+MOCK_LOG_FILE="${MOCK_DIR}/requests.jsonl"
+: > "${MOCK_LOG_FILE}"
+printf '{"comments": [], "write_status": 201}\n' > "${MOCK_CFG_FILE}"
+
+"${PYTHON_BIN}" - "${MOCK_PORT_FILE}" "${MOCK_CFG_FILE}" "${MOCK_LOG_FILE}" <<'PYEOF' &
+import http.server, json, signal, sys, threading
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
+port_file, cfg_file, log_file = sys.argv[1:4]
+lock = threading.Lock()
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _read_body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(n).decode("utf-8") if n > 0 else ""
+
+    def do_GET(self):
+        with lock:
+            with open(cfg_file, "r", encoding="utf-8") as fh:
+                cfg = json.load(fh)
+            with open(log_file, "a", encoding="utf-8") as lf:
+                lf.write(json.dumps({"method": "GET", "path": self.path}) + "\n")
+        if self.path.endswith("page=1") or "page=1" in self.path:
+            payload = cfg.get("comments", [])
+        else:
+            payload = []
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _handle_write(self, method):
+        raw = self._read_body()
+        parsed = json.loads(raw) if raw else {}
+        with lock:
+            with open(cfg_file, "r", encoding="utf-8") as fh:
+                cfg = json.load(fh)
+            with open(log_file, "a", encoding="utf-8") as lf:
+                lf.write(json.dumps({"method": method, "path": self.path, "body": parsed}) + "\n")
+            status = int(cfg.get("write_status", 200))
+        resp = json.dumps({"id": 901, "status": status}).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(resp)))
+        self.end_headers()
+        self.wfile.write(resp)
+
+    def do_POST(self):
+        self._handle_write("POST")
+
+    def do_PATCH(self):
+        self._handle_write("PATCH")
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w", encoding="utf-8") as fh:
+    fh.write(str(server.server_address[1]))
+server.serve_forever()
+PYEOF
+MOCK_PID=$!
+cleanup_stage3() {
+  if [ -n "${MOCK_PID:-}" ]; then
+    kill "${MOCK_PID}" >/dev/null 2>&1 || true
+    wait "${MOCK_PID}" >/dev/null 2>&1 || true
+  fi
+  rm -rf "${WORK}"
+}
+trap cleanup_stage3 EXIT
+
+for _ in $(seq 1 50); do
+  [ -s "${MOCK_PORT_FILE}" ] && break
+  sleep 0.1
+done
+MOCK_PORT="$(cat "${MOCK_PORT_FILE}")"
+[ -n "${MOCK_PORT}" ] || fail "mock GitHub API server failed to start"
+MOCK_API_URL="http://127.0.0.1:${MOCK_PORT}"
+
+PR_EVENT="${MOCK_DIR}/pr_event.json"
+printf '{"pull_request":{"number":42}}\n' > "${PR_EVENT}"
+CLEAN_JSON="${WORK}/clean_report.json"
+printf '{"tool":{"name":"veripii","version":"0.2.0"},"summary":{"hard_blocks":0,"blocks":0,"warns":0},"findings":[]}\n' > "${CLEAN_JSON}"
+
+run_comment_case() {
+  local exit_code="$1"
+  local json_path="$2"
+  local keep="${3:-1}"
+  VERIPII_KEEP_SUMMARY_JSON="${keep}" \
+    SCAN_EXIT_CODE="${exit_code}" \
+    SUMMARY_JSON_PATH="${json_path}" \
+    GITHUB_TOKEN="test-token" \
+    GITHUB_EVENT_NAME="pull_request" \
+    GITHUB_EVENT_PATH="${PR_EVENT}" \
+    GITHUB_REPOSITORY="SecH0us3/veripii" \
+    GITHUB_API_URL="${MOCK_API_URL}" \
+    "${POST_COMMENT}"
+}
+
+# 1. Findings present, no existing comment -> POST comment with hidden marker and zero PII
+: > "${MOCK_LOG_FILE}"
+printf '{"comments": [], "write_status": 201}\n' > "${MOCK_CFG_FILE}"
+run_comment_case 1 "${MAL_JSON}" 2>"${MOCK_DIR}/stderr1.log" || fail "post-pr-comment should exit 0"
+grep -q '"method": "POST", "path": "/repos/SecH0us3/veripii/issues/42/comments"' "${MOCK_LOG_FILE}" \
+  || fail "expected POST to /issues/42/comments"
+grep -qF '<!-- veripii-pr-comment -->' "${MOCK_LOG_FILE}" || fail "POST missing hidden marker"
+for raw_s in "${PAN_STR}" "${EMAIL_STR}" "${NAME_STR}"; do
+  if grep -qF "${raw_s}" "${MOCK_LOG_FILE}"; then
+    fail "PR comment leaked raw PII: ${raw_s}"
+  fi
+done
+
+# 2. Foreign comment with same hidden marker must be ignored -> POST new bot comment (not PATCH 555)
+: > "${MOCK_LOG_FILE}"
+printf '{"comments": [{"id": 555, "body": "<!-- veripii-pr-comment --> fake", "user": {"login": "some-user", "type": "User"}}], "write_status": 201}\n' > "${MOCK_CFG_FILE}"
+run_comment_case 1 "${MAL_JSON}" 2>"${MOCK_DIR}/stderr2.log"
+grep -q '"method": "POST", "path": "/repos/SecH0us3/veripii/issues/42/comments"' "${MOCK_LOG_FILE}" \
+  || fail "must POST new comment instead of overwriting foreign user's comment"
+if grep -q '/comments/555' "${MOCK_LOG_FILE}"; then
+  fail "must never PATCH foreign comment 555"
+fi
+
+# 3. Existing github-actions[bot] comment (id=901) -> PATCH comment 901
+: > "${MOCK_LOG_FILE}"
+printf '{"comments": [{"id": 901, "body": "<!-- veripii-pr-comment --> old", "user": {"login": "github-actions[bot]", "type": "Bot"}}], "write_status": 200}\n' > "${MOCK_CFG_FILE}"
+run_comment_case 1 "${MAL_JSON}" 2>"${MOCK_DIR}/stderr3.log"
+grep -q '"method": "PATCH", "path": "/repos/SecH0us3/veripii/issues/comments/901"' "${MOCK_LOG_FILE}" \
+  || fail "expected PATCH to existing bot comment 901"
+
+# 4. Findings resolved (0 findings) while bot comment 901 exists -> PATCH 901 with clean message
+: > "${MOCK_LOG_FILE}"
+run_comment_case 0 "${CLEAN_JSON}" 2>"${MOCK_DIR}/stderr4.log"
+grep -q '"method": "PATCH", "path": "/repos/SecH0us3/veripii/issues/comments/901"' "${MOCK_LOG_FILE}" \
+  || fail "expected PATCH to update bot comment 901 when clean"
+grep -qF 'No PII/PCI findings detected.' "${MOCK_LOG_FILE}" \
+  || fail "clean update must state No PII/PCI findings detected."
+
+# 5. Scanner error (exit code 2) -> must NOT update comment with clean text
+: > "${MOCK_LOG_FILE}"
+run_comment_case 2 "${CLEAN_JSON}" 2>"${MOCK_DIR}/stderr5.log"
+if grep -qE '"method": "(POST|PATCH)"' "${MOCK_LOG_FILE}"; then
+  fail "must not POST or PATCH PR comment when scanner exit_code=2"
+fi
+grep -qF '::warning::' "${MOCK_DIR}/stderr5.log" || fail "exit_code=2 must warn cleanly"
+
+# 6. Fork PR read-only token (HTTP 403) -> warning emitted, script still exits 0
+: > "${MOCK_LOG_FILE}"
+printf '{"comments": [], "write_status": 403}\n' > "${MOCK_CFG_FILE}"
+run_comment_case 1 "${MAL_JSON}" 2>"${MOCK_DIR}/stderr6.log" || fail "403 must still exit 0"
+grep -qF '::warning::' "${MOCK_DIR}/stderr6.log" || fail "403 must emit ::warning::"
+pass "post-pr-comment: handles POST/PATCH, bot+marker matching, clean update, error code 2, and fork 403"
+
 echo "All ${PASS} action script tests passed."

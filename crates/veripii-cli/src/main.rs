@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 
-use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use veripii_ai::{
@@ -10,12 +13,12 @@ use veripii_ai::{
     read_appended_payload, verify_file_sha256,
 };
 use veripii_core::{
-    CategoryRegistry, GitDiffMode, NameEmailLineMode, NoopVerifier, PathIgnoreRule,
+    CategoryRegistry, GitDiffMode, NameEmailLineMode, NoopVerifier, PathIgnoreRule, Reporter,
     ReporterOptions, ReporterRegistry, ScanConfig, ScanEngine, SourceOptions, SourceRegistry,
     Verifier,
 };
 use veripii_reporters::{
-    ColorChoice, DefaultReporterRegistry, create_progress_sink, should_use_color,
+    ColorChoice, DefaultReporterRegistry, MultiReporter, create_progress_sink, should_use_color,
 };
 use veripii_rules::config::VeripiiConfig;
 use veripii_sources::{DefaultSourceRegistry, GitHistorySource};
@@ -77,9 +80,13 @@ struct GlobalOpts {
     #[arg(long, global = true)]
     fail_on_inline_allow: bool,
 
-    /// LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF always stays redacted
+    /// LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF, github, and gitlab-codequality always stay redacted
     #[arg(long, global = true)]
     unsafe_unredacted: bool,
+
+    /// Write an additional report to a file (FORMAT=PATH; repeatable, does not affect stdout --format)
+    #[arg(long = "report", value_name = "FORMAT=PATH", action = clap::ArgAction::Append, global = true)]
+    reports: Vec<String>,
 
     /// Decode Base64 tokens (recursion depth = 1) and scan decoded text
     #[arg(long, global = true)]
@@ -152,6 +159,9 @@ enum OutputFormat {
     #[value(alias = "md")]
     Markdown,
     Html,
+    Github,
+    #[value(name = "gitlab-codequality")]
+    GitlabCodequality,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
@@ -406,6 +416,8 @@ fn run(cli: Cli) -> i32 {
         OutputFormat::Sarif => "sarif",
         OutputFormat::Markdown => "markdown",
         OutputFormat::Html => "html",
+        OutputFormat::Github => "github",
+        OutputFormat::GitlabCodequality => "gitlab-codequality",
     };
     let ai_budget_label = if ai_enabled {
         let budget = if cli.global.max_ai_calls == 0 {
@@ -501,25 +513,14 @@ fn run(cli: Cli) -> i32 {
     let color_choice: ColorChoice = cli.global.color.into();
     let progress = create_progress_sink(cli.global.quiet, color_choice);
 
-    let stdout = std::io::stdout();
-    let use_stdout_color = should_use_color(color_choice, stdout.is_terminal());
     let reporter_registry = DefaultReporterRegistry::default();
-    let reporter_opts = ReporterOptions {
-        use_color: use_stdout_color,
-        warn_exit_code,
-        fail_on_inline_allow,
-        fail_on_skipped: cli.global.fail_on_skipped,
-        ai_enabled,
-        show_ai_unconfirmed: cli.global.show_ai_unconfirmed,
+    let mut staged_reports = match prepare_staged_reports(&cli.global.reports, &reporter_registry) {
+        Ok(reports) => reports,
+        Err(msg) => {
+            eprintln!("report error: {msg}");
+            return 2;
+        }
     };
-    let mut reporter =
-        match reporter_registry.create(format_label, Box::new(stdout.lock()), &reporter_opts) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("reporter error: {e}");
-                return 2;
-            }
-        };
 
     let verifier: Box<dyn Verifier> = if ai_enabled {
         Box::new(GuardedVerifier::new(
@@ -533,22 +534,295 @@ fn run(cli: Cli) -> i32 {
         Box::new(NoopVerifier)
     };
 
-    match engine.run(
-        source.as_ref(),
-        verifier.as_ref(),
-        progress.as_ref(),
-        reporter.as_mut(),
-        &scan_cfg,
-    ) {
-        Ok(summary) => summary.effective_exit_code(
-            warn_exit_code,
-            fail_on_inline_allow,
-            cli.global.fail_on_skipped,
-        ),
-        Err(e) => {
+    let stdout = std::io::stdout();
+    let use_stdout_color = should_use_color(color_choice, stdout.is_terminal());
+    let reporter_opts = ReporterOptions {
+        use_color: use_stdout_color,
+        warn_exit_code,
+        fail_on_inline_allow,
+        fail_on_skipped: cli.global.fail_on_skipped,
+        ai_enabled,
+        show_ai_unconfirmed: cli.global.show_ai_unconfirmed,
+    };
+
+    if staged_reports.is_empty() {
+        let mut reporter =
+            match reporter_registry.create(format_label, Box::new(stdout.lock()), &reporter_opts) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("reporter error: {e}");
+                    return 2;
+                }
+            };
+        return match engine.run(
+            source.as_ref(),
+            verifier.as_ref(),
+            progress.as_ref(),
+            reporter.as_mut(),
+            &scan_cfg,
+        ) {
+            Ok(summary) => summary.effective_exit_code(
+                warn_exit_code,
+                fail_on_inline_allow,
+                cli.global.fail_on_skipped,
+            ),
+            Err(e) => {
+                eprintln!("scan error: {e}");
+                2
+            }
+        };
+    }
+
+    let scan_result: Result<Result<_, _>, String> = (|| {
+        let primary = reporter_registry
+            .create(format_label, Box::new(stdout.lock()), &reporter_opts)
+            .map_err(|e| format!("reporter error: {e}"))?;
+        let mut sub_opts = reporter_opts.clone();
+        sub_opts.use_color = false;
+        let mut reporters: Vec<Box<dyn Reporter + '_>> =
+            Vec::with_capacity(1 + staged_reports.len());
+        reporters.push(primary);
+        for staged in &staged_reports {
+            let shared = staged
+                .writer
+                .as_ref()
+                .ok_or_else(|| "report writer unexpectedly missing".to_string())?;
+            let writer = Box::new(SharedReportWriter(Arc::clone(shared)));
+            let r = reporter_registry
+                .create(&staged.format, writer, &sub_opts)
+                .map_err(|e| format!("reporter error: {e}"))?;
+            reporters.push(r);
+        }
+        let mut multi = MultiReporter::new(reporters);
+        Ok(engine.run(
+            source.as_ref(),
+            verifier.as_ref(),
+            progress.as_ref(),
+            &mut multi,
+            &scan_cfg,
+        ))
+    })();
+
+    match scan_result {
+        Ok(Ok(summary)) => {
+            if let Err(msg) = commit_staged_reports(&mut staged_reports) {
+                cleanup_failed_reports(&mut staged_reports);
+                eprintln!("report error: {msg}");
+                return 2;
+            }
+            summary.effective_exit_code(
+                warn_exit_code,
+                fail_on_inline_allow,
+                cli.global.fail_on_skipped,
+            )
+        }
+        Ok(Err(e)) => {
+            cleanup_failed_reports(&mut staged_reports);
             eprintln!("scan error: {e}");
             2
         }
+        Err(msg) => {
+            cleanup_failed_reports(&mut staged_reports);
+            eprintln!("{msg}");
+            2
+        }
+    }
+}
+
+struct SharedReportWriter(Arc<Mutex<BufWriter<File>>>);
+
+impl Write for SharedReportWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut guard = self
+            .0
+            .lock()
+            .map_err(|_| std::io::Error::other("report writer lock poisoned"))?;
+        guard.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut guard = self
+            .0
+            .lock()
+            .map_err(|_| std::io::Error::other("report writer lock poisoned"))?;
+        guard.flush()
+    }
+}
+
+struct StagedReport {
+    format: String,
+    dest: PathBuf,
+    tmp_path: PathBuf,
+    writer: Option<Arc<Mutex<BufWriter<File>>>>,
+}
+
+fn canonical_report_key(dest: &Path) -> Result<PathBuf, String> {
+    if dest.as_os_str().is_empty() {
+        return Err("empty report path".to_string());
+    }
+    let abs = if dest.is_absolute() {
+        dest.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("failed to resolve current directory: {e}"))?
+            .join(dest)
+    };
+    if abs.is_dir() {
+        return Err(format!("report path '{}' is a directory", dest.display()));
+    }
+    if abs.exists() {
+        return abs
+            .canonicalize()
+            .map_err(|e| format!("cannot access report path '{}': {e}", dest.display()));
+    }
+    let file_name = abs
+        .file_name()
+        .ok_or_else(|| format!("invalid report file path '{}'", dest.display()))?;
+    let parent = abs
+        .parent()
+        .ok_or_else(|| format!("invalid parent directory for '{}'", dest.display()))?;
+    let canon_parent = parent
+        .canonicalize()
+        .map_err(|e| format!("cannot access report directory '{}': {e}", parent.display()))?;
+    Ok(canon_parent.join(file_name))
+}
+
+fn create_temp_file_near(dest: &Path, idx: usize) -> Result<(PathBuf, File), String> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    for attempt in 0u32..1000 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let tmp_name = format!(".veripii-report-{pid}-{idx}-{attempt}-{nanos}.tmp");
+        let tmp_path = parent.join(tmp_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "cannot create temporary report file in '{}': {e}",
+                    parent.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "failed to allocate temporary report file for '{}'",
+        dest.display()
+    ))
+}
+
+fn prepare_staged_reports(
+    raw_specs: &[String],
+    registry: &DefaultReporterRegistry,
+) -> Result<Vec<StagedReport>, String> {
+    let mut parsed = Vec::with_capacity(raw_specs.len());
+    let mut seen_keys = HashSet::new();
+
+    for spec in raw_specs {
+        let (fmt_raw, path_raw) = spec
+            .split_once('=')
+            .ok_or_else(|| format!("invalid --report '{spec}': expected FORMAT=PATH"))?;
+        let fmt = fmt_raw.trim().to_ascii_lowercase();
+        if fmt.is_empty() {
+            return Err(format!("invalid --report '{spec}': empty format"));
+        }
+        if path_raw.is_empty() {
+            return Err(format!("invalid --report '{spec}': empty path"));
+        }
+        if registry
+            .create(&fmt, Box::new(std::io::sink()), &ReporterOptions::default())
+            .is_err()
+        {
+            return Err(format!("unknown report format '{fmt}' in --report"));
+        }
+        let dest = PathBuf::from(path_raw);
+        let key = canonical_report_key(&dest)?;
+        if !seen_keys.insert(key) {
+            return Err(format!(
+                "duplicate --report destination file '{}'",
+                dest.display()
+            ));
+        }
+        if dest.exists() {
+            OpenOptions::new()
+                .write(true)
+                .open(&dest)
+                .map_err(|e| format!("cannot write report file '{}': {e}", dest.display()))?;
+        }
+        parsed.push((fmt, dest));
+    }
+
+    let mut staged: Vec<StagedReport> = Vec::with_capacity(parsed.len());
+    for (idx, (format, dest)) in parsed.into_iter().enumerate() {
+        match create_temp_file_near(&dest, idx) {
+            Ok((tmp_path, file)) => staged.push(StagedReport {
+                format,
+                dest,
+                tmp_path,
+                writer: Some(Arc::new(Mutex::new(BufWriter::new(file)))),
+            }),
+            Err(err) => {
+                for item in &mut staged {
+                    item.writer.take();
+                    let _ = std::fs::remove_file(&item.tmp_path);
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(staged)
+}
+
+fn commit_staged_reports(staged: &mut [StagedReport]) -> Result<(), String> {
+    for item in staged.iter_mut() {
+        if let Some(writer) = item.writer.take() {
+            {
+                let mut guard = writer
+                    .lock()
+                    .map_err(|_| "report writer lock poisoned".to_string())?;
+                guard.flush().map_err(|e| {
+                    format!("failed to flush report '{}': {e}", item.dest.display())
+                })?;
+            }
+            drop(writer);
+        }
+    }
+    for item in staged.iter() {
+        if let Err(err) = std::fs::rename(&item.tmp_path, &item.dest) {
+            #[cfg(windows)]
+            if item.dest.exists() && std::fs::remove_file(&item.dest).is_ok() {
+                if let Err(err2) = std::fs::rename(&item.tmp_path, &item.dest) {
+                    return Err(format!(
+                        "failed to finalize report '{}': {err2}",
+                        item.dest.display()
+                    ));
+                }
+                continue;
+            }
+            return Err(format!(
+                "failed to finalize report '{}': {err}",
+                item.dest.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_failed_reports(staged: &mut [StagedReport]) {
+    for item in staged.iter_mut() {
+        item.writer.take();
+        let _ = std::fs::remove_file(&item.tmp_path);
+        let _ = std::fs::remove_file(&item.dest);
     }
 }
 

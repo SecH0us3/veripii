@@ -3,15 +3,64 @@ set -uo pipefail
 
 : "${VERIPII_BIN:?VERIPII_BIN is required}"
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INPUT_FORMAT="${INPUT_FORMAT:-human}"
 INPUT_AI="${INPUT_AI:-false}"
 INPUT_WARN_EXIT_CODE="${INPUT_WARN_EXIT_CODE:-false}"
 INPUT_SARIF_FILE="${INPUT_SARIF_FILE:-veripii.sarif}"
+INPUT_COMMENT_PR="${INPUT_COMMENT_PR:-false}"
 
 if [ "$#" -gt 0 ]; then
   SCAN_ARGS=("$@")
 else
   SCAN_ARGS=("scan" "ci")
+fi
+
+NEEDS_GITHUB_FMT=0
+NEEDS_CQ_FMT=0
+NEEDS_REPORT_FLAG=0
+[ "${INPUT_FORMAT}" = "github" ] && NEEDS_GITHUB_FMT=1 && NEEDS_REPORT_FLAG=1
+[ "${INPUT_FORMAT}" = "gitlab-codequality" ] && NEEDS_CQ_FMT=1
+[ "${INPUT_COMMENT_PR}" = "true" ] && NEEDS_REPORT_FLAG=1
+
+write_outputs() {
+  local exit_code="$1"
+  local findings="$2"
+  local report_path="$3"
+  local summary_json_path="${4:-}"
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    {
+      printf 'exit_code=%s\n' "${exit_code}"
+      printf 'findings=%s\n' "${findings}"
+      printf 'report_path=%s\n' "${report_path}"
+      printf 'summary_json_path=%s\n' "${summary_json_path}"
+    } >> "${GITHUB_OUTPUT}"
+  fi
+}
+
+# Only probe capabilities when Stage 3 features are requested so legacy binaries
+# (e.g. v0.1.0) with default or legacy formats continue behaving identically.
+if [ "${NEEDS_GITHUB_FMT}" -eq 1 ] || [ "${NEEDS_CQ_FMT}" -eq 1 ] || [ "${NEEDS_REPORT_FLAG}" -eq 1 ]; then
+  HELP_OUT="$("${VERIPII_BIN}" --help 2>&1 || true)"
+  HELP_FLAT="$(printf '%s' "${HELP_OUT}" | tr '\r\n\t' '   ' | tr -s ' ')"
+
+  if [ "${NEEDS_GITHUB_FMT}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq 'possible values:[^]]*[:, ]github([],])'; then
+    echo "Error: selected veripii binary does not support '--format github'. Upgrade Action 'version' to a release with Stage 3 support." >&2
+    write_outputs 2 "" "" ""
+    exit 0
+  fi
+
+  if [ "${NEEDS_CQ_FMT}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq 'possible values:[^]]*[:, ]gitlab-codequality([],])'; then
+    echo "Error: selected veripii binary does not support '--format gitlab-codequality'. Upgrade Action 'version' to a release with Stage 3 support." >&2
+    write_outputs 2 "" "" ""
+    exit 0
+  fi
+
+  if [ "${NEEDS_REPORT_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -qF -- '--report'; then
+    echo "Error: selected veripii binary does not support '--report' required for step summary / PR comment. Upgrade Action 'version' to a release with Stage 3 support." >&2
+    write_outputs 2 "" "" ""
+    exit 0
+  fi
 fi
 
 FLAGS=(--format "${INPUT_FORMAT}")
@@ -117,6 +166,14 @@ parse_findings_count() {
         END { if (has_results) print count }
       ' "${file}"
       ;;
+    gitlab-codequality)
+      awk '
+        BEGIN { seen = 0; count = 0 }
+        /^[[:space:]]*\[/ { seen = 1 }
+        seen && /"severity"[[:space:]]*:[[:space:]]*"(blocker|critical|minor)"/ { count++ }
+        END { if (seen) print count }
+      ' "${file}"
+      ;;
     *)
       ;;
   esac
@@ -124,8 +181,40 @@ parse_findings_count() {
 
 REPORT_PATH=""
 FINDINGS=""
+SUMMARY_JSON_OUT=""
 OUT_TMP="$(mktemp)"
-trap 'rm -f "${OUT_TMP}"' EXIT
+JSON_TMP=""
+
+cleanup_temps() {
+  rm -f "${OUT_TMP}"
+  if [ -z "${SUMMARY_JSON_OUT:-}" ] && [ -n "${JSON_TMP}" ]; then
+    rm -f "${JSON_TMP}"
+  fi
+}
+trap cleanup_temps EXIT
+
+if [ "${NEEDS_REPORT_FLAG}" -eq 1 ]; then
+  TMP_BASE="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+  if command -v cygpath >/dev/null 2>&1; then
+    TMP_BASE="$(cygpath -u "${TMP_BASE}")"
+  fi
+  TMP_BASE="${TMP_BASE%/}"
+  mkdir -p "${TMP_BASE}" || {
+    echo "Failed to create temporary report directory: ${TMP_BASE}" >&2
+    write_outputs 2 "" "" ""
+    exit 0
+  }
+  JSON_TMP="$(mktemp "${TMP_BASE}/veripii-summary.XXXXXX")" || {
+    echo "Failed to allocate temporary summary report file in ${TMP_BASE}" >&2
+    write_outputs 2 "" "" ""
+    exit 0
+  }
+  JSON_REPORT_ARG="${JSON_TMP}"
+  if command -v cygpath >/dev/null 2>&1; then
+    JSON_REPORT_ARG="$(cygpath -w "${JSON_TMP}")"
+  fi
+  FLAGS+=(--report "json=${JSON_REPORT_ARG}")
+fi
 
 if [ "${INPUT_FORMAT}" = "sarif" ]; then
   if ! (: > "${INPUT_SARIF_FILE}") 2>/dev/null; then
@@ -136,7 +225,11 @@ if [ "${INPUT_FORMAT}" = "sarif" ]; then
     EXIT_CODE=$?
     if [ "${EXIT_CODE}" -ne 2 ] && [ -s "${INPUT_SARIF_FILE}" ]; then
       REPORT_PATH="${INPUT_SARIF_FILE}"
-      FINDINGS="$(parse_findings_count "sarif" "${INPUT_SARIF_FILE}")"
+      if [ -n "${JSON_TMP}" ] && [ -s "${JSON_TMP}" ]; then
+        FINDINGS="$("${SCRIPT_DIR}/render-github-summary.sh" --count-findings "${JSON_TMP}" 2>/dev/null || true)"
+      else
+        FINDINGS="$(parse_findings_count "sarif" "${INPUT_SARIF_FILE}")"
+      fi
     else
       if [ "${EXIT_CODE}" -eq 0 ] || [ "${EXIT_CODE}" -eq 1 ] || [ "${EXIT_CODE}" -eq 3 ]; then
         EXIT_CODE=2
@@ -149,13 +242,28 @@ else
   "${VERIPII_BIN}" "${FLAGS[@]}" "${SCAN_ARGS[@]}" > "${OUT_TMP}"
   EXIT_CODE=$?
   cat "${OUT_TMP}"
-  FINDINGS="$(parse_findings_count "${INPUT_FORMAT}" "${OUT_TMP}")"
+  if [ -n "${JSON_TMP}" ] && [ -s "${JSON_TMP}" ]; then
+    if [ "${EXIT_CODE}" -ne 2 ]; then
+      FINDINGS="$("${SCRIPT_DIR}/render-github-summary.sh" --count-findings "${JSON_TMP}" 2>/dev/null || true)"
+    fi
+    if [ "${NEEDS_GITHUB_FMT}" -eq 1 ] && [ "${EXIT_CODE}" -ne 2 ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+      EXISTING_BYTES=0
+      if [ -f "${GITHUB_STEP_SUMMARY}" ]; then
+        EXISTING_BYTES="$(wc -c < "${GITHUB_STEP_SUMMARY}" | tr -d '[:space:]')"
+      fi
+      if ! "${SCRIPT_DIR}/render-github-summary.sh" --mode summary --existing-bytes "${EXISTING_BYTES}" "${JSON_TMP}" >> "${GITHUB_STEP_SUMMARY}"; then
+        echo "Failed to write GitHub step summary to ${GITHUB_STEP_SUMMARY}" >&2
+        EXIT_CODE=2
+        FINDINGS=""
+      fi
+    fi
+  elif [ "${EXIT_CODE}" -ne 2 ]; then
+    FINDINGS="$(parse_findings_count "${INPUT_FORMAT}" "${OUT_TMP}")"
+  fi
 fi
 
-if [ -n "${GITHUB_OUTPUT:-}" ]; then
-  {
-    printf 'exit_code=%s\n' "${EXIT_CODE}"
-    printf 'findings=%s\n' "${FINDINGS}"
-    printf 'report_path=%s\n' "${REPORT_PATH}"
-  } >> "${GITHUB_OUTPUT}"
+if [ "${INPUT_COMMENT_PR}" = "true" ] && [ "${EXIT_CODE}" -ne 2 ] && [ -n "${JSON_TMP}" ] && [ -s "${JSON_TMP}" ]; then
+  SUMMARY_JSON_OUT="${JSON_TMP}"
 fi
+
+write_outputs "${EXIT_CODE}" "${FINDINGS}" "${REPORT_PATH}" "${SUMMARY_JSON_OUT}"

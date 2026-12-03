@@ -6,8 +6,8 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, 
 
 ## Key Capabilities
 
-* **Zero-Leak by Construction (with Explicit Scope):** raw PII/PCI values are wrapped in `SensitiveText` (zeroized on drop, never serialized or logged). `ScanUnit::Text` file/diff buffers and Base64-decoded buffers are also zeroized on drop. Output only contains file, line, rule ID, length, and a **keyed BLAKE3** fingerprint (using an ephemeral random key per run by default; set `VERIPII_FINGERPRINT_KEY` for stable cross-run fingerprints; `--unsafe-unredacted` is strictly opt-in).
-  * **Limitations:** OS pipe/subprocess (`git`) buffers, regex/formatter temporaries, and release builds compiled with `panic = "abort"` (where destructors do not unwind on panic) cannot guarantee memory erasure.
+* **Zero-Leak by Construction (with Explicit Scope):** raw PII/PCI values are wrapped in `SensitiveText` (zeroized on drop, never serialized or logged). `ScanUnit::Text` file/diff buffers and Base64-decoded buffers are also zeroized on drop. Output only contains file, line, rule ID, length, and a **keyed BLAKE3** fingerprint (using an ephemeral random key per run by default; set `VERIPII_FINGERPRINT_KEY` for stable cross-run fingerprints; `--unsafe-unredacted` is strictly opt-in). In `sarif`, `github`, `gitlab-codequality`, step summaries, and PR comments, raw values, lengths, and short fingerprints are never emitted even when `--unsafe-unredacted` is set.
+  * **Limitations:** OS pipe/subprocess (`git`) buffers, regex/formatter temporaries, and release builds compiled with `panic = "abort"` (where destructors do not unwind on panic) cannot guarantee memory erasure. As in all existing formats, PII embedded inside filenames themselves is not redacted, though control characters and format markup (workflow commands, Markdown, HTML) are escaped.
 * **Multi-Stage Funnel:**
   1. **Sources (`SourceRegistry`):** auto-detection order is `ci` (GitHub Actions / GitLab CI) → `stdin` pipe → `fs` (inside CI, pass explicit `veripii scan -` or `veripii scan stdin` when piping); Unix `stdin` pipe (`cat file | veripii`), filesystem (`.gitignore`-aware + dangerous binary magic-bytes detection for `.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`), Git diff (`--mode commits` per-commit by default like Gitleaks/Betterleaks, plus `net-diff` and `staged`), Git full history (`--all-history` with blob OID deduplication), and auto-detected CI PR/MR (`scan ci` for GitHub Actions / GitLab CI).
   2. **Fast Pre-filter:** SIMD `aho-corasick` + linear-time `regex` (no ReDoS).
@@ -50,16 +50,49 @@ The composite GitHub Action downloads the release for the runner's OS/architectu
 | :--- | :--- | :--- |
 | `version` | `v0.1.0` | Release tag to download and verify |
 | `ai` | `false` | Enable built-in offline heuristic verifier (`--ai`) |
-| `format` | `human` | Output format (`human`, `jsonl`, `json`, `sarif`, `markdown`, `html`) |
+| `format` | `human` | Output format (`human`, `jsonl`, `json`, `sarif`, `markdown`, `html`, `github`, `gitlab-codequality`; `github` and `gitlab-codequality` require a supporting release) |
 | `warn-exit-code` | `false` | Return exit code `3` when `WARN` findings are present |
 | `upload-sarif` | `false` | Upload SARIF report to GitHub Code Scanning (requires `format: sarif` and `security-events: write`) |
 | `sarif-file` | `veripii.sarif` | Path to write SARIF output when `format: sarif` |
+| `comment-pr` | `false` | Post or update a single zero-leak PR summary comment (requires `pull-requests: write` and a supporting release; never use `pull_request_target`) |
+| `github-token` | `${{ github.token }}` | GitHub token used when `comment-pr` is `true` |
 
 | Output | Description |
 | :--- | :--- |
-| `exit-code` | Exit code returned by `veripii` (`2` if report writing fails) |
+| `exit-code` | Exit code returned by `veripii` (`2` if report writing or capability check fails) |
 | `findings` | Active findings count (`hard_block + block + warn`), or empty if unavailable |
 | `report-path` | Path to generated SARIF report when `format: sarif` and file creation succeeded, otherwise empty |
+
+> **Security & Fork PR Notes for `format: github` and `comment-pr`:**
+> - **Never use `pull_request_target`** when scanning PR code. Use `pull_request`.
+> - Grant `pull-requests: write` on the job when `comment-pr: "true"`. On PRs from forks, GitHub supplies a read-only `GITHUB_TOKEN`: posting the comment emits a `::warning::` without failing the job or altering `exit-code`, while inline annotations and `GITHUB_STEP_SUMMARY` continue to work normally.
+> - Requesting `format: github`, `format: gitlab-codequality`, or `comment-pr: "true"` against an older release binary (such as `v0.1.0`) fails explicitly with exit code `2`.
+
+Example with GitHub annotations, job summary, and PR comment (requires a release supporting `--format github` and `--report`; pin the action to a full 40-character commit SHA in production):
+
+```yaml
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pii-scan:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write # required only when comment-pr is true
+    steps:
+      - uses: actions/checkout@<40-char-sha>
+        with:
+          fetch-depth: 0
+      - uses: SecH0us3/veripii@<40-char-sha>
+        with:
+          version: <release-with-stage-3>
+          format: github
+          comment-pr: "true"
+```
 
 Example with SARIF upload (pin the action to a full 40-character commit SHA in production):
 
@@ -138,8 +171,24 @@ veripii models pack --binary target/release/veripii --weights weights.onnx --out
 * Security Policy & Vulnerability Reporting: [SECURITY.md](SECURITY.md)
 * Agent instructions (`README` <-> `--help` sync): [AGENTS.md](AGENTS.md)
 * GitHub Actions workflow template: [templates/github/veripii-pr.yml](templates/github/veripii-pr.yml)
-* GitLab CI template (requires `v0.2.0+` musl release, not yet published): [templates/gitlab/veripii.gitlab-ci.yml](templates/gitlab/veripii.gitlab-ci.yml)
+* GitLab CI template (requires `v0.2.0+` musl release; stores `veripii.sarif` as a regular artifact): [templates/gitlab/veripii.gitlab-ci.yml](templates/gitlab/veripii.gitlab-ci.yml)
 * Pre-commit hooks: [.pre-commit-hooks.yaml](.pre-commit-hooks.yaml)
+
+### GitLab CI Code Quality Example
+
+> **Note:** `--format gitlab-codequality` is not included in `v0.1.0` or `v0.2.0`; a veripii release supporting `--format gitlab-codequality` is required before switching [templates/gitlab/veripii.gitlab-ci.yml](templates/gitlab/veripii.gitlab-ci.yml) to Code Quality.
+
+```yaml
+  script:
+    - veripii --ai --warn-exit-code --format gitlab-codequality scan ci > gl-code-quality-report.json
+  allow_failure:
+    exit_codes:
+      - 3
+  artifacts:
+    when: always
+    reports:
+      codequality: gl-code-quality-report.json
+```
 
 ## Detected Data Types & Rules
 
@@ -283,7 +332,7 @@ let card = "4111111111111111";
 
 ## Output Formats
 
-Select the output format via `--format <FORMAT>` (reports go to `stdout`; live progress always goes to `stderr`):
+Select the primary output format written to `stdout` via `--format <FORMAT>` (live progress always goes to `stderr`). You can also pass `--report <FORMAT>=<PATH>` repeatedly to write additional formats from the same single scan without changing `stdout`.
 
 | Format | `--format` Value | Description |
 | :--- | :--- | :--- |
@@ -293,6 +342,10 @@ Select the output format via `--format <FORMAT>` (reports go to `stdout`; live p
 | **SARIF** | `sarif` | SARIF 2.1.0 for GitHub Code Scanning / IDE integration (always redacted, even with `--unsafe-unredacted`) |
 | **Markdown** | `markdown` *(or `md`)* | Markdown table report suitable for PR comments and documentation |
 | **HTML** | `html` | Standalone XSS-escaped HTML report |
+| **GitHub** | `github` | GitHub Actions workflow annotations (`::error` / `::warning`, capped at 10 each sorted by severity, always redacted) |
+| **GitLab Code Quality** | `gitlab-codequality` | GitLab Code Quality JSON array (`blocker` / `critical` / `minor`, deterministic `veripii/v1`-derived fingerprints, relative `/` paths, always redacted) |
+
+> **Notes on `--report` and filenames:** Duplicate `--report` targets or unwritable paths exit with code `2` and leave no partial or stale output file under the requested name. Consistent with all existing formats, PII embedded in filenames themselves is not redacted, while control characters and format markup are escaped.
 
 ## CLI Reference (`--help`)
 
@@ -313,7 +366,7 @@ Commands:
 
 Options:
       --format <FORMAT>
-          Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html]
+          Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
       --color <COLOR>
           Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
       --quiet
@@ -327,7 +380,9 @@ Options:
       --fail-on-inline-allow
           Exit with code 1 if any inline `veripii:allow` suppression is used
       --unsafe-unredacted
-          LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF always stays redacted
+          LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF, github, and gitlab-codequality always stay redacted
+      --report <FORMAT=PATH>
+          Write an additional report to a file (FORMAT=PATH; repeatable, does not affect stdout --format)
       --decode-base64
           Decode Base64 tokens (recursion depth = 1) and scan decoded text
       --config <PATH>
@@ -389,7 +444,7 @@ Arguments:
 
 Options:
       --format <FORMAT>
-          Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html]
+          Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
       --color <COLOR>
           Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
       --quiet
@@ -403,7 +458,9 @@ Options:
       --fail-on-inline-allow
           Exit with code 1 if any inline `veripii:allow` suppression is used
       --unsafe-unredacted
-          LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF always stays redacted
+          LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF, github, and gitlab-codequality always stay redacted
+      --report <FORMAT=PATH>
+          Write an additional report to a file (FORMAT=PATH; repeatable, does not affect stdout --format)
       --decode-base64
           Decode Base64 tokens (recursion depth = 1) and scan decoded text
       --config <PATH>
@@ -442,7 +499,7 @@ Usage: veripii scan git [OPTIONS]
 
 Options:
       --format <FORMAT>
-          Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html]
+          Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
       --repo <REPO>
           Path to the Git repository [default: .]
       --base <BASE>
@@ -466,7 +523,9 @@ Options:
       --fail-on-inline-allow
           Exit with code 1 if any inline `veripii:allow` suppression is used
       --unsafe-unredacted
-          LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF always stays redacted
+          LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF, github, and gitlab-codequality always stay redacted
+      --report <FORMAT=PATH>
+          Write an additional report to a file (FORMAT=PATH; repeatable, does not affect stdout --format)
       --decode-base64
           Decode Base64 tokens (recursion depth = 1) and scan decoded text
       --config <PATH>
@@ -511,7 +570,7 @@ Commands:
 
 Options:
       --format <FORMAT>
-          Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html]
+          Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
       --color <COLOR>
           Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
       --quiet
@@ -525,7 +584,9 @@ Options:
       --fail-on-inline-allow
           Exit with code 1 if any inline `veripii:allow` suppression is used
       --unsafe-unredacted
-          LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF always stays redacted
+          LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF, github, and gitlab-codequality always stay redacted
+      --report <FORMAT=PATH>
+          Write an additional report to a file (FORMAT=PATH; repeatable, does not affect stdout --format)
       --decode-base64
           Decode Base64 tokens (recursion depth = 1) and scan decoded text
       --config <PATH>

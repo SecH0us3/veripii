@@ -44,7 +44,8 @@ veripii_mr_scan:
       tar -xzf "${ARCHIVE}"
       install -m 0755 "${PKG}/veripii" /usr/local/bin/veripii
   script:
-    # GitLab ingests artifacts:reports:sarif only when the job exits 0.
+    # Keep veripii.sarif as a regular job artifact (reports:sarif requires GitLab Ultimate 18.11+).
+    # For GitLab Free Code Quality integration, see the --format gitlab-codequality example in README.md.
     - veripii --ai --warn-exit-code --format sarif scan ci > veripii.sarif
   allow_failure:
     exit_codes:
@@ -53,5 +54,3 @@ veripii_mr_scan:
     when: always
     paths:
       - veripii.sarif
-    reports:
-      sarif: veripii.sarif
