@@ -24,7 +24,7 @@ Download the archive for your OS and architecture from [GitHub Releases](https:/
 * **Linux (glibc):** `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` (`.tar.gz`)
 * **Linux (static musl / Alpine, available in `v0.2.0+`):** `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` (`.tar.gz`)
 * **macOS:** `aarch64-apple-darwin` (Apple Silicon) (`.tar.gz`)
-* **Windows:** `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` (`.zip`)
+* **Windows:** `x86_64-pc-windows-msvc` (`.zip`). Windows on ARM is not supported.
 
 Verify the Cosign keyless OIDC signature on `SHA256SUMS.txt` first (pinning the exact workflow and release tag), then verify the archive's SHA-256 checksum:
 
