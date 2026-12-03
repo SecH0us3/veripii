@@ -568,10 +568,12 @@ pass "extract-gitlab-install: missing file or before_script -> exit 2"
 # Workflow wiring check: uses extract-gitlab-install.sh and does not overwrite GITHUB_EVENT_PATH via GITHUB_ENV
 grep -qF "scripts/extract-gitlab-install.sh" "${VERIFY_WF}" \
   || fail "verify-release.yml must extract GitLab install steps via scripts/extract-gitlab-install.sh"
-if grep -qF "GITHUB_EVENT_PATH=" "${VERIFY_WF}"; then
-  fail "verify-release.yml must not assign GITHUB_EVENT_PATH via GITHUB_ENV"
+if grep -qE 'GITHUB_ENV|> *"?\$\{?GITHUB_EVENT_PATH' "${VERIFY_WF}"; then
+  fail "verify-release.yml must not use GITHUB_ENV or overwrite the runner event file"
 fi
-pass "verify-release.yml: uses GitLab extractor and writes directly to GITHUB_EVENT_PATH"
+[ "$(grep -cF 'GITHUB_EVENT_PATH="${EVENT_FILE}" bash scripts/run-action-scan.sh' "${VERIFY_WF}")" -eq 2 ] \
+  || fail "verify-release.yml must set GITHUB_EVENT_PATH for the scan process itself"
+pass "verify-release.yml: uses GitLab extractor and sets the event path per scan process"
 
 # Release & CI workflow checks: fail-fast: false, shared packaging script, Windows builds, and explicit shell: bash
 RELEASE_WF="${ROOT_DIR}/.github/workflows/release.yml"
