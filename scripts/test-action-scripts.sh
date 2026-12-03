@@ -406,4 +406,130 @@ for bad_tag in "v0.2.0" "v0.1.0" "0.2.0-rc.1" $'v0.2.0-rc.1\nx'; do
 done
 pass "check-release-tag: validates tag vs Cargo.toml and prerelease flag"
 
+# Test: scripts/extract-gitlab-install.sh + verify-release.yml wiring
+GITLAB_EXTRACTOR="${ROOT_DIR}/scripts/extract-gitlab-install.sh"
+GITLAB_TPL="${ROOT_DIR}/templates/gitlab/veripii.gitlab-ci.yml"
+VERIFY_WF="${ROOT_DIR}/.github/workflows/verify-release.yml"
+
+GL_IMAGE="$("${GITLAB_EXTRACTOR}" --image "${GITLAB_TPL}")"
+GL_COSIGN_VER="$("${GITLAB_EXTRACTOR}" --var COSIGN_VERSION "${GITLAB_TPL}")"
+GL_COSIGN_SHA="$("${GITLAB_EXTRACTOR}" --var COSIGN_SHA256 "${GITLAB_TPL}")"
+[ "${GL_IMAGE}" = "alpine/git:v2.47.2@sha256:062a01ad7a0eb17cff382bc5e26086b4d710e56dfdfdf001109a49b6d9bd378c" ] \
+  || fail "extract-gitlab-install: unexpected image '${GL_IMAGE}'"
+[ "${GL_COSIGN_VER}" = "v2.5.0" ] || fail "extract-gitlab-install: unexpected COSIGN_VERSION '${GL_COSIGN_VER}'"
+[ "${GL_COSIGN_SHA}" = "1f6c194dd0891eb345b436bb71ff9f996768355f5e0ce02dde88567029ac2188" ] \
+  || fail "extract-gitlab-install: unexpected COSIGN_SHA256 '${GL_COSIGN_SHA}'"
+
+GL_REAL_SH="${WORK}/gitlab_real.sh"
+"${GITLAB_EXTRACTOR}" --script "${GITLAB_TPL}" > "${GL_REAL_SH}"
+sh -n "${GL_REAL_SH}" || fail "extract-gitlab-install: extracted script failed sh -n"
+grep -qF "apk add --no-cache curl tar" "${GL_REAL_SH}" || fail "extract-gitlab-install: missing apk add command"
+grep -qF "cosign verify-blob" "${GL_REAL_SH}" || fail "extract-gitlab-install: missing cosign verify-blob command"
+grep -qF "COSIGN_VERSION='v2.5.0'" "${GL_REAL_SH}" || fail "extract-gitlab-install: missing COSIGN_VERSION export"
+grep -qF "COSIGN_SHA256='1f6c194dd0891eb345b436bb71ff9f996768355f5e0ce02dde88567029ac2188'" "${GL_REAL_SH}" \
+  || fail "extract-gitlab-install: missing COSIGN_SHA256 export"
+if grep -qE '^export VERIPII_VERSION=' "${GL_REAL_SH}"; then
+  fail "extract-gitlab-install: must not hardcode export VERIPII_VERSION"
+fi
+pass "extract-gitlab-install: extracts image, cosign vars, and before_script from GitLab template"
+
+# Mutation test: changing template image/versions/before_script changes extracted output
+GL_MUTATED_TPL="${WORK}/mutated.gitlab-ci.yml"
+NEW_GL_IMAGE="alpine/git:v9.9.9@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+NEW_COSIGN_VER="v9.8.7"
+NEW_COSIGN_SHA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+awk -v new_img="${NEW_GL_IMAGE}" -v new_ver="${NEW_COSIGN_VER}" -v new_sha="${NEW_COSIGN_SHA}" '
+  {
+    if ($0 ~ /^[ ]*name:[ ]*alpine\/git:/) {
+      print "    name: " new_img
+      next
+    }
+    if ($0 ~ /^[ ]*COSIGN_VERSION:/) {
+      print "    COSIGN_VERSION: \"" new_ver "\""
+      next
+    }
+    if ($0 ~ /^[ ]*COSIGN_SHA256:/) {
+      print "    COSIGN_SHA256: \"" new_sha "\""
+      next
+    }
+    if ($0 ~ /^[ ]*- apk add --no-cache curl tar$/) {
+      print "    - apk add --no-cache curl tar ca-certificates"
+      next
+    }
+    print $0
+    if ($0 ~ /^[ ]*set -eu$/) {
+      print "      echo \"TEMPLATE_CMD_CHANGED_MARKER\""
+    }
+  }
+' "${GITLAB_TPL}" > "${GL_MUTATED_TPL}"
+
+MUT_IMAGE="$("${GITLAB_EXTRACTOR}" --image "${GL_MUTATED_TPL}")"
+MUT_VER="$("${GITLAB_EXTRACTOR}" --var COSIGN_VERSION "${GL_MUTATED_TPL}")"
+MUT_SHA="$("${GITLAB_EXTRACTOR}" --var COSIGN_SHA256 "${GL_MUTATED_TPL}")"
+[ "${MUT_IMAGE}" = "${NEW_GL_IMAGE}" ] || fail "mutated GitLab template: expected new image"
+[ "${MUT_VER}" = "${NEW_COSIGN_VER}" ] || fail "mutated GitLab template: expected new COSIGN_VERSION"
+[ "${MUT_SHA}" = "${NEW_COSIGN_SHA}" ] || fail "mutated GitLab template: expected new COSIGN_SHA256"
+
+GL_MUTATED_SH="${WORK}/gitlab_mutated.sh"
+"${GITLAB_EXTRACTOR}" --script "${GL_MUTATED_TPL}" > "${GL_MUTATED_SH}"
+sh -n "${GL_MUTATED_SH}" || fail "mutated GitLab template: extracted script failed sh -n"
+grep -qF "apk add --no-cache curl tar ca-certificates" "${GL_MUTATED_SH}" \
+  || fail "mutated GitLab template: missing updated apk add command"
+grep -qF 'echo "TEMPLATE_CMD_CHANGED_MARKER"' "${GL_MUTATED_SH}" \
+  || fail "mutated GitLab template: missing injected command marker"
+if grep -qF "COSIGN_VERSION='v2.5.0'" "${GL_MUTATED_SH}" || grep -qF "v2.47.2@sha256:062a01ad" "${GL_MUTATED_SH}"; then
+  fail "mutated GitLab template: stale template values remained in extracted script"
+fi
+pass "extract-gitlab-install: template changes propagate directly to image, cosign vars, and commands"
+
+# Runtime env-override test: VERIPII_VERSION overridden while template Cosign vars come from file
+GL_EXEC_TPL="${WORK}/exec.gitlab-ci.yml"
+cat > "${GL_EXEC_TPL}" <<EOF
+veripii_mr_scan:
+  image:
+    name: ${NEW_GL_IMAGE}
+  variables:
+    VERIPII_VERSION: "v0.2.0"
+    COSIGN_VERSION: "${NEW_COSIGN_VER}"
+    COSIGN_SHA256: "${NEW_COSIGN_SHA}"
+  before_script:
+    - echo "step1"
+    - |
+      printf '%s|%s|%s\n' "\${VERIPII_VERSION}" "\${COSIGN_VERSION}" "\${COSIGN_SHA256}"
+EOF
+GL_EXEC_SH="${WORK}/gitlab_exec.sh"
+"${GITLAB_EXTRACTOR}" --script "${GL_EXEC_TPL}" > "${GL_EXEC_SH}"
+EXEC_OUT="$(VERIPII_VERSION="v0.2.0-rc.1" sh -eu "${GL_EXEC_SH}")"
+EXP_EXEC_OUT=$'step1\nv0.2.0-rc.1|'"${NEW_COSIGN_VER}|${NEW_COSIGN_SHA}"
+[ "${EXEC_OUT}" = "${EXP_EXEC_OUT}" ] || fail "extract-gitlab-install runtime env override: got '${EXEC_OUT}'"
+pass "extract-gitlab-install: replaces only VERIPII_VERSION at runtime while preserving template variables"
+
+# Failure test: missing before_script or missing file -> exit 2
+GL_MISSING_BS="${WORK}/missing_bs.gitlab-ci.yml"
+cat > "${GL_MISSING_BS}" <<EOF
+veripii_mr_scan:
+  image:
+    name: ${NEW_GL_IMAGE}
+  variables:
+    COSIGN_VERSION: "${NEW_COSIGN_VER}"
+    COSIGN_SHA256: "${NEW_COSIGN_SHA}"
+EOF
+for bad_args in "--script ${GL_MISSING_BS}" "--script ${WORK}/nonexistent.gitlab-ci.yml"; do
+  set +e
+  # shellcheck disable=SC2086
+  "${GITLAB_EXTRACTOR}" ${bad_args} >/dev/null 2>&1
+  RC=$?
+  set -e
+  [ "${RC}" -eq 2 ] || fail "extract-gitlab-install (${bad_args}): expected exit 2, got ${RC}"
+done
+pass "extract-gitlab-install: missing file or before_script -> exit 2"
+
+# Workflow wiring check: uses extract-gitlab-install.sh and does not overwrite GITHUB_EVENT_PATH via GITHUB_ENV
+grep -qF "scripts/extract-gitlab-install.sh" "${VERIFY_WF}" \
+  || fail "verify-release.yml must extract GitLab install steps via scripts/extract-gitlab-install.sh"
+if grep -qF "GITHUB_EVENT_PATH=" "${VERIFY_WF}"; then
+  fail "verify-release.yml must not assign GITHUB_EVENT_PATH via GITHUB_ENV"
+fi
+pass "verify-release.yml: uses GitLab extractor and writes directly to GITHUB_EVENT_PATH"
+
 echo "All ${PASS} action script tests passed."
