@@ -2591,3 +2591,852 @@ fn stage1_r2_item4_sarif_rule_level_and_severity_from_rule_not_finding() {
         "ca.sin rule metadata must come from the rule definition, not finding verdict"
     );
 }
+
+#[test]
+fn stage3_github_format_counts_priority_missing_line_malicious_paths_and_zero_leak() {
+    let dir = tempdir().unwrap();
+    let pan_str = ["45320151", "12830366"].concat();
+    let email = "alice@acme-corp.io";
+    let name = "Michael Johnson";
+
+    // 1. 0 findings -> exit 0, empty stdout
+    let clean = dir.path().join("clean.txt");
+    std::fs::write(&clean, "fn ok() {}\n").unwrap();
+    let out0 = veripii_cmd()
+        .args(["--format", "github", "--unsafe-unredacted", "scan", "fs"])
+        .arg(&clean)
+        .output()
+        .unwrap();
+    assert_eq!(out0.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out0.stdout).trim().is_empty());
+
+    // 2. 10 findings -> exit 1, 10 annotations
+    let ten = dir.path().join("ten.txt");
+    let mut ten_body = String::new();
+    for _ in 0..10 {
+        ten_body.push_str(&format!("card={pan_str}\n"));
+    }
+    std::fs::write(&ten, ten_body).unwrap();
+    let out10 = veripii_cmd()
+        .args(["--format", "github", "scan", "fs"])
+        .arg(&ten)
+        .output()
+        .unwrap();
+    assert_eq!(out10.status.code(), Some(1));
+    let lines10: Vec<String> = String::from_utf8_lossy(&out10.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines10.len(), 10);
+    assert!(lines10.iter().all(|l| l.starts_with("::error ")));
+
+    // 3. 11 errors (10 Block before 1 HardBlock) -> capped at 10, HardBlock prioritized first
+    let eleven = dir.path().join("eleven.txt");
+    let mut eleven_body = String::new();
+    for _ in 0..10 {
+        eleven_body.push_str(&format!("{name} {email}\n"));
+    }
+    eleven_body.push_str(&format!("card={pan_str}\n"));
+    std::fs::write(&eleven, eleven_body).unwrap();
+    let out11 = veripii_cmd()
+        .args(["--format", "github", "scan", "fs"])
+        .arg(&eleven)
+        .output()
+        .unwrap();
+    assert_eq!(out11.status.code(), Some(1));
+    let out11_str = String::from_utf8_lossy(&out11.stdout);
+    let err11: Vec<&str> = out11_str
+        .lines()
+        .filter(|l| l.starts_with("::error "))
+        .collect();
+    assert_eq!(err11.len(), 10);
+    assert!(
+        err11[0].contains("[HARD_BLOCK]") && err11[0].contains("pci.pan"),
+        "expected HARD_BLOCK pci.pan first, got: {:?}",
+        err11[0]
+    );
+
+    // 4. 500 findings (250 Block/HardBlock-eligible lines with email + pan -> 250 pci.pan + 250 email) -> max 10 errors + 10 warnings
+    let many = dir.path().join("many.txt");
+    let mut many_body = String::new();
+    for _ in 0..250 {
+        many_body.push_str(&format!("{email} card={pan_str}\n"));
+    }
+    std::fs::write(&many, many_body).unwrap();
+    let out500 = veripii_cmd()
+        .args(["--format", "github", "--unsafe-unredacted", "scan", "fs"])
+        .arg(&many)
+        .output()
+        .unwrap();
+    assert_eq!(out500.status.code(), Some(1));
+    let out500_str = String::from_utf8_lossy(&out500.stdout);
+    assert!(!out500_str.contains(&pan_str));
+    assert!(!out500_str.contains(email));
+    let err500 = out500_str
+        .lines()
+        .filter(|l| l.starts_with("::error "))
+        .count();
+    let warn500 = out500_str
+        .lines()
+        .filter(|l| l.starts_with("::warning "))
+        .count();
+    assert_eq!(err500, 10);
+    assert_eq!(warn500, 10);
+
+    // 5. Missing line (binary sqlite) -> emitted without line=
+    let db = dir.path().join("users.sqlite");
+    let mut sqlite_bytes = b"SQLite format 3\0".to_vec();
+    sqlite_bytes.extend_from_slice(&[0u8; 32]);
+    std::fs::write(&db, sqlite_bytes).unwrap();
+    let out_bin = veripii_cmd()
+        .args(["--format", "github", "scan", "fs"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert_eq!(out_bin.status.code(), Some(1));
+    let bin_str = String::from_utf8_lossy(&out_bin.stdout);
+    assert!(bin_str.contains("::error file="));
+    assert!(bin_str.contains("binary.sqlite_db"));
+    assert!(!bin_str.contains("line="));
+
+    // 6. Malicious virtual path via stdin + --unsafe-unredacted -> single line escaped, zero PII leak
+    let mut mal_child = veripii_cmd()
+        .args([
+            "--format",
+            "github",
+            "--unsafe-unredacted",
+            "scan",
+            "stdin",
+            "--name",
+            "dir/%25:a,b\n::error::evil\r<b>tag</b> `[md](x)|`*.txt",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    mal_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(format!("card={pan_str} {email} {name}\n").as_bytes())
+        .unwrap();
+    let mal_out = mal_child.wait_with_output().unwrap();
+    assert_eq!(mal_out.status.code(), Some(1));
+    let mal_str = String::from_utf8_lossy(&mal_out.stdout);
+    let mal_lines: Vec<&str> = mal_str.lines().collect();
+    assert_eq!(
+        mal_lines.len(),
+        4,
+        "each finding must remain 1 line: {mal_str}"
+    );
+    assert!(mal_str.contains("%2525"));
+    assert!(mal_str.contains("%0A"));
+    assert!(mal_str.contains("%0D"));
+    assert!(mal_str.contains("%3A%3Aerror%3A%3Aevil"));
+    assert!(mal_str.contains("%2C"));
+    assert!(!mal_str.contains(&pan_str));
+    assert!(!mal_str.contains(email));
+    assert!(!mal_str.contains(name));
+
+    #[cfg(unix)]
+    {
+        let unix_mal = dir.path().join("bad\n::error::%a,b:c.txt");
+        std::fs::write(&unix_mal, format!("card={pan_str}\n")).unwrap();
+        let out_unix = veripii_cmd()
+            .args(["--format", "github", "--unsafe-unredacted", "scan", "fs"])
+            .arg(&unix_mal)
+            .output()
+            .unwrap();
+        assert_eq!(out_unix.status.code(), Some(1));
+        let unix_str = String::from_utf8_lossy(&out_unix.stdout);
+        assert_eq!(unix_str.lines().count(), 1);
+        assert!(unix_str.contains("%0A%3A%3Aerror%3A%3A%25a%2Cb%3Ac.txt"));
+        assert!(!unix_str.contains(&pan_str));
+    }
+}
+
+#[test]
+fn stage3_gitlab_codequality_format_schema_fingerprints_and_paths() {
+    let dir = tempdir().unwrap();
+    let pan_str = ["45320151", "12830366"].concat();
+    let alt_pan_str = ["54127512", "34567898"].concat();
+    let email = "alice@acme-corp.io";
+    let name = "Michael Johnson";
+
+    // 1. 0 findings -> []
+    let clean = dir.path().join("clean.txt");
+    std::fs::write(&clean, "let x = 1;\n").unwrap();
+    let out0 = veripii_cmd()
+        .args(["--format", "gitlab-codequality", "scan", "fs"])
+        .arg(&clean)
+        .output()
+        .unwrap();
+    assert_eq!(out0.status.code(), Some(0));
+    let json0: serde_json::Value = serde_json::from_slice(&out0.stdout).unwrap();
+    assert_eq!(json0, serde_json::json!([]));
+
+    // 2. 10, 11, and 500 findings + determinism + schema validation + relative '/' paths
+    let run_count = |n_lines: usize, file_name: &str| {
+        let p = dir.path().join(file_name);
+        let mut content = String::new();
+        for _ in 0..n_lines {
+            content.push_str(&format!("{email} card={pan_str}\n"));
+        }
+        std::fs::write(&p, content).unwrap();
+        let o1 = veripii_cmd()
+            .current_dir(dir.path())
+            .args([
+                "--format",
+                "gitlab-codequality",
+                "--unsafe-unredacted",
+                "scan",
+                "fs",
+                &format!("./{file_name}"),
+            ])
+            .output()
+            .unwrap();
+        let o2 = veripii_cmd()
+            .current_dir(dir.path())
+            .args(["--format", "gitlab-codequality", "scan", "fs", file_name])
+            .output()
+            .unwrap();
+        assert_eq!(o1.status.code(), Some(1));
+        assert_eq!(o1.stdout, o2.stdout, "must be deterministic across runs");
+        let raw = String::from_utf8_lossy(&o1.stdout);
+        assert!(!raw.contains(&pan_str));
+        assert!(!raw.contains(email));
+        assert!(!raw.contains(name));
+        let arr: Vec<serde_json::Value> = serde_json::from_slice(&o1.stdout).unwrap();
+        arr
+    };
+
+    assert_eq!(run_count(5, "ten.txt").len(), 10);
+    assert_eq!(run_count(250, "fivehundred.txt").len(), 500);
+
+    // 11 findings (mix Block/HardBlock/Warn)
+    let eleven_p = dir.path().join("eleven.txt");
+    let mut eleven_s = format!("{name} {email}\n"); // 1 Block + 1 Warn + 1 Warn = 3
+    for _ in 0..4 {
+        eleven_s.push_str(&format!("{email} card={pan_str}\n")); // +8 = 11 total
+    }
+    std::fs::write(&eleven_p, eleven_s).unwrap();
+    let out11 = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--format",
+            "gitlab-codequality",
+            "scan",
+            "fs",
+            "./eleven.txt",
+        ])
+        .output()
+        .unwrap();
+    let items11: Vec<serde_json::Value> = serde_json::from_slice(&out11.stdout).unwrap();
+    assert_eq!(items11.len(), 11);
+
+    let mut fps = std::collections::HashSet::new();
+    let mut sevs = std::collections::HashSet::new();
+    for item in &items11 {
+        assert!(item["description"].is_string());
+        assert!(item["check_name"].is_string());
+        let fp = item["fingerprint"].as_str().unwrap();
+        assert!(!fp.is_empty());
+        assert!(fps.insert(fp.to_string()), "duplicate fingerprint {fp}");
+        sevs.insert(item["severity"].as_str().unwrap().to_string());
+        let loc_path = item["location"]["path"].as_str().unwrap();
+        assert_eq!(loc_path, "eleven.txt");
+        assert!(item["location"]["lines"]["begin"].as_u64().unwrap() >= 1);
+    }
+    assert!(sevs.contains("blocker"));
+    assert!(sevs.contains("critical"));
+    assert!(sevs.contains("minor"));
+
+    // 3. Replacing raw card value keeps fingerprint identical; binary without line uses line=1;
+    // malicious path stays relative with '/'
+    let sub = dir.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let card_file = sub.join("card.txt");
+    std::fs::write(&card_file, format!("card={pan_str}\n")).unwrap();
+    let cq1: Vec<serde_json::Value> = serde_json::from_slice(
+        &veripii_cmd()
+            .current_dir(dir.path())
+            .args([
+                "--format",
+                "gitlab-codequality",
+                "scan",
+                "fs",
+                "./sub/card.txt",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    std::fs::write(&card_file, format!("card={alt_pan_str}\n")).unwrap();
+    let cq2: Vec<serde_json::Value> = serde_json::from_slice(
+        &veripii_cmd()
+            .current_dir(dir.path())
+            .args([
+                "--format",
+                "gitlab-codequality",
+                "scan",
+                "fs",
+                "sub/card.txt",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(cq1[0]["fingerprint"], cq2[0]["fingerprint"]);
+    assert_eq!(cq1[0]["location"]["path"], "sub/card.txt");
+
+    let db = sub.join("dump.sqlite");
+    let mut sqlite_bytes = b"SQLite format 3\0".to_vec();
+    sqlite_bytes.extend_from_slice(&[0u8; 32]);
+    std::fs::write(&db, sqlite_bytes).unwrap();
+    let cq_bin: Vec<serde_json::Value> = serde_json::from_slice(
+        &veripii_cmd()
+            .current_dir(dir.path())
+            .args([
+                "--format",
+                "gitlab-codequality",
+                "scan",
+                "fs",
+                "./sub/dump.sqlite",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(cq_bin[0]["location"]["path"], "sub/dump.sqlite");
+    assert_eq!(cq_bin[0]["location"]["lines"]["begin"], 1);
+    assert_eq!(cq_bin[0]["severity"], "blocker");
+}
+
+#[test]
+fn stage3_report_flag_writes_multiple_reports_and_errors_cleanly() {
+    let dir = tempdir().unwrap();
+    let pan_str = ["45320151", "12830366"].concat();
+
+    let scan_target = dir.path().join("pay.txt");
+    std::fs::write(
+        &scan_target,
+        format!("card={pan_str}\nemail=alice@acme-corp.io\n"),
+    )
+    .unwrap();
+
+    let r_json = dir.path().join("out.json");
+    let r_gl = dir.path().join("gl.json");
+    let r_sarif = dir.path().join("out.sarif");
+
+    // 1. Multiple --report outputs from one scan while stdout uses --format github
+    let out = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--format",
+            "github",
+            "--report",
+            "json=out.json",
+            "--report",
+            "gitlab-codequality=gl.json",
+            "--report",
+            "sarif=out.sarif",
+            "scan",
+            "fs",
+            "./pay.txt",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("::error "));
+    assert!(stdout.contains("::warning "));
+    assert!(!stdout.contains(&pan_str));
+
+    let parsed_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&r_json).unwrap()).unwrap();
+    assert_eq!(parsed_json["findings"].as_array().unwrap().len(), 2);
+
+    let parsed_gl: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&r_gl).unwrap()).unwrap();
+    assert_eq!(parsed_gl.as_array().unwrap().len(), 2);
+
+    let parsed_sarif: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&r_sarif).unwrap()).unwrap();
+    assert_eq!(parsed_sarif["version"], "2.1.0");
+
+    // 2. Exit codes from --warn-exit-code are preserved with --report
+    let warn_file = dir.path().join("warn.txt");
+    std::fs::write(&warn_file, "email=alice@acme-corp.io\n").unwrap();
+    let warn_json = dir.path().join("warn.json");
+    let out_warn_0 = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--format",
+            "github",
+            "--report",
+            "json=warn.json",
+            "scan",
+            "fs",
+            "./warn.txt",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_warn_0.status.code(), Some(0));
+    assert!(warn_json.exists());
+
+    let out_warn_3 = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--format",
+            "github",
+            "--warn-exit-code",
+            "--report",
+            "json=warn.json",
+            "scan",
+            "fs",
+            "./warn.txt",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_warn_3.status.code(), Some(3));
+
+    // 3. Duplicate destination file (even via ./ alias) -> exit 2
+    let dup = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--report",
+            "json=out.json",
+            "--report",
+            "sarif=./out.json",
+            "scan",
+            "fs",
+            "./pay.txt",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(dup.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&dup.stderr).contains("duplicate"));
+
+    // 4. Invalid --report formats / paths -> exit 2
+    for bad in [
+        "missing_equals",
+        "=out.json",
+        "json=",
+        "unknownfmt=out.txt",
+        "json=nonexistent_dir/out.json",
+    ] {
+        let bad_out = veripii_cmd()
+            .current_dir(dir.path())
+            .args(["--report", bad, "scan", "fs", "./pay.txt"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            bad_out.status.code(),
+            Some(2),
+            "expected exit 2 for --report {bad}"
+        );
+    }
+
+    // 5. Failed scan after staging removes stale report file cleanly -> exit 2, no stale/tmp file left
+    let stale = dir.path().join("stale.json");
+    std::fs::write(&stale, "OLD_STALE_REPORT").unwrap();
+    let failed_scan = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--report",
+            "json=stale.json",
+            "scan",
+            "fs",
+            "./does_not_exist.txt",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(failed_scan.status.code(), Some(2));
+    assert!(
+        !stale.exists(),
+        "stale report file must not remain after scan failure"
+    );
+    let leftover_tmp = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".veripii-report-")
+        });
+    assert!(!leftover_tmp, "no partial temp report files may remain");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ro_probe = dir.path().join("ro_probe.txt");
+        std::fs::write(&ro_probe, "x").unwrap();
+        std::fs::set_permissions(&ro_probe, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let can_bypass = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&ro_probe)
+            .is_ok();
+        let _ = std::fs::set_permissions(&ro_probe, std::fs::Permissions::from_mode(0o644));
+        if !can_bypass {
+            let ro_out = dir.path().join("readonly_report.json");
+            std::fs::write(&ro_out, "keep").unwrap();
+            std::fs::set_permissions(&ro_out, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let ro_res = veripii_cmd()
+                .current_dir(dir.path())
+                .args([
+                    "--report",
+                    "json=readonly_report.json",
+                    "scan",
+                    "fs",
+                    "./pay.txt",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(ro_res.status.code(), Some(2));
+            let _ = std::fs::set_permissions(&ro_out, std::fs::Permissions::from_mode(0o644));
+            assert_eq!(std::fs::read_to_string(&ro_out).unwrap(), "keep");
+        }
+    }
+}
+
+#[test]
+fn stage3_report_exit2_cleans_stale_files_and_preserves_invalid_targets() {
+    let dir = tempdir().unwrap();
+    let pan_str = ["45320151", "12830366"].concat();
+    let clean = dir.path().join("clean.txt");
+    std::fs::write(&clean, format!("ok\ncard={pan_str}\n")).unwrap();
+
+    // 1. Missing --config after valid --report removes pre-existing valid report
+    let stale_cfg = dir.path().join("stale_cfg.json");
+    std::fs::write(&stale_cfg, "STALE_CFG").unwrap();
+    let out_cfg = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--config",
+            "does_not_exist.toml",
+            "--report",
+            "json=stale_cfg.json",
+            "scan",
+            "fs",
+            "clean.txt",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_cfg.status.code(), Some(2));
+    assert!(
+        !stale_cfg.exists(),
+        "stale report must be removed when --config fails with exit 2"
+    );
+
+    // 2. Second --report unwritable (missing parent dir) removes first stale report
+    let stale_unw = dir.path().join("stale_unw.json");
+    std::fs::write(&stale_unw, "STALE_UNW").unwrap();
+    let out_unw = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--report",
+            "json=stale_unw.json",
+            "--report",
+            "sarif=missing_dir/out.sarif",
+            "scan",
+            "fs",
+            "clean.txt",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_unw.status.code(), Some(2));
+    assert!(
+        !stale_unw.exists(),
+        "first valid stale report must be removed when second --report fails"
+    );
+    assert!(!dir.path().join("missing_dir").exists());
+
+    // 3. Second --report is a directory -> removes first stale report, keeps directory
+    let stale_dir_case = dir.path().join("stale_dir_case.json");
+    let sub_dir = dir.path().join("sub_dir");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    std::fs::write(&stale_dir_case, "STALE_DIR").unwrap();
+    let out_dir_case = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--report",
+            "json=stale_dir_case.json",
+            "--report",
+            "sarif=sub_dir",
+            "scan",
+            "fs",
+            "clean.txt",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_dir_case.status.code(), Some(2));
+    assert!(!stale_dir_case.exists());
+    assert!(sub_dir.is_dir(), "directory target must not be removed");
+
+    // 4. Pre-existing duplicate destination pair -> both are part of invalid duplicate, keep intact
+    let dup_existing = dir.path().join("dup_existing.json");
+    std::fs::write(&dup_existing, "KEEP_DUP").unwrap();
+    let out_dup = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--report",
+            "json=dup_existing.json",
+            "--report",
+            "sarif=./dup_existing.json",
+            "scan",
+            "fs",
+            "clean.txt",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_dup.status.code(), Some(2));
+    assert_eq!(
+        std::fs::read_to_string(&dup_existing).unwrap(),
+        "KEEP_DUP",
+        "duplicate target must remain untouched"
+    );
+
+    // 5. Second --report is read-only pre-existing file (non-root Unix) -> removes first, keeps read-only
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ro_probe = dir.path().join("ro_perm_probe");
+        std::fs::write(&ro_probe, "x").unwrap();
+        std::fs::set_permissions(&ro_probe, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let can_bypass = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&ro_probe)
+            .is_ok();
+        let _ = std::fs::set_permissions(&ro_probe, std::fs::Permissions::from_mode(0o644));
+        if !can_bypass {
+            let stale_first = dir.path().join("stale_first.json");
+            let ro_second = dir.path().join("ro_second.sarif");
+            std::fs::write(&stale_first, "STALE_FIRST").unwrap();
+            std::fs::write(&ro_second, "KEEP_RO").unwrap();
+            std::fs::set_permissions(&ro_second, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let res = veripii_cmd()
+                .current_dir(dir.path())
+                .args([
+                    "--report",
+                    "json=stale_first.json",
+                    "--report",
+                    "sarif=ro_second.sarif",
+                    "scan",
+                    "fs",
+                    "clean.txt",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(res.status.code(), Some(2));
+            assert!(
+                !stale_first.exists(),
+                "valid stale report must be removed when second report lacks write permissions"
+            );
+            let _ = std::fs::set_permissions(&ro_second, std::fs::Permissions::from_mode(0o644));
+            assert_eq!(std::fs::read_to_string(&ro_second).unwrap(), "KEEP_RO");
+        }
+    }
+}
+
+#[test]
+fn stage3_report_duplicate_detection_by_file_identity_and_symlinks() {
+    let dir = tempdir().unwrap();
+    let clean = dir.path().join("clean.txt");
+    std::fs::write(&clean, "clean line\n").unwrap();
+
+    // Case-insensitive duplicate detection (e.g. APFS on macOS, NTFS on Windows)
+    let case_probe_upper = dir.path().join("CaseProbeTmp.txt");
+    let case_probe_lower = dir.path().join("caseprobetmp.txt");
+    std::fs::write(&case_probe_upper, "x").unwrap();
+    let is_case_insensitive = case_probe_lower.exists();
+    let _ = std::fs::remove_file(&case_probe_upper);
+
+    if is_case_insensitive {
+        // Neither exists -> exit 2, zero leftover empty/temp files
+        let out_new = veripii_cmd()
+            .current_dir(dir.path())
+            .args([
+                "--report",
+                "json=Ca.json",
+                "--report",
+                "sarif=ca.json",
+                "scan",
+                "fs",
+                "clean.txt",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out_new.status.code(), Some(2));
+        assert!(
+            !dir.path().join("Ca.json").exists() && !dir.path().join("ca.json").exists(),
+            "case-insensitive duplicate probe must leave no empty file behind"
+        );
+
+        // Pre-existing Ca.json -> exit 2, Ca.json preserved as invalid duplicate target
+        std::fs::write(dir.path().join("Ca.json"), "KEEP_CA").unwrap();
+        let out_ex = veripii_cmd()
+            .current_dir(dir.path())
+            .args([
+                "--report",
+                "json=Ca.json",
+                "--report",
+                "sarif=ca.json",
+                "scan",
+                "fs",
+                "clean.txt",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out_ex.status.code(), Some(2));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("Ca.json")).unwrap(),
+            "KEEP_CA"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let real_dir = dir.path().join("real_dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let dir_link = dir.path().join("dir_link");
+        symlink(&real_dir, &dir_link).unwrap();
+
+        // Nonexistent target accessed both via symlinked parent dir and real parent dir -> exit 2, clean
+        let out_sl_parent = veripii_cmd()
+            .current_dir(dir.path())
+            .args([
+                "--report",
+                "json=dir_link/new.json",
+                "--report",
+                "sarif=real_dir/new.json",
+                "scan",
+                "fs",
+                "clean.txt",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out_sl_parent.status.code(), Some(2));
+        assert!(!real_dir.join("new.json").exists());
+
+        // Pre-existing hardlink duplicate -> exit 2, both hardlinks untouched
+        let h1 = dir.path().join("h1.json");
+        let h2 = dir.path().join("h2.json");
+        std::fs::write(&h1, "KEEP_HL").unwrap();
+        std::fs::hard_link(&h1, &h2).unwrap();
+        let out_hl = veripii_cmd()
+            .current_dir(dir.path())
+            .args([
+                "--report",
+                "json=h1.json",
+                "--report",
+                "sarif=h2.json",
+                "scan",
+                "fs",
+                "clean.txt",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out_hl.status.code(), Some(2));
+        assert_eq!(std::fs::read_to_string(&h1).unwrap(), "KEEP_HL");
+        assert_eq!(std::fs::read_to_string(&h2).unwrap(), "KEEP_HL");
+
+        // Direct symlink target (live & dangling) -> rejected with exit 2, never replaced or deleted
+        let target_file = dir.path().join("sym_target.json");
+        std::fs::write(&target_file, "KEEP_SYM_TARGET").unwrap();
+        let sym_file = dir.path().join("sym_out.json");
+        symlink(&target_file, &sym_file).unwrap();
+
+        let valid_stale = dir.path().join("valid_before_sym.json");
+        std::fs::write(&valid_stale, "STALE").unwrap();
+
+        let out_sym = veripii_cmd()
+            .current_dir(dir.path())
+            .args([
+                "--report",
+                "json=valid_before_sym.json",
+                "--report",
+                "sarif=sym_out.json",
+                "scan",
+                "fs",
+                "clean.txt",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out_sym.status.code(), Some(2));
+        assert!(
+            std::fs::symlink_metadata(&sym_file)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink target must remain a symlink (never replaced)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target_file).unwrap(),
+            "KEEP_SYM_TARGET"
+        );
+        assert!(
+            !valid_stale.exists(),
+            "valid stale report paired with symlink error must be removed"
+        );
+
+        let dangling = dir.path().join("dangling_out.json");
+        symlink(dir.path().join("does_not_exist.json"), &dangling).unwrap();
+        let out_dang = veripii_cmd()
+            .current_dir(dir.path())
+            .args([
+                "--report",
+                "json=dangling_out.json",
+                "scan",
+                "fs",
+                "clean.txt",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out_dang.status.code(), Some(2));
+        assert!(
+            std::fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stage3_unix_preserves_backslash_in_filenames() {
+    let dir = tempdir().unwrap();
+    let pan_str = ["45320151", "12830366"].concat();
+    let sub = dir.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let file_with_bs = sub.join(r"a\b.txt");
+    std::fs::write(&file_with_bs, format!("card={pan_str}\n")).unwrap();
+
+    let gh = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["--format", "github", "scan", "fs", "./sub"])
+        .output()
+        .unwrap();
+    assert_eq!(gh.status.code(), Some(1));
+    let gh_str = String::from_utf8_lossy(&gh.stdout);
+    assert!(
+        gh_str.contains(r"file=sub/a\b.txt,"),
+        "expected literal backslash preserved in github output, got: {gh_str}"
+    );
+    assert!(gh_str.contains(r"in sub/a\b.txt:1"));
+
+    let cq = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["--format", "gitlab-codequality", "scan", "fs", "./sub"])
+        .output()
+        .unwrap();
+    assert_eq!(cq.status.code(), Some(1));
+    let arr: serde_json::Value = serde_json::from_slice(&cq.stdout).unwrap();
+    assert_eq!(arr[0]["location"]["path"], r"sub/a\b.txt");
+}

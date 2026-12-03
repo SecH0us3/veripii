@@ -14,7 +14,7 @@ inputs:
     required: false
     default: "false"
   format:
-    description: "Output format (human, jsonl, json, sarif, markdown, html)"
+    description: "Output format (human, jsonl, json, sarif, markdown, html, github, gitlab-codequality; github/gitlab-codequality require a supporting release)"
     required: false
     default: "human"
   warn-exit-code:
@@ -29,6 +29,14 @@ inputs:
     description: "Path to write SARIF output when format=sarif"
     required: false
     default: "veripii.sarif"
+  comment-pr:
+    description: "Post or update a single zero-leak summary comment on pull requests (requires pull-requests: write permission and a supporting release; never use pull_request_target)"
+    required: false
+    default: "false"
+  github-token:
+    description: "GitHub token used when comment-pr is true"
+    required: false
+    default: "${{ github.token }}"
 
 outputs:
   exit-code:
@@ -69,6 +77,8 @@ runs:
         INPUT_AI: ${{ inputs.ai }}
         INPUT_WARN_EXIT_CODE: ${{ inputs.warn-exit-code }}
         INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_COMMENT_PR: ${{ inputs.comment-pr }}
+        RUNNER_TEMP: ${{ runner.temp }}
       run: '"${ACTION_PATH}/scripts/run-action-scan.sh"'
 
     - name: Upload SARIF to GitHub Code Scanning
@@ -76,6 +86,16 @@ runs:
       uses: github/codeql-action/upload-sarif@38112626f97ac1fd7acf3df7ebca51f4677c1b38 # codeql-bundle-v2.27.6
       with:
         sarif_file: ${{ steps.scan.outputs.report_path }}
+
+    - name: Post or update PR summary comment
+      if: inputs.comment-pr == 'true' && always()
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        SCAN_EXIT_CODE: ${{ steps.scan.outputs.exit_code }}
+        SUMMARY_JSON_PATH: ${{ steps.scan.outputs.summary_json_path }}
+      run: '"${ACTION_PATH}/scripts/post-pr-comment.sh"'
 
     - name: Enforce veripii exit code
       shell: bash

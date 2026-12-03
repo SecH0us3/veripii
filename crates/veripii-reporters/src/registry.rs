@@ -4,7 +4,8 @@ use std::io::Write;
 use veripii_core::{ReportError, Reporter, ReporterFactory, ReporterOptions, ReporterRegistry};
 
 use crate::{
-    HtmlReporter, HumanReporter, JsonReporter, JsonlReporter, MarkdownReporter, SarifReporter,
+    GithubReporter, GitlabCodeQualityReporter, HtmlReporter, HumanReporter, JsonReporter,
+    JsonlReporter, MarkdownReporter, SarifReporter,
 };
 
 pub struct HumanReporterFactory;
@@ -140,6 +141,40 @@ impl ReporterFactory for HtmlReporterFactory {
     }
 }
 
+pub struct GithubReporterFactory;
+impl ReporterFactory for GithubReporterFactory {
+    fn format_id(&self) -> &'static str {
+        "github"
+    }
+    fn description(&self) -> &'static str {
+        "GitHub Actions workflow annotations (::error / ::warning)"
+    }
+    fn build<'a>(
+        &self,
+        writer: Box<dyn Write + 'a>,
+        _opts: &ReporterOptions,
+    ) -> Box<dyn Reporter + 'a> {
+        Box::new(GithubReporter::new(writer))
+    }
+}
+
+pub struct GitlabCodeQualityReporterFactory;
+impl ReporterFactory for GitlabCodeQualityReporterFactory {
+    fn format_id(&self) -> &'static str {
+        "gitlab-codequality"
+    }
+    fn description(&self) -> &'static str {
+        "GitLab Code Quality JSON array report"
+    }
+    fn build<'a>(
+        &self,
+        writer: Box<dyn Write + 'a>,
+        _opts: &ReporterOptions,
+    ) -> Box<dyn Reporter + 'a> {
+        Box::new(GitlabCodeQualityReporter::new(writer))
+    }
+}
+
 pub struct DefaultReporterRegistry {
     factories: Vec<Box<dyn ReporterFactory>>,
     lookup: HashMap<String, usize>,
@@ -157,6 +192,8 @@ impl Default for DefaultReporterRegistry {
         reg.register(Box::new(SarifReporterFactory));
         reg.register(Box::new(MarkdownReporterFactory));
         reg.register(Box::new(HtmlReporterFactory));
+        reg.register(Box::new(GithubReporterFactory));
+        reg.register(Box::new(GitlabCodeQualityReporterFactory));
         reg
     }
 }
@@ -230,7 +267,16 @@ mod tests {
         let reg = DefaultReporterRegistry::default();
         assert_eq!(
             reg.formats(),
-            vec!["human", "jsonl", "json", "sarif", "markdown", "html"]
+            vec![
+                "human",
+                "jsonl",
+                "json",
+                "sarif",
+                "markdown",
+                "html",
+                "github",
+                "gitlab-codequality"
+            ]
         );
 
         let raw = "4532015112830366";
@@ -238,7 +284,17 @@ mod tests {
         let mut summary = ScanSummary::default();
         summary.record_finding(&f);
 
-        for fmt in ["human", "jsonl", "json", "sarif", "markdown", "md", "html"] {
+        for fmt in [
+            "human",
+            "jsonl",
+            "json",
+            "sarif",
+            "markdown",
+            "md",
+            "html",
+            "github",
+            "gitlab-codequality",
+        ] {
             let mut buf: Vec<u8> = Vec::new();
             {
                 let mut rep = reg
