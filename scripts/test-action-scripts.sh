@@ -440,6 +440,7 @@ NEW_COSIGN_VER="v9.8.7"
 NEW_COSIGN_SHA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 awk -v new_img="${NEW_GL_IMAGE}" -v new_ver="${NEW_COSIGN_VER}" -v new_sha="${NEW_COSIGN_SHA}" '
   {
+    sub(/\r$/, "")
     if ($0 ~ /^[ ]*name:[ ]*alpine\/git:/) {
       print "    name: " new_img
       next
