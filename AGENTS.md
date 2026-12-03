@@ -21,7 +21,7 @@ Whenever you add, remove, rename, or modify any CLI flags, subcommands, exit cod
 - **Zero-Leak by Construction:** Raw PII/PCI values must stay wrapped in `SensitiveText` (zeroized on drop, never serialized or logged in default redacted mode).
 - **Supply-Chain Pinning:**
   - All GitHub Actions in `.github/workflows/*`, `action.yml`, and `templates/github/*` must be pinned to full 40-char commit SHAs.
-  - All Docker `FROM` images in `Dockerfile` must be pinned by `@sha256:...` digest and run as numeric non-root `USER 65532:65532`.
+  - All Docker `FROM` images in `Dockerfile` and `Dockerfile.release` must be pinned by `@sha256:...` digest and run as numeric non-root `USER 65532:65532`.
 - **Synthetic Test Vectors:** If you add synthetic test vectors that trigger Betterleaks, scope `.gitleaks.toml` allowlists narrowly to the exact file path and regex.
 
 ## 3. Required Local Verification Before Commit
