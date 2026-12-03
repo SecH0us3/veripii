@@ -406,6 +406,46 @@ for bad_tag in "v0.2.0" "v0.1.0" "0.2.0-rc.1" $'v0.2.0-rc.1\nx'; do
 done
 pass "check-release-tag: validates tag vs Cargo.toml and prerelease flag"
 
+# Test: scripts/prepare-docker-context.sh verifies checksum + architecture before any output
+CTX_SCRIPT="${ROOT_DIR}/scripts/prepare-docker-context.sh"
+CTX_DIST="${WORK}/ctx_dist"
+mkdir -p "${CTX_DIST}"
+make_ctx_archive() { # <target> <e_machine octal low byte>
+  local pkg="veripii-v9.9.9-$1"
+  mkdir -p "${WORK}/ctx_stage/${pkg}"
+  printf "\\177ELF\\002\\001\\001\\0\\0\\0\\0\\0\\0\\0\\0\\0\\003\\0\\$2\\0payload-$1" > "${WORK}/ctx_stage/${pkg}/veripii"
+  (cd "${WORK}/ctx_stage" && tar -czf - "${pkg}") > "${CTX_DIST}/${pkg}.tar.gz"
+  local sum
+  if command -v sha256sum >/dev/null 2>&1; then
+    sum="$(sha256sum < "${CTX_DIST}/${pkg}.tar.gz" | awk '{print $1}')"
+  else
+    sum="$(shasum -a 256 < "${CTX_DIST}/${pkg}.tar.gz" | awk '{print $1}')"
+  fi
+  printf '%s  %s\n' "${sum}" "${pkg}.tar.gz" > "${CTX_DIST}/${pkg}.tar.gz.sha256"
+}
+expect_ctx_fail() { # <label>
+  set +e
+  VERSION_TAG=v9.9.9 DIST_DIR="${CTX_DIST}" OUT_DIR="${WORK}/ctx_bad" "${CTX_SCRIPT}" >/dev/null 2>&1
+  local rc=$?
+  set -e
+  [ "${rc}" -eq 2 ] || fail "prepare-docker-context ($1): expected exit 2, got ${rc}"
+  [ ! -e "${WORK}/ctx_bad" ] || fail "prepare-docker-context ($1): must not leave output"
+}
+expect_ctx_fail "missing archives"
+make_ctx_archive x86_64-unknown-linux-musl 076
+expect_ctx_fail "missing arm64"
+make_ctx_archive aarch64-unknown-linux-musl 076
+expect_ctx_fail "amd64 binary in arm64 archive"
+make_ctx_archive aarch64-unknown-linux-musl 267
+VERSION_TAG=v9.9.9 DIST_DIR="${CTX_DIST}" OUT_DIR="${WORK}/ctx_ok" "${CTX_SCRIPT}"
+for pair in amd64:x86_64 arm64:aarch64; do
+  cmp "${WORK}/ctx_ok/${pair%%:*}/veripii" "${WORK}/ctx_stage/veripii-v9.9.9-${pair#*:}-unknown-linux-musl/veripii" \
+    || fail "prepare-docker-context: wrong ${pair%%:*} binary"
+done
+printf 'x' >> "${CTX_DIST}/veripii-v9.9.9-aarch64-unknown-linux-musl.tar.gz"
+expect_ctx_fail "corrupted archive"
+pass "prepare-docker-context: verifies checksum and architecture, lays out per-arch binaries"
+
 # Test: scripts/extract-gitlab-install.sh + verify-release.yml wiring
 GITLAB_EXTRACTOR="${ROOT_DIR}/scripts/extract-gitlab-install.sh"
 GITLAB_TPL="${ROOT_DIR}/templates/gitlab/veripii.gitlab-ci.yml"
@@ -528,10 +568,12 @@ pass "extract-gitlab-install: missing file or before_script -> exit 2"
 # Workflow wiring check: uses extract-gitlab-install.sh and does not overwrite GITHUB_EVENT_PATH via GITHUB_ENV
 grep -qF "scripts/extract-gitlab-install.sh" "${VERIFY_WF}" \
   || fail "verify-release.yml must extract GitLab install steps via scripts/extract-gitlab-install.sh"
-if grep -qF "GITHUB_EVENT_PATH=" "${VERIFY_WF}"; then
-  fail "verify-release.yml must not assign GITHUB_EVENT_PATH via GITHUB_ENV"
+if grep -qE 'GITHUB_ENV|> *"?\$\{?GITHUB_EVENT_PATH' "${VERIFY_WF}"; then
+  fail "verify-release.yml must not use GITHUB_ENV or overwrite the runner event file"
 fi
-pass "verify-release.yml: uses GitLab extractor and writes directly to GITHUB_EVENT_PATH"
+[ "$(grep -cF 'GITHUB_EVENT_PATH="${EVENT_FILE}" bash scripts/run-action-scan.sh' "${VERIFY_WF}")" -eq 2 ] \
+  || fail "verify-release.yml must set GITHUB_EVENT_PATH for the scan process itself"
+pass "verify-release.yml: uses GitLab extractor and sets the event path per scan process"
 
 # Release & CI workflow checks: fail-fast: false, shared packaging script, Windows builds, and explicit shell: bash
 RELEASE_WF="${ROOT_DIR}/.github/workflows/release.yml"
