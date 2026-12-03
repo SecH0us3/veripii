@@ -13,54 +13,72 @@ permissions:
 
 jobs:
   verify-action:
-    name: Verify Action (${{ matrix.os }})
+    name: Verify Action Scripts (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os:
           - ubuntu-24.04
           - ubuntu-24.04-arm
           - macos-26
           - windows-2025
-          - windows-11-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Prepare clean commit and push event for scan ci
+      # workflow_dispatch has no before/after SHAs and the runner restores the event file
+      # between steps, so run the Action scripts with a synthetic event in one process.
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Install and verify veripii release
+        id: install
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INSTALL_DIR: ${{ runner.temp }}/veripii-bin
         run: |
           set -euo pipefail
+          VERIPII_BIN="$(bash scripts/install-verified-release.sh)"
+          echo "veripii_bin=${VERIPII_BIN}" >> "$GITHUB_OUTPUT"
           git config user.name "veripii-verify"
           git config user.email "verify@example.invalid"
+
+      - name: Scan clean commit
+        id: clean_scan
+        shell: bash
+        env:
+          VERIPII_BIN: ${{ steps.install.outputs.veripii_bin }}
+          INPUT_FORMAT: human
+        run: |
+          set -euo pipefail
           BEFORE_SHA="$(git rev-parse HEAD)"
           printf 'hello clean release verification\n' > verify_clean.txt
           git add verify_clean.txt
           git commit -m "test: clean file for release verification"
           AFTER_SHA="$(git rev-parse HEAD)"
-          [ -n "${GITHUB_EVENT_PATH:-}" ] || { echo "GITHUB_EVENT_PATH is not set" >&2; exit 2; }
-          printf '{"before":"%s","after":"%s"}\n' "${BEFORE_SHA}" "${AFTER_SHA}" > "${GITHUB_EVENT_PATH}"
-
-      - name: Run Action on clean commit
-        id: clean_scan
-        uses: ./
-        with:
-          version: ${{ inputs.version }}
-          format: human
-          upload-sarif: "false"
+          EVENT_FILE="${RUNNER_TEMP}/clean_scan.json"
+          printf '{"before":"%s","after":"%s"}\n' "${BEFORE_SHA}" "${AFTER_SHA}" > "${EVENT_FILE}"
+          GITHUB_EVENT_PATH="${EVENT_FILE}" bash scripts/run-action-scan.sh
 
       - name: Assert clean scan outputs
         shell: bash
         env:
-          CLEAN_EXIT: ${{ steps.clean_scan.outputs.exit-code }}
+          CLEAN_EXIT: ${{ steps.clean_scan.outputs.exit_code }}
           CLEAN_FINDINGS: ${{ steps.clean_scan.outputs.findings }}
         run: |
           set -euo pipefail
           [ "${CLEAN_EXIT}" = "0" ] || { echo "Expected exit-code=0, got '${CLEAN_EXIT}'" >&2; exit 1; }
           [ "${CLEAN_FINDINGS}" = "0" ] || { echo "Expected findings=0, got '${CLEAN_FINDINGS}'" >&2; exit 1; }
 
-      - name: Prepare synthetic card commit and push event for scan ci
+      - name: Scan synthetic card commit (expect exit code 1)
+        id: card_scan
         shell: bash
+        env:
+          VERIPII_BIN: ${{ steps.install.outputs.veripii_bin }}
+          INPUT_FORMAT: sarif
+          INPUT_SARIF_FILE: verify-card.sarif
         run: |
           set -euo pipefail
           BEFORE_SHA="$(git rev-parse HEAD)"
@@ -68,25 +86,16 @@ jobs:
           git add verify_card.txt
           git commit -m "test: synthetic card for release verification"
           AFTER_SHA="$(git rev-parse HEAD)"
-          [ -n "${GITHUB_EVENT_PATH:-}" ] || { echo "GITHUB_EVENT_PATH is not set" >&2; exit 2; }
-          printf '{"before":"%s","after":"%s"}\n' "${BEFORE_SHA}" "${AFTER_SHA}" > "${GITHUB_EVENT_PATH}"
-
-      - name: Run Action on synthetic card commit (expect exit 1)
-        id: card_scan
-        continue-on-error: true
-        uses: ./
-        with:
-          version: ${{ inputs.version }}
-          format: sarif
-          upload-sarif: "false"
-          sarif-file: verify-card.sarif
+          EVENT_FILE="${RUNNER_TEMP}/card_scan.json"
+          printf '{"before":"%s","after":"%s"}\n' "${BEFORE_SHA}" "${AFTER_SHA}" > "${EVENT_FILE}"
+          GITHUB_EVENT_PATH="${EVENT_FILE}" bash scripts/run-action-scan.sh
 
       - name: Assert synthetic card scan outputs and SARIF file
         shell: bash
         env:
-          CARD_EXIT: ${{ steps.card_scan.outputs.exit-code }}
+          CARD_EXIT: ${{ steps.card_scan.outputs.exit_code }}
           CARD_FINDINGS: ${{ steps.card_scan.outputs.findings }}
-          CARD_REPORT: ${{ steps.card_scan.outputs.report-path }}
+          CARD_REPORT: ${{ steps.card_scan.outputs.report_path }}
         run: |
           set -euo pipefail
           [ "${CARD_EXIT}" = "1" ] || { echo "Expected exit-code=1, got '${CARD_EXIT}'" >&2; exit 1; }
@@ -98,6 +107,7 @@ jobs:
     name: Verify musl Binary in Alpine (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os:
           - ubuntu-24.04

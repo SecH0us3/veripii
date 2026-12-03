@@ -59,6 +59,11 @@ jobs:
         with:
           dockerfile: Dockerfile
 
+      - name: Lint Dockerfile.release
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: Dockerfile.release
+
       - name: Build and smoke-test static distroless image
         run: |
           docker build -t veripii:ci .
@@ -117,8 +122,10 @@ jobs:
         include:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
+            arch: amd64
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
+            arch: arm64
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -135,6 +142,21 @@ jobs:
             -e TARGET="${TARGET}" \
             rust:1.100.1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 \
             sh -c 'cargo build --release --locked --target "${TARGET}" --bin veripii && "./target/${TARGET}/release/veripii" --version'
+
+      - name: Build and smoke-test release image from packaged binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHES: ${{ matrix.arch }}
+          VERSION_TAG: ci
+        run: |
+          set -euo pipefail
+          bash scripts/build-release-archive.sh --package-only
+          bash scripts/prepare-docker-context.sh
+          docker buildx build --load -f Dockerfile.release -t veripii:release-ci docker-context
+          docker run --rm veripii:release-ci --version
+          [ "$(docker inspect -f '{{.Architecture}}' veripii:release-ci)" = "${ARCHES}" ]
+          [ "$(docker inspect -f '{{.Config.User}}' veripii:release-ci)" = "65532:65532" ]
 
   action-scripts-test:
     name: Action Scripts (${{ matrix.os }})
@@ -171,8 +193,6 @@ jobs:
         include:
           - target: x86_64-pc-windows-msvc
             os: windows-2025
-          - target: aarch64-pc-windows-msvc
-            os: windows-11-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

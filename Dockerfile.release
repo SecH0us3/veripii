@@ -1,0 +1,10 @@
+# Release image: packages the already built and checksum-verified static musl binaries.
+# Build context is produced by scripts/prepare-docker-context.sh (<arch>/veripii).
+# No RUN steps, so multi-arch builds need no emulation. Use ./Dockerfile to build from source.
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+
+ARG TARGETARCH
+COPY --chmod=0755 ${TARGETARCH}/veripii /usr/local/bin/veripii
+
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/veripii"]
