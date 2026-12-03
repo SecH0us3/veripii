@@ -65,6 +65,7 @@ jobs:
     permissions:
       contents: read
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
@@ -119,14 +120,18 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: Build release binary (native)
+      - name: Build and package release archive (native)
         if: matrix.container_build == false
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: cargo build --release --locked --target "${TARGET}" --bin veripii
+          VERSION_TAG: ${{ github.ref_name }}
+          ARCHIVE_FORMAT: ${{ matrix.archive }}
+        run: bash scripts/build-release-archive.sh
 
       - name: Build static musl release binary in pinned Alpine container
         if: matrix.container_build == true
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -139,39 +144,14 @@ jobs:
             rust:1.100.1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 \
             sh -c 'cargo build --release --locked --target "${TARGET}" --bin veripii && "./target/${TARGET}/release/veripii" --version'
 
-      - name: Package Unix archive and checksum
-        if: matrix.archive == 'tar.gz'
+      - name: Package static musl archive and checksum
+        if: matrix.container_build == true
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          PKG_DIR="veripii-${GITHUB_REF_NAME}-${TARGET}"
-          mkdir -p "stage/${PKG_DIR}" dist
-          cp "target/${TARGET}/release/veripii" "stage/${PKG_DIR}/"
-          cp LICENSE README.md "stage/${PKG_DIR}/"
-          tar -czf "dist/${PKG_DIR}.tar.gz" -C stage "${PKG_DIR}"
-          if command -v sha256sum >/dev/null 2>&1; then
-            (cd dist && sha256sum "${PKG_DIR}.tar.gz" > "${PKG_DIR}.tar.gz.sha256")
-          else
-            (cd dist && shasum -a 256 "${PKG_DIR}.tar.gz" > "${PKG_DIR}.tar.gz.sha256")
-          fi
-
-      - name: Package Windows archive and checksum
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          $pkgDir = "veripii-$($env:GITHUB_REF_NAME)-$($env:TARGET)"
-          New-Item -ItemType Directory -Force -Path "stage/$pkgDir", "dist" | Out-Null
-          Copy-Item "target/$($env:TARGET)/release/veripii.exe" "stage/$pkgDir/"
-          Copy-Item "LICENSE", "README.md" "stage/$pkgDir/"
-          $zipName = "$pkgDir.zip"
-          Compress-Archive -Path "stage/$pkgDir" -DestinationPath "dist/$zipName"
-          $hash = (Get-FileHash -Algorithm SHA256 "dist/$zipName").Hash.ToLowerInvariant()
-          "$hash  $zipName" | Out-File -FilePath "dist/$zipName.sha256" -Encoding ascii -NoNewline
+          VERSION_TAG: ${{ github.ref_name }}
+          ARCHIVE_FORMAT: ${{ matrix.archive }}
+        run: bash scripts/build-release-archive.sh --package-only
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
