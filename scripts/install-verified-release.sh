@@ -106,9 +106,6 @@ case "${OS_NORM}" in
       x86_64|amd64|x64)
         ARCHIVE="veripii-${INPUT_VERSION}-x86_64-pc-windows-msvc.zip"
         ;;
-      aarch64|arm64)
-        ARCHIVE="veripii-${INPUT_VERSION}-aarch64-pc-windows-msvc.zip"
-        ;;
       *)
         echo "Unsupported Windows architecture: ${ARCH_RAW}" >&2
         exit 2

@@ -194,7 +194,7 @@ set -e
 pass "installer: wrong tag/workflow/repo identity -> exit 2"
 
 # Test 7: Unsupported OS / arch -> exit 2
-for pair in "Darwin x86_64" "FreeBSD x86_64"; do
+for pair in "Darwin x86_64" "FreeBSD x86_64" "MINGW64_NT-10.0 aarch64"; do
   OS_P="${pair%% *}"
   ARCH_P="${pair##* }"
   set +e
@@ -600,8 +600,9 @@ awk '
 
 grep -qF "x86_64-pc-windows-msvc" "${CI_WF}" || fail "ci.yml missing x86_64-pc-windows-msvc release build"
 grep -qF "windows-2025" "${CI_WF}" || fail "ci.yml missing windows-2025"
-grep -qF "aarch64-pc-windows-msvc" "${CI_WF}" || fail "ci.yml missing aarch64-pc-windows-msvc release build"
-grep -qF "windows-11-arm" "${CI_WF}" || fail "ci.yml missing windows-11-arm"
+if grep -qE 'aarch64-pc-windows-msvc|windows-11-arm' "${CI_WF}" "${RELEASE_WF}" "${VERIFY_WF}" "${INSTALLER}"; then
+  fail "Windows on ARM is not supported and must not be built or installed"
+fi
 grep -qF "scripts/build-release-archive.sh" "${CI_WF}" || fail "ci.yml must use scripts/build-release-archive.sh"
 grep -qE 'veripii\.exe"? --version' "${CI_WF}" || fail "ci.yml must verify veripii.exe --version after unpack"
 
