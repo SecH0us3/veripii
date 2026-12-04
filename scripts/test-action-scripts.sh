@@ -719,7 +719,14 @@ find_python() {
 PYTHON_BIN="$(find_python)" || fail "Python 3 is required for Stage 3 script tests"
 
 # Check action.yml Variant A invariants and GitLab template invariants
-grep -qF 'default: "v0.2.0"' "${ACTION_FILE}" || fail "action.yml must default to version v0.2.0"
+CRATE_VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version[[:space:]]*=/{gsub(/.*=[[:space:]]*"|".*/,""); print; exit}' "${ROOT_DIR}/Cargo.toml")"
+[ -n "${CRATE_VERSION}" ] || fail "could not read the workspace version from Cargo.toml"
+grep -qF "default: \"v${CRATE_VERSION}\"" "${ACTION_FILE}" \
+  || fail "action.yml must default to v${CRATE_VERSION}, the version in Cargo.toml"
+grep -qF "VERIPII_VERSION: v${CRATE_VERSION}" "${ROOT_DIR}/templates/github/veripii-pr.yml" \
+  || fail "GitHub template must install v${CRATE_VERSION}"
+grep -qF "VERIPII_VERSION: \"v${CRATE_VERSION}\"" "${GITLAB_TPL_FILE}" \
+  || fail "GitLab template must install v${CRATE_VERSION}"
 grep -qF 'default: "human"' "${ACTION_FILE}" || fail "action.yml must keep default format human"
 grep -qF "comment-pr:" "${ACTION_FILE}" || fail "action.yml must define comment-pr input"
 if grep -qF "pull_request_target" "${ROOT_DIR}/.github/workflows/"*.yml; then
