@@ -8,20 +8,20 @@ class Veripii < Formula
     depends_on arch: :arm64
 
     on_arm do
-      url "https://github.com/SecH0us3/veripii/releases/download/v0.2.0/veripii-v0.2.0-aarch64-apple-darwin.tar.gz"
-      sha256 "b866ef7d3a9f4b229f0a5708fda892f3d2e1fe1e8b562ca747fe48779867d11d"
+      url "https://github.com/SecH0us3/veripii/releases/download/v0.3.0/veripii-v0.3.0-aarch64-apple-darwin.tar.gz"
+      sha256 "912bd49f845a2d42fb5c9eff595398aeb7d335923e47cef3e153242a71aad661"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/SecH0us3/veripii/releases/download/v0.2.0/veripii-v0.2.0-aarch64-unknown-linux-musl.tar.gz"
-      sha256 "1eb3ec31673cb7dc5aef36fe3901e29548e25a343fb81cf50f77d9f102d20231"
+      url "https://github.com/SecH0us3/veripii/releases/download/v0.3.0/veripii-v0.3.0-aarch64-unknown-linux-musl.tar.gz"
+      sha256 "a0e11f36f9f9c2fa2ce8e2619f4a475d3519316267d624faf026c8fb4db2a266"
     end
 
     on_intel do
-      url "https://github.com/SecH0us3/veripii/releases/download/v0.2.0/veripii-v0.2.0-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "93fd1694976487c492ba4ff56e1f6938cb3269c1d1605f7e0e6ced44e33eb980"
+      url "https://github.com/SecH0us3/veripii/releases/download/v0.3.0/veripii-v0.3.0-x86_64-unknown-linux-musl.tar.gz"
+      sha256 "2a30656c83bfd59df029a337ca75c56a4f0b177d21081da9bab004d57e9ce7d3"
     end
   end
 
