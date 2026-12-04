@@ -140,6 +140,7 @@ fn read_path_units(
             column: None,
             commit_oid: None,
             is_binary: true,
+            container: None,
         };
         let mut units = Vec::new();
         if let Some(kind) = detect_dangerous_binary(path, head_slice) {
@@ -164,6 +165,7 @@ fn read_path_units(
                 column: None,
                 commit_oid: None,
                 is_binary: true,
+                container: None,
             },
             detected_kind: kind,
             size_bytes: size,
@@ -182,6 +184,7 @@ fn read_path_units(
                     column: None,
                     commit_oid: None,
                     is_binary: false,
+                    container: None,
                 },
                 content: utf8,
                 added_lines: None,
@@ -198,6 +201,7 @@ fn read_path_units(
                 column: None,
                 commit_oid: None,
                 is_binary: true,
+                container: None,
             },
             reason: "binary".to_string(),
         }]);
@@ -214,6 +218,7 @@ fn read_path_units(
                 column: None,
                 commit_oid: None,
                 is_binary: false,
+                container: None,
             },
             content,
             added_lines: None,
@@ -249,6 +254,7 @@ fn read_path_units(
                     column: None,
                     commit_oid: None,
                     is_binary: false,
+                    container: None,
                 },
                 content: std::mem::take(&mut buf),
                 added_lines: None,
@@ -268,6 +274,7 @@ fn read_path_units(
                 column: None,
                 commit_oid: None,
                 is_binary: false,
+                container: None,
             },
             content: buf,
             added_lines: None,

@@ -74,6 +74,7 @@ pub(crate) fn expand(path: &Path, commit_oid: Option<&str>, bytes: &[u8]) -> Vec
     let mut walker = Walker {
         units: Vec::new(),
         commit_oid: commit_oid.map(String::from),
+        top: path.to_path_buf(),
         entries_left: MAX_ENTRIES,
         bytes_left: MAX_UNPACKED_BYTES,
         exhausted: false,
@@ -91,6 +92,8 @@ type Reason = &'static str;
 struct Walker {
     units: Vec<ScanUnit>,
     commit_oid: Option<String>,
+    /// The file that was handed to `expand`.
+    top: PathBuf,
     entries_left: usize,
     bytes_left: u64,
     /// A per-file limit was hit: nothing else is read.
@@ -105,6 +108,7 @@ impl Walker {
             column: None,
             commit_oid: self.commit_oid.clone(),
             is_binary,
+            container: (path != self.top).then(|| self.top.clone()),
         }
     }
 
@@ -175,12 +179,21 @@ impl Walker {
                 self.open(format, &path, &data, depth + 1);
             }
             None => {
-                let unit = classify_plain_blob(
+                let mut unit = classify_plain_blob(
                     path,
                     self.commit_oid.clone(),
                     std::mem::take(&mut *data),
                     None,
                 );
+                match &mut unit {
+                    ScanUnit::Text { location, .. }
+                    | ScanUnit::GitMessage { location, .. }
+                    | ScanUnit::DiffLines { location, .. }
+                    | ScanUnit::BinaryArtifact { location, .. }
+                    | ScanUnit::Skipped { location, .. } => {
+                        location.container = Some(self.top.clone());
+                    }
+                }
                 self.units.push(unit);
             }
         }

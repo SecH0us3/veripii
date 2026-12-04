@@ -68,7 +68,7 @@ fn format_annotation(finding: &Finding, display_path: &str) -> String {
     };
 
     // An entry of an archive has no file or line in the repository to mark.
-    let container = finding.location.container_file();
+    let container = finding.location.container.clone();
     let file = container
         .as_deref()
         .map_or_else(|| display_path.to_string(), normalize_display_path);
@@ -166,6 +166,7 @@ mod tests {
                 column: line.map(|_| 1),
                 commit_oid: None,
                 is_binary: line.is_none(),
+                container: None,
             },
             redacted: RedactedMatch::from_raw(rule_id, &secret, unsafe_unredacted),
             ai_decision: None,

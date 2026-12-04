@@ -295,7 +295,7 @@ impl<W: Write> Reporter for SarifReporter<W> {
                     _ => vec![],
                 };
                 // An entry of an archive: point at the archive, name the entry.
-                let container = f.location.container_file();
+                let container = f.location.container.clone();
                 let region = f
                     .location
                     .line
@@ -409,6 +409,7 @@ mod tests {
                 column: Some(5),
                 commit_oid: None,
                 is_binary: false,
+                container: None,
             },
             redacted: RedactedMatch::from_raw("pci.pan", &secret, false),
             ai_decision: None,
@@ -471,6 +472,7 @@ mod tests {
                 column: Some(2),
                 commit_oid: Some("abc123".to_string()),
                 is_binary: false,
+                container: None,
             },
             redacted: RedactedMatch::from_raw("contact.email", &secret, false),
             ai_decision: None,

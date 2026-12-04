@@ -16,6 +16,17 @@ use zeroize::{Zeroize, Zeroizing};
 use super::{Reason, Walker, join};
 use crate::binary::{decode_utf16_bytes, detect_utf16};
 
+/// Word elements whose `val` attribute is text a person typed.
+const VALUE_ELEMENTS: &[&str] = &[
+    "default",
+    "docVar",
+    "listEntry",
+    "alias",
+    "tag",
+    "helpText",
+    "statusText",
+];
+
 /// Last row and column a spreadsheet can have.
 const MAX_ROW: usize = 1_048_576;
 const MAX_COLUMN: usize = 16_384;
@@ -354,6 +365,8 @@ fn extract(
     // OpenDocument keeps the exact number in an attribute, the text is formatted.
     let mut exact: Option<String> = None;
     let mut has_text = false;
+    // Depth inside cell comments, which are kept even when the cell has an exact value.
+    let mut notes = 0usize;
 
     loop {
         let event = reader.read_event().map_err(|_| "corrupt")?;
@@ -377,6 +390,12 @@ fn extract(
                 external.then(|| attribute(element, "Target")).flatten(),
                 attribute(element, "author"),
                 attribute(element, "href").filter(|h| !h.starts_with('#')),
+                // Word form fields, document variables and content controls.
+                VALUE_ELEMENTS
+                    .contains(&name.as_str())
+                    .then(|| attribute(element, "val"))
+                    .flatten(),
+                attribute(element, "string-value"),
             ]
             .into_iter()
             .flatten()
@@ -388,6 +407,12 @@ fn extract(
                     writer.end_line();
                 }
             }
+            // Pivot caches keep a copy of the source table, one value per element.
+            if let Some(value) = attribute(element, "v") {
+                charge(budget, value.len())?;
+                writer.push(&flat(&value));
+                writer.end_line();
+            }
             match name.as_str() {
                 "tr" | "table-row" => {
                     rows += 1;
@@ -398,6 +423,7 @@ fn extract(
                 "table-cell" => {
                     exact = attribute(element, "value").map(|v| plain_number(&v));
                 }
+                "annotation" if end.is_none() => notes += 1,
                 "table" if mode == Mode::Sheets => {
                     if let Some(title) = attribute(element, "name") {
                         table = Some((flat(&title), Writer::default()));
@@ -409,7 +435,7 @@ fn extract(
         }
 
         if let Some(text) = event_text(&event) {
-            if exact.is_none() {
+            if exact.is_none() || notes > 0 {
                 charge(budget, text.len())?;
                 writer.push(&text);
                 has_text = true;
@@ -421,7 +447,11 @@ fn extract(
         match name.as_str() {
             "p" | "h" if rows == 0 => writer.end_line(),
             // An exact cell value replaces the cell's text altogether.
-            "p" | "h" | "br" | "line-break" | "s" if exact.is_some() => {}
+            "annotation" => {
+                notes = notes.saturating_sub(1);
+                writer.push(" ");
+            }
+            "p" | "h" | "br" | "line-break" | "s" if exact.is_some() && notes == 0 => {}
             "p" | "h" | "br" | "line-break" | "s" => writer.push(" "),
             "tab" => writer.push("\t"),
             "tc" | "table-cell" => {

@@ -491,6 +491,7 @@ impl Iterator for GitPerCommitIter {
                         column: None,
                         commit_oid: Some(oid.clone()),
                         is_binary: false,
+                        container: None,
                     },
                     content: msg_trimmed.to_vec(),
                 }));
@@ -873,6 +874,7 @@ fn parse_unified_diff_with_bins(
                         column: None,
                         commit_oid: commit_oid.map(String::from),
                         is_binary: false,
+                        container: None,
                     },
                     content: full_blob,
                     added_lines: Some(added_line_nos),
@@ -886,6 +888,7 @@ fn parse_unified_diff_with_bins(
                         column: None,
                         commit_oid: commit_oid.map(String::from),
                         is_binary: false,
+                        container: None,
                     },
                     lines: std::mem::take(lines),
                 });
@@ -1338,6 +1341,7 @@ impl Iterator for GitCatFileIterator {
                         column: None,
                         commit_oid: Some(oid.clone()),
                         is_binary: true,
+                        container: None,
                     };
                     self.pending_units.push_back(ScanUnit::BinaryArtifact {
                         location: location.clone(),
@@ -1371,6 +1375,7 @@ impl Iterator for GitCatFileIterator {
                             column: None,
                             commit_oid: Some(oid.clone()),
                             is_binary: false,
+                            container: None,
                         },
                         reason: "too_large".to_string(),
                     });
@@ -1611,6 +1616,7 @@ impl GitPushSource {
                                 column: None,
                                 commit_oid: Some(oid.clone()),
                                 is_binary: false,
+                                container: None,
                             },
                             content: body.to_vec(),
                         });
@@ -1733,6 +1739,7 @@ impl Source for GitHistorySource {
                         column: None,
                         commit_oid: Some(oid),
                         is_binary: false,
+                        container: None,
                     },
                     content: msg_trimmed.to_vec(),
                 });
@@ -1778,6 +1785,7 @@ impl Source for GitHistorySource {
                         column: None,
                         commit_oid: Some(tag_oid),
                         is_binary: false,
+                        container: None,
                     },
                     content: body.to_vec(),
                 });

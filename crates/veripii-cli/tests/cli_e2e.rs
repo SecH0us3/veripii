@@ -4299,6 +4299,25 @@ mod containers {
     }
 
     #[test]
+    fn a_directory_named_with_an_exclamation_mark_is_an_ordinary_path() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("odd!")).unwrap();
+        std::fs::write(
+            dir.path().join("odd!").join("x.txt"),
+            format!("\n\ncard {PAN}\n"),
+        )
+        .unwrap();
+        let (_, stdout) = run(dir.path(), &["--format", "sarif", "scan", "fs", "."]);
+        let sarif: Value = serde_json::from_str(&stdout).unwrap();
+        let location = &sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"];
+        assert_eq!(
+            location["artifactLocation"]["uri"], "odd%21/x.txt",
+            "{location}"
+        );
+        assert_eq!(location["region"]["startLine"], 3, "{location}");
+    }
+
+    #[test]
     fn ci_formats_point_at_the_file_that_exists() {
         let dir = tempdir().unwrap();
         std::fs::write(dir.path().join("report.docx"), docx()).unwrap();

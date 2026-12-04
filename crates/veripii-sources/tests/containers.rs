@@ -293,3 +293,79 @@ fn entry_names_are_only_an_address() {
     let found = units("a.zip", &zip_of(&[("/../..\u{1b}[31m/x.txt", b"hello")]));
     assert_eq!(texts(&found)[0].0, "a.zip!/../..?[31m/x.txt");
 }
+
+/// Text that office files keep in attributes rather than in elements.
+#[test]
+fn values_kept_in_attributes_and_cell_notes_are_read() {
+    let pivot = zip_of(&[
+        ("xl/workbook.xml", b"<workbook/>"),
+        (
+            "xl/pivotCache/pivotCacheRecords1.xml",
+            format!("<pivotCacheRecords><r><s v=\"{PAN}\"/><n v=\"7\"/></r></pivotCacheRecords>")
+                .as_bytes(),
+        ),
+    ]);
+    let found = units("p.xlsx", &pivot);
+    assert!(
+        text_at(&found, "p.xlsx!/xl/pivotCache/pivotCacheRecords1.xml").contains(PAN),
+        "{:?}",
+        texts(&found)
+    );
+
+    let form = format!(
+        "<w:document><w:p><w:ffData><w:textInput><w:default w:val=\"card {PAN}\"/>\
+         </w:textInput></w:ffData></w:p><w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr></w:p>\
+         </w:document>"
+    );
+    let found = units("f.docx", &zip_of(&[("word/document.xml", form.as_bytes())]));
+    let text = text_at(&found, "f.docx!/word/document.xml");
+    assert!(text.contains(PAN), "{text:?}");
+    assert!(
+        !text.contains("Heading1"),
+        "style names are not data: {text:?}"
+    );
+
+    let content = format!(
+        "<office:spreadsheet><table:table table:name=\"S\"><table:table-row>\
+         <table:table-cell office:value-type=\"float\" office:value=\"1\"><office:annotation>\
+         <text:p>card {PAN}</text:p></office:annotation><text:p>1</text:p></table:table-cell>\
+         </table:table-row></table:table></office:spreadsheet>"
+    );
+    let ods = zip_of(&[("mimetype", b"x"), ("content.xml", content.as_bytes())]);
+    let found = units("n.ods", &ods);
+    assert!(
+        text_at(&found, "n.ods!/S").contains(PAN),
+        "{:?}",
+        texts(&found)
+    );
+}
+
+#[test]
+fn entries_know_the_file_they_came_from() {
+    let found = units("a.zip", &zip_of(&[("b.zip", &zip_of(&[("c.txt", b"hi")]))]));
+    let location = found
+        .iter()
+        .find_map(|u| match u {
+            ScanUnit::Text { location, .. } => Some(location.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        location.container.as_deref(),
+        Some(std::path::Path::new("a.zip"))
+    );
+
+    // A real directory whose name ends with "!" is not an archive.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("odd!")).unwrap();
+    std::fs::write(dir.path().join("odd!").join("x.txt"), "hi\n").unwrap();
+    let found: Vec<ScanUnit> = FsSource::new(dir.path(), None)
+        .stream()
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(found.iter().all(|u| match u {
+        ScanUnit::Text { location, .. } => location.container.is_none(),
+        _ => true,
+    }));
+}

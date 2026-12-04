@@ -187,11 +187,11 @@ veripii models pack --binary target/release/veripii --weights weights.onnx --out
 | Format | What is scanned | Line number |
 | :--- | :--- | :--- |
 | ZIP, TAR, GZ (`.tar.gz`) | every file inside, nested archives too | line of the inner file |
-| XLSX | cells of every sheet, shared strings, comments, properties | spreadsheet row |
-| ODS | cells of every sheet, properties | spreadsheet row |
-| DOCX, PPTX, ODT, ODP | text, comments, properties, external links | paragraph or table row |
+| XLSX | cells of every sheet, shared strings, comments, pivot caches, properties | spreadsheet row |
+| ODS | cells of every sheet, cell comments, properties | spreadsheet row |
+| DOCX, PPTX, ODT, ODP | text, comments, form fields, properties, external links | paragraph or table row |
 
-A finding is addressed as `report.zip!/data.xlsx!/Sheet1:12`. The first row of a sheet is used as the column header, like in CSV. In GitHub annotations, SARIF and GitLab Code Quality the finding points at the file in the repository and the message names the entry. The `binary.excel` and `binary.archive` rules still report the file itself.
+A finding is addressed as `report.zip!/data.xlsx!/Sheet1:12`. The first row of a sheet is used as the column header, like in CSV. In GitHub annotations, SARIF and GitLab Code Quality the finding points at the file in the repository and the message names the entry; `json` and `jsonl` add a `container` field with that file. The `binary.excel` and `binary.archive` rules still report the file itself.
 
 `exclude_paths` and `[[scan.path_ignores]]` match the file (`**/*.docx`) as well as the entry inside it. Turn the feature off with:
 

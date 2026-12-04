@@ -249,6 +249,7 @@ mod tests {
                 column: Some(1),
                 commit_oid: None,
                 is_binary: false,
+                container: None,
             },
             redacted: RedactedMatch::from_raw("pci.pan", &secret, unsafe_unredacted),
             ai_decision: None,

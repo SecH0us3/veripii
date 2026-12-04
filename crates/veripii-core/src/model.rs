@@ -16,15 +16,10 @@ pub struct Location {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit_oid: Option<String>,
     pub is_binary: bool,
-}
-
-impl Location {
-    /// For a finding inside an archive or document (`a.zip!/b.txt`), the file
+    /// For an entry inside an archive or document (`a.zip!/b.txt`), the file
     /// that exists on disk or in Git (`a.zip`).
-    pub fn container_file(&self) -> Option<PathBuf> {
-        let path = self.path.to_str()?;
-        path.split_once("!/").map(|(file, _)| PathBuf::from(file))
-    }
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,6 +320,7 @@ mod tests {
                 column: Some(1),
                 commit_oid: None,
                 is_binary: false,
+                container: None,
             },
             redacted: RedactedMatch::from_raw("pci.pan.visa", &secret, false),
             ai_decision: None,

@@ -100,16 +100,30 @@ impl<R: Read> StdinStreamIter<R> {
             let units = if (bytes.len() as u64) < MAX_CONTAINER_BYTES {
                 expand(&virtual_name, None, &bytes)
             } else {
-                vec![ScanUnit::Skipped {
-                    location: Location {
-                        path: virtual_name.clone(),
-                        line: None,
-                        column: None,
-                        commit_oid: None,
-                        is_binary: true,
-                    },
-                    reason: "limit_size".to_string(),
-                }]
+                let location = Location {
+                    path: virtual_name.clone(),
+                    line: None,
+                    column: None,
+                    commit_oid: None,
+                    is_binary: true,
+                    container: None,
+                };
+                // Too large to open, but `binary.*` still reports the file itself.
+                let artifact =
+                    detect_dangerous_binary(&virtual_name, &bytes[..bytes.len().min(8192)]).map(
+                        |kind| ScanUnit::BinaryArtifact {
+                            location: location.clone(),
+                            detected_kind: kind,
+                            size_bytes: bytes.len() as u64,
+                        },
+                    );
+                artifact
+                    .into_iter()
+                    .chain([ScanUnit::Skipped {
+                        location,
+                        reason: "limit_size".to_string(),
+                    }])
+                    .collect()
             };
             return Ok(Self {
                 reader: None,
@@ -133,6 +147,7 @@ impl<R: Read> StdinStreamIter<R> {
                         column: None,
                         commit_oid: None,
                         is_binary: true,
+                        container: None,
                     },
                     detected_kind: kind,
                     size_bytes: n as u64,
@@ -170,6 +185,7 @@ impl<R: Read> StdinStreamIter<R> {
                         column: None,
                         commit_oid: None,
                         is_binary: true,
+                        container: None,
                     },
                     reason: "binary".to_string(),
                 }),
@@ -191,6 +207,7 @@ impl<R: Read> StdinStreamIter<R> {
                         column: None,
                         commit_oid: None,
                         is_binary: true,
+                        container: None,
                     },
                     reason: "binary".to_string(),
                 }),
@@ -271,6 +288,7 @@ impl<R: Read> Iterator for StdinStreamIter<R> {
                 column: None,
                 commit_oid: None,
                 is_binary: false,
+                container: None,
             },
             content,
             added_lines: None,
