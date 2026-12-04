@@ -1,7 +1,6 @@
 veripii_mr_scan:
   stage: test
-  # NOTE: v0.1.0 does not include static musl archives. This template requires v0.2.0+
-  # and will not work until a release with musl archives is published.
+  # Requires v0.2.0 or newer (static musl archives).
   # ghcr.io/sech0us3/veripii is distroless (no git/sh), so GitLab MR scanning uses
   # an image with git + shell pinned by digest and verifies Cosign + SHA-256 first.
   image:
