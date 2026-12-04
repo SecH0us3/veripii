@@ -10,6 +10,43 @@ permissions:
   contents: read
 
 jobs:
+  # Cross builds and macOS tests run after merge; in a PR only when the build setup changes.
+  changes:
+    name: Detect Build Changes
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.detect.outputs.build }}
+      script-test-os: ${{ steps.detect.outputs.script_test_os }}
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Decide which platform jobs are needed
+        id: detect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          build=true
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            changed="$(git diff --name-only --no-renames "${BASE_SHA}...${HEAD_SHA}")"
+            if ! grep -qE '(^|/)(Cargo\.(toml|lock)|build\.rs|rust-toolchain[^/]*)$|^(\.cargo/|\.github/workflows/|scripts/|action\.yml$|Dockerfile)' <<<"${changed}"; then
+              build=false
+            fi
+          fi
+          if [ "${build}" = "true" ]; then
+            os='["ubuntu-24.04","macos-26","windows-2025"]'
+          else
+            os='["ubuntu-24.04","windows-2025"]'
+          fi
+          echo "build=${build}" >> "${GITHUB_OUTPUT}"
+          echo "script_test_os=${os}" >> "${GITHUB_OUTPUT}"
+
   check:
     name: Format, Clippy, Test & Security Audit
     runs-on: ubuntu-26.04
@@ -128,6 +165,8 @@ jobs:
 
   musl-build:
     name: Build Static musl (${{ matrix.target }})
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -172,10 +211,11 @@ jobs:
 
   action-scripts-test:
     name: Action Scripts (${{ matrix.os }})
+    needs: changes
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-24.04, macos-26, windows-2025]
+        os: ${{ fromJSON(needs.changes.outputs.script-test-os) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -299,6 +339,8 @@ jobs:
 
   windows-release-build:
     name: Build Windows Release (${{ matrix.target }})
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
