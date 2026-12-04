@@ -822,6 +822,51 @@ fn p1_2_unreadable_file_still_scans_rest_and_exits_2() {
 }
 
 #[test]
+fn skipped_files_are_never_reported_as_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bin = vec![0x00, 0x01, 0x02, 0x03, 0x00, 0xFF, 0xFE, 0x00];
+    bin.extend_from_slice(&[0u8; 64]);
+    std::fs::write(dir.path().join("blob.bin"), bin).unwrap();
+    let path = dir.path().to_str().unwrap();
+
+    let human = veripii_cmd().args(["scan", "fs", path]).output().unwrap();
+    assert_eq!(human.status.code(), Some(0), "default exit code stays 0");
+    let human_out = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        !human_out.contains("reason: clean"),
+        "a scan with skipped files must not say clean: {human_out}"
+    );
+    assert!(
+        human_out.contains("no findings, but 1 file(s) not scanned"),
+        "outcome must name the unscanned files: {human_out}"
+    );
+
+    let md = veripii_cmd()
+        .args(["--format", "markdown", "scan", "fs", path])
+        .output()
+        .unwrap();
+    let md_out = String::from_utf8_lossy(&md.stdout);
+    assert!(
+        md_out.contains("- **Not scanned:** 1 (binary=1)"),
+        "markdown report must show unscanned files: {md_out}"
+    );
+    assert!(
+        !md_out.contains("_No blocking or warning findings detected._"),
+        "markdown report must not claim a clean result: {md_out}"
+    );
+
+    let html = veripii_cmd()
+        .args(["--format", "html", "scan", "fs", path])
+        .output()
+        .unwrap();
+    let html_out = String::from_utf8_lossy(&html.stdout);
+    assert!(
+        html_out.contains("Not scanned: <strong>1</strong> (binary=1)"),
+        "html report must show unscanned files: {html_out}"
+    );
+}
+
+#[test]
 fn p1_1_skipped_binary_reports_count_and_fail_on_skipped_exits_2() {
     let dir = tempfile::tempdir().unwrap();
     let mut bin = vec![0x00, 0x01, 0x02, 0x03, 0x00, 0xFF, 0xFE, 0x00];

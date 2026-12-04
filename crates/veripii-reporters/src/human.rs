@@ -240,8 +240,23 @@ impl<W: Write> Reporter for HumanReporter<W> {
                     summary.warns
                 )
             }
+        } else if summary.skipped > 0 {
+            format!(
+                "no findings, but {} file(s) not scanned (pass --fail-on-skipped to exit 2)",
+                summary.skipped
+            )
         } else {
             "clean".to_string()
+        };
+        // Unscanned files must stay visible even when findings set the reason.
+        let reason = if summary.skipped > 0
+            && !self.fail_on_skipped
+            && summary.scan_errors == 0
+            && !reason.starts_with("no findings")
+        {
+            format!("{reason}; {} file(s) not scanned", summary.skipped)
+        } else {
+            reason
         };
 
         let hidden_ai_note = if self.ai_enabled

@@ -266,7 +266,14 @@ def render_markdown(mode: str, data: dict, max_bytes: int, existing_bytes: int, 
     lines.append("")
 
     if total == 0:
-        lines.append("No PII/PCI findings detected.")
+        summary = data.get("summary") or {}
+        skipped = summary.get("skipped")
+        if isinstance(skipped, int) and not isinstance(skipped, bool) and skipped > 0:
+            lines.append(
+                f"No PII/PCI findings in scanned files, but {skipped} file(s) were not scanned."
+            )
+        else:
+            lines.append("No PII/PCI findings detected.")
         lines.append("")
         out = "\n".join(lines)
         return truncate_utf8_bytes(out, budget)

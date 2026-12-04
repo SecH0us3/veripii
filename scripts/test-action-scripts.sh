@@ -1288,6 +1288,19 @@ case "$(uname -s 2>/dev/null || echo unknown)" in
 esac
 pass "render-github-summary: backslash handling matches host OS path semantics"
 
+# Skipped files must never be summarised as "no findings".
+SK_JSON="${WORK}/skipped-only.json"
+printf '%s\n' '{"findings":[],"summary":{"hard_blocks":0,"blocks":0,"warns":0,"skipped":2,"skipped_by_reason":{"binary":2}}}' > "${SK_JSON}"
+for sk_mode in summary comment; do
+  SK_OUT="$("${RENDER_SUMMARY}" --mode "${sk_mode}" "${SK_JSON}")"
+  printf '%s' "${SK_OUT}" | grep -qF "No PII/PCI findings in scanned files, but 2 file(s) were not scanned." \
+    || fail "render-github-summary (${sk_mode}): skipped files must be named"
+  if printf '%s' "${SK_OUT}" | grep -qF "No PII/PCI findings detected."; then
+    fail "render-github-summary (${sk_mode}): must not claim a clean result when files were skipped"
+  fi
+done
+pass "render-github-summary: names unscanned files instead of reporting a clean result"
+
 # --- update-package-manifests.sh ---
 MANIFEST_SCRIPT="${ROOT_DIR}/scripts/update-package-manifests.sh"
 MF_FIX="${WORK}/manifest-fixtures"

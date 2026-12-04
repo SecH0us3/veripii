@@ -90,10 +90,31 @@ impl<W: Write> Reporter for MarkdownReporter<W> {
                 reasons.join(", ")
             )?;
         }
+        if summary.skipped > 0 {
+            let reasons: Vec<String> = summary
+                .skipped_by_reason
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            writeln!(
+                self.writer,
+                "- **Not scanned:** {} ({})",
+                summary.skipped,
+                reasons.join(", ")
+            )?;
+        }
         writeln!(self.writer)?;
 
         if self.findings.is_empty() {
-            writeln!(self.writer, "_No blocking or warning findings detected._")?;
+            if summary.skipped > 0 {
+                writeln!(
+                    self.writer,
+                    "_No findings in scanned files, but {} file(s) were not scanned._",
+                    summary.skipped
+                )?;
+            } else {
+                writeln!(self.writer, "_No blocking or warning findings detected._")?;
+            }
             return Ok(());
         }
 
