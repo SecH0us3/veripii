@@ -253,14 +253,33 @@ jobs:
         shell: bash
         run: cp .github/veripii-self.toml veripii.toml
 
+      # In a release PR the default version is not published yet; use the latest release then.
+      - name: Pick a published release
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="$(awk '/^  version:/{f=1} f && /default:/{gsub(/.*default:[[:space:]]*"|".*/,""); print; exit}' action.yml)"
+          if ! gh release view "${VERSION}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            LATEST="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)"
+            echo "::notice::${VERSION} is not published yet; testing the Action with ${LATEST}."
+            VERSION="${LATEST}"
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
       - name: Run the Action with default inputs
         id: default_run
         uses: ./
+        with:
+          version: ${{ steps.release.outputs.version }}
 
       - name: Run the Action with SARIF output
         id: sarif_run
         uses: ./
         with:
+          version: ${{ steps.release.outputs.version }}
           format: sarif
           sarif-file: action-self-test.sarif
 
