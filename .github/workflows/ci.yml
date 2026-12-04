@@ -290,7 +290,8 @@ jobs:
           if ($hash -ne '94f983b190438311e006b957db7c8422709e0ba62a6c2ac04e278164108f2512') { throw "Scoop installer hash mismatch: $hash" }
           & $installer -RunAsAdmin
           $env:PATH = "$env:USERPROFILE\scoop\shims;$env:PATH"
-          scoop bucket add veripii $env:GITHUB_WORKSPACE
+          # Scoop accepts only Git URLs, not plain paths.
+          scoop bucket add veripii ("file:///" + ($env:GITHUB_WORKSPACE -replace '\\', '/'))
           scoop install veripii/veripii
           $expected = 'veripii ' + (Get-Content -Raw bucket/veripii.json | ConvertFrom-Json).version
           $actual = (& "$env:USERPROFILE\scoop\shims\veripii.exe" --version | Out-String).Trim()
