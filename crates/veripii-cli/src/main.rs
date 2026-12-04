@@ -2,9 +2,10 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, IsTerminal, Write};
+use std::io::{BufWriter, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
@@ -13,15 +14,18 @@ use veripii_ai::{
     read_appended_payload, verify_file_sha256,
 };
 use veripii_core::{
-    CategoryRegistry, GitDiffMode, NameEmailLineMode, NoopVerifier, PathIgnoreRule, Reporter,
-    ReporterOptions, ReporterRegistry, ScanConfig, ScanEngine, SourceOptions, SourceRegistry,
-    Verifier,
+    CategoryRegistry, Finding, GitDiffMode, NameEmailLineMode, NoopVerifier, PathIgnoreRule,
+    ReportError, Reporter, ReporterOptions, ReporterRegistry, ScanConfig, ScanEngine, ScanSummary,
+    SourceOptions, SourceRegistry, Verdict, Verifier,
 };
 use veripii_reporters::{
     ColorChoice, DefaultReporterRegistry, MultiReporter, create_progress_sink, should_use_color,
 };
 use veripii_rules::config::VeripiiConfig;
-use veripii_sources::{DefaultSourceRegistry, GitHistorySource};
+use veripii_sources::{
+    DefaultSourceRegistry, GitHistorySource, GitPushSource, PushRemote, PushUpdate, parse_pre_push,
+    parse_pre_receive,
+};
 
 #[derive(Parser)]
 #[command(
@@ -262,6 +266,20 @@ enum ScanTarget {
         #[arg(long)]
         name: Option<PathBuf>,
     },
+    /// Git pre-push hook: scan the commits and tags that are about to be pushed
+    PrePush {
+        /// Remote name passed by Git to the hook
+        remote: Option<String>,
+        /// Remote URL passed by Git to the hook
+        url: Option<String>,
+        #[command(flatten)]
+        hook: HookArgs,
+    },
+    /// Git pre-receive hook: scan incoming commits and tags on a Git server
+    PreReceive {
+        #[command(flatten)]
+        hook: HookArgs,
+    },
     /// Auto-detect GitHub Actions / GitLab CI PR/MR range
     Ci {
         /// Path to the Git repository
@@ -368,7 +386,10 @@ fn run(cli: Cli) -> i32 {
         }
     };
 
-    let code = run_scan_with_reports(cli, &reporter_registry, &mut staged_reports);
+    let code = match hook_args(&cli.command) {
+        Some(hook) => run_hook(cli, hook, &reporter_registry, &mut staged_reports),
+        None => run_scan_with_reports(cli, &reporter_registry, &mut staged_reports, None),
+    };
     if code == 2 {
         cleanup_failed_reports(&mut staged_reports);
     }
@@ -385,10 +406,119 @@ fn cleanup_reports_on_early_exit2(raw_specs: &[String]) {
     }
 }
 
+#[derive(Args, Clone)]
+struct HookArgs {
+    /// Path to the Git repository
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Give up after this many seconds (rejects the push unless --fail-open)
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: Option<u64>,
+    /// Let the push through on errors or timeout (findings still reject it)
+    #[arg(long)]
+    fail_open: bool,
+}
+
+fn hook_args(command: &Option<Commands>) -> Option<HookArgs> {
+    match command {
+        Some(Commands::Scan {
+            target: Some(ScanTarget::PrePush { hook, .. } | ScanTarget::PreReceive { hook }),
+            ..
+        }) => Some(hook.clone()),
+        _ => None,
+    }
+}
+
+/// What has been decided so far, shared with the hook watchdog and `--fail-open`.
+#[derive(Default)]
+struct HookState {
+    /// A blocking finding was reported.
+    blocking: AtomicBool,
+    /// Exit code required by findings and policy flags (0 when there is none).
+    policy_code: AtomicI32,
+}
+
+struct HookReporter<'a> {
+    inner: Box<dyn Reporter + 'a>,
+    state: Arc<HookState>,
+    opts: ReporterOptions,
+}
+
+impl Reporter for HookReporter<'_> {
+    fn write_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
+        if finding.inline_allowed != Some(true)
+            && matches!(finding.verdict, Verdict::Block | Verdict::HardBlock)
+        {
+            self.state.blocking.store(true, Ordering::SeqCst);
+        }
+        self.inner.write_finding(finding)
+    }
+
+    fn finish(&mut self, summary: &ScanSummary) -> Result<(), ReportError> {
+        let mut code = summary.exit_code(self.opts.warn_exit_code, self.opts.fail_on_inline_allow);
+        if code != 1 && self.opts.fail_on_skipped && summary.skipped > 0 {
+            code = 2;
+        }
+        self.state.policy_code.store(code, Ordering::SeqCst);
+        self.inner.finish(summary)
+    }
+}
+
+/// Runs a Git hook scan with its deadline and `--fail-open` rules.
+fn run_hook(
+    cli: Cli,
+    hook: HookArgs,
+    reporter_registry: &DefaultReporterRegistry,
+    staged_reports: &mut [StagedReport],
+) -> i32 {
+    // Hook output reaches terminals and server logs of other people.
+    if cli.global.unsafe_unredacted {
+        eprintln!("error: --unsafe-unredacted is not allowed in Git hooks");
+        return 2;
+    }
+    let state = Arc::new(HookState::default());
+    let fail_open = hook.fail_open;
+    if let Some(seconds) = hook.timeout {
+        let state = Arc::clone(&state);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
+            let code = if state.blocking.load(Ordering::SeqCst) {
+                1
+            } else if fail_open {
+                0
+            } else {
+                2
+            };
+            if code == 0 {
+                eprintln!(
+                    "WARNING: veripii timed out after {seconds}s; --fail-open lets this push through UNCHECKED"
+                );
+            } else {
+                eprintln!("veripii timed out after {seconds}s; push rejected");
+            }
+            std::process::exit(code);
+        });
+    }
+    let code = run_scan_with_reports(cli, reporter_registry, staged_reports, Some(&state));
+    if code != 2 || !fail_open {
+        return code;
+    }
+    let policy = state.policy_code.load(Ordering::SeqCst);
+    if policy != 0 {
+        return policy;
+    }
+    if state.blocking.load(Ordering::SeqCst) {
+        return 1;
+    }
+    eprintln!("WARNING: veripii failed; --fail-open lets this push through UNCHECKED");
+    0
+}
+
 fn run_scan_with_reports(
     cli: Cli,
     reporter_registry: &DefaultReporterRegistry,
     staged_reports: &mut [StagedReport],
+    hook_state: Option<&Arc<HookState>>,
 ) -> i32 {
     let (file_cfg, cats, all_rules) = match load_effective_rules(cli.global.config.as_deref()) {
         Ok(res) => res,
@@ -580,7 +710,7 @@ fn run_scan_with_reports(
     };
 
     if staged_reports.is_empty() {
-        let mut reporter =
+        let reporter =
             match reporter_registry.create(format_label, Box::new(stdout.lock()), &reporter_opts) {
                 Ok(r) => r,
                 Err(e) => {
@@ -588,6 +718,7 @@ fn run_scan_with_reports(
                     return 2;
                 }
             };
+        let mut reporter = track_hook(reporter, hook_state, &reporter_opts);
         return match engine.run(
             source.as_ref(),
             verifier.as_ref(),
@@ -627,12 +758,16 @@ fn run_scan_with_reports(
                 .map_err(|e| format!("reporter error: {e}"))?;
             reporters.push(r);
         }
-        let mut multi = MultiReporter::new(reporters);
+        let mut multi = track_hook(
+            Box::new(MultiReporter::new(reporters)),
+            hook_state,
+            &reporter_opts,
+        );
         Ok(engine.run(
             source.as_ref(),
             verifier.as_ref(),
             progress.as_ref(),
-            &mut multi,
+            multi.as_mut(),
             &scan_cfg,
         ))
     })();
@@ -657,6 +792,21 @@ fn run_scan_with_reports(
             eprintln!("{msg}");
             2
         }
+    }
+}
+
+fn track_hook<'a>(
+    inner: Box<dyn Reporter + 'a>,
+    hook_state: Option<&Arc<HookState>>,
+    opts: &ReporterOptions,
+) -> Box<dyn Reporter + 'a> {
+    match hook_state {
+        Some(state) => Box::new(HookReporter {
+            inner,
+            state: Arc::clone(state),
+            opts: opts.clone(),
+        }),
+        None => inner,
     }
 }
 
@@ -949,6 +1099,47 @@ fn cleanup_failed_reports(staged: &mut [StagedReport]) {
     }
 }
 
+fn read_hook_stdin() -> Result<String, veripii_core::SourceError> {
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return Err(veripii_core::SourceError::Config(
+            "this command is a Git hook and reads the list of refs from stdin".to_string(),
+        ));
+    }
+    let mut input = String::new();
+    stdin.lock().read_to_string(&mut input)?;
+    Ok(input)
+}
+
+/// The pre-commit framework consumes Git's stdin and describes one ref in the environment.
+fn pre_commit_updates<F: Fn(&str) -> Option<String>>(
+    env: F,
+    remote_arg: Option<&str>,
+) -> Result<(Vec<PushUpdate>, String), veripii_core::SourceError> {
+    let get = |key: &str| env(key).filter(|value| !value.is_empty());
+    let remote_name = get("PRE_COMMIT_REMOTE_NAME");
+    let remote = remote_arg
+        .map(str::to_string)
+        .or_else(|| remote_name.clone())
+        .unwrap_or_default();
+    if remote_name.is_none() && get("PRE_COMMIT").is_none() {
+        // Plain Git hook with nothing to push.
+        return Ok((Vec::new(), remote));
+    }
+    let Some(new_rev) = get("PRE_COMMIT_TO_REF").or_else(|| get("PRE_COMMIT_LOCAL_BRANCH")) else {
+        return Err(veripii_core::SourceError::Config(
+            "running under pre-commit, but it did not say what is being pushed".to_string(),
+        ));
+    };
+    Ok((
+        vec![PushUpdate {
+            new_rev,
+            old_oid: get("PRE_COMMIT_FROM_REF"),
+        }],
+        remote,
+    ))
+}
+
 fn resolve_source(
     registry: &DefaultSourceRegistry,
     command: &Option<Commands>,
@@ -985,6 +1176,30 @@ fn resolve_source(
                     ..SourceOptions::default()
                 };
                 registry.resolve(Some("stdin://"), &opts)
+            }
+            Some(ScanTarget::PrePush {
+                remote, url, hook, ..
+            }) => {
+                let updates = read_hook_stdin().and_then(|input| parse_pre_push(&input))?;
+                let (updates, remote) = if updates.is_empty() {
+                    pre_commit_updates(|key| std::env::var(key).ok(), remote.as_deref())?
+                } else {
+                    let name = remote.clone().or_else(|| url.clone()).unwrap_or_default();
+                    (updates, name)
+                };
+                Ok(Box::new(GitPushSource::new(
+                    &hook.repo,
+                    updates,
+                    PushRemote::Tracking(remote),
+                )))
+            }
+            Some(ScanTarget::PreReceive { hook }) => {
+                let updates = read_hook_stdin().and_then(|input| parse_pre_receive(&input))?;
+                Ok(Box::new(GitPushSource::new(
+                    &hook.repo,
+                    updates,
+                    PushRemote::AllRefs,
+                )))
             }
             Some(ScanTarget::Ci { repo }) => {
                 let target_str = format!("ci://{}", repo.display());

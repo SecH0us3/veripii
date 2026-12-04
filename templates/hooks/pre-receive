@@ -1,0 +1,11 @@
+#!/bin/sh
+# veripii pre-receive hook for a self-managed Git server.
+# It checks incoming commits and tags before the server accepts them.
+# A missing veripii binary or any error rejects the push.
+#
+# GitHub Enterprise Server gives all pre-receive hooks 5 seconds in total:
+#   exec veripii scan pre-receive --timeout 4
+# To also reject pushes with files that cannot be read (binary, too large,
+# documents), add the global flag before `scan`:
+#   exec veripii --fail-on-skipped scan pre-receive
+exec veripii scan pre-receive
