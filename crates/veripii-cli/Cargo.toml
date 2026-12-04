@@ -20,7 +20,7 @@ veripii-reporters.workspace = true
 veripii-rules.workspace = true
 veripii-sources.workspace = true
 veripii-validators.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true

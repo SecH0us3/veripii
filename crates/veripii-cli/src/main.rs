@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod agent_hook;
+
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, IsTerminal, Read, Write};
@@ -227,10 +229,46 @@ enum Commands {
         #[command(subcommand)]
         action: ModelsAction,
     },
+    /// Hook for AI coding agents: keep personal data away from the model
+    #[command(subcommand_negates_reqs = true)]
+    Hook {
+        #[command(subcommand)]
+        action: Option<HookAction>,
+        /// Agent that sends the hook event on stdin
+        #[arg(long, value_enum, required = true)]
+        agent: Option<CliAgent>,
+    },
     /// Generate shell autocompletion script for fish, zsh, bash, elvish, or powershell
     Completions {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
+    },
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
+enum CliAgent {
+    Claude,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
+enum CliHookScope {
+    Project,
+    User,
+}
+
+#[derive(Subcommand)]
+enum HookAction {
+    /// Show the settings changes, ask, then add the hooks
+    Install {
+        /// Agent to set up
+        #[arg(long, value_enum)]
+        agent: CliAgent,
+        /// Where to add the hooks: this project or your user settings
+        #[arg(long, value_enum, default_value_t = CliHookScope::Project)]
+        scope: CliHookScope,
+        /// Apply without asking
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -375,6 +413,15 @@ fn run(cli: Cli) -> i32 {
         let mut cmd = Cli::command();
         clap_complete::generate(shell, &mut cmd, "veripii", &mut std::io::stdout());
         return 0;
+    }
+
+    if let Some(Commands::Hook { action, .. }) = &cli.command {
+        return match action {
+            None => agent_hook::run(cli.global.config.as_deref()),
+            Some(HookAction::Install { scope, yes, .. }) => {
+                agent_hook::install(*scope == CliHookScope::User, *yes)
+            }
+        };
     }
 
     let reporter_registry = DefaultReporterRegistry::default();
@@ -1211,6 +1258,7 @@ fn resolve_source(
             Commands::Rules { .. }
             | Commands::Config { .. }
             | Commands::Models { .. }
+            | Commands::Hook { .. }
             | Commands::Completions { .. },
         ) => {
             unreachable!()

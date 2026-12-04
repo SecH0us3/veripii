@@ -217,6 +217,42 @@ repos:
 
 Then run `pre-commit install --hook-type pre-push`. The framework does not pass Git's ref list to hooks, so it is weaker than the plain hook. Observed with pre-commit 4.7.0: when several branches are pushed at once, only one of them is reported to the hook, and pushing a tag of an already pushed commit does not run it. Use the plain `pre-push` hook when you need full coverage.
 
+## AI Agents (Claude Code)
+
+`veripii` can run as a [Claude Code hook](https://code.claude.com/docs/en/hooks), so that personal data and card numbers are stopped before they reach the model. It needs a veripii release newer than `v0.3.0` and Claude Code `2.1.295` or newer.
+
+```bash
+veripii hook install --agent claude               # this project (.claude/settings.json)
+veripii hook install --agent claude --scope user  # all your projects
+```
+
+The command shows the entries it will add and asks before writing. Other settings are kept.
+
+The project scope writes `.claude/settings.json`, which is usually committed. Everyone who opens the project then needs `veripii` on their `PATH`: if the command is missing, every prompt and tool call is blocked. The same applies to apps started outside a shell, which may not see your shell `PATH`.
+
+| Moment | What is checked | On a `BLOCK` or `HARD_BLOCK` finding |
+| :--- | :--- | :--- |
+| You send a prompt | the text and files you mention with `@` | the prompt is blocked and not echoed back |
+| Claude reads a file | the file content | the read is denied |
+| Claude runs a command, writes a file or calls an MCP tool | the arguments | the call is denied |
+| A tool returns output | every string in the output | the lines are hidden before the model sees them |
+
+* `WARN` findings pass. `veripii:allow` works. `veripii.toml` is read from the project directory.
+* Documents, archives and databases (PDF, Word, Excel, ZIP, SQLite and similar) cannot be checked, so reading them is denied. Files over 10 MB are denied. Images and other binary files are allowed with a warning.
+* If the hook fails or times out, `"onFailure": "block"` in the installed entries stops the prompt or tool call. Older Claude Code versions ignore it and let the action through.
+
+**Limits.** Hooks are a safety net, not a complete boundary:
+
+* Output of a **failed** command cannot be replaced, so it reaches the model.
+* If the hook crashes or times out *after* a tool ran, the output is not hidden.
+* Names of JSON fields in tool output are not checked, only their values.
+* Images are not read: a screenshot with a card number passes.
+* Only files mentioned with `@` are checked; MCP resources mentioned with `@` are not.
+* A blocked prompt may stay in the local Claude Code history.
+* The agent can edit `veripii.toml` or the hook settings, or rewrite data (for example with Base64) before printing it.
+
+Tested with Claude Code `2.1.331`. Codex, Cursor and an MCP server are not supported yet.
+
 ## Exit Codes
 
 | Code | Meaning |
@@ -414,7 +450,7 @@ Select the primary output format written to `stdout` via `--format <FORMAT>` (li
 
 ## CLI Reference (`--help`)
 
-> Keep this section synchronized with the output of `veripii --help`, `veripii scan --help`, `veripii scan git --help`, `veripii scan pre-push --help`, `veripii scan pre-receive --help`, and `veripii models --help` (see [AGENTS.md](AGENTS.md)).
+> Keep this section synchronized with the output of `veripii --help`, `veripii scan --help`, `veripii scan git --help`, `veripii scan pre-push --help`, `veripii scan pre-receive --help`, `veripii hook --help`, `veripii hook install --help`, and `veripii models --help` (see [AGENTS.md](AGENTS.md)).
 
 ```text
 Autonomous offline PII/PCI scanner for Git & CI/CD
@@ -426,6 +462,7 @@ Commands:
   rules        List or verify built-in and custom rules
   config       Validate veripii.toml configuration and run rule self-tests
   models       Inspect heuristic verifier metadata or verify/pack external payloads
+  hook         Hook for AI coding agents: keep personal data away from the model
   completions  Generate shell autocompletion script for fish, zsh, bash, elvish, or powershell
   help         Print this message or the help of the given subcommand(s)
 
@@ -707,6 +744,129 @@ Options:
           Let the push through on errors or timeout (findings still reject it)
       --quiet
           Suppress live progress output on stderr
+      --ai
+          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+      --no-ai
+          Force-disable heuristic verification even if enabled in veripii.toml
+      --warn-exit-code
+          Exit with code 3 instead of 0 when WARN findings remain
+      --fail-on-inline-allow
+          Exit with code 1 if any inline `veripii:allow` suppression is used
+      --unsafe-unredacted
+          LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF, github, and gitlab-codequality always stay redacted
+      --report <FORMAT=PATH>
+          Write an additional report to a file (FORMAT=PATH; repeatable, does not affect stdout --format)
+      --decode-base64
+          Decode Base64 tokens (recursion depth = 1) and scan decoded text
+      --config <PATH>
+          Path to TOML config file (auto-loads ./veripii.toml if present)
+      --max-ai-calls <N>
+          Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>
+          Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --only <LIST>
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+      --exclude <LIST>
+          Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
+      --show-ai-unconfirmed
+          Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
+      --fail-on-skipped
+          Exit with code 2 if any files were skipped (e.g. non-text binary files)
+      --scan-commit-trailers
+          Scan names and emails in Git commit/tag trailers (Signed-off-by, Co-authored-by, etc.)
+      --no-path-ignores
+          Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
+      --name-email-line <NAME_EMAIL_LINE>
+          Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+  -h, --help
+          Print help
+```
+
+</details>
+
+<details>
+<summary><code>veripii hook --help</code></summary>
+
+```text
+Hook for AI coding agents: keep personal data away from the model
+
+Usage: veripii hook [OPTIONS] --agent <AGENT>
+       veripii hook [OPTIONS] <COMMAND>
+
+Commands:
+  install  Show the settings changes, ask, then add the hooks
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --format <FORMAT>
+          Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
+      --agent <AGENT>
+          Agent that sends the hook event on stdin [possible values: claude]
+      --color <COLOR>
+          Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --quiet
+          Suppress live progress output on stderr
+      --ai
+          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+      --no-ai
+          Force-disable heuristic verification even if enabled in veripii.toml
+      --warn-exit-code
+          Exit with code 3 instead of 0 when WARN findings remain
+      --fail-on-inline-allow
+          Exit with code 1 if any inline `veripii:allow` suppression is used
+      --unsafe-unredacted
+          LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF, github, and gitlab-codequality always stay redacted
+      --report <FORMAT=PATH>
+          Write an additional report to a file (FORMAT=PATH; repeatable, does not affect stdout --format)
+      --decode-base64
+          Decode Base64 tokens (recursion depth = 1) and scan decoded text
+      --config <PATH>
+          Path to TOML config file (auto-loads ./veripii.toml if present)
+      --max-ai-calls <N>
+          Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>
+          Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --only <LIST>
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+      --exclude <LIST>
+          Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
+      --show-ai-unconfirmed
+          Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
+      --fail-on-skipped
+          Exit with code 2 if any files were skipped (e.g. non-text binary files)
+      --scan-commit-trailers
+          Scan names and emails in Git commit/tag trailers (Signed-off-by, Co-authored-by, etc.)
+      --no-path-ignores
+          Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
+      --name-email-line <NAME_EMAIL_LINE>
+          Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+  -h, --help
+          Print help
+```
+
+</details>
+
+<details>
+<summary><code>veripii hook install --help</code></summary>
+
+```text
+Show the settings changes, ask, then add the hooks
+
+Usage: veripii hook install [OPTIONS] --agent <AGENT>
+
+Options:
+      --agent <AGENT>
+          Agent to set up [possible values: claude]
+      --format <FORMAT>
+          Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
+      --color <COLOR>
+          Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --scope <SCOPE>
+          Where to add the hooks: this project or your user settings [default: project] [possible values: project, user]
+      --quiet
+          Suppress live progress output on stderr
+      --yes
+          Apply without asking
       --ai
           Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
       --no-ai
