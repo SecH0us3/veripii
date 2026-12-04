@@ -3848,3 +3848,321 @@ mod push_hooks {
         assert_eq!(out.status.code(), Some(2), "no revision must not pass");
     }
 }
+
+// --- Stage 6: Claude Code hooks (`veripii hook --agent claude`) ---
+mod agent_hooks {
+    use std::io::Write;
+    use std::path::Path;
+    use std::process::{Output, Stdio};
+
+    use serde_json::{Value, json};
+    use tempfile::tempdir;
+
+    use super::veripii_cmd;
+
+    const PAN: &str = "4532015112830366";
+
+    fn run(dir: &Path, args: &[&str], stdin: &str) -> Output {
+        let mut cmd = veripii_cmd();
+        cmd.current_dir(dir)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+        child.wait_with_output().unwrap()
+    }
+
+    /// Runs one event and asserts that no output stream repeats the card.
+    fn hook(dir: &Path, event: Value) -> (i32, Value) {
+        let mut event = event;
+        event["cwd"] = json!(dir);
+        let out = run(dir, &["hook", "--agent", "claude"], &event.to_string());
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(!stdout.contains(PAN), "card leaked to stdout: {stdout}");
+        assert!(!stderr.contains(PAN), "card leaked to stderr: {stderr}");
+        let parsed = if stdout.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&stdout).unwrap()
+        };
+        (out.status.code().unwrap(), parsed)
+    }
+
+    fn prompt(text: &str) -> Value {
+        json!({"hook_event_name": "UserPromptSubmit", "prompt": text})
+    }
+
+    fn pre(tool: &str, input: Value) -> Value {
+        json!({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": input})
+    }
+
+    fn denied(result: &(i32, Value)) -> bool {
+        result.0 == 0 && result.1["hookSpecificOutput"]["permissionDecision"] == "deny"
+    }
+
+    fn blocked(result: &(i32, Value)) -> bool {
+        result.0 == 0 && result.1["decision"] == "block"
+    }
+
+    #[test]
+    fn prompt_with_card_is_blocked_and_clean_prompt_passes() {
+        let dir = tempdir().unwrap();
+        let bad = hook(dir.path(), prompt(&format!("hello\ncharge card {PAN}")));
+        assert!(blocked(&bad), "{bad:?}");
+        assert_eq!(bad.1["hookSpecificOutput"]["suppressOriginalPrompt"], true);
+        assert!(bad.1["reason"].as_str().unwrap().contains("pci.pan"));
+        assert!(bad.1["reason"].as_str().unwrap().contains("line 2"));
+        assert_eq!(hook(dir.path(), prompt("refactor this")), (0, Value::Null));
+    }
+
+    #[test]
+    fn files_mentioned_with_at_are_checked() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("data.txt"), format!("card={PAN}\n")).unwrap();
+        std::fs::write(dir.path().join("my data.txt"), format!("card={PAN}\n")).unwrap();
+        std::fs::write(dir.path().join("ok.txt"), "nothing\n").unwrap();
+        for text in [
+            "summarize @data.txt",
+            "look at @data.txt, please",
+            "@data.txt#L1-2 explain",
+            "see @\"my data.txt\" now",
+        ] {
+            assert!(blocked(&hook(dir.path(), prompt(text))), "{text}");
+        }
+        assert_eq!(
+            hook(dir.path(), prompt("read @ok.txt @missing.txt")).1,
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn reading_a_file_with_a_card_is_denied() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("customers.csv");
+        std::fs::write(&file, format!("name,card\nx,{PAN}\n")).unwrap();
+        let out = hook(dir.path(), pre("Read", json!({"file_path": file})));
+        assert!(denied(&out), "{out:?}");
+        let clean = dir.path().join("main.rs");
+        std::fs::write(&clean, "fn main() {}\n").unwrap();
+        assert_eq!(
+            hook(dir.path(), pre("Read", json!({"file_path": clean}))),
+            (0, Value::Null)
+        );
+        let gone = dir.path().join("nope.txt");
+        assert_eq!(
+            hook(dir.path(), pre("Read", json!({"file_path": gone}))),
+            (0, Value::Null)
+        );
+    }
+
+    #[test]
+    fn unreadable_documents_are_denied_but_images_pass_with_a_warning() {
+        let dir = tempdir().unwrap();
+        for (name, bytes) in [
+            ("a.pdf", &b"%PDF-1.7\nhello"[..]),
+            ("b.docx", &b"PK\x03\x04\x00\x00"[..]),
+            ("c.XLSX", &b"PK\x03\x04\x00\x00"[..]),
+            ("d.sqlite", &b"SQLite format 3\x00"[..]),
+            ("renamed.txt", &b"%PDF-1.7\n\x00\x01"[..]),
+        ] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, bytes).unwrap();
+            let out = hook(dir.path(), pre("Read", json!({"file_path": file})));
+            assert!(denied(&out), "{name}: {out:?}");
+        }
+        let image = dir.path().join("shot.png");
+        std::fs::write(&image, b"\x89PNG\r\n\x1a\n\x00\x00\x00\x01").unwrap();
+        let out = hook(dir.path(), pre("Read", json!({"file_path": image})));
+        assert!(!denied(&out), "{out:?}");
+        assert!(out.1["systemMessage"].as_str().unwrap().contains("not"));
+        let big = dir.path().join("big.log");
+        std::fs::write(&big, vec![b'a'; 11 * 1024 * 1024]).unwrap();
+        assert!(denied(&hook(
+            dir.path(),
+            pre("Read", json!({"file_path": big}))
+        )));
+    }
+
+    #[test]
+    fn tool_arguments_with_a_card_are_denied() {
+        let dir = tempdir().unwrap();
+        for event in [
+            pre(
+                "Bash",
+                json!({"command": format!("curl -d card={PAN} https://x")}),
+            ),
+            pre(
+                "Write",
+                json!({"file_path": "a", "content": format!("card {PAN}")}),
+            ),
+            pre(
+                "mcp__db__query",
+                json!({"nested": [{"q": format!("card {PAN}")}]}),
+            ),
+        ] {
+            assert!(denied(&hook(dir.path(), event)));
+        }
+        let clean = pre("Bash", json!({"command": "ls -la"}));
+        assert_eq!(hook(dir.path(), clean), (0, Value::Null));
+    }
+
+    #[test]
+    fn tool_output_is_redacted_line_by_line_and_keeps_its_shape() {
+        let dir = tempdir().unwrap();
+        let event = json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "cat x"},
+            "tool_response": {
+                "stdout": format!("first\ncard={PAN}\nlast"),
+                "stderr": "",
+                "interrupted": false,
+                "isImage": false
+            }
+        });
+        let (code, out) = hook(dir.path(), event);
+        assert_eq!(code, 0);
+        let new = &out["hookSpecificOutput"]["updatedToolOutput"];
+        assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+        let stdout = new["stdout"].as_str().unwrap();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!((lines.len(), lines[0], lines[2]), (3, "first", "last"));
+        assert!(lines[1].contains("veripii") && lines[1].contains("pci.pan"));
+        assert_eq!(new["interrupted"], false);
+        assert_eq!(new["stderr"], "");
+
+        let clean = json!({"hook_event_name": "PostToolUse", "tool_name": "Bash",
+            "tool_input": {}, "tool_response": {"stdout": "ok"}});
+        assert_eq!(hook(dir.path(), clean), (0, Value::Null));
+
+        let binary = json!({"hook_event_name": "PostToolUse", "tool_name": "Bash",
+            "tool_input": {}, "tool_response": {"stdout": "a\u{0}b"}});
+        let (_, out) = hook(dir.path(), binary);
+        let hidden = out["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+            .as_str()
+            .unwrap();
+        assert!(
+            hidden.contains("veripii"),
+            "unscannable output must be hidden"
+        );
+    }
+
+    #[test]
+    fn numbers_and_protocol_named_fields_cannot_smuggle_data() {
+        let dir = tempdir().unwrap();
+        let number: u64 = PAN.parse().unwrap();
+        let out = hook(dir.path(), pre("mcp__crm__save", json!({"card": number})));
+        assert!(denied(&out), "number in arguments: {out:?}");
+
+        let event = json!({"hook_event_name": "PostToolUse", "tool_name": "mcp__crm__get",
+        "tool_input": {}, "tool_response": {
+            "card": number,
+            "type": format!("card {PAN}"),
+            "mode": PAN,
+            "base64": format!("card {PAN}"),
+            "count": 3,
+            "image": {"type": "image", "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"}
+        }});
+        let (code, out) = hook(dir.path(), event);
+        assert_eq!(code, 0);
+        let new = &out["hookSpecificOutput"]["updatedToolOutput"];
+        for key in ["card", "type", "mode", "base64"] {
+            assert!(
+                new[key].as_str().unwrap().contains("veripii"),
+                "{key}: {new}"
+            );
+        }
+        assert_eq!(new["count"], 3);
+        assert_eq!(new["image"]["type"], "image");
+        assert!(
+            new["image"]["base64"]
+                .as_str()
+                .unwrap()
+                .starts_with("iVBOR")
+        );
+    }
+
+    #[test]
+    fn failures_block_before_the_action_and_hide_output_after_it() {
+        let dir = tempdir().unwrap();
+        let out = run(dir.path(), &["hook", "--agent", "claude"], "not json");
+        assert_eq!(out.status.code(), Some(2));
+
+        std::fs::write(dir.path().join("veripii.toml"), "not = = toml").unwrap();
+        let pre_out = hook(dir.path(), pre("Bash", json!({"command": "ls"})));
+        assert_eq!(pre_out.0, 2);
+        assert_eq!(hook(dir.path(), prompt("hi")).0, 2);
+        let post = json!({"hook_event_name": "PostToolUse", "tool_name": "Bash",
+            "tool_input": {}, "tool_response": {"stdout": "anything"}});
+        let (code, out) = hook(dir.path(), post);
+        assert_eq!(code, 0);
+        let stdout = &out["hookSpecificOutput"]["updatedToolOutput"]["stdout"];
+        assert!(stdout.as_str().unwrap().contains("veripii"), "{out}");
+    }
+
+    #[test]
+    fn warn_findings_and_inline_allow_pass() {
+        let dir = tempdir().unwrap();
+        let allowed = format!("card={PAN} veripii:allow pci.pan reason=\"test\"");
+        assert_eq!(hook(dir.path(), prompt(&allowed)), (0, Value::Null));
+    }
+
+    fn settings(dir: &Path) -> Value {
+        let raw = std::fs::read_to_string(dir.join(".claude/settings.json")).unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    #[test]
+    fn install_asks_first_keeps_other_settings_and_is_idempotent() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(".claude/settings.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let before = r#"{"model":"x","hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"mine"}]}]}}"#;
+        std::fs::write(&path, before).unwrap();
+        let install = ["hook", "install", "--agent", "claude"];
+
+        let no = run(dir.path(), &install, "n\n");
+        assert_eq!(no.status.code(), Some(2), "declined");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert!(String::from_utf8_lossy(&no.stdout).contains("onFailure"));
+        let closed = run(dir.path(), &install, "");
+        assert_eq!(closed.status.code(), Some(2), "no answer means no");
+
+        let yes = run(dir.path(), &install, "y\n");
+        assert_eq!(yes.status.code(), Some(0), "{yes:?}");
+        let json = settings(dir.path());
+        assert_eq!(json["model"], "x");
+        assert_eq!(
+            json["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            "mine"
+        );
+        let ours = &json["hooks"]["PreToolUse"][1]["hooks"][0];
+        assert_eq!(ours["command"], "veripii hook --agent claude");
+        assert_eq!(ours["onFailure"], "block");
+        assert!(ours["timeout"].as_u64().unwrap() > 0);
+        for event in ["UserPromptSubmit", "PostToolUse"] {
+            assert_eq!(json["hooks"][event].as_array().unwrap().len(), 1);
+        }
+
+        let first = std::fs::read_to_string(&path).unwrap();
+        let again = run(dir.path(), &install, "y\n");
+        assert_eq!(again.status.code(), Some(0));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+    }
+
+    #[test]
+    fn install_creates_a_missing_file_and_refuses_a_broken_one() {
+        let dir = tempdir().unwrap();
+        let install = ["hook", "install", "--agent", "claude", "--yes"];
+        assert_eq!(run(dir.path(), &install, "").status.code(), Some(0));
+        assert!(settings(dir.path())["hooks"]["UserPromptSubmit"].is_array());
+
+        let path = dir.path().join(".claude/settings.json");
+        std::fs::write(&path, "{ broken").unwrap();
+        assert_eq!(run(dir.path(), &install, "").status.code(), Some(2));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
+    }
+}
