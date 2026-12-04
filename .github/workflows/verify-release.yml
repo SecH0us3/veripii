@@ -178,3 +178,62 @@ jobs:
             --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
             --certificate-identity "https://github.com/${REPO}/.github/workflows/release.yml@refs/tags/${INPUT_VERSION}" \
             "${IMAGE_NAME}:${IMAGE_TAG}"
+
+  verify-mise:
+    name: Verify mise Install (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+          - macos-26
+          - windows-2025
+    steps:
+      - name: Install mise
+        uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
+        with:
+          version: 2026.11.7
+          install: false
+          cache: false
+
+      - name: Install veripii with mise
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "${INPUT_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "invalid version" >&2; exit 2; }
+          VERSION="${INPUT_VERSION#v}"
+          mise use --global "github:SecH0us3/veripii@${VERSION}"
+          ACTUAL="$(mise exec -- veripii --version)"
+          [ "${ACTUAL}" = "veripii ${VERSION}" ] || { echo "expected 'veripii ${VERSION}', got '${ACTUAL}'" >&2; exit 1; }
+
+  verify-package-manifests:
+    name: Verify Package Manifests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Compare Formula/ and bucket/ with the release
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${INPUT_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::notice::${INPUT_VERSION} is not a stable release; package manifests are not checked."
+            exit 0
+          fi
+          OUT="${RUNNER_TEMP}/manifests"
+          bash scripts/update-package-manifests.sh --out-dir "${OUT}" "${INPUT_VERSION}"
+          if diff -u Formula/veripii.rb "${OUT}/Formula/veripii.rb" && diff -u bucket/veripii.json "${OUT}/bucket/veripii.json"; then
+            echo "Formula/ and bucket/ match ${INPUT_VERSION}."
+          else
+            echo "::warning::Formula/ and bucket/ do not match ${INPUT_VERSION} yet. Run 'bash scripts/update-package-manifests.sh ${INPUT_VERSION}' and open a PR."
+          fi

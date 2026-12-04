@@ -1,0 +1,17 @@
+{
+  "version": "0.2.0",
+  "description": "Autonomous offline PII/PCI scanner for Git & CI/CD pipelines",
+  "homepage": "https://github.com/SecH0us3/veripii",
+  "license": "Apache-2.0",
+  "notes": [
+    "Only 64-bit x86_64 Windows is supported (Windows on ARM is not supported)."
+  ],
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/SecH0us3/veripii/releases/download/v0.2.0/veripii-v0.2.0-x86_64-pc-windows-msvc.zip",
+      "hash": "22c69d79a6c9466240806e3c81bb1a3be48f8bbecca100c8884dd1bd3d161606",
+      "extract_dir": "veripii-v0.2.0-x86_64-pc-windows-msvc"
+    }
+  },
+  "bin": "veripii.exe"
+}
