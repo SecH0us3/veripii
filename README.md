@@ -180,6 +180,43 @@ veripii models pack --binary target/release/veripii --weights weights.onnx --out
 
 > **Note for macOS:** After running `veripii models pack` on a Mach-O binary, re-sign the output binary locally with `codesign -s - veripii-airgapped` if Gatekeeper/code-signing requires it.
 
+## Git Hooks (`pre-push` and `pre-receive`)
+
+These commands need a veripii release newer than `v0.2.0`.
+
+Both commands check every commit and annotated tag message that the push would add, so a value that one commit adds and a later commit removes is still found. `BLOCK` and `HARD_BLOCK` findings reject the push; `WARN` findings do not.
+
+| Where | Command | Template | Limits |
+| :--- | :--- | :--- | :--- |
+| Developer machine | `veripii scan pre-push "$@"` | [templates/hooks/pre-push](templates/hooks/pre-push) | `git push --no-verify` skips it |
+| Self-managed Git server (GitLab, GitHub Enterprise Server, plain Git) | `veripii scan pre-receive` | [templates/hooks/pre-receive](templates/hooks/pre-receive) | Installed by the server administrator |
+
+GitHub.com and GitLab.com do not run your own server hooks. There a CI scan can only block the merge: the data is already on the server. Use `pre-push` together with CI.
+
+```bash
+cp templates/hooks/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push
+```
+
+* **Fail closed:** an error, a missing object, unexpected input, or a timeout rejects the push. `--fail-open` lets it through with a warning instead, but never when a finding was already reported. It cannot cover a crash of the process.
+* **Timeout:** off by default. `--timeout <SECONDS>` sets one (GitHub Enterprise Server allows 5 seconds for all hooks together).
+* **Skipped files** (binary, too large, documents) are named in the outcome but do not reject the push. Add `--fail-on-skipped` to reject them.
+* **What is not checked:** branch and tag names, and commits the receiving side already has (`pre-push` trusts your remote-tracking refs of that remote).
+* A tag that points to a file or a tree instead of a commit is rejected.
+* `--unsafe-unredacted` is refused in both commands.
+* The server hook reads `veripii.toml` from its working directory, never from the pushed commits. Pass `--config` to use a server-side file.
+
+### With the pre-commit framework
+
+```yaml
+repos:
+  - repo: https://github.com/SecH0us3/veripii
+    rev: <tag or commit that contains veripii-pre-push>
+    hooks:
+      - id: veripii-pre-push
+```
+
+Then run `pre-commit install --hook-type pre-push`. The framework does not pass Git's ref list to hooks, so it is weaker than the plain hook. Observed with pre-commit 4.7.0: when several branches are pushed at once, only one of them is reported to the hook, and pushing a tag of an already pushed commit does not run it. Use the plain `pre-push` hook when you need full coverage.
+
 ## Exit Codes
 
 | Code | Meaning |
@@ -197,6 +234,7 @@ veripii models pack --binary target/release/veripii --weights weights.onnx --out
 * GitHub Actions workflow template: [templates/github/veripii-pr.yml](templates/github/veripii-pr.yml)
 * GitLab CI template (requires `v0.2.0+` musl release; stores `veripii.sarif` as a regular artifact): [templates/gitlab/veripii.gitlab-ci.yml](templates/gitlab/veripii.gitlab-ci.yml)
 * Pre-commit hooks: [.pre-commit-hooks.yaml](.pre-commit-hooks.yaml)
+* Git hook templates: [templates/hooks](templates/hooks)
 
 ### GitLab CI Code Quality Example
 
@@ -376,7 +414,7 @@ Select the primary output format written to `stdout` via `--format <FORMAT>` (li
 
 ## CLI Reference (`--help`)
 
-> Keep this section synchronized with the output of `veripii --help`, `veripii scan --help`, `veripii scan git --help`, and `veripii models --help` (see [AGENTS.md](AGENTS.md)).
+> Keep this section synchronized with the output of `veripii --help`, `veripii scan --help`, `veripii scan git --help`, `veripii scan pre-push --help`, `veripii scan pre-receive --help`, and `veripii models --help` (see [AGENTS.md](AGENTS.md)).
 
 ```text
 Autonomous offline PII/PCI scanner for Git & CI/CD
@@ -460,11 +498,13 @@ Scan a specific source (fs, git, stdin, ci, or '-' for stdin)
 Usage: veripii scan [OPTIONS] [TARGET] [COMMAND]
 
 Commands:
-  fs     Scan local filesystem directory or file (.gitignore aware)
-  git    Scan Git diff / commit range or full history
-  stdin  Scan data piped via stdin
-  ci     Auto-detect GitHub Actions / GitLab CI PR/MR range
-  help   Print this message or the help of the given subcommand(s)
+  fs           Scan local filesystem directory or file (.gitignore aware)
+  git          Scan Git diff / commit range or full history
+  stdin        Scan data piped via stdin
+  pre-push     Git pre-push hook: scan the commits and tags that are about to be pushed
+  pre-receive  Git pre-receive hook: scan incoming commits and tags on a Git server
+  ci           Auto-detect GitHub Actions / GitLab CI PR/MR range
+  help         Print this message or the help of the given subcommand(s)
 
 Arguments:
   [TARGET]  Shorthand target (e.g. '-' for stdin or path for fs)
@@ -543,6 +583,132 @@ Options:
           Git diff scanning mode (commits, net-diff, or staged; default: commits) [possible values: commits, net-diff, staged]
       --all-history
           Scan all reachable commits and blobs across full Git history
+      --no-ai
+          Force-disable heuristic verification even if enabled in veripii.toml
+      --warn-exit-code
+          Exit with code 3 instead of 0 when WARN findings remain
+      --fail-on-inline-allow
+          Exit with code 1 if any inline `veripii:allow` suppression is used
+      --unsafe-unredacted
+          LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF, github, and gitlab-codequality always stay redacted
+      --report <FORMAT=PATH>
+          Write an additional report to a file (FORMAT=PATH; repeatable, does not affect stdout --format)
+      --decode-base64
+          Decode Base64 tokens (recursion depth = 1) and scan decoded text
+      --config <PATH>
+          Path to TOML config file (auto-loads ./veripii.toml if present)
+      --max-ai-calls <N>
+          Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>
+          Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --only <LIST>
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+      --exclude <LIST>
+          Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
+      --show-ai-unconfirmed
+          Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
+      --fail-on-skipped
+          Exit with code 2 if any files were skipped (e.g. non-text binary files)
+      --scan-commit-trailers
+          Scan names and emails in Git commit/tag trailers (Signed-off-by, Co-authored-by, etc.)
+      --no-path-ignores
+          Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
+      --name-email-line <NAME_EMAIL_LINE>
+          Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+  -h, --help
+          Print help
+```
+
+</details>
+
+<details>
+<summary><code>veripii scan pre-push --help</code></summary>
+
+```text
+Git pre-push hook: scan the commits and tags that are about to be pushed
+
+Usage: veripii scan pre-push [OPTIONS] [REMOTE] [URL]
+
+Arguments:
+  [REMOTE]  Remote name passed by Git to the hook
+  [URL]     Remote URL passed by Git to the hook
+
+Options:
+      --format <FORMAT>
+          Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
+      --repo <REPO>
+          Path to the Git repository [default: .]
+      --color <COLOR>
+          Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --timeout <SECONDS>
+          Give up after this many seconds (rejects the push unless --fail-open)
+      --fail-open
+          Let the push through on errors or timeout (findings still reject it)
+      --quiet
+          Suppress live progress output on stderr
+      --ai
+          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+      --no-ai
+          Force-disable heuristic verification even if enabled in veripii.toml
+      --warn-exit-code
+          Exit with code 3 instead of 0 when WARN findings remain
+      --fail-on-inline-allow
+          Exit with code 1 if any inline `veripii:allow` suppression is used
+      --unsafe-unredacted
+          LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF, github, and gitlab-codequality always stay redacted
+      --report <FORMAT=PATH>
+          Write an additional report to a file (FORMAT=PATH; repeatable, does not affect stdout --format)
+      --decode-base64
+          Decode Base64 tokens (recursion depth = 1) and scan decoded text
+      --config <PATH>
+          Path to TOML config file (auto-loads ./veripii.toml if present)
+      --max-ai-calls <N>
+          Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>
+          Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --only <LIST>
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+      --exclude <LIST>
+          Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
+      --show-ai-unconfirmed
+          Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
+      --fail-on-skipped
+          Exit with code 2 if any files were skipped (e.g. non-text binary files)
+      --scan-commit-trailers
+          Scan names and emails in Git commit/tag trailers (Signed-off-by, Co-authored-by, etc.)
+      --no-path-ignores
+          Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
+      --name-email-line <NAME_EMAIL_LINE>
+          Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+  -h, --help
+          Print help
+```
+
+</details>
+
+<details>
+<summary><code>veripii scan pre-receive --help</code></summary>
+
+```text
+Git pre-receive hook: scan incoming commits and tags on a Git server
+
+Usage: veripii scan pre-receive [OPTIONS]
+
+Options:
+      --format <FORMAT>
+          Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
+      --repo <REPO>
+          Path to the Git repository [default: .]
+      --color <COLOR>
+          Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --timeout <SECONDS>
+          Give up after this many seconds (rejects the push unless --fail-open)
+      --fail-open
+          Let the push through on errors or timeout (findings still reject it)
+      --quiet
+          Suppress live progress output on stderr
+      --ai
+          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
       --no-ai
           Force-disable heuristic verification even if enabled in veripii.toml
       --warn-exit-code

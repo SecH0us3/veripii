@@ -13,3 +13,12 @@
   language: system
   pass_filenames: false
   stages: [pre-commit]
+
+- id: veripii-pre-push
+  name: veripii (PII/PCI scan of pushed commits)
+  description: Offline PII/PCI scan of commits before push; pre-commit reports only one ref per push
+  entry: veripii scan pre-push
+  language: system
+  pass_filenames: false
+  always_run: true
+  stages: [pre-push]
