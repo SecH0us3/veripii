@@ -228,6 +228,8 @@ veripii hook install --agent claude --scope user  # all your projects
 
 The command shows the entries it will add and asks before writing. Other settings are kept.
 
+The project scope writes `.claude/settings.json`, which is usually committed. Everyone who opens the project then needs `veripii` on their `PATH`: if the command is missing, every prompt and tool call is blocked. The same applies to apps started outside a shell, which may not see your shell `PATH`.
+
 | Moment | What is checked | On a `BLOCK` or `HARD_BLOCK` finding |
 | :--- | :--- | :--- |
 | You send a prompt | the text and files you mention with `@` | the prompt is blocked and not echoed back |
@@ -245,6 +247,7 @@ The command shows the entries it will add and asks before writing. Other setting
 * If the hook crashes or times out *after* a tool ran, the output is not hidden.
 * Names of JSON fields in tool output are not checked, only their values.
 * Images are not read: a screenshot with a card number passes.
+* Only files mentioned with `@` are checked; MCP resources mentioned with `@` are not.
 * A blocked prompt may stay in the local Claude Code history.
 * The agent can edit `veripii.toml` or the hook settings, or rewrite data (for example with Base64) before printing it.
 

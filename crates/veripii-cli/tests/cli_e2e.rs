@@ -4069,12 +4069,15 @@ mod agent_hooks {
         let (code, out) = hook(dir.path(), event);
         assert_eq!(code, 0);
         let new = &out["hookSpecificOutput"]["updatedToolOutput"];
-        for key in ["card", "type", "mode", "base64"] {
+        for key in ["type", "mode", "base64"] {
             assert!(
                 new[key].as_str().unwrap().contains("veripii"),
                 "{key}: {new}"
             );
         }
+        // Claude Code drops a replacement that changes a field's type and shows
+        // the original output instead, so a number must stay a number.
+        assert_eq!(new["card"], 0, "{new}");
         assert_eq!(new["count"], 3);
         assert_eq!(new["image"]["type"], "image");
         assert!(
@@ -4101,6 +4104,22 @@ mod agent_hooks {
         assert_eq!(code, 0);
         let stdout = &out["hookSpecificOutput"]["updatedToolOutput"]["stdout"];
         assert!(stdout.as_str().unwrap().contains("veripii"), "{out}");
+
+        // Same shape as a Read result: every field keeps its JSON type.
+        let read = json!({"hook_event_name": "PostToolUse", "tool_name": "Read",
+            "tool_input": {"file_path": "data.txt"}, "tool_response": {"type": "text",
+            "file": {"filePath": "data.txt", "content": "anything", "numLines": 1,
+                "startLine": 1, "totalLines": 1}}});
+        let (code, out) = hook(dir.path(), read);
+        assert_eq!(code, 0);
+        let file = &out["hookSpecificOutput"]["updatedToolOutput"]["file"];
+        assert!(
+            file["content"].as_str().unwrap().contains("veripii"),
+            "{out}"
+        );
+        for key in ["numLines", "startLine", "totalLines"] {
+            assert!(file[key].is_number(), "{key} must stay a number: {out}");
+        }
     }
 
     #[test]

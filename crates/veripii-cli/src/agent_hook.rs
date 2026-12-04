@@ -24,11 +24,11 @@ const HOOK_TIMEOUT_SECONDS: u64 = 10;
 const MIN_CLAUDE_VERSION: [u64; 3] = [2, 1, 295];
 
 /// Documents, archives and databases: they often hold customer data and cannot be read yet.
+/// Keynote files are not listed because `.key` is also a PEM key; their ZIP header is caught.
 const DOCUMENT_EXTENSIONS: &[&str] = &[
     "pdf", "doc", "docx", "docm", "xls", "xlsx", "xlsm", "xlsb", "ppt", "pptx", "odt", "ods",
-    "odp", "pages", "numbers", "key", "pst", "zip", "tar", "gz", "tgz", "bz2", "xz", "zst", "7z",
-    "rar", "jar", "sqlite", "sqlite3", "db", "mdb", "accdb", "dump", "bak", "parquet", "avro",
-    "orc",
+    "odp", "pages", "numbers", "pst", "zip", "tar", "gz", "tgz", "bz2", "xz", "zst", "7z", "rar",
+    "jar", "sqlite", "sqlite3", "db", "mdb", "accdb", "dump", "bak", "parquet", "avro", "orc",
 ];
 
 const DOCUMENT_MAGIC: &[&[u8]] = &[b"%PDF-", b"PK\x03\x04", b"SQLite format 3\0", b"PAR1"];
@@ -322,10 +322,17 @@ fn is_protocol_value(key: &str, value: &str) -> bool {
 }
 
 /// Applies `change` to every string and number, keeping the structure Claude Code expects.
+///
+/// No value may change its JSON type: Claude Code silently drops a replacement
+/// that does not fit the tool's schema and shows the original output instead.
+/// A number that needs hiding becomes `0`.
 fn map_values(value: &Value, change: &mut dyn FnMut(&str) -> Option<String>) -> Value {
     match value {
         Value::String(s) => Value::String(change(s).unwrap_or_else(|| s.clone())),
-        Value::Number(n) => change(&n.to_string()).map_or_else(|| value.clone(), Value::String),
+        Value::Number(n) => match change(&n.to_string()) {
+            Some(_) => Value::from(0),
+            None => value.clone(),
+        },
         Value::Array(items) => Value::Array(items.iter().map(|v| map_values(v, change)).collect()),
         Value::Object(map) => Value::Object(
             map.iter()
