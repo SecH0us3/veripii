@@ -42,6 +42,30 @@ test -n "${EXPECTED_SHA}"
 echo "${EXPECTED_SHA}  ${ARCHIVE}" | sha256sum -c -
 ```
 
+### Package Managers
+
+**Homebrew** (macOS on Apple Silicon, Linux x86_64 and arm64):
+
+```bash
+brew tap SecH0us3/veripii https://github.com/SecH0us3/veripii
+brew install SecH0us3/veripii/veripii
+```
+
+**Scoop** (Windows x86_64):
+
+```powershell
+scoop bucket add veripii https://github.com/SecH0us3/veripii
+scoop install veripii/veripii
+```
+
+**mise** (macOS, Linux, Windows):
+
+```bash
+mise use --global github:SecH0us3/veripii
+```
+
+Intel Macs and Windows on ARM are not supported. Homebrew and Scoop check the SHA-256 of the archive. The hashes in [`Formula/veripii.rb`](Formula/veripii.rb) and [`bucket/veripii.json`](bucket/veripii.json) come from the Cosign-verified `SHA256SUMS.txt` (see [`scripts/update-package-manifests.sh`](scripts/update-package-manifests.sh)). mise does not check the Cosign signature; to verify it yourself, use the steps above. Homebrew and Scoop clone this whole repository when you add the tap or bucket.
+
 ### GitHub Action
 
 The composite GitHub Action downloads the release for the runner's OS/architecture, verifies the Cosign signature and `SHA256SUMS.txt` checksum before running, and does not execute arbitrary `veripii` binaries from `PATH`.

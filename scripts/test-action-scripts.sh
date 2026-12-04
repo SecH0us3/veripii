@@ -1288,4 +1288,81 @@ case "$(uname -s 2>/dev/null || echo unknown)" in
 esac
 pass "render-github-summary: backslash handling matches host OS path semantics"
 
+# --- update-package-manifests.sh ---
+MANIFEST_SCRIPT="${ROOT_DIR}/scripts/update-package-manifests.sh"
+MF_FIX="${WORK}/manifest-fixtures"
+mkdir -p "${MF_FIX}"
+printf '{"mock":"sigstore-bundle"}\n' > "${MF_FIX}/SHA256SUMS.txt.sigstore.json"
+{
+  printf '%064d  veripii-v0.2.0-aarch64-apple-darwin.tar.gz\n' 1
+  printf '%064d  veripii-v0.2.0-x86_64-unknown-linux-musl.tar.gz\n' 2
+  printf '%064d  veripii-v0.2.0-aarch64-unknown-linux-musl.tar.gz\n' 3
+  printf '%064d  veripii-v0.2.0-x86_64-pc-windows-msvc.zip\n' 4
+} > "${MF_FIX}/SHA256SUMS.txt"
+
+run_manifests() {
+  env PATH="${MOCK_BIN}:${PATH}" MOCK_FIXTURE_DIR="${MF_FIX}" MOCK_EXPECT_TAG=v0.2.0 "$@"
+}
+
+MF_OUT="${WORK}/mf-ok"
+run_manifests bash "${MANIFEST_SCRIPT}" --out-dir "${MF_OUT}" v0.2.0 >/dev/null 2>&1 \
+  || fail "update-package-manifests: valid signed release must succeed"
+grep -qF 'url "https://github.com/SecH0us3/veripii/releases/download/v0.2.0/veripii-v0.2.0-aarch64-apple-darwin.tar.gz"' "${MF_OUT}/Formula/veripii.rb" \
+  || fail "update-package-manifests: formula must use the macOS arm64 archive"
+grep -qF "sha256 \"$(printf '%064d' 2)\"" "${MF_OUT}/Formula/veripii.rb" \
+  || fail "update-package-manifests: formula must take the Linux x86_64 hash from SHA256SUMS.txt"
+if grep -qE '^[[:space:]]*version ' "${MF_OUT}/Formula/veripii.rb"; then
+  fail "update-package-manifests: formula must not repeat the version (brew audit --strict rejects it)"
+fi
+if grep -qE 'url .*x86_64-apple-darwin' "${MF_OUT}/Formula/veripii.rb"; then
+  fail "update-package-manifests: formula must not reference an Intel macOS archive"
+fi
+"${PYTHON_BIN}" -I - "${MF_OUT}/bucket/veripii.json" <<'EOF' || fail "update-package-manifests: Scoop manifest content is wrong"
+import json, sys
+m = json.load(open(sys.argv[1]))
+a = m["architecture"]
+assert m["version"] == "0.2.0", m["version"]
+assert list(a) == ["64bit"], a
+assert a["64bit"]["hash"] == "%064d" % 4
+assert a["64bit"]["url"].endswith("/v0.2.0/veripii-v0.2.0-x86_64-pc-windows-msvc.zip")
+assert a["64bit"]["extract_dir"] == "veripii-v0.2.0-x86_64-pc-windows-msvc"
+assert m["bin"] == "veripii.exe"
+EOF
+pass "update-package-manifests: writes Homebrew formula and Scoop manifest from verified SHA256SUMS.txt"
+
+for bad_tag in "v0.2.0-rc.3" "0.2.0" "v0.2" $'v0.2.0\nx'; do
+  set +e
+  run_manifests bash "${MANIFEST_SCRIPT}" --out-dir "${WORK}/mf-bad" "${bad_tag}" >/dev/null 2>&1
+  rc=$?
+  set -e
+  [ "${rc}" -eq 2 ] || fail "update-package-manifests: tag '${bad_tag}' must exit 2, got ${rc}"
+done
+[ ! -e "${WORK}/mf-bad" ] || fail "update-package-manifests: rejected tags must not write files"
+pass "update-package-manifests: rejects prerelease and malformed tags with exit 2"
+
+set +e
+run_manifests MOCK_COSIGN_FAIL=1 bash "${MANIFEST_SCRIPT}" --out-dir "${WORK}/mf-sig" v0.2.0 >/dev/null 2>&1
+rc=$?
+set -e
+[ "${rc}" -eq 2 ] || fail "update-package-manifests: bad signature must exit 2, got ${rc}"
+[ ! -e "${WORK}/mf-sig" ] || fail "update-package-manifests: bad signature must not write files"
+pass "update-package-manifests: refuses to write manifests when Cosign verification fails"
+
+grep -v 'windows-msvc' "${MF_FIX}/SHA256SUMS.txt" > "${WORK}/sums-no-win"
+cp "${WORK}/sums-no-win" "${MF_FIX}/SHA256SUMS.txt"
+set +e
+run_manifests bash "${MANIFEST_SCRIPT}" --out-dir "${WORK}/mf-miss" v0.2.0 >/dev/null 2>&1
+rc=$?
+set -e
+[ "${rc}" -eq 2 ] || fail "update-package-manifests: missing archive hash must exit 2, got ${rc}"
+[ ! -e "${WORK}/mf-miss" ] || fail "update-package-manifests: missing archive hash must not write files"
+pass "update-package-manifests: refuses to write manifests when an archive hash is missing"
+
+# Committed manifests must agree with each other (same release in both).
+F_TAG="$(sed -n 's#.*releases/download/\(v[0-9][0-9.]*\)/.*#\1#p' "${ROOT_DIR}/Formula/veripii.rb" | sort -u)"
+S_VER="$("${PYTHON_BIN}" -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "${ROOT_DIR}/bucket/veripii.json")"
+[ "$(printf '%s\n' "${F_TAG}" | wc -l | tr -d ' ')" = "1" ] || fail "Formula/veripii.rb must reference exactly one release tag"
+[ "${F_TAG}" = "v${S_VER}" ] || fail "Formula (${F_TAG}) and Scoop manifest (v${S_VER}) must point to the same release"
+pass "committed Homebrew formula and Scoop manifest point to the same release"
+
 echo "All ${PASS} action script tests passed."

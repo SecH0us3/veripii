@@ -240,6 +240,62 @@ jobs:
           [ "${SARIF_FINDINGS}" = "${DEFAULT_FINDINGS}" ] || { echo "findings differ: ${SARIF_FINDINGS} vs ${DEFAULT_FINDINGS}" >&2; exit 1; }
           [ "${SARIF_REPORT}" = "action-self-test.sarif" ] && [ -s action-self-test.sarif ] || { echo "missing SARIF report" >&2; exit 1; }
 
+  package-install:
+    name: Package Install (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-26, windows-2025]
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # Tap this checkout, not main on GitHub, so a PR tests its own formula.
+      - name: Install with Homebrew from this checkout
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_ANALYTICS: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          set -euo pipefail
+          if ! command -v brew >/dev/null 2>&1; then
+            eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          fi
+          brew tap sech0us3/veripii "${GITHUB_WORKSPACE}"
+          brew install sech0us3/veripii/veripii
+          brew test sech0us3/veripii/veripii
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            brew audit --strict sech0us3/veripii/veripii
+            brew style sech0us3/veripii/veripii
+          fi
+          EXPECTED="veripii $(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' bucket/veripii.json)"
+          ACTUAL="$("$(brew --prefix)/bin/veripii" --version)"
+          [ "${ACTUAL}" = "${EXPECTED}" ] || { echo "expected '${EXPECTED}', got '${ACTUAL}'" >&2; exit 1; }
+
+      # The Scoop installer is pinned by commit and SHA-256. It then clones Scoop itself from GitHub.
+      - name: Install with Scoop from this checkout
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'install-scoop.ps1'
+          Invoke-WebRequest -UseBasicParsing -OutFile $installer -Uri 'https://raw.githubusercontent.com/ScoopInstaller/Install/1e2f334083d609986d8c8bc9e31ae8e87c39fab4/install.ps1'
+          $hash = (Get-FileHash -Algorithm SHA256 $installer).Hash.ToLowerInvariant()
+          if ($hash -ne '94f983b190438311e006b957db7c8422709e0ba62a6c2ac04e278164108f2512') { throw "Scoop installer hash mismatch: $hash" }
+          & $installer -RunAsAdmin
+          $env:PATH = "$env:USERPROFILE\scoop\shims;$env:PATH"
+          scoop bucket add veripii $env:GITHUB_WORKSPACE
+          scoop install veripii/veripii
+          $expected = 'veripii ' + (Get-Content -Raw bucket/veripii.json | ConvertFrom-Json).version
+          $actual = (& "$env:USERPROFILE\scoop\shims\veripii.exe" --version | Out-String).Trim()
+          if ($actual -ne $expected) { throw "expected '$expected', got '$actual'" }
+
   windows-release-build:
     name: Build Windows Release (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
