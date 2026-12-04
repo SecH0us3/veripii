@@ -29,7 +29,7 @@ Download the archive for your OS and architecture from [GitHub Releases](https:/
 Verify the Cosign keyless OIDC signature on `SHA256SUMS.txt` first (pinning the exact workflow and release tag), then verify the archive's SHA-256 checksum:
 
 ```bash
-VERSION="v0.2.0" # or v0.1.0 for linux-gnu / macOS / Windows
+VERSION="v0.2.0"
 ARCHIVE="veripii-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
 
 cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json \
@@ -48,7 +48,7 @@ The composite GitHub Action downloads the release for the runner's OS/architectu
 
 | Input | Default | Description |
 | :--- | :--- | :--- |
-| `version` | `v0.1.0` | Release tag to download and verify |
+| `version` | `v0.2.0` | Release tag to download and verify |
 | `ai` | `false` | Enable built-in offline heuristic verifier (`--ai`) |
 | `format` | `human` | Output format (`human`, `jsonl`, `json`, `sarif`, `markdown`, `html`, `github`, `gitlab-codequality`; `github` and `gitlab-codequality` require a supporting release) |
 | `warn-exit-code` | `false` | Return exit code `3` when `WARN` findings are present |
@@ -66,7 +66,7 @@ The composite GitHub Action downloads the release for the runner's OS/architectu
 > **Security & Fork PR Notes for `format: github` and `comment-pr`:**
 > - **Never use `pull_request_target`** when scanning PR code. Use `pull_request`.
 > - Grant `pull-requests: write` on the job when `comment-pr: "true"`. On PRs from forks, GitHub supplies a read-only `GITHUB_TOKEN`: posting the comment emits a `::warning::` without failing the job or altering `exit-code`, while inline annotations and `GITHUB_STEP_SUMMARY` continue to work normally.
-> - Requesting `format: github`, `format: gitlab-codequality`, or `comment-pr: "true"` against an older release binary (such as `v0.1.0`) fails explicitly with exit code `2`.
+> - Requesting `format: github`, `format: gitlab-codequality`, or `comment-pr: "true"` against a release without them (`v0.2.0` and older) fails explicitly with exit code `2`.
 
 Example with GitHub annotations, job summary, and PR comment (requires a release supporting `--format github` and `--report`; pin the action to a full 40-character commit SHA in production):
 

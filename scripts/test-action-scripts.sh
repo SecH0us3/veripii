@@ -719,7 +719,7 @@ find_python() {
 PYTHON_BIN="$(find_python)" || fail "Python 3 is required for Stage 3 script tests"
 
 # Check action.yml Variant A invariants and GitLab template invariants
-grep -qF 'default: "v0.1.0"' "${ACTION_FILE}" || fail "action.yml must keep default version v0.1.0"
+grep -qF 'default: "v0.2.0"' "${ACTION_FILE}" || fail "action.yml must default to version v0.2.0"
 grep -qF 'default: "human"' "${ACTION_FILE}" || fail "action.yml must keep default format human"
 grep -qF "comment-pr:" "${ACTION_FILE}" || fail "action.yml must define comment-pr input"
 if grep -qF "pull_request_target" "${ROOT_DIR}/.github/workflows/"*.yml; then

@@ -196,6 +196,50 @@ jobs:
         shell: bash
         run: bash scripts/test-action-scripts.sh
 
+  action-self-test:
+    name: Action Self-Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Use the self-scan config
+        shell: bash
+        run: cp .github/veripii-self.toml veripii.toml
+
+      - name: Run the Action with default inputs
+        id: default_run
+        uses: ./
+
+      - name: Run the Action with SARIF output
+        id: sarif_run
+        uses: ./
+        with:
+          format: sarif
+          sarif-file: action-self-test.sarif
+
+      - name: Check Action outputs
+        shell: bash
+        env:
+          DEFAULT_EXIT: ${{ steps.default_run.outputs.exit-code }}
+          DEFAULT_FINDINGS: ${{ steps.default_run.outputs.findings }}
+          SARIF_EXIT: ${{ steps.sarif_run.outputs.exit-code }}
+          SARIF_FINDINGS: ${{ steps.sarif_run.outputs.findings }}
+          SARIF_REPORT: ${{ steps.sarif_run.outputs.report-path }}
+        run: |
+          set -euo pipefail
+          [ "${DEFAULT_EXIT}" = "0" ] || { echo "default run: exit-code '${DEFAULT_EXIT}'" >&2; exit 1; }
+          [ "${SARIF_EXIT}" = "0" ] || { echo "sarif run: exit-code '${SARIF_EXIT}'" >&2; exit 1; }
+          [[ "${DEFAULT_FINDINGS}" =~ ^[0-9]+$ ]] || { echo "default run: findings '${DEFAULT_FINDINGS}'" >&2; exit 1; }
+          [ "${SARIF_FINDINGS}" = "${DEFAULT_FINDINGS}" ] || { echo "findings differ: ${SARIF_FINDINGS} vs ${DEFAULT_FINDINGS}" >&2; exit 1; }
+          [ "${SARIF_REPORT}" = "action-self-test.sarif" ] && [ -s action-self-test.sarif ] || { echo "missing SARIF report" >&2; exit 1; }
+
   windows-release-build:
     name: Build Windows Release (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
