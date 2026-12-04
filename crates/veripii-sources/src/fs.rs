@@ -10,12 +10,14 @@ use crate::binary::{
     decode_utf16_bytes, detect_dangerous_binary, detect_utf16, extract_csv_header_if_applicable,
     is_probably_binary,
 };
+use crate::container::{MAX_CONTAINER_BYTES, expand, is_container};
 
 const DEFAULT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 pub struct FsSource {
     root: PathBuf,
     max_file_size_bytes: u64,
+    extract_containers: bool,
 }
 
 impl FsSource {
@@ -23,7 +25,14 @@ impl FsSource {
         Self {
             root: root.into(),
             max_file_size_bytes: max_file_size_bytes.unwrap_or(DEFAULT_MAX_FILE_BYTES),
+            extract_containers: true,
         }
+    }
+
+    /// Whether archives and office files are opened (default: yes).
+    pub fn extract_containers(mut self, on: bool) -> Self {
+        self.extract_containers = on;
+        self
     }
 }
 
@@ -63,6 +72,7 @@ impl Source for FsSource {
             walker,
             pending: VecDeque::new(),
             max_file_size_bytes: self.max_file_size_bytes,
+            extract_containers: self.extract_containers,
         }))
     }
 }
@@ -71,6 +81,7 @@ struct FsStreamIter {
     walker: Walk,
     pending: VecDeque<Result<ScanUnit, SourceError>>,
     max_file_size_bytes: u64,
+    extract_containers: bool,
 }
 
 impl Iterator for FsStreamIter {
@@ -90,7 +101,7 @@ impl Iterator for FsStreamIter {
                 continue;
             }
             let path = entry.path().to_path_buf();
-            match read_path_units(&path, self.max_file_size_bytes) {
+            match read_path_units(&path, self.max_file_size_bytes, self.extract_containers) {
                 Ok(file_units) => {
                     for u in file_units {
                         self.pending.push_back(Ok(u));
@@ -102,7 +113,11 @@ impl Iterator for FsStreamIter {
     }
 }
 
-fn read_path_units(path: &Path, chunk_bytes: u64) -> Result<Vec<ScanUnit>, SourceError> {
+fn read_path_units(
+    path: &Path,
+    chunk_bytes: u64,
+    extract_containers: bool,
+) -> Result<Vec<ScanUnit>, SourceError> {
     let meta = std::fs::metadata(path)?;
     let size = meta.len();
 
@@ -110,6 +125,36 @@ fn read_path_units(path: &Path, chunk_bytes: u64) -> Result<Vec<ScanUnit>, Sourc
     let mut head = [0u8; 8192];
     let n = file.read(&mut head)?;
     let head_slice = &head[..n];
+
+    if extract_containers && is_container(path, head_slice) {
+        if size <= MAX_CONTAINER_BYTES {
+            let mut bytes = zeroize::Zeroizing::new(head_slice.to_vec());
+            (&mut file)
+                .take(MAX_CONTAINER_BYTES)
+                .read_to_end(&mut bytes)?;
+            return Ok(expand(path, None, &bytes));
+        }
+        let location = Location {
+            path: path.to_path_buf(),
+            line: None,
+            column: None,
+            commit_oid: None,
+            is_binary: true,
+        };
+        let mut units = Vec::new();
+        if let Some(kind) = detect_dangerous_binary(path, head_slice) {
+            units.push(ScanUnit::BinaryArtifact {
+                location: location.clone(),
+                detected_kind: kind,
+                size_bytes: size,
+            });
+        }
+        units.push(ScanUnit::Skipped {
+            location,
+            reason: "limit_size".to_string(),
+        });
+        return Ok(units);
+    }
 
     if let Some(kind) = detect_dangerous_binary(path, head_slice) {
         return Ok(vec![ScanUnit::BinaryArtifact {

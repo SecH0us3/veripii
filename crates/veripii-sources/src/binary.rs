@@ -141,6 +141,34 @@ pub(crate) fn classify_in_memory_blob(
     commit_oid: Option<String>,
     payload: Vec<u8>,
     max_size_bytes: Option<u64>,
+    extract_containers: bool,
+) -> Vec<ScanUnit> {
+    let container = extract_containers && crate::container::is_container(&path, &payload);
+    if container {
+        let limit = max_size_bytes.unwrap_or(crate::container::MAX_CONTAINER_BYTES);
+        if payload.len() as u64 <= limit {
+            let payload = zeroize::Zeroizing::new(payload);
+            return crate::container::expand(&path, commit_oid.as_deref(), &payload);
+        }
+    }
+    let unit = classify_plain_blob(path, commit_oid, payload, max_size_bytes);
+    // `binary.*` alone would not say that the inside was never read.
+    let unread = match &unit {
+        ScanUnit::BinaryArtifact { location, .. } if container => Some(ScanUnit::Skipped {
+            location: location.clone(),
+            reason: "limit_size".to_string(),
+        }),
+        _ => None,
+    };
+    std::iter::once(unit).chain(unread).collect()
+}
+
+/// One unit for a blob, without looking inside it.
+pub(crate) fn classify_plain_blob(
+    path: PathBuf,
+    commit_oid: Option<String>,
+    payload: Vec<u8>,
+    max_size_bytes: Option<u64>,
 ) -> ScanUnit {
     let size = payload.len() as u64;
     let head = &payload[..payload.len().min(8192)];

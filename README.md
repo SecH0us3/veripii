@@ -7,7 +7,7 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, 
 ## Key Capabilities
 
 * **Zero-Leak by Construction (with Explicit Scope):** raw PII/PCI values are wrapped in `SensitiveText` (zeroized on drop, never serialized or logged). `ScanUnit::Text` file/diff buffers and Base64-decoded buffers are also zeroized on drop. Output only contains file, line, rule ID, length, and a **keyed BLAKE3** fingerprint (using an ephemeral random key per run by default; set `VERIPII_FINGERPRINT_KEY` for stable cross-run fingerprints; `--unsafe-unredacted` is strictly opt-in). In `sarif`, `github`, `gitlab-codequality`, step summaries, and PR comments, raw values, lengths, and short fingerprints are never emitted even when `--unsafe-unredacted` is set.
-  * **Limitations:** OS pipe/subprocess (`git`) buffers, regex/formatter temporaries, and release builds compiled with `panic = "abort"` (where destructors do not unwind on panic) cannot guarantee memory erasure. As in all existing formats, PII embedded inside filenames themselves is not redacted, though control characters and format markup (workflow commands, Markdown, HTML) are escaped.
+  * **Limitations:** OS pipe/subprocess (`git`) buffers, regex/formatter temporaries, and buffers inside the decompression libraries cannot be guaranteed to be erased. As in all existing formats, PII embedded inside filenames themselves is not redacted, though control characters and format markup (workflow commands, Markdown, HTML) are escaped.
 * **Multi-Stage Funnel:**
   1. **Sources (`SourceRegistry`):** auto-detection order is `ci` (GitHub Actions / GitLab CI) → `stdin` pipe → `fs` (inside CI, pass explicit `veripii scan -` or `veripii scan stdin` when piping); Unix `stdin` pipe (`cat file | veripii`), filesystem (`.gitignore`-aware + dangerous binary magic-bytes detection for `.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`), Git diff (`--mode commits` per-commit by default like Gitleaks/Betterleaks, plus `net-diff` and `staged`), Git full history (`--all-history` with blob OID deduplication), and auto-detected CI PR/MR (`scan ci` for GitHub Actions / GitLab CI).
   2. **Fast Pre-filter:** SIMD `aho-corasick` + linear-time `regex` (no ReDoS).
@@ -180,6 +180,32 @@ veripii models pack --binary target/release/veripii --weights weights.onnx --out
 
 > **Note for macOS:** After running `veripii models pack` on a Mach-O binary, re-sign the output binary locally with `codesign -s - veripii-airgapped` if Gatekeeper/code-signing requires it.
 
+## Archives and Office Files
+
+`veripii` opens these files in memory and scans what is inside, in `fs`, `stdin` and every Git mode (a binary file in a commit is read as a whole):
+
+| Format | What is scanned | Line number |
+| :--- | :--- | :--- |
+| ZIP, TAR, GZ (`.tar.gz`) | every file inside, nested archives too | line of the inner file |
+| XLSX | cells of every sheet, shared strings, comments, properties | spreadsheet row |
+| ODS | cells of every sheet, properties | spreadsheet row |
+| DOCX, PPTX, ODT, ODP | text, comments, properties, external links | paragraph or table row |
+
+A finding is addressed as `report.zip!/data.xlsx!/Sheet1:12`. The first row of a sheet is used as the column header, like in CSV. In GitHub annotations, SARIF and GitLab Code Quality the finding points at the file in the repository and the message names the entry. The `binary.excel` and `binary.archive` rules still report the file itself.
+
+`exclude_paths` and `[[scan.path_ignores]]` match the file (`**/*.docx`) as well as the entry inside it. Turn the feature off with:
+
+```toml
+[scan]
+extract_containers = false
+```
+
+**Limits** per file: nesting 3, 10,000 entries, 512 MB unpacked, compression 100:1 (always allowed up to 10 MB), and archives of up to 512 MB (in Git history mode, the history blob limit). Memory use grows with the unpacked size: plan for a few times that. Nothing is written to disk.
+
+Whatever cannot be read is counted as skipped, never reported as clean (`--fail-on-skipped` makes it fail the scan): `limit_depth`, `limit_entries`, `limit_size`, `limit_ratio`, `encrypted`, `corrupt`, `unsupported`, `parser_panic`, `binary`.
+
+**Not opened yet:** PDF, SQLite, Parquet, old `.doc`/`.xls`/`.ppt`, 7z, RAR, bzip2, xz, zstd, and code packages (`.jar`, `.war`, `.apk`, `.whl`, `.nupkg` and similar). Pictures inside documents are not read.
+
 ## Git Hooks (`pre-push` and `pre-receive`)
 
 These commands need veripii `v0.3.0` or newer.
@@ -238,7 +264,7 @@ The project scope writes `.claude/settings.json`, which is usually committed. Ev
 | A tool returns output | every string in the output | the lines are hidden before the model sees them |
 
 * `WARN` findings pass. `veripii:allow` works. `veripii.toml` is read from the project directory.
-* Documents, archives and databases (PDF, Word, Excel, ZIP, SQLite and similar) cannot be checked, so reading them is denied. Files over 10 MB are denied. Images and other binary files are allowed with a warning.
+* Documents, archives and databases (PDF, Word, Excel, ZIP, SQLite and similar) are not checked by the hook yet, so reading them is denied. Files over 10 MB are denied. Images and other binary files are allowed with a warning.
 * If the hook fails or times out, `"onFailure": "block"` in the installed entries stops the prompt or tool call. Older Claude Code versions ignore it and let the action through.
 
 **Limits.** Hooks are a safety net, not a complete boundary:
@@ -370,6 +396,7 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 ai_enabled = false
 ai_threshold = 0.85          # 0.0..=1.0
 decode_base64 = false
+extract_containers = true    # open archives and office files
 warn_exit_code = false
 fail_on_inline_allow = false
 exclude_paths = ["tests/fixtures/**", "docs/*.md"]

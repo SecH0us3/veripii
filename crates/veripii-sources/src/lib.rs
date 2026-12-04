@@ -2,6 +2,7 @@
 
 pub mod binary;
 pub mod ci;
+mod container;
 pub mod fs;
 pub mod git;
 pub mod push;

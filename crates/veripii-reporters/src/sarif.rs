@@ -294,10 +294,16 @@ impl<W: Write> Reporter for SarifReporter<W> {
                     }],
                     _ => vec![],
                 };
-                let region = f.location.line.map(|l| SarifRegion {
-                    start_line: l.max(1),
-                    start_column: f.location.column,
-                });
+                // An entry of an archive: point at the archive, name the entry.
+                let container = f.location.container_file();
+                let region = f
+                    .location
+                    .line
+                    .filter(|_| container.is_none())
+                    .map(|l| SarifRegion {
+                        start_line: l.max(1),
+                        start_column: f.location.column,
+                    });
                 let norm_path = normalize_sarif_path(&f.location.path);
                 let line_hash = f
                     .redacted_line_hash
@@ -320,12 +326,25 @@ impl<W: Write> Reporter for SarifReporter<W> {
                     rule_id: &f.rule_id,
                     level,
                     message: SarifMessage {
-                        text: format!("Potential {} finding ({})", f.category, f.rule_id),
+                        text: match (&container, f.location.line) {
+                            (Some(_), line) => format!(
+                                "Potential {} finding ({}) in {}{}",
+                                f.category,
+                                f.rule_id,
+                                normalize_sarif_path(&f.location.path),
+                                line.map(|l| format!(":{l}")).unwrap_or_default()
+                            ),
+                            (None, _) => {
+                                format!("Potential {} finding ({})", f.category, f.rule_id)
+                            }
+                        },
                     },
                     locations: vec![SarifLocation {
                         physical_location: SarifPhysicalLocation {
                             artifact_location: SarifArtifactLocation {
-                                uri: encode_sarif_uri(&f.location.path),
+                                uri: encode_sarif_uri(
+                                    container.as_deref().unwrap_or(&f.location.path),
+                                ),
                             },
                             region,
                         },

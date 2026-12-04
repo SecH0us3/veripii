@@ -284,13 +284,17 @@ impl ScanEngine {
         });
 
         const PARALLEL_BATCH_SIZE: usize = 32;
+        // Scanning needs memory in proportion to the units in flight; archives
+        // can hand over many large ones at once.
+        const PARALLEL_BATCH_BYTES: usize = 64 * 1024 * 1024;
         let mut iter = source.stream()?;
         let mut batch: Vec<ScanUnit> = Vec::with_capacity(PARALLEL_BATCH_SIZE);
         let mut candidate_mask = vec![false; self.rules.len()];
 
         loop {
             batch.clear();
-            while batch.len() < PARALLEL_BATCH_SIZE {
+            let mut batch_bytes = 0usize;
+            while batch.len() < PARALLEL_BATCH_SIZE && batch_bytes < PARALLEL_BATCH_BYTES {
                 let Some(unit_res) = iter.next() else {
                     break;
                 };
@@ -310,14 +314,21 @@ impl ScanEngine {
                     ScanUnit::Skipped { location, .. } => &location.path,
                 };
                 if let Some(ref set) = exclude_set {
-                    let norm = normalize_path_for_glob(unit_path);
-                    if set.is_match(unit_path) || set.is_match(&norm) {
+                    let excluded = |path: &Path| {
+                        set.is_match(path) || set.is_match(normalize_path_for_glob(path))
+                    };
+                    if excluded(unit_path)
+                        || outer_file(unit_path).is_some_and(|file| excluded(&file))
+                    {
                         continue;
                     }
                 }
                 if let ScanUnit::Skipped { reason, .. } = &unit {
                     summary.record_skipped(reason);
                     continue;
+                }
+                if let ScanUnit::Text { content, .. } = &unit {
+                    batch_bytes += content.len();
                 }
                 batch.push(unit);
             }
@@ -2016,6 +2027,12 @@ fn build_compiled_path_ignores(
     Ok(compiled)
 }
 
+/// The archive or document an entry such as `a.zip!/b.txt` came from.
+fn outer_file(path: &Path) -> Option<std::path::PathBuf> {
+    let (file, _) = path.to_str()?.split_once("!/")?;
+    Some(file.into())
+}
+
 fn match_path_ignore<'a>(
     path: &Path,
     rule_id: &str,
@@ -2024,13 +2041,18 @@ fn match_path_ignore<'a>(
 ) -> Option<(&'a str, bool)> {
     let norm = normalize_path_for_glob(path);
     let file_name = path.file_name();
+    let outer = outer_file(path);
     for entry in custom {
         if !entry.rules.contains(rule_id) {
             continue;
         }
         let matched = entry.glob_set.is_match(path)
             || entry.glob_set.is_match(&norm)
-            || file_name.is_some_and(|fnm| entry.glob_set.is_match(fnm));
+            || file_name.is_some_and(|fnm| entry.glob_set.is_match(fnm))
+            || outer.as_ref().is_some_and(|o| {
+                entry.glob_set.is_match(normalize_path_for_glob(o))
+                    || o.file_name().is_some_and(|f| entry.glob_set.is_match(f))
+            });
         if matched {
             return Some((entry.reason.as_str(), false));
         }

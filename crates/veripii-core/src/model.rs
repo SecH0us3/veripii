@@ -18,6 +18,15 @@ pub struct Location {
     pub is_binary: bool,
 }
 
+impl Location {
+    /// For a finding inside an archive or document (`a.zip!/b.txt`), the file
+    /// that exists on disk or in Git (`a.zip`).
+    pub fn container_file(&self) -> Option<PathBuf> {
+        let path = self.path.to_str()?;
+        path.split_once("!/").map(|(file, _)| PathBuf::from(file))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BinaryKind {
     SqliteDb,

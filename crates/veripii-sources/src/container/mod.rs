@@ -1,0 +1,326 @@
+//! Opens archives and office files in memory, so data inside them is scanned.
+//!
+//! Nothing is written to disk: names from an archive are only used as addresses
+//! (`report.zip!/data.xlsx!/Sheet1`). Every limit counts bytes actually read,
+//! archive headers are not trusted. Whatever cannot be read becomes `Skipped`.
+
+mod office;
+
+use std::io::{Cursor, Read};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+
+use veripii_core::{Location, ScanUnit};
+use zeroize::Zeroizing;
+
+use crate::binary::{classify_plain_blob, detect_dangerous_binary};
+use crate::fs::is_ignored_dir_or_file;
+
+/// Largest archive or document that is read into memory.
+pub(crate) const MAX_CONTAINER_BYTES: u64 = 512 * 1024 * 1024;
+/// Containers inside containers.
+const MAX_DEPTH: usize = 3;
+/// Entries per top-level file, nested ones included.
+const MAX_ENTRIES: usize = 10_000;
+/// Bytes unpacked per top-level file, nested ones included.
+const MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_RATIO: u64 = 100;
+/// Small files may compress better than `MAX_RATIO` without being a bomb.
+const RATIO_FLOOR_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Packages of program code, not of user data.
+const CODE_PACKAGES: &[&str] = &[
+    "jar", "war", "ear", "aar", "apk", "aab", "ipa", "whl", "egg", "nupkg", "vsix", "xpi", "jmod",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Zip,
+    Gzip,
+    Tar,
+}
+
+fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
+    let extension = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if CODE_PACKAGES.contains(&extension.as_str()) {
+        return None;
+    }
+    if head.starts_with(b"PK\x03\x04") {
+        Some(Format::Zip)
+    } else if head.starts_with(&[0x1f, 0x8b]) {
+        Some(Format::Gzip)
+    } else if is_tar(head) {
+        Some(Format::Tar)
+    } else {
+        None
+    }
+}
+
+fn is_tar(head: &[u8]) -> bool {
+    head.get(257..262) == Some(b"ustar".as_slice())
+}
+
+/// Whether `expand` can open a file that starts with `head` (512 bytes are enough).
+pub(crate) fn is_container(path: &Path, head: &[u8]) -> bool {
+    format_of(path, head).is_some()
+}
+
+/// Units for a whole file held in memory: the `binary.*` artifact when it
+/// applies, then everything inside. Call only when `is_container` is true.
+pub(crate) fn expand(path: &Path, commit_oid: Option<&str>, bytes: &[u8]) -> Vec<ScanUnit> {
+    let mut walker = Walker {
+        units: Vec::new(),
+        commit_oid: commit_oid.map(String::from),
+        entries_left: MAX_ENTRIES,
+        bytes_left: MAX_UNPACKED_BYTES,
+        exhausted: false,
+    };
+    walker.artifact(path, bytes);
+    if let Some(format) = format_of(path, bytes) {
+        walker.open(format, path, bytes, 1);
+    }
+    walker.units
+}
+
+/// Why a part of a container was not read.
+type Reason = &'static str;
+
+struct Walker {
+    units: Vec<ScanUnit>,
+    commit_oid: Option<String>,
+    entries_left: usize,
+    bytes_left: u64,
+    /// A per-file limit was hit: nothing else is read.
+    exhausted: bool,
+}
+
+impl Walker {
+    fn location(&self, path: &Path, is_binary: bool) -> Location {
+        Location {
+            path: path.to_path_buf(),
+            line: None,
+            column: None,
+            commit_oid: self.commit_oid.clone(),
+            is_binary,
+        }
+    }
+
+    fn skip(&mut self, path: &Path, reason: Reason) {
+        if matches!(reason, "limit_size" | "limit_entries") {
+            if self.exhausted {
+                return;
+            }
+            self.exhausted = true;
+        }
+        let location = self.location(path, true);
+        self.units.push(ScanUnit::Skipped {
+            location,
+            reason: reason.to_string(),
+        });
+    }
+
+    fn artifact(&mut self, path: &Path, bytes: &[u8]) {
+        let head = &bytes[..bytes.len().min(8192)];
+        if let Some(kind) = detect_dangerous_binary(path, head) {
+            let location = self.location(path, true);
+            self.units.push(ScanUnit::BinaryArtifact {
+                location,
+                detected_kind: kind,
+                size_bytes: bytes.len() as u64,
+            });
+        }
+    }
+
+    /// Counts one entry against the limit.
+    fn take_entry(&mut self, container: &Path) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        if self.entries_left == 0 {
+            self.skip(container, "limit_entries");
+            return false;
+        }
+        self.entries_left -= 1;
+        true
+    }
+
+    /// Reads at most what the limits allow for `packed` bytes of input.
+    fn read(&mut self, reader: impl Read, packed: u64) -> Result<Zeroizing<Vec<u8>>, Reason> {
+        let by_ratio = packed.saturating_mul(MAX_RATIO).max(RATIO_FLOOR_BYTES);
+        let allowed = by_ratio.min(self.bytes_left);
+        let mut data = Zeroizing::new(Vec::new());
+        reader
+            .take(allowed + 1)
+            .read_to_end(&mut data)
+            .map_err(|_| "corrupt")?;
+        if data.len() as u64 > allowed {
+            return Err(if allowed == self.bytes_left {
+                "limit_size"
+            } else {
+                "limit_ratio"
+            });
+        }
+        self.bytes_left -= data.len() as u64;
+        Ok(data)
+    }
+
+    /// A file found inside a container: open it again or scan it as it is.
+    fn entry(&mut self, path: PathBuf, mut data: Zeroizing<Vec<u8>>, depth: usize) {
+        match format_of(&path, &data) {
+            Some(format) => {
+                self.artifact(&path, &data);
+                self.open(format, &path, &data, depth + 1);
+            }
+            None => {
+                let unit = classify_plain_blob(
+                    path,
+                    self.commit_oid.clone(),
+                    std::mem::take(&mut *data),
+                    None,
+                );
+                self.units.push(unit);
+            }
+        }
+    }
+
+    fn open(&mut self, format: Format, path: &Path, bytes: &[u8], depth: usize) {
+        if depth > MAX_DEPTH {
+            self.skip(path, "limit_depth");
+            return;
+        }
+        // A parser bug in one file must not stop the whole scan.
+        let parsed = catch_unwind(AssertUnwindSafe(|| match format {
+            Format::Zip => self.zip(path, bytes, depth),
+            Format::Gzip => self.gzip(path, bytes, depth),
+            Format::Tar => self.tar(path, bytes, bytes.len() as u64, depth),
+        }));
+        match parsed {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) => self.skip(path, reason),
+            Err(_) => self.skip(path, "parser_panic"),
+        }
+    }
+
+    fn gzip(&mut self, path: &Path, bytes: &[u8], depth: usize) -> Result<(), Reason> {
+        let data = self.read(flate2::read::MultiGzDecoder::new(bytes), bytes.len() as u64)?;
+        if is_tar(&data) {
+            return self.tar(path, &data, bytes.len() as u64, depth);
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let inner = match name.rsplit_once('.') {
+            Some((stem, extension)) if extension.eq_ignore_ascii_case("gz") => stem,
+            _ => "content",
+        };
+        if self.take_entry(path) {
+            self.entry(join(path, inner), data, depth);
+        }
+        Ok(())
+    }
+
+    fn tar(&mut self, path: &Path, bytes: &[u8], packed: u64, depth: usize) -> Result<(), Reason> {
+        let mut archive = tar::Archive::new(bytes);
+        for item in archive.entries().map_err(|_| "corrupt")? {
+            let item = item.map_err(|_| "corrupt")?;
+            if !item.header().entry_type().is_file() {
+                continue;
+            }
+            if !self.take_entry(path) {
+                break;
+            }
+            let name = String::from_utf8_lossy(&item.path_bytes()).into_owned();
+            if is_ignored_entry(&name) {
+                continue;
+            }
+            let inner = join(path, &name);
+            let size = item.size();
+            match self.read(item, packed) {
+                Ok(data) if data.len() as u64 == size => self.entry(inner, data, depth),
+                Ok(_) => self.skip(&inner, "corrupt"),
+                Err(reason) => self.skip(&inner, reason),
+            }
+        }
+        Ok(())
+    }
+
+    fn zip(&mut self, path: &Path, bytes: &[u8], depth: usize) -> Result<(), Reason> {
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| "corrupt")?;
+        if let Some(kind) = office::Kind::of(&archive) {
+            self.office(kind, &mut archive, path, depth);
+            return Ok(());
+        }
+        for index in 0..archive.len() {
+            if !self.take_entry(path) {
+                break;
+            }
+            if let Some((name, data)) = self.zip_entry(&mut archive, index, path) {
+                self.entry(join(path, &name), data, depth);
+            }
+        }
+        Ok(())
+    }
+
+    /// Name and content of one entry, or `None` when there is nothing to scan
+    /// (a directory, an ignored file, or one already reported as skipped).
+    fn zip_entry(
+        &mut self,
+        archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+        index: usize,
+        container: &Path,
+    ) -> Option<(String, Zeroizing<Vec<u8>>)> {
+        let (name, packed, encrypted) = match archive.by_index_raw(index) {
+            Ok(file) if file.is_dir() => return None,
+            Ok(file) => (
+                file.name().map(|n| n.to_string()).unwrap_or_default(),
+                file.compressed_size(),
+                file.encrypted(),
+            ),
+            Err(_) => {
+                self.skip(container, "corrupt");
+                return None;
+            }
+        };
+        if is_ignored_entry(&name) {
+            return None;
+        }
+        let inner = join(container, &name);
+        if encrypted {
+            self.skip(&inner, "encrypted");
+            return None;
+        }
+        let read = match archive.by_index(index) {
+            Ok(file) => self.read(file, packed),
+            Err(zip::result::ZipError::UnsupportedArchive(_)) => Err("unsupported"),
+            Err(_) => Err("corrupt"),
+        };
+        match read {
+            Ok(data) => Some((name, data)),
+            Err(reason) => {
+                self.skip(&inner, reason);
+                None
+            }
+        }
+    }
+}
+
+/// Images, fonts, lock files: skipped inside archives as they are in a repository.
+fn is_ignored_entry(name: &str) -> bool {
+    Path::new(name)
+        .file_name()
+        .is_some_and(|file| is_ignored_dir_or_file(Path::new(file)))
+}
+
+/// `outer!/inner`. Control characters from an archive never reach a terminal.
+fn join(container: &Path, name: &str) -> PathBuf {
+    let clean: String = name
+        .trim_start_matches('/')
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    PathBuf::from(format!("{}!/{clean}", container.display()))
+}

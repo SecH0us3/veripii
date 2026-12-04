@@ -35,6 +35,12 @@ impl CiAutoSource {
             inner: GitDiffSource::new(repo_path, base, head, GitDiffMode::PerCommit),
         })
     }
+
+    /// Whether archives and office files are opened (default: yes).
+    pub fn extract_containers(mut self, on: bool) -> Self {
+        self.inner = self.inner.extract_containers(on);
+        self
+    }
 }
 
 impl Source for CiAutoSource {
