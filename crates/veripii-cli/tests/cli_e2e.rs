@@ -3485,3 +3485,366 @@ fn stage3_unix_preserves_backslash_in_filenames() {
     let arr: serde_json::Value = serde_json::from_slice(&cq.stdout).unwrap();
     assert_eq!(arr[0]["location"]["path"], r"sub/a\b.txt");
 }
+
+// --- Stage 5: pre-push and pre-receive hooks (real `git push` into a bare repo) ---
+#[cfg(unix)]
+mod push_hooks {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output, Stdio};
+
+    use tempfile::{TempDir, tempdir};
+
+    use super::{GIT_NULL_CONFIG, veripii_bin, veripii_cmd};
+
+    const PAN: &str = "4532015112830366";
+
+    struct Lab {
+        _dir: TempDir,
+        work: PathBuf,
+        remote: PathBuf,
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> Output {
+        Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", GIT_NULL_CONFIG)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("PRE_COMMIT")
+            .env_remove("PRE_COMMIT_REMOTE_NAME")
+            .env_remove("PRE_COMMIT_LOCAL_BRANCH")
+            .env_remove("PRE_COMMIT_TO_REF")
+            .env_remove("PRE_COMMIT_FROM_REF")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn ok(dir: &Path, args: &[&str]) -> String {
+        let out = git(dir, args);
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn install(hooks: &Path, name: &str, body: &str) {
+        std::fs::create_dir_all(hooks).unwrap();
+        let path = hooks.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn lab() -> Lab {
+        let dir = tempdir().unwrap();
+        let work = dir.path().join("work");
+        let remote = dir.path().join("remote.git");
+        ok(
+            dir.path(),
+            &["init", "-q", "--bare", "-b", "main", "remote.git"],
+        );
+        ok(dir.path(), &["init", "-q", "-b", "main", "work"]);
+        ok(
+            &work,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        commit(&work, "readme.txt", "hello\n", "init");
+        ok(&work, &["push", "-q", "origin", "main"]);
+        Lab {
+            _dir: dir,
+            work,
+            remote,
+        }
+    }
+
+    fn commit(work: &Path, file: &str, content: &str, msg: &str) {
+        std::fs::write(work.join(file), content).unwrap();
+        ok(work, &["add", file]);
+        ok(work, &["commit", "-q", "-m", msg]);
+    }
+
+    fn card() -> String {
+        format!("card={PAN}\n")
+    }
+
+    fn hook_line(kind: &str, extra: &str) -> String {
+        format!("exec '{}' --color never scan {kind} {extra}", veripii_bin())
+    }
+
+    fn client_hook(lab: &Lab) {
+        install(
+            &lab.work.join(".git/hooks"),
+            "pre-push",
+            &hook_line("pre-push", "\"$@\""),
+        );
+    }
+
+    fn server_hook(lab: &Lab) {
+        install(
+            &lab.remote.join("hooks"),
+            "pre-receive",
+            &hook_line("pre-receive", ""),
+        );
+    }
+
+    fn assert_blocked(out: &Output, what: &str) {
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.status.success(),
+            "{what}: push must be rejected: {all}"
+        );
+        assert!(all.contains("Outcome: exit=1"), "{what}: {all}");
+        assert!(!all.contains(PAN), "{what}: raw PAN leaked: {all}");
+    }
+
+    fn assert_passed(out: &Output, what: &str) {
+        assert!(
+            out.status.success(),
+            "{what}: push must pass: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn both(check: impl Fn(&Lab, &str)) {
+        let client = lab();
+        client_hook(&client);
+        check(&client, "pre-push");
+        let server = lab();
+        server_hook(&server);
+        check(&server, "pre-receive");
+    }
+
+    #[test]
+    fn clean_push_passes_and_card_in_update_is_rejected() {
+        both(|lab, kind| {
+            commit(&lab.work, "a.txt", "nothing here\n", "clean");
+            assert_passed(&git(&lab.work, &["push", "origin", "main"]), kind);
+            commit(&lab.work, "b.txt", &card(), "add data");
+            assert_blocked(&git(&lab.work, &["push", "origin", "main"]), kind);
+        });
+    }
+
+    #[test]
+    fn card_removed_by_a_later_commit_is_still_rejected_on_new_branch() {
+        both(|lab, kind| {
+            ok(&lab.work, &["checkout", "-q", "-b", "feature"]);
+            commit(&lab.work, "b.txt", &card(), "add data");
+            commit(&lab.work, "b.txt", "removed\n", "remove data");
+            assert_blocked(&git(&lab.work, &["push", "origin", "feature"]), kind);
+        });
+    }
+
+    #[test]
+    fn force_push_with_card_is_rejected_and_branch_deletion_passes() {
+        both(|lab, kind| {
+            ok(&lab.work, &["checkout", "-q", "-b", "feature"]);
+            commit(&lab.work, "a.txt", "one\n", "one");
+            assert_passed(&git(&lab.work, &["push", "origin", "feature"]), kind);
+            ok(&lab.work, &["reset", "-q", "--hard", "main"]);
+            commit(&lab.work, "b.txt", &card(), "rewritten");
+            assert_blocked(&git(&lab.work, &["push", "-f", "origin", "feature"]), kind);
+            assert_passed(&git(&lab.work, &["push", "origin", ":feature"]), kind);
+        });
+    }
+
+    #[test]
+    fn card_in_annotated_and_nested_tag_messages_is_rejected() {
+        both(|lab, kind| {
+            ok(&lab.work, &["tag", "-a", "v1", "-m", &card()]);
+            assert_blocked(&git(&lab.work, &["push", "origin", "v1"]), kind);
+            ok(&lab.work, &["tag", "-a", "v2", "-m", "outer", "v1"]);
+            ok(&lab.work, &["tag", "-d", "v1"]);
+            assert_blocked(&git(&lab.work, &["push", "origin", "v2"]), kind);
+        });
+    }
+
+    #[test]
+    fn tag_pointing_to_a_blob_is_rejected() {
+        both(|lab, kind| {
+            std::fs::write(lab.work.join("loose.txt"), card()).unwrap();
+            let blob = ok(&lab.work, &["hash-object", "-w", "loose.txt"]);
+            ok(&lab.work, &["tag", "blobtag", &blob]);
+            let out = git(&lab.work, &["push", "origin", "blobtag"]);
+            assert!(!out.status.success(), "{kind}: blob ref must be rejected");
+        });
+    }
+
+    #[test]
+    fn card_added_while_resolving_a_merge_is_rejected() {
+        both(|lab, kind| {
+            ok(&lab.work, &["checkout", "-q", "-b", "side"]);
+            commit(&lab.work, "side.txt", "side\n", "side");
+            ok(&lab.work, &["checkout", "-q", "main"]);
+            commit(&lab.work, "main.txt", "main\n", "main");
+            ok(
+                &lab.work,
+                &["merge", "-q", "--no-ff", "--no-commit", "side"],
+            );
+            std::fs::write(lab.work.join("side.txt"), card()).unwrap();
+            ok(&lab.work, &["add", "side.txt"]);
+            ok(&lab.work, &["commit", "-q", "-m", "merge side"]);
+            assert_blocked(&git(&lab.work, &["push", "origin", "main"]), kind);
+        });
+    }
+
+    #[test]
+    fn replace_refs_cannot_hide_content_from_pre_push() {
+        let lab = lab();
+        client_hook(&lab);
+        commit(&lab.work, "b.txt", &card(), "add data");
+        let dirty = ok(&lab.work, &["rev-parse", "HEAD"]);
+        let tree = ok(&lab.work, &["rev-parse", "HEAD~1^{tree}"]);
+        let clean = ok(
+            &lab.work,
+            &["commit-tree", &tree, "-p", "HEAD~1", "-m", "clean"],
+        );
+        ok(&lab.work, &["replace", &dirty, &clean]);
+        assert_blocked(&git(&lab.work, &["push", "origin", "main"]), "replace");
+    }
+
+    #[test]
+    fn commit_known_only_to_another_remote_is_scanned() {
+        let lab = lab();
+        let private = lab.remote.parent().unwrap().join("private.git");
+        ok(
+            lab.remote.parent().unwrap(),
+            &["init", "-q", "--bare", "private.git"],
+        );
+        ok(
+            &lab.work,
+            &["remote", "add", "private", private.to_str().unwrap()],
+        );
+        commit(&lab.work, "b.txt", &card(), "add data");
+        ok(&lab.work, &["push", "-q", "private", "main"]);
+        client_hook(&lab);
+        assert_blocked(&git(&lab.work, &["push", "origin", "main"]), "other remote");
+    }
+
+    fn run_hook(dir: &Path, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Output {
+        let mut cmd = veripii_cmd();
+        cmd.current_dir(dir)
+            .env_remove("PRE_COMMIT")
+            .env_remove("PRE_COMMIT_REMOTE_NAME")
+            .env_remove("PRE_COMMIT_LOCAL_BRANCH")
+            .env_remove("PRE_COMMIT_TO_REF")
+            .env_remove("PRE_COMMIT_FROM_REF")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+        child.wait_with_output().unwrap()
+    }
+
+    #[test]
+    fn bad_input_and_errors_fail_closed_unless_fail_open() {
+        let lab = lab();
+        let missing = "1111111111111111111111111111111111111111";
+        let zero = "0000000000000000000000000000000000000000";
+        let line = format!("refs/heads/x {missing} refs/heads/x {zero}\n");
+
+        for bad in ["garbage\n", line.as_str()] {
+            let out = run_hook(&lab.work, &["scan", "pre-push"], bad, &[]);
+            assert_eq!(out.status.code(), Some(2), "must fail closed for {bad:?}");
+            let open = run_hook(&lab.work, &["scan", "pre-push", "--fail-open"], bad, &[]);
+            assert_eq!(open.status.code(), Some(0), "--fail-open for {bad:?}");
+            assert!(String::from_utf8_lossy(&open.stderr).contains("--fail-open"));
+        }
+
+        let empty = run_hook(&lab.work, &["scan", "pre-receive"], "", &[]);
+        assert_eq!(empty.status.code(), Some(2), "empty pre-receive input");
+        let nothing = run_hook(&lab.work, &["scan", "pre-push"], "", &[]);
+        assert_eq!(
+            nothing.status.code(),
+            Some(0),
+            "git sends nothing when up to date"
+        );
+
+        let unsafe_out = run_hook(
+            &lab.work,
+            &["--unsafe-unredacted", "scan", "pre-push", "--fail-open"],
+            "",
+            &[],
+        );
+        assert_eq!(unsafe_out.status.code(), Some(2));
+    }
+
+    #[test]
+    fn fail_open_never_lets_a_finding_through() {
+        let lab = lab();
+        commit(&lab.work, "b.txt", &card(), "add data");
+        let head = ok(&lab.work, &["rev-parse", "HEAD"]);
+        let old = ok(&lab.work, &["rev-parse", "HEAD~1"]);
+        let zero = "0000000000000000000000000000000000000000";
+        let missing = "1111111111111111111111111111111111111111";
+        // One good ref with a card, one broken ref that causes an error.
+        let stdin = format!(
+            "refs/heads/main {head} refs/heads/main {old}\nrefs/heads/x {missing} refs/heads/x {zero}\n"
+        );
+        let out = run_hook(&lab.work, &["scan", "pre-push", "--fail-open"], &stdin, &[]);
+        assert_eq!(out.status.code(), Some(1));
+    }
+
+    #[test]
+    fn timeout_fails_closed_and_fail_open_passes() {
+        let lab = lab();
+        // stdin is never closed, so the deadline is the only way out.
+        for (extra, expected) in [(None, 2), (Some("--fail-open"), 0)] {
+            let mut cmd = veripii_cmd();
+            cmd.current_dir(&lab.work)
+                .args(["scan", "pre-push", "--timeout", "1"])
+                .args(extra)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            let held = child.stdin.take().unwrap();
+            let out = child.wait_with_output().unwrap();
+            drop(held);
+            assert_eq!(out.status.code(), Some(expected), "{extra:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("timed out"));
+        }
+    }
+
+    #[test]
+    fn pre_commit_framework_environment_is_used_when_stdin_is_empty() {
+        let lab = lab();
+        commit(&lab.work, "b.txt", &card(), "add data");
+        let head = ok(&lab.work, &["rev-parse", "HEAD"]);
+        let old = ok(&lab.work, &["rev-parse", "HEAD~1"]);
+        let update = [
+            ("PRE_COMMIT", "1"),
+            ("PRE_COMMIT_REMOTE_NAME", "origin"),
+            ("PRE_COMMIT_LOCAL_BRANCH", "refs/heads/main"),
+            ("PRE_COMMIT_FROM_REF", old.as_str()),
+            ("PRE_COMMIT_TO_REF", head.as_str()),
+        ];
+        let out = run_hook(&lab.work, &["scan", "pre-push"], "", &update);
+        assert_eq!(out.status.code(), Some(1), "update push");
+        // First push of a branch: pre-commit sets no FROM/TO.
+        let first = [
+            ("PRE_COMMIT", "1"),
+            ("PRE_COMMIT_REMOTE_NAME", "origin"),
+            ("PRE_COMMIT_LOCAL_BRANCH", "refs/heads/main"),
+        ];
+        let out = run_hook(&lab.work, &["scan", "pre-push"], "", &first);
+        assert_eq!(out.status.code(), Some(1), "first push");
+        let broken = [("PRE_COMMIT", "1"), ("PRE_COMMIT_REMOTE_NAME", "origin")];
+        let out = run_hook(&lab.work, &["scan", "pre-push"], "", &broken);
+        assert_eq!(out.status.code(), Some(2), "no revision must not pass");
+    }
+}

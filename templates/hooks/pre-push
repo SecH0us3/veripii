@@ -1,0 +1,6 @@
+#!/bin/sh
+# veripii pre-push hook: copy to .git/hooks/pre-push and make it executable.
+# It checks the commits and tags that are about to be pushed.
+# A missing veripii binary or any error rejects the push.
+# `git push --no-verify` skips this hook: keep a CI scan as well.
+exec veripii scan pre-push "$@"
