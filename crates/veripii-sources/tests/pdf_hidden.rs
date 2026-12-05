@@ -400,3 +400,28 @@ fn old_versions_that_take_too_long_do_not_lose_the_current_one() {
         )]
     );
 }
+
+#[test]
+fn old_versions_over_the_budget_do_not_lose_the_current_one() {
+    let mut before = line("Invoice 17", 700);
+    before.extend(line(&format!("Card {}", card(8)), 680));
+    let file = Pdf::new()
+        .one_page(&before, None)
+        .save()
+        .stream(4, &line("Invoice 17", 700))
+        .save()
+        .bytes();
+    // Room for the current page (number and "Invoice 17\n") only.
+    let budget: u64 = 4 + 11;
+    let mut input = budget.to_le_bytes().to_vec();
+    input.extend(&file);
+    let mut output = Vec::new();
+    assert_eq!(
+        veripii_sources::run_pdf_worker_with(input.as_slice(), &mut output),
+        0
+    );
+    let text = String::from_utf8_lossy(&output);
+    assert!(text.contains("Invoice 17"), "{text}");
+    assert!(!text.contains(&card(8)));
+    assert!(text.ends_with("old_versions"), "{text}");
+}

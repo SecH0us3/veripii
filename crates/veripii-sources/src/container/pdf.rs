@@ -54,6 +54,9 @@ const OLD_VERSION: u8 = b'D';
 const VERSIONS: u8 = b'V';
 const END: u8 = b'E';
 
+/// Earlier versions of the file could not all be read; the current one was.
+const OLD_VERSIONS: Reason = "old_versions";
+
 /// Earlier versions of a file read, the newest first.
 const MAX_VERSIONS: usize = 16;
 
@@ -212,15 +215,17 @@ impl Walker {
                 _ => return Err("corrupt"),
             }
         }
+        let old_versions = |walker: &mut Self| {
+            walker.skip(&join(path, "(old versions)"), OLD_VERSIONS);
+            Ok(())
+        };
         match received.end {
             Some(reason) if reason.is_empty() => Ok(()),
+            Some(reason) if versions && reason == OLD_VERSIONS => old_versions(self),
             Some(reason) => Err(known_reason(reason.as_bytes())),
-            None if received.over_budget => Err("limit_size"),
             // The current version was read; only earlier ones were not.
-            None if versions => {
-                self.skip(&join(path, "(old versions)"), "old_versions");
-                Ok(())
-            }
+            None if versions => old_versions(self),
+            None if received.over_budget => Err("limit_size"),
             None if timed_out => Err("limit_time"),
             // Killed by the memory limit, a stack overflow or a crash.
             None => Err("parser_crash"),
@@ -437,15 +442,32 @@ fn extract<W: Write>(data: Vec<u8>, writer: &mut Writer<'_, W>) -> Result<(), Re
     writer.frame(VERSIONS, &[])?;
     // What was read reaches the parent even if earlier versions run out of time.
     writer.out.flush().map_err(|_| "limit_size")?;
-    for end in earlier_ends(&data) {
+    // The current version is in: whatever goes wrong now loses only the
+    // earlier versions.
+    match catch_unwind(AssertUnwindSafe(|| {
+        earlier_versions(&data, writer, &mut seen, &state)
+    })) {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(OLD_VERSIONS),
+    }
+}
+
+/// Lines of earlier versions that `seen` does not hold yet.
+fn earlier_versions<W: Write>(
+    data: &Arc<Vec<u8>>,
+    writer: &mut Writer<'_, W>,
+    seen: &mut HashSet<u64>,
+    state: &RandomState,
+) -> Result<(), Reason> {
+    for end in earlier_ends(data) {
         let prefix = Arc::new(Prefix {
-            data: Arc::clone(&data),
+            data: Arc::clone(data),
             end,
         });
         let Ok(old) = Pdf::new(prefix) else {
             continue;
         };
-        let metadata = new_lines(&metadata_text(&old), &mut seen, &state);
+        let metadata = new_lines(&metadata_text(&old), seen, state);
         if !metadata.is_empty() {
             writer.frame(OLD_VERSION, &[&0u32.to_le_bytes(), metadata.as_bytes()])?;
         }
@@ -455,8 +477,8 @@ fn extract<W: Write>(data: Vec<u8>, writer: &mut Writer<'_, W>) -> Result<(), Re
             let Some((visible, hidden)) = read_page(page, &old, &cache) else {
                 continue;
             };
-            let mut lines = new_lines(&visible, &mut seen, &state);
-            lines.push_str(&new_lines(&hidden, &mut seen, &state));
+            let mut lines = new_lines(&visible, seen, state);
+            lines.push_str(&new_lines(&hidden, seen, state));
             if !lines.is_empty() {
                 writer.frame(OLD_VERSION, &[&number, lines.as_bytes()])?;
             }

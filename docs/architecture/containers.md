@@ -60,7 +60,7 @@ A parser panic inside one file is caught (`catch_unwind`) and reported as `parse
 | PDF reading time | 30 seconds per file | `limit_time` |
 | PDF reader memory (Linux) | 2 GB plus the file size | `parser_crash` |
 
-Other reasons: `encrypted`, `corrupt`, `unsupported`, `parser_panic`, `binary` (a value or entry that is not text), `deleted_rows` (text of large deleted SQLite rows in overflow pages), `old_versions` (earlier versions of a PDF file not read in time), `no_text` (PDF pages with pictures only).
+Other reasons: `encrypted`, `corrupt`, `unsupported`, `parser_panic`, `binary` (a value or entry that is not text), `deleted_rows` (text of large deleted SQLite rows in overflow pages), `old_versions` (earlier versions of a PDF file not read: out of time, over the size limit or a reader failure after the current version was sent), `no_text` (PDF pages with pictures only).
 
 ## The PDF child process
 
