@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod agent_hook;
+mod mcp;
+mod scanner;
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -238,6 +240,12 @@ enum Commands {
         #[arg(long, value_enum, required = true)]
         agent: Option<CliAgent>,
     },
+    /// MCP server over stdio: tools for AI agents to check text, files and diffs
+    Mcp {
+        /// Project folder: files outside it are not read, its veripii.toml is used
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+    },
     /// Generate shell autocompletion script for fish, zsh, bash, elvish, or powershell
     Completions {
         #[arg(value_enum)]
@@ -432,6 +440,10 @@ fn run(cli: Cli) -> i32 {
         let mut cmd = Cli::command();
         clap_complete::generate(shell, &mut cmd, "veripii", &mut std::io::stdout());
         return 0;
+    }
+
+    if let Some(Commands::Mcp { root }) = &cli.command {
+        return mcp::run(root.as_deref(), cli.global.config.as_deref());
     }
 
     if let Some(Commands::Hook { action, .. }) = &cli.command {
@@ -1284,6 +1296,7 @@ fn resolve_source(
             | Commands::Config { .. }
             | Commands::Models { .. }
             | Commands::Hook { .. }
+            | Commands::Mcp { .. }
             | Commands::Completions { .. },
         ) => {
             unreachable!()

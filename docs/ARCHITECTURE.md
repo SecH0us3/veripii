@@ -11,7 +11,7 @@ flowchart TD
     DEV["Developer machine<br/>CLI, pre-commit, pre-push"]
     SERVER["Git server<br/>pre-receive"]
     CI["CI<br/>GitHub Action, GitLab job"]
-    AGENT["AI coding agent<br/>Claude Code hook"]
+    AGENT["AI coding agent<br/>Claude Code hook, MCP server"]
 
     DEV --> READ["1 Read<br/>files, Git commits and history, stdin"]
     SERVER --> READ
@@ -53,7 +53,7 @@ flowchart TD
 | [Crates](architecture/crates.md) | The seven crates, what each holds, how they depend on each other |
 | [Scan pipeline](architecture/scan-pipeline.md) | From a source to a verdict: scan units, the per-line checks, the second pass, reports and exit codes |
 | [Containers](architecture/containers.md) | How archives, office files, databases and PDF files are opened; limits and skip reasons; the PDF child process |
-| [Entry points](architecture/entry-points.md) | Commands, Git hooks, CI templates, the agent hook, and which source each one uses |
+| [Entry points](architecture/entry-points.md) | Commands, Git hooks, CI templates, the agent hook, the MCP server, and which source each one uses |
 | [Data safety](architecture/data-safety.md) | Where raw values live, how they are wiped, what reaches reports, logs and the agent |
 
 ## Keeping the diagrams current

@@ -305,7 +305,53 @@ The project scope writes `.claude/settings.json`, which is usually committed. Ev
 * A blocked prompt may stay in the local Claude Code history.
 * The agent can edit `veripii.toml` or the hook settings, or rewrite data (for example with Base64) before printing it.
 
-Tested with Claude Code `2.1.331`. Codex, Cursor and an MCP server are not supported yet.
+Tested with Claude Code `2.1.331`. Codex and Cursor hooks are not supported yet; the [MCP server](#mcp-server) works with any MCP client.
+
+## MCP Server
+
+`veripii mcp` is an [MCP](https://modelcontextprotocol.io) server over stdio. It gives an AI agent tools to check text, files and diffs before it writes, commits or sends them. It works with clients that have no hooks: the chat in Claude Desktop, Cursor, Codex and others.
+
+It is a convenience, not a guard: the model decides whether to call a tool. To stop data reaching the model, use the [Claude Code hook](#ai-agents-claude-code).
+
+| Tool | Input | What it does |
+| :--- | :--- | :--- |
+| `scan_text` | `text`, optional `name` (such as `people.csv`, to pick table rules) | checks the text |
+| `scan_file` | `path` inside the project folder | checks the file; documents, archives, databases and PDF files are opened as in [Archives, Office Files and Databases](#archives-office-files-and-databases) |
+| `scan_diff` | `diff` (the output of `git diff`) | checks the lines the diff adds; binary files are reported as not checked |
+| `redact_text` | `text`, optional `name` | returns the text with each value replaced by a marker such as `[veripii:pci.pan]` |
+
+Each tool returns a verdict (`clean`, `warn`, `block`, `hard_block`, or `unchecked` when nothing was found but a part could not be read), the findings with rule, place, line and column, the parts that were skipped, and a one-line summary. It never returns a found value. If a match cannot be replaced in place, `redact_text` hides the whole line, and if that is not enough, the whole text.
+
+The project folder is the current directory, or `--root DIR`. `scan_file` reads only files inside it, after following symbolic links. `veripii.toml` in that folder applies, as for the hook. Files and texts over 10 MB are refused. Rules are loaded once, so a call takes milliseconds instead of a new process per check.
+
+Claude Code:
+
+```bash
+claude mcp add veripii -- veripii mcp
+```
+
+Claude Desktop (`claude_desktop_config.json`), Cursor (`.cursor/mcp.json`) and other clients that use the same format. Apps started from the Dock or the Start menu may not see your shell `PATH`, so give the full path (`which veripii`):
+
+```json
+{
+  "mcpServers": {
+    "veripii": {
+      "command": "/opt/homebrew/bin/veripii",
+      "args": ["mcp", "--root", "/path/to/project"]
+    }
+  }
+}
+```
+
+Codex (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.veripii]
+command = "veripii"
+args = ["mcp"]
+```
+
+Tested with Claude Code `2.1.331`.
 
 ## Exit Codes
 
@@ -506,7 +552,7 @@ Select the primary output format written to `stdout` via `--format <FORMAT>` (li
 
 ## CLI Reference (`--help`)
 
-> Keep this section synchronized with the output of `veripii --help`, `veripii scan --help`, `veripii scan git --help`, `veripii scan pre-push --help`, `veripii scan pre-receive --help`, `veripii hook --help`, `veripii hook install --help`, and `veripii models --help` (see [AGENTS.md](AGENTS.md)).
+> Keep this section synchronized with the output of `veripii --help`, `veripii scan --help`, `veripii scan git --help`, `veripii scan pre-push --help`, `veripii scan pre-receive --help`, `veripii hook --help`, `veripii hook install --help`, `veripii mcp --help`, and `veripii models --help` (see [AGENTS.md](AGENTS.md)).
 
 ```text
 Autonomous offline PII/PCI scanner for Git & CI/CD
@@ -519,6 +565,7 @@ Commands:
   config       Validate veripii.toml configuration and run rule self-tests
   models       Inspect heuristic verifier metadata or verify/pack external payloads
   hook         Hook for AI coding agents: keep personal data away from the model
+  mcp          MCP server over stdio: tools for AI agents to check text, files and diffs
   completions  Generate shell autocompletion script for fish, zsh, bash, elvish, or powershell
   help         Print this message or the help of the given subcommand(s)
 
@@ -980,6 +1027,63 @@ Commands:
 Options:
       --format <FORMAT>
           Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
+      --color <COLOR>
+          Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --quiet
+          Suppress live progress output on stderr
+      --ai
+          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+      --no-ai
+          Force-disable heuristic verification even if enabled in veripii.toml
+      --warn-exit-code
+          Exit with code 3 instead of 0 when WARN findings remain
+      --fail-on-inline-allow
+          Exit with code 1 if any inline `veripii:allow` suppression is used
+      --unsafe-unredacted
+          LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF, github, and gitlab-codequality always stay redacted
+      --report <FORMAT=PATH>
+          Write an additional report to a file (FORMAT=PATH; repeatable, does not affect stdout --format)
+      --decode-base64
+          Decode Base64 tokens (recursion depth = 1) and scan decoded text
+      --config <PATH>
+          Path to TOML config file (auto-loads ./veripii.toml if present)
+      --max-ai-calls <N>
+          Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>
+          Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --only <LIST>
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+      --exclude <LIST>
+          Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
+      --show-ai-unconfirmed
+          Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
+      --fail-on-skipped
+          Exit with code 2 if any files were skipped (e.g. non-text binary files)
+      --scan-commit-trailers
+          Scan names and emails in Git commit/tag trailers (Signed-off-by, Co-authored-by, etc.)
+      --no-path-ignores
+          Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
+      --name-email-line <NAME_EMAIL_LINE>
+          Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+  -h, --help
+          Print help
+```
+
+</details>
+
+<details>
+<summary><code>veripii mcp --help</code></summary>
+
+```text
+MCP server over stdio: tools for AI agents to check text, files and diffs
+
+Usage: veripii mcp [OPTIONS]
+
+Options:
+      --format <FORMAT>
+          Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
+      --root <DIR>
+          Project folder: files outside it are not read, its veripii.toml is used
       --color <COLOR>
           Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
       --quiet
