@@ -313,6 +313,8 @@ Tested with Claude Code `2.1.331`. Codex and Cursor hooks are not supported yet;
 
 It is a convenience, not a guard: the model decides whether to call a tool. To stop data reaching the model, use the [Claude Code hook](#ai-agents-claude-code).
 
+With the Claude Code hook installed, the server is rarely needed there: the hook checks the arguments of every MCP call too, so a `scan_text` or `redact_text` call that carries personal data is denied like any other call. Use the server in clients without hooks.
+
 | Tool | Input | What it does |
 | :--- | :--- | :--- |
 | `scan_text` | `text`, optional `name` (such as `people.csv`, to pick table rules) | checks the text |
