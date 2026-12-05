@@ -4085,6 +4085,13 @@ mod agent_hooks {
         let out = read("invoice.pdf", &super::containers::pdf());
         assert!(denied(&out), "{out:?}");
         assert!(reason(&out).contains("invoice.pdf!/page-1"), "{out:?}");
+        // A box drawn over a value does not remove it.
+        let out = read("blacked.pdf", &super::containers::covered_pdf());
+        assert!(denied(&out), "{out:?}");
+        assert!(
+            reason(&out).contains("blacked.pdf!/page-1 (hidden)"),
+            "{out:?}"
+        );
         let password = fixture(include_str!(
             "../../veripii-sources/tests/fixtures/password.pdf.gz.b64"
         ));
@@ -4485,11 +4492,58 @@ mod containers {
     /// reader sees the card.
     #[cfg(feature = "pdf")]
     pub(super) fn pdf() -> Vec<u8> {
+        pdf_drawing(&card_text())
+    }
+
+    #[cfg(feature = "pdf")]
+    /// Draws "Customer" and, below it, a card number.
+    fn card_text() -> String {
         let hex: String = format!("Card {PAN}")
             .bytes()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let content = format!("BT /F1 12 Tf 72 700 Td (Customer) Tj 0 -20 Td <{hex}> Tj ET");
+        format!("BT /F1 12 Tf 72 700 Td (Customer) Tj 0 -20 Td <{hex}> Tj ET")
+    }
+
+    #[cfg(feature = "pdf")]
+    /// The card drawn, then covered with a black box.
+    pub(super) fn covered_pdf() -> Vec<u8> {
+        pdf_drawing(&format!(
+            "{}
+0 0 0 rg 60 665 400 25 re f",
+            card_text()
+        ))
+    }
+
+    #[cfg(feature = "pdf")]
+    /// The card drawn, then removed by an update appended to the file.
+    pub(super) fn updated_pdf() -> Vec<u8> {
+        let mut file = pdf();
+        let previous = String::from_utf8_lossy(&file)
+            .rsplit_once("startxref\n")
+            .and_then(|(_, rest)| rest.lines().next()?.parse::<usize>().ok())
+            .unwrap();
+        let content = "BT /F1 12 Tf 72 700 Td (Customer) Tj ET";
+        let object = file.len();
+        file.extend(
+            format!(
+                "4 0 obj\n<< /Length {} >>\nstream\n{content}\nendstream\nendobj\n",
+                content.len()
+            )
+            .as_bytes(),
+        );
+        let xref = file.len();
+        file.extend(
+            format!(
+                "xref\n4 1\n{object:010} 00000 n \ntrailer\n<< /Size 6 /Root 1 0 R /Prev {previous} >>\nstartxref\n{xref}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        file
+    }
+
+    #[cfg(feature = "pdf")]
+    fn pdf_drawing(content: &str) -> Vec<u8> {
         let objects = [
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
@@ -4592,6 +4646,38 @@ mod containers {
             found
                 .iter()
                 .any(|p| p.ends_with("export.zip!/people.csv (deleted)")),
+            "{found:?}"
+        );
+
+        std::fs::write(
+            dir.path().join("veripii.toml"),
+            "[scan]\nexclude_paths = [\"**/*(deleted)\"]\n",
+        )
+        .unwrap();
+        let (_, stdout) = run(dir.path(), &["--format", "json", "scan", "fs", "."]);
+        assert!(paths(&stdout).is_empty(), "{:?}", paths(&stdout));
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn earlier_versions_of_a_pdf_file_are_scanned() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("invoice.pdf"), updated_pdf()).unwrap();
+        let paths = |stdout: &str| -> Vec<String> {
+            let report: Value = serde_json::from_str(stdout).unwrap();
+            report["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["rule_id"] == "pci.pan")
+                .map(|f| f["location"]["path"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let (_, stdout) = run(dir.path(), &["--format", "json", "scan", "fs", "."]);
+        let found = paths(&stdout);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].ends_with("invoice.pdf!/page-1 (deleted)"),
             "{found:?}"
         );
 

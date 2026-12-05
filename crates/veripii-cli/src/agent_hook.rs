@@ -48,7 +48,7 @@ const OPENED_MAGIC: &[&[u8]] = &[b"%PDF-", b"PK\x03\x04", b"SQLite format 3\0", 
 
 /// Parts of a file that may stay unchecked: pictures and deleted rows. The
 /// agent reads pictures as pictures, which no hook checks anyway.
-const UNCHECKED_BUT_ALLOWED: &[&str] = &["binary", "no_text", "deleted_rows"];
+const UNCHECKED_BUT_ALLOWED: &[&str] = &["binary", "no_text", "deleted_rows", "old_versions"];
 
 struct Scanner {
     engine: ScanEngine,

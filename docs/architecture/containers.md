@@ -60,7 +60,7 @@ A parser panic inside one file is caught (`catch_unwind`) and reported as `parse
 | PDF reading time | 30 seconds per file | `limit_time` |
 | PDF reader memory (Linux) | 2 GB plus the file size | `parser_crash` |
 
-Other reasons: `encrypted`, `corrupt`, `unsupported`, `parser_panic`, `binary` (a value or entry that is not text), `deleted_rows` (text of large deleted SQLite rows in overflow pages), `no_text` (PDF pages with pictures only).
+Other reasons: `encrypted`, `corrupt`, `unsupported`, `parser_panic`, `binary` (a value or entry that is not text), `deleted_rows` (text of large deleted SQLite rows in overflow pages), `old_versions` (earlier versions of a PDF file not read: out of time, over the size limit or a reader failure after the current version was sent), `no_text` (PDF pages with pictures only).
 
 ## The PDF child process
 
@@ -76,11 +76,18 @@ sequenceDiagram
     Note over C: Linux: memory limit set first (rlimit)
     C->>W: magic line "veripii-pdf-1"
     loop each page
-        C->>W: frame M (properties), P (page text) or S (page skipped)
+        C->>W: frame M (properties), P (page text),<br/>H (covered text) or S (page skipped)
+    end
+    C->>W: frame V (current version done)
+    loop each earlier version, newest first, at most 16
+        C->>W: frame D (lines not in the current version)
     end
     C->>W: frame E (end, with a reason or empty)
     Note over W: frame lengths checked against the byte budget,<br/>text kept in buffers wiped after use
-    alt no end frame within 30 seconds
+    alt no end frame within 30 seconds, after frame V
+        W->>C: kill
+        Note over W: Skipped: (old versions) old_versions
+    else no end frame within 30 seconds
         W->>C: kill
         Note over W: Skipped: limit_time
     else child dies without an end frame
@@ -88,4 +95,6 @@ sequenceDiagram
     end
 ```
 
-Each frame is a tag byte, a little-endian `u32` length and the payload. Nothing from the child is trusted: unknown tags make the file `corrupt`, unknown reasons become `corrupt`, and a reply over the budget becomes `limit_size`. Tests use the test binary itself as the child (`tests/pdf.rs`).
+Each frame is a tag byte, a little-endian `u32` length and the payload. Nothing from the child is trusted: unknown tags make the file `corrupt`, unknown reasons become `corrupt`, and a reply over the budget becomes `limit_size`. Tests use the test binary itself as the child (`tests/pdf.rs`, `tests/pdf_hidden.rs`).
+
+Earlier versions: every `%%EOF` that has more bytes after it ends an earlier version of the file. The child opens each such prefix as a PDF and sends the lines that neither the current version nor a newer earlier version had; they become `page-N (deleted)` and `metadata (deleted)`. Covered text: the text device records the box of each character and every opaque dark filled shape drawn after it, outside see-through groups. A word whose characters are all inside such a shape goes to `page-N (hidden)`, and spaces take its place in `page-N`.

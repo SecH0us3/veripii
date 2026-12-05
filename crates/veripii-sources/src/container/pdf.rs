@@ -9,12 +9,14 @@
 //! The child writes [`MAGIC`] and then frames: a tag byte, a little-endian
 //! `u32` length and the payload. Nothing it sends is trusted.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
+use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
 use hayro_interpret::font::{Glyph, GlyphRun};
@@ -23,7 +25,7 @@ use hayro_interpret::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use hayro_interpret::kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 use hayro_interpret::{
     BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
-    InterpreterCache, InterpreterSettings, SoftMask, interpret_page,
+    InterpreterCache, InterpreterSettings, Paint, SoftMask, interpret_page,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -44,7 +46,19 @@ const WORKER_MEMORY: u64 = 2 * 1024 * 1024 * 1024;
 const PAGE: u8 = b'P';
 const METADATA: u8 = b'M';
 const PAGE_SKIPPED: u8 = b'S';
+/// Text of a page that something drawn later covers.
+const PAGE_HIDDEN: u8 = b'H';
+/// Lines of an earlier version of the file: page 0 is the metadata.
+const OLD_VERSION: u8 = b'D';
+/// The current version is done; earlier ones follow.
+const VERSIONS: u8 = b'V';
 const END: u8 = b'E';
+
+/// Earlier versions of the file could not all be read; the current one was.
+const OLD_VERSIONS: Reason = "old_versions";
+
+/// Earlier versions of a file read, the newest first.
+const MAX_VERSIONS: usize = 16;
 
 /// How to start the child that reads PDF files.
 #[derive(Debug, Clone)]
@@ -174,12 +188,21 @@ impl Walker {
             (reader.join().unwrap_or_default(), timed_out)
         });
 
+        let mut versions = false;
         for mut frame in received.frames {
             match frame.tag {
-                PAGE | PAGE_SKIPPED if frame.payload.len() >= 4 => {
+                PAGE | PAGE_SKIPPED | PAGE_HIDDEN | OLD_VERSION if frame.payload.len() >= 4 => {
                     let p = &frame.payload;
                     let page = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-                    let address = join(path, &format!("page-{page}"));
+                    let name = match page {
+                        0 if frame.tag == OLD_VERSION => "metadata".to_string(),
+                        page => format!("page-{page}"),
+                    };
+                    let address = match frame.tag {
+                        PAGE_HIDDEN => join(path, &format!("{name} (hidden)")),
+                        OLD_VERSION => join(path, &format!("{name} (deleted)")),
+                        _ => join(path, &name),
+                    };
                     if frame.tag == PAGE_SKIPPED {
                         self.skip(&address, known_reason(&p[4..]));
                         continue;
@@ -188,14 +211,22 @@ impl Walker {
                     self.pdf_text(address, frame.payload)?;
                 }
                 METADATA => self.pdf_text(join(path, "metadata"), frame.payload)?,
+                VERSIONS => versions = true,
                 _ => return Err("corrupt"),
             }
         }
+        let old_versions = |walker: &mut Self| {
+            walker.skip(&join(path, "(old versions)"), OLD_VERSIONS);
+            Ok(())
+        };
         match received.end {
             Some(reason) if reason.is_empty() => Ok(()),
+            Some(reason) if versions && reason == OLD_VERSIONS => old_versions(self),
             Some(reason) => Err(known_reason(reason.as_bytes())),
-            None if timed_out => Err("limit_time"),
+            // The current version was read; only earlier ones were not.
+            None if versions => old_versions(self),
             None if received.over_budget => Err("limit_size"),
+            None if timed_out => Err("limit_time"),
             // Killed by the memory limit, a stack overflow or a crash.
             None => Err("parser_crash"),
         }
@@ -303,8 +334,69 @@ impl<W: Write> Writer<'_, W> {
     }
 }
 
+/// The first `end` bytes of a file: an earlier version of it.
+struct Prefix {
+    data: Arc<Vec<u8>>,
+    end: usize,
+}
+
+impl AsRef<[u8]> for Prefix {
+    fn as_ref(&self) -> &[u8] {
+        &self.data[..self.end]
+    }
+}
+
+/// Where earlier versions of the file end, the newest first. Each update
+/// appended to a PDF ends with its own `%%EOF`.
+fn earlier_ends(data: &[u8]) -> Vec<usize> {
+    let mut ends: Vec<usize> = data
+        .windows(5)
+        .enumerate()
+        .filter(|(_, w)| *w == b"%%EOF")
+        .map(|(at, _)| at + 5)
+        .filter(|&end| !data[end..].iter().all(u8::is_ascii_whitespace))
+        .collect();
+    ends.reverse();
+    ends.truncate(MAX_VERSIONS);
+    ends
+}
+
+/// Visible and covered text of one page, or `None` when the reader panicked.
+fn read_page<'a>(
+    page: &hayro_interpret::hayro_syntax::page::Page<'a>,
+    pdf: &'a Pdf,
+    cache: &InterpreterCache<'a>,
+) -> Option<(Zeroizing<String>, Zeroizing<String>)> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut device = TextDevice::default();
+        let mut context = Context::new(
+            Affine::IDENTITY,
+            Rect::new(-1e9, -1e9, 1e9, 1e9),
+            cache,
+            pdf.xref(),
+            InterpreterSettings::default(),
+        );
+        interpret_page(page, &mut context, &mut device);
+        device.split()
+    }))
+    .ok()
+}
+
+/// Lines of `text` not seen before, which are then remembered.
+fn new_lines(text: &str, seen: &mut HashSet<u64>, state: &RandomState) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::new());
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if seen.insert(state.hash_one(line)) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 fn extract<W: Write>(data: Vec<u8>, writer: &mut Writer<'_, W>) -> Result<(), Reason> {
-    let pdf = Pdf::new(data).map_err(|error| match error {
+    let data = Arc::new(data);
+    let pdf = Pdf::new(Arc::clone(&data)).map_err(|error| match error {
         LoadPdfError::Decryption(DecryptionError::UnsupportedAlgorithm) => "unsupported",
         LoadPdfError::Decryption(_) => "encrypted",
         LoadPdfError::Invalid => "corrupt",
@@ -315,39 +407,82 @@ fn extract<W: Write>(data: Vec<u8>, writer: &mut Writer<'_, W>) -> Result<(), Re
         writer.frame(METADATA, &[metadata.as_bytes()])?;
     }
 
+    // Lines of the current version, so earlier versions report only what changed.
+    let state = RandomState::new();
+    let mut seen = HashSet::new();
+    new_lines(&metadata, &mut seen, &state);
+
     let cache = InterpreterCache::new();
     let mut any_text = false;
     let pages = pdf.pages();
     for (index, page) in pages.iter().enumerate() {
         let number = u32::try_from(index + 1).unwrap_or(u32::MAX).to_le_bytes();
-        let read = catch_unwind(AssertUnwindSafe(|| {
-            let mut device = TextDevice::default();
-            let mut context = Context::new(
-                Affine::IDENTITY,
-                Rect::new(-1e9, -1e9, 1e9, 1e9),
-                &cache,
-                pdf.xref(),
-                InterpreterSettings::default(),
-            );
-            interpret_page(page, &mut context, &mut device);
-            Zeroizing::new(std::mem::take(&mut device.text))
-        }));
-        match read {
-            Ok(mut text) => {
-                if !text.trim().is_empty() {
-                    any_text = true;
-                    if !text.ends_with('\n') {
-                        text.push('\n');
-                    }
-                    writer.frame(PAGE, &[&number, text.as_bytes()])?;
-                }
+        let Some((visible, hidden)) = read_page(page, &pdf, &cache) else {
+            writer.frame(PAGE_SKIPPED, &[&number, b"parser_panic"])?;
+            continue;
+        };
+        for (tag, mut text) in [(PAGE, visible), (PAGE_HIDDEN, hidden)] {
+            if text.trim().is_empty() {
+                continue;
             }
-            Err(_) => writer.frame(PAGE_SKIPPED, &[&number, b"parser_panic"])?,
+            any_text = true;
+            new_lines(&text, &mut seen, &state);
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            writer.frame(tag, &[&number, text.as_bytes()])?;
         }
     }
     if !any_text && !pages.is_empty() {
         // Pictures only, such as a scan without a text layer.
         return Err("no_text");
+    }
+    drop(pdf);
+
+    writer.frame(VERSIONS, &[])?;
+    // What was read reaches the parent even if earlier versions run out of time.
+    writer.out.flush().map_err(|_| "limit_size")?;
+    // The current version is in: whatever goes wrong now loses only the
+    // earlier versions.
+    match catch_unwind(AssertUnwindSafe(|| {
+        earlier_versions(&data, writer, &mut seen, &state)
+    })) {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(OLD_VERSIONS),
+    }
+}
+
+/// Lines of earlier versions that `seen` does not hold yet.
+fn earlier_versions<W: Write>(
+    data: &Arc<Vec<u8>>,
+    writer: &mut Writer<'_, W>,
+    seen: &mut HashSet<u64>,
+    state: &RandomState,
+) -> Result<(), Reason> {
+    for end in earlier_ends(data) {
+        let prefix = Arc::new(Prefix {
+            data: Arc::clone(data),
+            end,
+        });
+        let Ok(old) = Pdf::new(prefix) else {
+            continue;
+        };
+        let metadata = new_lines(&metadata_text(&old), seen, state);
+        if !metadata.is_empty() {
+            writer.frame(OLD_VERSION, &[&0u32.to_le_bytes(), metadata.as_bytes()])?;
+        }
+        let cache = InterpreterCache::new();
+        for (index, page) in old.pages().iter().enumerate() {
+            let number = u32::try_from(index + 1).unwrap_or(u32::MAX).to_le_bytes();
+            let Some((visible, hidden)) = read_page(page, &old, &cache) else {
+                continue;
+            };
+            let mut lines = new_lines(&visible, seen, state);
+            lines.push_str(&new_lines(&hidden, seen, state));
+            if !lines.is_empty() {
+                writer.frame(OLD_VERSION, &[&number, lines.as_bytes()])?;
+            }
+        }
     }
     Ok(())
 }
@@ -414,6 +549,33 @@ struct TextDevice {
     previous: Option<(Point, Vec2, f64)>,
     /// The previous run, to drop text drawn twice (filled, then stroked).
     last_run: Option<(usize, Point)>,
+    /// Each character drawn: where it is in `text` and where on the page.
+    boxes: Vec<(usize, usize, Rect)>,
+    /// Opaque filled shapes: how many characters were drawn before, and the area.
+    covers: Vec<(usize, Rect)>,
+    /// Transparency groups drawn into now that are not fully opaque.
+    see_through: usize,
+    /// All transparency groups drawn into now.
+    groups: Vec<bool>,
+}
+
+/// Filled shapes remembered per page; a page drawn as thousands of tiles
+/// is not checked for covered text.
+const MAX_COVERS: usize = 10_000;
+/// Brightest colour of a fill that is taken for a black-out mark.
+const DARK: u8 = 64;
+/// Character and shape pairs compared per page.
+const MAX_COVER_CHECKS: u64 = 50_000_000;
+
+/// Whether `cover` hides most of `ink`: a small margin around the letter
+/// may show without the text being readable.
+fn covers(cover: Rect, ink: Rect) -> bool {
+    let dx = ink.width() * 0.15;
+    let dy = ink.height() * 0.15;
+    cover.x0 <= ink.x0 + dx
+        && cover.y0 <= ink.y0 + dy
+        && cover.x1 >= ink.x1 - dx
+        && cover.y1 >= ink.y1 - dy
 }
 
 impl Drop for TextDevice {
@@ -423,6 +585,66 @@ impl Drop for TextDevice {
 }
 
 impl TextDevice {
+    /// The page text with covered characters blanked, and those characters.
+    fn split(&mut self) -> (Zeroizing<String>, Zeroizing<String>) {
+        let text = Zeroizing::new(std::mem::take(&mut self.text));
+        let checks = (self.boxes.len() as u64).saturating_mul(self.covers.len() as u64);
+        let mut covered = vec![false; text.len()];
+        let mut any = false;
+        if checks <= MAX_COVER_CHECKS {
+            for &(drawn, cover) in &self.covers {
+                for &(start, end, ink) in &self.boxes[..drawn.min(self.boxes.len())] {
+                    if !covered[start] && covers(cover, ink) {
+                        covered[start..end].fill(true);
+                        any = true;
+                    }
+                }
+            }
+        }
+        // A word partly in view stays whole in the visible text, so a value
+        // is never split between the two.
+        let mut word = 0;
+        for (at, c) in text.char_indices().chain([(text.len(), ' ')]) {
+            if c.is_whitespace() {
+                if !covered[word..at].iter().all(|&c| c) {
+                    covered[word..at].fill(false);
+                }
+                word = at + c.len_utf8();
+                // Spaces and line breaks stay where they are.
+                if let Some(space) = covered.get_mut(at..word) {
+                    space.fill(false);
+                }
+            }
+        }
+        if !any || !covered.contains(&true) {
+            return (text, Zeroizing::new(String::new()));
+        }
+        let mut visible = Zeroizing::new(String::with_capacity(text.len()));
+        let mut hidden = Zeroizing::new(String::new());
+        let mut gap = false;
+        for (at, c) in text.char_indices() {
+            if covered[at] {
+                if gap && !hidden.is_empty() && !hidden.ends_with(['\n', ' ']) {
+                    hidden.push(' ');
+                }
+                gap = false;
+                hidden.push(c);
+                visible.push(' ');
+            } else {
+                visible.push(c);
+                if c == '\n' {
+                    if !hidden.is_empty() && !hidden.ends_with('\n') {
+                        hidden.push('\n');
+                    }
+                    gap = false;
+                } else {
+                    gap = true;
+                }
+            }
+        }
+        (visible, hidden)
+    }
+
     fn glyph_run(&mut self, run: &GlyphRun<'_, '_>) {
         let glyphs = run.glyphs();
         let Some(first) = glyphs.first() else {
@@ -459,16 +681,27 @@ impl TextDevice {
                     self.separate(' ');
                 }
             }
-            match glyph.as_unicode() {
-                Some(BfString::Char(c)) => self.push(c),
-                Some(BfString::String(s)) => s.chars().for_each(|c| self.push(c)),
-                None => {}
-            }
             let width = if vertical {
                 UNITS_PER_EM
             } else {
                 glyph_width(glyph)
             };
+            let start = self.text.len();
+            match glyph.as_unicode() {
+                Some(BfString::Char(c)) => self.push(c),
+                Some(BfString::String(s)) => s.chars().for_each(|c| self.push(c)),
+                None => {}
+            }
+            if !vertical && self.text.len() > start {
+                // The letter's box: from below the baseline to above most capitals.
+                let ink = transform.transform_rect_bbox(Rect::new(
+                    0.0,
+                    -150.0,
+                    width.max(UNITS_PER_EM / 4.0),
+                    700.0,
+                ));
+                self.boxes.push((start, self.text.len(), ink));
+            }
             let end = if vertical {
                 origin + direction * size
             } else {
@@ -519,15 +752,55 @@ fn glyph_width(glyph: &Glyph<'_>) -> f64 {
 }
 
 impl<'a> Device<'a> for TextDevice {
-    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+    /// Remembers opaque filled rectangles, which may cover text drawn before.
+    fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, mode: &DrawMode) {
+        if self.boxes.is_empty()
+            || self.see_through > 0
+            || self.covers.len() >= MAX_COVERS
+            || !matches!(mode, DrawMode::Fill(_) | DrawMode::FillAndStroke(..))
+            || props.soft_mask.is_some()
+            || !matches!(props.blend_mode, BlendMode::Normal)
+        {
+            return;
+        }
+        let Paint::Color(color) = &props.paint else {
+            return;
+        };
+        // Black-out marks are dark and opaque; shaded note boxes and
+        // highlights are light or see-through and hide nothing.
+        let [r, g, b, a] = color.to_rgba().to_rgba8();
+        if a != u8::MAX || r.max(g).max(b) > DARK {
+            return;
+        }
+        // A box, not a letter or a curve: the shape fills its bounds.
+        let bounds = path.bounding_box();
+        if path.area().abs() < bounds.area() * 0.9 {
+            return;
+        }
+        let area = props.transform.transform_rect_bbox(bounds);
+        self.covers.push((self.boxes.len(), area));
+    }
     fn push_clip_path(&mut self, _: &ClipPath) {}
-    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
+    fn push_transparency_group(
+        &mut self,
+        opacity: f32,
+        mask: Option<SoftMask<'a>>,
+        blend: BlendMode,
+    ) {
+        let clear = opacity < 1.0 || mask.is_some() || !matches!(blend, BlendMode::Normal);
+        self.see_through += usize::from(clear);
+        self.groups.push(clear);
+    }
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {
         self.glyph_run(run);
     }
     fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
     fn pop_clip(&mut self) {}
-    fn pop_transparency_group(&mut self) {}
+    fn pop_transparency_group(&mut self) {
+        if self.groups.pop() == Some(true) {
+            self.see_through -= 1;
+        }
+    }
 }
 
 #[cfg(test)]
