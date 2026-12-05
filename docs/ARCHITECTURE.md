@@ -11,7 +11,7 @@ flowchart TD
     DEV["Developer machine<br/>CLI, pre-commit, pre-push"]
     SERVER["Git server<br/>pre-receive"]
     CI["CI<br/>GitHub Action, GitLab job"]
-    AGENT["AI coding agent<br/>Claude Code hook, MCP server"]
+    AGENT["AI coding agent<br/>Claude Code, Codex, Cursor hooks,<br/>MCP server"]
 
     DEV --> READ["1 Read<br/>files, Git commits and history, stdin"]
     SERVER --> READ

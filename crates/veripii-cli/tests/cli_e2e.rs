@@ -5101,3 +5101,409 @@ mod mcp_server {
         assert_eq!(result["structuredContent"]["verdict"], "clean", "{result}");
     }
 }
+
+mod codex_and_cursor_hooks {
+    use std::io::Write;
+    use std::path::Path;
+    use std::process::{Output, Stdio};
+
+    use serde_json::{Value, json};
+    use tempfile::tempdir;
+
+    use super::veripii_cmd;
+
+    // Split so the self-scan does not report the test card.
+    const PAN: &str = concat!("45320151", "12830366");
+
+    fn run(dir: &Path, args: &[&str], stdin: &str, home: &Path) -> Output {
+        let mut child = veripii_cmd()
+            .current_dir(dir)
+            .args(args)
+            .env("HOME", home)
+            .env_remove("CODEX_HOME")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+        child.wait_with_output().unwrap()
+    }
+
+    /// Runs one event as `agent` and asserts that no stream repeats the card.
+    fn hook(agent: &str, dir: &Path, event: Value) -> (i32, Value) {
+        let out = run(dir, &["hook", "--agent", agent], &event.to_string(), dir);
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        for part in [PAN, &PAN[..8], &PAN[8..]] {
+            assert!(!stdout.contains(part), "card leaked to stdout: {stdout}");
+            assert!(!stderr.contains(part), "card leaked to stderr: {stderr}");
+        }
+        let parsed = if stdout.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&stdout).unwrap()
+        };
+        (out.status.code().unwrap(), parsed)
+    }
+
+    /// The fields every Codex event carries.
+    fn codex(dir: &Path, event: &str, fields: Value) -> Value {
+        let mut out = json!({"session_id": "thr_1", "transcript_path": null, "cwd": dir,
+                             "hook_event_name": event, "model": "gpt-5", "turn_id": "t1"});
+        for (k, v) in fields.as_object().unwrap() {
+            out[k] = v.clone();
+        }
+        out
+    }
+
+    /// The fields every Cursor event carries.
+    fn cursor(dir: &Path, event: &str, fields: Value) -> Value {
+        let mut out = json!({"conversation_id": "c1", "generation_id": "g1", "model": "m",
+                             "hook_event_name": event, "cursor_version": "3.0.0",
+                             "workspace_roots": [dir], "user_email": null,
+                             "transcript_path": null});
+        for (k, v) in fields.as_object().unwrap() {
+            out[k] = v.clone();
+        }
+        out
+    }
+
+    fn only_keys(value: &Value, allowed: &[&str]) {
+        for key in value.as_object().unwrap().keys() {
+            assert!(allowed.contains(&key.as_str()), "undocumented field {key}");
+        }
+    }
+
+    #[test]
+    fn codex_prompts_are_checked() {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        let out = hook(
+            "codex",
+            d,
+            codex(
+                d,
+                "UserPromptSubmit",
+                json!({"prompt": format!("pay {PAN}")}),
+            ),
+        );
+        assert_eq!(out.0, 0);
+        assert_eq!(out.1["decision"], "block", "{out:?}");
+        assert!(out.1["reason"].as_str().unwrap().contains("pci.pan"));
+        only_keys(&out.1, &["decision", "reason"]);
+
+        std::fs::write(d.join("data.txt"), format!("card={PAN}\n")).unwrap();
+        let out = hook(
+            "codex",
+            d,
+            codex(
+                d,
+                "UserPromptSubmit",
+                json!({"prompt": "explain @data.txt"}),
+            ),
+        );
+        assert_eq!(out.1["decision"], "block", "{out:?}");
+
+        let clean = codex(d, "UserPromptSubmit", json!({"prompt": "refactor"}));
+        assert_eq!(hook("codex", d, clean), (0, Value::Null));
+    }
+
+    #[test]
+    fn codex_tool_calls_with_a_card_are_denied() {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        for (tool, input) in [
+            (
+                "Bash",
+                json!({"command": format!("echo {PAN} >> users.txt")}),
+            ),
+            (
+                "apply_patch",
+                json!({"command": format!(
+                    "*** Begin Patch\n*** Add File: a.txt\n+card {PAN}\n*** End Patch\n"
+                )}),
+            ),
+            ("mcp__db__insert", json!({"row": {"card": PAN}})),
+        ] {
+            let event = codex(
+                d,
+                "PreToolUse",
+                json!({"tool_name": tool, "tool_use_id": "u1", "tool_input": input}),
+            );
+            let out = hook("codex", d, event);
+            assert_eq!(out.0, 0);
+            let specific = &out.1["hookSpecificOutput"];
+            assert_eq!(specific["permissionDecision"], "deny", "{tool}: {out:?}");
+            assert_eq!(specific["hookEventName"], "PreToolUse");
+            only_keys(&out.1, &["hookSpecificOutput"]);
+            only_keys(
+                specific,
+                &[
+                    "hookEventName",
+                    "permissionDecision",
+                    "permissionDecisionReason",
+                ],
+            );
+        }
+        let clean = codex(
+            d,
+            "PreToolUse",
+            json!({"tool_name": "Bash", "tool_use_id": "u1", "tool_input": {"command": "ls"}}),
+        );
+        assert_eq!(hook("codex", d, clean), (0, Value::Null));
+    }
+
+    #[test]
+    fn codex_tool_output_with_a_card_is_replaced() {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        let event = |output: &str| {
+            codex(
+                d,
+                "PostToolUse",
+                json!({"tool_name": "Bash", "tool_use_id": "u1",
+                       "tool_input": {"command": "cat users.csv"},
+                       "tool_response": output}),
+            )
+        };
+        let out = hook("codex", d, event(&format!("name,card\nAnn,{PAN}\n")));
+        assert_eq!(out.0, 0);
+        assert_eq!(out.1["decision"], "block", "{out:?}");
+        assert!(out.1["reason"].as_str().unwrap().contains("pci.pan"));
+        only_keys(&out.1, &["decision", "reason"]);
+        assert_eq!(hook("codex", d, event("total 0\n")), (0, Value::Null));
+    }
+
+    #[test]
+    fn cursor_prompts_and_attachments_are_checked() {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        let out = hook(
+            "cursor",
+            d,
+            cursor(
+                d,
+                "beforeSubmitPrompt",
+                json!({"prompt": format!("pay {PAN}"), "attachments": []}),
+            ),
+        );
+        assert_eq!(out.0, 0);
+        assert_eq!(out.1["continue"], false, "{out:?}");
+        assert!(out.1["user_message"].as_str().unwrap().contains("pci.pan"));
+
+        std::fs::write(d.join("data.txt"), format!("card={PAN}\n")).unwrap();
+        let attached = cursor(
+            d,
+            "beforeSubmitPrompt",
+            json!({"prompt": "explain this",
+                   "attachments": [{"type": "file", "file_path": d.join("data.txt")}]}),
+        );
+        assert_eq!(hook("cursor", d, attached).1["continue"], false);
+        let mentioned = cursor(
+            d,
+            "beforeSubmitPrompt",
+            json!({"prompt": "explain @data.txt", "attachments": []}),
+        );
+        assert_eq!(hook("cursor", d, mentioned).1["continue"], false);
+
+        let clean = cursor(
+            d,
+            "beforeSubmitPrompt",
+            json!({"prompt": "refactor", "attachments": []}),
+        );
+        assert_eq!(hook("cursor", d, clean), (0, json!({"continue": true})));
+    }
+
+    #[test]
+    fn cursor_file_reads_are_checked() {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        let file = d.join("users.csv");
+        std::fs::write(&file, format!("name,card\nAnn,{PAN}\n")).unwrap();
+        let with_content = cursor(
+            d,
+            "beforeReadFile",
+            json!({"file_path": file, "content": format!("name,card\nAnn,{PAN}\n"),
+                   "attachments": []}),
+        );
+        let out = hook("cursor", d, with_content);
+        assert_eq!(out.0, 0);
+        assert_eq!(out.1["permission"], "deny", "{out:?}");
+        assert!(out.1["user_message"].as_str().unwrap().contains("pci.pan"));
+
+        let from_disk = cursor(d, "beforeReadFile", json!({"file_path": file}));
+        assert_eq!(hook("cursor", d, from_disk).1["permission"], "deny");
+
+        let clean = d.join("main.rs");
+        std::fs::write(&clean, "fn main() {}\n").unwrap();
+        let ok = cursor(
+            d,
+            "beforeReadFile",
+            json!({"file_path": clean, "content": "fn main() {}\n"}),
+        );
+        assert_eq!(hook("cursor", d, ok), (0, json!({"permission": "allow"})));
+    }
+
+    #[test]
+    fn cursor_tool_calls_are_checked() {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("users.csv"), format!("name,card\nAnn,{PAN}\n")).unwrap();
+        std::fs::write(d.join("memo.docx"), super::containers::docx()).unwrap();
+        let pre = |tool: &str, input: Value| {
+            cursor(
+                d,
+                "preToolUse",
+                json!({"tool_name": tool, "tool_input": input, "tool_use_id": "u1",
+                       "cwd": d, "agent_message": "working"}),
+            )
+        };
+        for (tool, input) in [
+            (
+                "Shell",
+                json!({"command": format!("echo {PAN}"), "working_directory": d}),
+            ),
+            // The output of a command cannot be hidden: the file is checked first.
+            (
+                "Shell",
+                json!({"command": "cat users.csv | head", "working_directory": d}),
+            ),
+            ("Read", json!({"file_path": d.join("memo.docx")})),
+            (
+                "Write",
+                json!({"file_path": "a.txt", "content": format!("{PAN}\n")}),
+            ),
+        ] {
+            let out = hook("cursor", d, pre(tool, input.clone()));
+            assert_eq!(out.0, 0);
+            assert_eq!(out.1["permission"], "deny", "{tool} {input}: {out:?}");
+            assert!(out.1["agent_message"].as_str().is_some());
+            only_keys(&out.1, &["permission", "user_message", "agent_message"]);
+        }
+        // Commands name files for many reasons: only readable files of the
+        // project are checked, so these still run.
+        std::fs::write(d.join("old.doc"), b"\xd0\xcf\x11\xe0").unwrap();
+        std::fs::File::create(d.join("big.log"))
+            .unwrap()
+            .set_len(11 * 1024 * 1024)
+            .unwrap();
+        for command in ["ls -la", "rm old.doc", "gzip big.log", "cat /etc/hosts"] {
+            let ok = pre("Shell", json!({"command": command, "working_directory": d}));
+            assert_eq!(
+                hook("cursor", d, ok),
+                (0, json!({"permission": "allow"})),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_mcp_output_is_redacted() {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        let output = json!({"rows": [format!("Ann {PAN}"), "Bob none"]}).to_string();
+        // The documentation does not show how MCP tools are named, so the name is not relied on.
+        for tool in ["MCP:db", "query_rows"] {
+            let event = cursor(
+                d,
+                "postToolUse",
+                json!({"tool_name": tool, "tool_input": {"q": "select"},
+                       "tool_output": output, "duration": 5, "cwd": d}),
+            );
+            let out = hook("cursor", d, event);
+            assert_eq!(out.0, 0);
+            let replaced = out.1["updated_mcp_tool_output"].as_str().unwrap();
+            assert!(replaced.contains("Bob none"), "{tool}: {replaced}");
+            assert!(replaced.contains("pci.pan"), "{tool}: {replaced}");
+        }
+
+        let shell = cursor(
+            d,
+            "postToolUse",
+            json!({"tool_name": "Shell", "tool_input": {"command": "ls"},
+                   "tool_output": "a.txt", "duration": 5, "cwd": d}),
+        );
+        assert_eq!(hook("cursor", d, shell), (0, Value::Null));
+    }
+
+    #[test]
+    fn codex_install_writes_hooks_json() {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        let install = ["hook", "install", "--agent", "codex", "--yes"];
+        let out = run(d, &install, "", d);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("/hooks"));
+        let path = d.join(".codex/hooks.json");
+        let json: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for event in ["UserPromptSubmit", "PreToolUse", "PostToolUse"] {
+            let ours = &json["hooks"][event][0]["hooks"][0];
+            assert_eq!(ours["type"], "command");
+            assert_eq!(ours["command"], "veripii hook --agent codex");
+            assert!(ours["timeout"].as_u64().unwrap() > 0);
+            only_keys(ours, &["type", "command", "timeout"]);
+        }
+        let first = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(run(d, &install, "", d).status.code(), Some(0));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+
+        // The user scope goes to CODEX_HOME, or ~/.codex.
+        let home = tempdir().unwrap();
+        let user = [
+            "hook", "install", "--agent", "codex", "--scope", "user", "--yes",
+        ];
+        assert_eq!(run(d, &user, "", home.path()).status.code(), Some(0));
+        assert!(home.path().join(".codex/hooks.json").is_file());
+    }
+
+    #[test]
+    fn cursor_install_writes_hooks_json() {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        let path = d.join(".cursor/hooks.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"version":1,"hooks":{"afterFileEdit":[{"command":"./hooks/format.sh"}]}}"#,
+        )
+        .unwrap();
+        let install = ["hook", "install", "--agent", "cursor", "--yes"];
+        assert_eq!(run(d, &install, "", d).status.code(), Some(0));
+        let json: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(json["version"], 1);
+        assert_eq!(
+            json["hooks"]["afterFileEdit"][0]["command"],
+            "./hooks/format.sh"
+        );
+        for (event, closed) in [
+            ("beforeSubmitPrompt", true),
+            ("beforeReadFile", true),
+            ("preToolUse", true),
+            ("postToolUse", false),
+        ] {
+            let ours = &json["hooks"][event][0];
+            assert_eq!(ours["command"], "veripii hook --agent cursor", "{event}");
+            assert!(ours["timeout"].as_u64().unwrap() > 0);
+            assert_eq!(
+                ours["failClosed"].as_bool().unwrap_or(false),
+                closed,
+                "{event}"
+            );
+        }
+        let first = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(run(d, &install, "", d).status.code(), Some(0));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+
+        std::fs::write(&path, "{ broken").unwrap();
+        assert_eq!(run(d, &install, "", d).status.code(), Some(2));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
+
+        let home = tempdir().unwrap();
+        let user = [
+            "hook", "install", "--agent", "cursor", "--scope", "user", "--yes",
+        ];
+        assert_eq!(run(d, &user, "", home.path()).status.code(), Some(0));
+        assert!(home.path().join(".cursor/hooks.json").is_file());
+    }
+}

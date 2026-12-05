@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod agent_hook;
+mod codex_cursor_hook;
 mod mcp;
 mod scanner;
 
@@ -256,6 +257,18 @@ enum Commands {
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
 enum CliAgent {
     Claude,
+    Codex,
+    Cursor,
+}
+
+impl From<CliAgent> for agent_hook::Agent {
+    fn from(agent: CliAgent) -> Self {
+        match agent {
+            CliAgent::Claude => agent_hook::Agent::Claude,
+            CliAgent::Codex => agent_hook::Agent::Codex,
+            CliAgent::Cursor => agent_hook::Agent::Cursor,
+        }
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
@@ -446,11 +459,14 @@ fn run(cli: Cli) -> i32 {
         return mcp::run(root.as_deref(), cli.global.config.as_deref());
     }
 
-    if let Some(Commands::Hook { action, .. }) = &cli.command {
+    if let Some(Commands::Hook { action, agent }) = &cli.command {
         return match action {
-            None => agent_hook::run(cli.global.config.as_deref()),
-            Some(HookAction::Install { scope, yes, .. }) => {
-                agent_hook::install(*scope == CliHookScope::User, *yes)
+            None => match agent {
+                Some(agent) => agent_hook::run((*agent).into(), cli.global.config.as_deref()),
+                None => 2,
+            },
+            Some(HookAction::Install { agent, scope, yes }) => {
+                agent_hook::install((*agent).into(), *scope == CliHookScope::User, *yes)
             }
         };
     }

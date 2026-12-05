@@ -11,7 +11,6 @@ use serde_json::{Map, Value, json};
 use crate::scanner::Scanner;
 
 pub(crate) const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
-const HOOK_COMMAND: &str = "veripii hook --agent claude";
 const HOOK_TIMEOUT_SECONDS: u64 = 10;
 /// Time for one PDF file inside the hook, well under `HOOK_TIMEOUT_SECONDS`.
 #[cfg(feature = "pdf")]
@@ -38,14 +37,36 @@ pub(crate) const OPENED_MAGIC: &[&[u8]] = &[b"%PDF-", b"PK\x03\x04", b"SQLite fo
 pub(crate) const UNCHECKED_BUT_ALLOWED: &[&str] =
     &["binary", "no_text", "deleted_rows", "old_versions"];
 
-enum FileCheck {
+/// The agent that sends hook events; each expects its own answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Agent {
+    Claude,
+    Codex,
+    Cursor,
+}
+
+impl Agent {
+    fn name(self) -> &'static str {
+        match self {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
+            Agent::Cursor => "cursor",
+        }
+    }
+
+    fn command(self) -> String {
+        format!("veripii hook --agent {}", self.name())
+    }
+}
+
+pub(crate) enum FileCheck {
     Allow,
     /// Allowed, but the user should know it was not checked.
     Unchecked(String),
     Deny(String),
 }
 
-fn resolve(cwd: &Path, path: &str) -> PathBuf {
+pub(crate) fn resolve(cwd: &Path, path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/")
         && let Some(home) = home_dir()
     {
@@ -60,7 +81,7 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn check_file(scanner: &Scanner, cwd: &Path, path: &Path) -> Result<FileCheck, String> {
+pub(crate) fn check_file(scanner: &Scanner, cwd: &Path, path: &Path) -> Result<FileCheck, String> {
     let shown = path.strip_prefix(cwd).unwrap_or(path);
     let metadata = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -161,7 +182,7 @@ fn describe_skipped(parts: &[&(String, String)]) -> String {
 
 /// Paths written as `@path` or `@"path with spaces"`. Claude Code attaches these
 /// files to the prompt without any tool call, so no Read hook sees them.
-fn mentioned_files(cwd: &Path, prompt: &str) -> Vec<PathBuf> {
+pub(crate) fn mentioned_files(cwd: &Path, prompt: &str) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for (index, _) in prompt.match_indices('@') {
         // `user@host` is not a mention.
@@ -200,7 +221,7 @@ fn mentioned_files(cwd: &Path, prompt: &str) -> Vec<PathBuf> {
 }
 
 /// Every string and number: data can arrive unquoted, for example `{"card": 4532...}`.
-fn collect_text(value: &Value, out: &mut Vec<String>) {
+pub(crate) fn collect_text(value: &Value, out: &mut Vec<String>) {
     match value {
         Value::String(s) => out.push(s.clone()),
         Value::Number(n) => out.push(n.to_string()),
@@ -230,7 +251,7 @@ fn is_protocol_value(key: &str, value: &str) -> bool {
 /// No value may change its JSON type: Claude Code silently drops a replacement
 /// that does not fit the tool's schema and shows the original output instead.
 /// A number that needs hiding becomes `0`.
-fn map_values(value: &Value, change: &mut dyn FnMut(&str) -> Option<String>) -> Value {
+pub(crate) fn map_values(value: &Value, change: &mut dyn FnMut(&str) -> Option<String>) -> Value {
     match value {
         Value::String(s) => Value::String(change(s).unwrap_or_else(|| s.clone())),
         Value::Number(n) => match change(&n.to_string()) {
@@ -255,10 +276,10 @@ fn map_values(value: &Value, change: &mut dyn FnMut(&str) -> Option<String>) -> 
     }
 }
 
-const HIDDEN: &str = "[veripii: hidden, this output could not be checked]";
+pub(crate) const HIDDEN: &str = "[veripii: hidden, this output could not be checked]";
 
 /// Returns the replacement for a string, or `None` when it is clean.
-fn redact(scanner: &Scanner, text: &str, name: &Path) -> Option<String> {
+pub(crate) fn redact(scanner: &Scanner, text: &str, name: &Path) -> Option<String> {
     if text.is_empty() {
         return None;
     }
@@ -316,26 +337,57 @@ fn replace_output(output: Value) -> Value {
     }})
 }
 
+/// The prompt and the files it mentions with `@`, plus `attached` files.
+/// Returns why it is blocked, or the warnings for files not checked.
+pub(crate) fn check_prompt(
+    scanner: &Scanner,
+    cwd: &Path,
+    prompt: &str,
+    attached: &[PathBuf],
+) -> Result<Result<Vec<String>, String>, String> {
+    let scan = scanner.scan(prompt.as_bytes(), Path::new("<prompt>"))?;
+    if !scan.found.is_empty() {
+        return Ok(Err(format!(
+            "veripii: the prompt contains personal or card data: {}",
+            scan.describe()
+        )));
+    }
+    let mut files = mentioned_files(cwd, prompt);
+    files.extend(attached.iter().cloned());
+    files.dedup();
+    let mut warnings = Vec::new();
+    for file in files {
+        match check_file(scanner, cwd, &file)? {
+            FileCheck::Allow => {}
+            FileCheck::Unchecked(why) => warnings.push(why),
+            FileCheck::Deny(why) => return Ok(Err(why)),
+        }
+    }
+    Ok(Ok(warnings))
+}
+
+/// Why the arguments of a tool call are denied, if they are.
+pub(crate) fn check_tool_input(scanner: &Scanner, input: &Value) -> Result<Option<String>, String> {
+    let mut strings = Vec::new();
+    collect_text(input, &mut strings);
+    let scan = scanner.scan(strings.join("\n").as_bytes(), Path::new("<tool-input>"))?;
+    Ok((!scan.found.is_empty()).then(|| {
+        format!(
+            "veripii: the arguments contain personal or card data: {}",
+            scan.describe()
+        )
+    }))
+}
+
 fn on_prompt(scanner: &Scanner, cwd: &Path, event: &Value) -> Result<Option<Value>, String> {
     let prompt = event["prompt"]
         .as_str()
         .ok_or("UserPromptSubmit event has no prompt")?;
-    let scan = scanner.scan(prompt.as_bytes(), Path::new("<prompt>"))?;
-    if !scan.found.is_empty() {
-        return Ok(Some(block_prompt(&format!(
-            "veripii: the prompt contains personal or card data: {}",
-            scan.describe()
-        ))));
-    }
-    let mut warnings = Vec::new();
-    for file in mentioned_files(cwd, prompt) {
-        match check_file(scanner, cwd, &file)? {
-            FileCheck::Allow => {}
-            FileCheck::Unchecked(why) => warnings.push(why),
-            FileCheck::Deny(why) => return Ok(Some(block_prompt(&why))),
-        }
-    }
-    Ok((!warnings.is_empty()).then(|| json!({"systemMessage": warnings.join("; ")})))
+    Ok(match check_prompt(scanner, cwd, prompt, &[])? {
+        Err(why) => Some(block_prompt(&why)),
+        Ok(warnings) if warnings.is_empty() => None,
+        Ok(warnings) => Some(json!({"systemMessage": warnings.join("; ")})),
+    })
 }
 
 fn on_pre_tool(scanner: &Scanner, cwd: &Path, event: &Value) -> Result<Option<Value>, String> {
@@ -351,15 +403,7 @@ fn on_pre_tool(scanner: &Scanner, cwd: &Path, event: &Value) -> Result<Option<Va
             FileCheck::Deny(why) => Some(deny_tool(&why)),
         });
     }
-    let mut strings = Vec::new();
-    collect_text(input, &mut strings);
-    let scan = scanner.scan(strings.join("\n").as_bytes(), Path::new("<tool-input>"))?;
-    Ok((!scan.found.is_empty()).then(|| {
-        deny_tool(&format!(
-            "veripii: the arguments contain personal or card data: {}",
-            scan.describe()
-        ))
-    }))
+    Ok(check_tool_input(scanner, input)?.map(|why| deny_tool(&why)))
 }
 
 fn on_post_tool(scanner: &Scanner, cwd: &Path, event: &Value) -> Option<Value> {
@@ -376,7 +420,7 @@ fn on_post_tool(scanner: &Scanner, cwd: &Path, event: &Value) -> Option<Value> {
     (new != *response).then(|| replace_output(new))
 }
 
-fn emit(answer: &Value) -> i32 {
+pub(crate) fn emit(answer: &Value) -> i32 {
     let mut out = std::io::stdout().lock();
     match writeln!(out, "{answer}").and_then(|()| out.flush()) {
         Ok(()) => 0,
@@ -384,8 +428,8 @@ fn emit(answer: &Value) -> i32 {
     }
 }
 
-/// Handles one hook event from stdin. Exit code 2 makes Claude Code block the action.
-pub fn run(explicit_config: Option<&Path>) -> i32 {
+/// Handles one hook event from stdin. Exit code 2 makes the agent block the action.
+pub fn run(agent: Agent, explicit_config: Option<&Path>) -> i32 {
     let mut raw = String::new();
     if std::io::stdin().read_to_string(&mut raw).is_err() {
         eprintln!("veripii: cannot read the hook event");
@@ -396,11 +440,22 @@ pub fn run(explicit_config: Option<&Path>) -> i32 {
         return 2;
     };
     let kind = event["hook_event_name"].as_str().unwrap_or("");
+    // Cursor names the open folders instead of a working directory for some events.
     let cwd = event["cwd"]
         .as_str()
+        .or_else(|| event["workspace_roots"][0].as_str())
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
+    if agent != Agent::Claude {
+        return match Scanner::new(&cwd, explicit_config) {
+            Ok(scanner) => crate::codex_cursor_hook::run(agent, &scanner, &cwd, kind, &event),
+            Err(message) => {
+                eprintln!("veripii: {message}");
+                2
+            }
+        };
+    }
     let answer = Scanner::new(&cwd, explicit_config).and_then(|scanner| match kind {
         "UserPromptSubmit" => on_prompt(&scanner, &cwd, &event),
         "PreToolUse" => on_pre_tool(&scanner, &cwd, &event),
@@ -424,47 +479,89 @@ pub fn run(explicit_config: Option<&Path>) -> i32 {
     }
 }
 
-fn our_hook(blocking: bool) -> Value {
-    let mut hook = json!({
-        "type": "command",
-        "command": HOOK_COMMAND,
-        "timeout": HOOK_TIMEOUT_SECONDS,
-    });
-    // Without this Claude Code lets the action through when the hook itself fails.
-    if blocking {
-        hook["onFailure"] = json!("block");
+/// The events to hook and whether a failure of the hook must block.
+fn events(agent: Agent) -> &'static [(&'static str, bool)] {
+    match agent {
+        Agent::Claude | Agent::Codex => &[
+            ("UserPromptSubmit", true),
+            ("PreToolUse", true),
+            ("PostToolUse", false),
+        ],
+        Agent::Cursor => &[
+            ("beforeSubmitPrompt", true),
+            ("beforeReadFile", true),
+            ("preToolUse", true),
+            ("postToolUse", false),
+        ],
     }
-    json!({"hooks": [hook]})
+}
+
+/// One entry for an event, with only the fields the agent documents:
+/// Codex ignores a hook whose fields it does not know.
+fn our_hook(agent: Agent, blocking: bool) -> Value {
+    let command = agent.command();
+    match agent {
+        Agent::Claude => {
+            let mut hook = json!({
+                "type": "command",
+                "command": command,
+                "timeout": HOOK_TIMEOUT_SECONDS,
+            });
+            // Without this Claude Code lets the action through when the hook itself fails.
+            if blocking {
+                hook["onFailure"] = json!("block");
+            }
+            json!({"hooks": [hook]})
+        }
+        Agent::Codex => json!({"hooks": [{
+            "type": "command",
+            "command": command,
+            "timeout": HOOK_TIMEOUT_SECONDS,
+        }]}),
+        Agent::Cursor => {
+            let mut hook = json!({"command": command, "timeout": HOOK_TIMEOUT_SECONDS});
+            // Without this Cursor lets the action through when the hook crashes or times out.
+            if blocking {
+                hook["failClosed"] = json!(true);
+            }
+            hook
+        }
+    }
+}
+
+/// Whether an entry of an event list runs our command.
+fn is_ours(agent: Agent, entry: &Value) -> bool {
+    let command = agent.command();
+    match agent {
+        Agent::Cursor => entry["command"] == command.as_str(),
+        Agent::Claude | Agent::Codex => entry["hooks"]
+            .as_array()
+            .is_some_and(|hs| hs.iter().any(|h| h["command"] == command.as_str())),
+    }
 }
 
 /// Adds the missing hook entries and returns what was added.
-fn add_hooks(settings: &mut Value) -> Result<Map<String, Value>, String> {
+fn add_hooks(agent: Agent, settings: &mut Value) -> Result<Map<String, Value>, String> {
     let root = settings
         .as_object_mut()
         .ok_or("settings must be a JSON object")?;
+    if agent == Agent::Cursor {
+        root.entry("version").or_insert_with(|| json!(1));
+    }
     let hooks = root
         .entry("hooks")
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or("\"hooks\" must be a JSON object")?;
     let mut added = Map::new();
-    for (event, blocking) in [
-        ("UserPromptSubmit", true),
-        ("PreToolUse", true),
-        ("PostToolUse", false),
-    ] {
+    for &(event, blocking) in events(agent) {
         let list = hooks
             .entry(event)
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .ok_or_else(|| format!("\"hooks.{event}\" must be a JSON array"))?;
-        let present = list.iter().any(|group| {
-            group["hooks"]
-                .as_array()
-                .is_some_and(|hs| hs.iter().any(|h| h["command"] == HOOK_COMMAND))
-        });
-        if !present {
-            let entry = our_hook(blocking);
+        if !list.iter().any(|entry| is_ours(agent, entry)) {
+            let entry = our_hook(agent, blocking);
             list.push(entry.clone());
             added.insert(event.to_string(), json!([entry]));
         }
@@ -496,15 +593,20 @@ fn claude_version_warning() -> Option<String> {
     }
 }
 
-fn settings_path(user_scope: bool) -> Result<PathBuf, String> {
+fn settings_path(agent: Agent, user_scope: bool) -> Result<PathBuf, String> {
+    let (dir, file, env) = match agent {
+        Agent::Claude => (".claude", "settings.json", Some("CLAUDE_CONFIG_DIR")),
+        Agent::Codex => (".codex", "hooks.json", Some("CODEX_HOME")),
+        Agent::Cursor => (".cursor", "hooks.json", None),
+    };
     if !user_scope {
-        return Ok(PathBuf::from(".claude").join("settings.json"));
+        return Ok(PathBuf::from(dir).join(file));
     }
-    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
-        return Ok(PathBuf::from(dir).join("settings.json"));
+    if let Some(home) = env.and_then(std::env::var_os).filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(home).join(file));
     }
     home_dir()
-        .map(|h| h.join(".claude").join("settings.json"))
+        .map(|h| h.join(dir).join(file))
         .ok_or_else(|| "cannot find the home directory".to_string())
 }
 
@@ -527,8 +629,8 @@ fn write_settings(path: &Path, settings: &Value) -> Result<(), String> {
     })
 }
 
-fn try_install(user_scope: bool, yes: bool) -> Result<(), String> {
-    let path = settings_path(user_scope)?;
+fn try_install(agent: Agent, user_scope: bool, yes: bool) -> Result<(), String> {
+    let path = settings_path(agent, user_scope)?;
     let mut settings = match std::fs::read_to_string(&path) {
         Ok(raw) => serde_json::from_str(&raw).map_err(|e| {
             format!(
@@ -539,8 +641,10 @@ fn try_install(user_scope: bool, yes: bool) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
         Err(e) => return Err(format!("cannot read '{}': {e}", path.display())),
     };
-    let added = add_hooks(&mut settings)?;
-    if let Some(warning) = claude_version_warning() {
+    let added = add_hooks(agent, &mut settings)?;
+    if agent == Agent::Claude
+        && let Some(warning) = claude_version_warning()
+    {
         eprintln!("{warning}");
     }
     if added.is_empty() {
@@ -566,11 +670,16 @@ fn try_install(user_scope: bool, yes: bool) -> Result<(), String> {
     }
     write_settings(&path, &settings)?;
     println!("Saved '{}'.", path.display());
+    if agent == Agent::Codex {
+        println!(
+            "Codex runs new hooks only after you trust them: open Codex and review them with /hooks."
+        );
+    }
     Ok(())
 }
 
-pub fn install(user_scope: bool, yes: bool) -> i32 {
-    match try_install(user_scope, yes) {
+pub fn install(agent: Agent, user_scope: bool, yes: bool) -> i32 {
+    match try_install(agent, user_scope, yes) {
         Ok(()) => 0,
         Err(message) => {
             eprintln!("veripii: {message}");

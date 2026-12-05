@@ -9,7 +9,7 @@ flowchart LR
     CLI["Developer: veripii scan fs,<br/>scan stdin or a pipe"]
     PRECOMMIT["Developer: pre-commit framework<br/>scan git --mode staged"]
     PREPUSH["Developer: pre-push hook<br/>scan pre-push"]
-    AGENT["Developer: Claude Code hook<br/>veripii hook"]
+    AGENT["Developer: Claude Code,<br/>Codex or Cursor hook<br/>veripii hook"]
     MCP["AI agent: MCP client<br/>veripii mcp"]
     PRERECEIVE["Git server: pre-receive hook<br/>scan pre-receive"]
     ACTION["CI: GitHub Action<br/>scan ci, PR comment"]
@@ -51,7 +51,7 @@ flowchart LR
 | `veripii scan ci` | `CiAutoSource`: reads the PR or MR range from GitHub Actions or GitLab CI, stops with exit code `2` on a shallow clone | GitHub Action, GitLab template |
 | `veripii scan pre-push` | `GitPushSource` with the refs Git passes on stdin | `templates/hooks/pre-push`, pre-commit framework |
 | `veripii scan pre-receive` | `GitPushSource` for incoming refs on the server | `templates/hooks/pre-receive` |
-| `veripii hook` | Units built from the agent's event | Claude Code (`veripii hook install --agent claude`) |
+| `veripii hook` | Units built from the agent's event | Claude Code, Codex, Cursor (`veripii hook install --agent claude\|codex\|cursor`) |
 | `veripii mcp` | Units built from a tool call: text (`StdinSource`), a file inside the project folder, or a patch (`units_from_patch`) | Any MCP client: Claude Code, Claude Desktop, Cursor, Codex |
 | `veripii rules`, `config`, `models`, `completions` | none: rule lists and self-tests, configuration check, verifier metadata, shell completion | People and CI setup |
 
@@ -77,6 +77,16 @@ sequenceDiagram
 ```
 
 If the hook fails or times out, the installed entries ask Claude Code to block (`"onFailure": "block"`). Limits of this approach are listed in the README section "AI Agents".
+
+Codex and Cursor use the same checks (`crates/veripii-cli/src/codex_cursor_hook.rs`) with their own events and answers:
+
+| Step | Claude Code | Codex | Cursor |
+| :--- | :--- | :--- | :--- |
+| Prompt | `UserPromptSubmit` | `UserPromptSubmit` | `beforeSubmitPrompt` (also attached files) |
+| File read | `PreToolUse` `Read` | none: files are read with commands | `beforeReadFile`, `preToolUse` `Read` |
+| Command, edit, MCP call | `PreToolUse` | `PreToolUse` (`Bash`, `apply_patch`, `mcp__*`) | `preToolUse`; for `Shell` also the project files the command names |
+| Tool output | `PostToolUse`: lines hidden | `PostToolUse`: whole output replaced | `postToolUse`: lines hidden in MCP output only |
+| Hook failure | `"onFailure": "block"` | exit code `2` denies; no setting for crashes | `"failClosed": true` |
 
 ## The MCP server
 
