@@ -171,6 +171,17 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Build Claude Desktop extension (.mcpb)
+        shell: bash
+        env:
+          VERSION_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          bash scripts/build-mcpb.sh "${VERSION_TAG}" \
+            "dist/veripii-${VERSION_TAG}-aarch64-apple-darwin.tar.gz" \
+            "dist/veripii-${VERSION_TAG}-x86_64-pc-windows-msvc.zip" \
+            "dist/veripii-${VERSION_TAG}.mcpb"
+
       - name: Generate combined SHA256SUMS.txt
         shell: bash
         run: |

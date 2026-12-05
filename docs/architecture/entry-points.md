@@ -10,7 +10,7 @@ flowchart LR
     PRECOMMIT["Developer: pre-commit framework<br/>scan git --mode staged"]
     PREPUSH["Developer: pre-push hook<br/>scan pre-push"]
     AGENT["Developer: Claude Code,<br/>Codex or Cursor hook<br/>veripii hook"]
-    MCP["AI agent: MCP client<br/>veripii mcp"]
+    MCP["AI agent: MCP client<br/>or Claude Desktop extension<br/>veripii mcp"]
     PRERECEIVE["Git server: pre-receive hook<br/>scan pre-receive"]
     ACTION["CI: GitHub Action<br/>scan ci, PR comment"]
     GITLAB["CI: GitLab template<br/>scan ci, SARIF artifact"]
@@ -52,7 +52,8 @@ flowchart LR
 | `veripii scan pre-push` | `GitPushSource` with the refs Git passes on stdin | `templates/hooks/pre-push`, pre-commit framework |
 | `veripii scan pre-receive` | `GitPushSource` for incoming refs on the server | `templates/hooks/pre-receive` |
 | `veripii hook` | Units built from the agent's event | Claude Code, Codex, Cursor (`veripii hook install --agent claude\|codex\|cursor`) |
-| `veripii mcp` | Units built from a tool call: text (`StdinSource`), a file inside the project folder, or a patch (`units_from_patch`) | Any MCP client: Claude Code, Claude Desktop, Cursor, Codex |
+| `veripii mcp` | Units built from a tool call or a prompt: text (`StdinSource`), a file inside the chosen folders, or a patch (`units_from_patch`) | Any MCP client: Claude Code, Claude Desktop (also as the `veripii.mcpb` extension), Cursor, Codex |
+| `veripii mcp install` | none: adds the server to the configuration of Claude Desktop, Cursor or Codex | People |
 | `veripii rules`, `config`, `models`, `completions` | none: rule lists and self-tests, configuration check, verifier metadata, shell completion | People and CI setup |
 
 Git is read through the `git` command (`CliGitBackend`), not a library: it handles shallow and partial clones, LFS and every pack format. Blobs are read with one `git cat-file --batch` process and each blob is scanned once.
@@ -90,7 +91,9 @@ Codex and Cursor use the same checks (`crates/veripii-cli/src/codex_cursor_hook.
 
 ## The MCP server
 
-`veripii mcp` keeps one process and the loaded rules for the whole session. It shares the scanner with the hook (`crates/veripii-cli/src/scanner.rs`). The model decides whether to call it, so it helps an agent check data but does not guard anything.
+`veripii mcp` keeps one process and the loaded rules for the whole session. It shares the scanner with the hook (`crates/veripii-cli/src/scanner.rs`). The model decides whether to call a tool, so the server helps an agent check data but does not guard anything. Its prompts (`check_file`, `check_text`) are picked by the person instead: the server runs the check while answering `prompts/get` and returns only the result.
+
+Files are read only inside the folders given with `--root` (one or more). Without `--root` the current folder is used, except the root of the disk, where desktop apps start servers. `veripii mcp install` (`crates/veripii-cli/src/mcp_install.rs`) writes the client configuration, and `scripts/build-mcpb.sh` packs the macOS and Windows release binaries into `veripii.mcpb` for Claude Desktop, with the folders chosen in the app's settings.
 
 ```mermaid
 sequenceDiagram
@@ -101,10 +104,13 @@ sequenceDiagram
     C->>S: initialize (protocol version), stdin, one JSON message per line
     S-->>C: version, tools capability, instructions
     C->>S: tools/list
-    S-->>C: scan_text, scan_file, scan_diff, redact_text with input and output schemas
+    S-->>C: scan_text, scan_file, scan_diff, redact_text, the folders named in scan_file
     M->>C: call scan_file with path
     C->>S: tools/call
-    Note over S: path resolved and links followed,<br/>refused outside the project folder,<br/>scanned like the hook reads a file
+    Note over S: path resolved and links followed,<br/>refused outside the folders,<br/>scanned like the hook reads a file
     S-->>C: verdict, rule, place, line and column, never the value
     C-->>M: result
+    C->>S: prompts/get check_text, picked by the person
+    S-->>C: a message with the result only, not the text
+    C-->>M: the message
 ```

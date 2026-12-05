@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use veripii_core::Verdict;
 
 use crate::agent_hook::{MAX_FILE_BYTES, OPENED_EXTENSIONS, OPENED_MAGIC, UNOPENED_EXTENSIONS};
+use crate::mcp_install::plain;
 use crate::scanner::{Hit, Scan, Scanner};
 
 /// Protocol versions this server speaks, the newest first.
@@ -33,29 +34,57 @@ scan_file or scan_diff before writing, committing or sending data, and redact_te
 a copy with the values replaced. Results name the rule and the place, never the value.";
 
 /// Runs the server until stdin ends. Returns the exit code.
-pub fn run(root: Option<&Path>, explicit_config: Option<&Path>) -> i32 {
-    let root = root
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::current_dir().ok())
-        .and_then(|r| r.canonicalize().ok());
-    let Some(root) = root else {
-        eprintln!("veripii: the project folder cannot be opened");
-        return 2;
+pub fn run(roots: &[PathBuf], explicit_config: Option<&Path>) -> i32 {
+    let given = if roots.is_empty() {
+        let Ok(current) = std::env::current_dir() else {
+            eprintln!("veripii: the current folder cannot be opened; pass --root DIR");
+            return 2;
+        };
+        // Desktop apps start servers in the root of the disk: every file
+        // on it would count as part of the project.
+        if current.parent().is_none() {
+            eprintln!(
+                "veripii: the current folder is the root of the disk; name the folders \
+                 to check with --root DIR"
+            );
+            return 2;
+        }
+        vec![current]
+    } else {
+        roots.to_vec()
     };
-    let scanner = match Scanner::new(&root, explicit_config) {
+    let mut folders = Vec::new();
+    for root in &given {
+        match root.canonicalize() {
+            Ok(real) if real.is_dir() => {
+                if !folders.contains(&real) {
+                    folders.push(real);
+                }
+            }
+            _ => {
+                eprintln!("veripii: the folder '{}' cannot be opened", root.display());
+                return 2;
+            }
+        }
+    }
+    let scanner = match Scanner::new(&folders[0], explicit_config) {
         Ok(scanner) => scanner,
         Err(message) => {
             eprintln!("veripii: {message}");
             return 2;
         }
     };
-    let server = Server { scanner, root };
+    let server = Server {
+        scanner,
+        roots: folders,
+    };
     server.serve(std::io::stdin().lock(), &mut std::io::stdout().lock())
 }
 
 struct Server {
     scanner: Scanner,
-    root: PathBuf,
+    /// Canonical folders whose files may be read; the first is the project.
+    roots: Vec<PathBuf>,
 }
 
 /// A failed request: a JSON-RPC error code and message.
@@ -113,8 +142,10 @@ impl Server {
         let result = match method {
             "initialize" => Ok(initialize(&params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tools()})),
+            "tools/list" => Ok(json!({"tools": tools(&self.roots)})),
             "tools/call" => self.call(&params),
+            "prompts/list" => Ok(json!({"prompts": prompts()})),
+            "prompts/get" => self.prompt(&params),
             _ => Err((METHOD_NOT_FOUND, format!("unknown method '{method}'"))),
         };
         Some(match result {
@@ -163,6 +194,48 @@ impl Server {
         })
     }
 
+    /// A prompt runs the check when the person picks it, so the result
+    /// does not depend on the model choosing to call a tool. The message
+    /// holds the result only: a checked text is not repeated.
+    fn prompt(&self, params: &Value) -> Result<Value, Failure> {
+        let name = params["name"].as_str().unwrap_or_default();
+        let argument = |key: &str| -> Result<&str, Failure> {
+            params["arguments"][key]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    (
+                        INVALID_PARAMS,
+                        format!("'{name}' needs the argument '{key}'"),
+                    )
+                })
+        };
+        let (scanned, opening) = match name {
+            "check_file" => {
+                let path = argument("path")?;
+                (
+                    self.scan_file(path),
+                    format!("veripii checked the file '{path}'."),
+                )
+            }
+            "check_text" => (
+                self.scan_text(argument("text")?, "<text>"),
+                "veripii checked a text, which is not included here.".to_string(),
+            ),
+            _ => return Err((INVALID_PARAMS, format!("unknown prompt '{name}'"))),
+        };
+        let report = scanned.map_err(|message| (INVALID_PARAMS, message))?;
+        let text = format!(
+            "{opening} Verdict: {}. {}",
+            report["verdict"].as_str().unwrap_or_default(),
+            report["summary"].as_str().unwrap_or_default()
+        );
+        Ok(json!({
+            "description": "The result of a veripii check",
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+        }))
+    }
+
     fn scan_text(&self, text: &str, label: &str) -> Result<Value, String> {
         if text.len() > MAX_TEXT {
             return Err("the text is too large to check (over 10 MB)".to_string());
@@ -185,22 +258,37 @@ impl Server {
 
     fn scan_file(&self, path: &str) -> Result<Value, String> {
         let given = Path::new(path);
-        let candidate = if given.is_absolute() {
-            given.to_path_buf()
+        // A relative path is looked up in each folder in turn.
+        let candidates: Vec<PathBuf> = if given.is_absolute() {
+            vec![given.to_path_buf()]
         } else {
-            self.root.join(given)
+            self.roots.iter().map(|r| r.join(given)).collect()
         };
-        let real = candidate.canonicalize().map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => format!("'{path}' does not exist"),
-            kind => format!("'{path}' cannot be opened: {kind}"),
-        })?;
-        // Links are followed first, so none leads out of the project.
-        let Ok(shown) = real.strip_prefix(&self.root) else {
+        let mut opened = Err(format!("'{path}' does not exist"));
+        for candidate in candidates {
+            match candidate.canonicalize() {
+                Ok(real) => {
+                    opened = Ok(real);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => opened = Err(format!("'{path}' cannot be opened: {}", e.kind())),
+            }
+        }
+        let real = opened?;
+        // Links are followed first, so none leads out of the folders.
+        let Some(root) = self.roots.iter().find(|r| real.starts_with(r)) else {
             return Err(format!(
-                "'{path}' is outside the project folder; only files inside it are checked"
+                "'{path}' is outside the folders this server checks ({}); only files inside \
+                 them are checked",
+                folder_list(&self.roots)
             ));
         };
-        let shown = shown.to_path_buf();
+        let shown = if self.roots.len() == 1 {
+            real.strip_prefix(root).unwrap_or(&real).to_path_buf()
+        } else {
+            plain(&real)
+        };
         let metadata = std::fs::metadata(&real)
             .map_err(|e| format!("'{path}' cannot be opened: {}", e.kind()))?;
         if !metadata.is_file() {
@@ -262,13 +350,35 @@ fn initialize(params: &Value) -> Value {
         .unwrap_or(&VERSIONS[0]);
     json!({
         "protocolVersion": version,
-        "capabilities": {"tools": {"listChanged": false}},
+        "capabilities": {
+            "tools": {"listChanged": false},
+            "prompts": {"listChanged": false},
+        },
         "serverInfo": {"name": "veripii", "version": env!("CARGO_PKG_VERSION")},
         "instructions": INSTRUCTIONS,
     })
 }
 
-fn tools() -> Value {
+fn folder_list(roots: &[PathBuf]) -> String {
+    roots
+        .iter()
+        .map(|r| plain(r).display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn tools(roots: &[PathBuf]) -> Value {
+    let folders = folder_list(roots);
+    let scan_file = format!(
+        "Check a file on this machine, including documents, spreadsheets, archives, SQLite \
+         databases and PDF files. This server reads the file itself; no other file access is \
+         needed. Only files inside these folders can be checked: {folders}. Returns the rules \
+         that matched and where, never the values."
+    );
+    let path = format!(
+        "Path relative to the folder ({folders}; each is tried in turn), or an absolute \
+         path inside one of them"
+    );
     let name = json!({
         "type": "string",
         "description": "A file name for the text, such as people.csv: the extension picks \
@@ -296,12 +406,9 @@ fn tools() -> Value {
         ),
         tool(
             "scan_file",
-            "Check a file inside the project folder, including documents, spreadsheets, \
-             archives, SQLite databases and PDF files. Returns the rules that matched and \
-             where, never the values.",
+            &scan_file,
             json!({"type": "object", "properties": {
-                "path": {"type": "string",
-                         "description": "Path relative to the project folder, or absolute inside it"},
+                "path": {"type": "string", "description": path},
             }, "required": ["path"]}),
             false,
         ),
@@ -324,6 +431,27 @@ fn tools() -> Value {
             }, "required": ["text"]}),
             true,
         ),
+    ])
+}
+
+fn prompts() -> Value {
+    json!([
+        {
+            "name": "check_file",
+            "title": "Check a file with veripii",
+            "description": "Check a file for personal and card data before you share it. \
+                            Only the result reaches the chat.",
+            "arguments": [{"name": "path", "description": "The file to check",
+                           "required": true}],
+        },
+        {
+            "name": "check_text",
+            "title": "Check text with veripii",
+            "description": "Check text for personal and card data before you send it. Only \
+                            the result reaches the chat, not the text.",
+            "arguments": [{"name": "text", "description": "The text to check",
+                           "required": true}],
+        },
     ])
 }
 

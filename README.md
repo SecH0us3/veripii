@@ -344,24 +344,55 @@ With the Claude Code hook installed, the server is rarely needed there: the hook
 | `scan_diff` | `diff` (the output of `git diff`) | checks the lines the diff adds; binary files are reported as not checked |
 | `redact_text` | `text`, optional `name` | returns the text with each value replaced by a marker such as `[veripii:pci.pan]` |
 
+Two prompts run a check when **you** pick them, so the result does not depend on the model deciding to call a tool:
+
+| Prompt | Argument | What reaches the chat |
+| :--- | :--- | :--- |
+| `check_file` | `path` | the verdict and findings for the file |
+| `check_text` | `text` | the verdict and findings only, not the text |
+
 Each tool returns a verdict (`clean`, `warn`, `block`, `hard_block`, or `unchecked` when nothing was found but a part could not be read), the findings with rule, place, line and column, the parts that were skipped, and a one-line summary. It never returns a found value. If a match cannot be replaced in place, `redact_text` hides the whole line, and if that is not enough, the whole text.
 
-The project folder is the current directory, or `--root DIR`. `scan_file` reads only files inside it, after following symbolic links. `veripii.toml` in that folder applies, as for the hook. Files and texts over 10 MB are refused. Rules are loaded once, so a call takes milliseconds instead of a new process per check.
+`scan_file` reads only files inside the folders given with `--root DIR` (one or more, `--root A B` or `--root A --root B`), after following symbolic links; `tools/list` names these folders, so the model does not ask for other access first. Without `--root` the current folder is used; the server refuses to start in the root of the disk, which is where desktop apps start it. The first folder's `veripii.toml` applies, as for the hook. Files and texts over 10 MB are refused. Rules are loaded once, so a call takes milliseconds instead of a new process per check.
 
-Claude Code:
+### Claude Desktop
+
+In a Claude Desktop chat, whatever you paste or attach reaches the model at once: no MCP server can stop that. The server lets you or the model check text and files **before** you share them.
+
+The easiest way is the extension: download `veripii-<version>.mcpb` from the [release](https://github.com/SecH0us3/veripii/releases), open it with Claude Desktop, and choose the folders whose files may be checked. It holds veripii for macOS on Apple silicon and Windows x64; Macs with Intel processors use `veripii mcp install` instead.
+
+With `veripii` already installed:
 
 ```bash
-claude mcp add veripii -- veripii mcp
+veripii mcp install --client claude-desktop --root ~/Documents --root ~/src/project
 ```
 
-Claude Desktop (`claude_desktop_config.json`), Cursor (`.cursor/mcp.json`) and other clients that use the same format. Apps started from the Dock or the Start menu may not see your shell `PATH`, so give the full path (`which veripii`):
+The command writes the full path to `veripii` and the folders into `claude_desktop_config.json`, after showing the change and asking. Quit Claude Desktop completely and open it again.
+
+Tested with Claude Desktop `18.35363.2` on macOS:
+
+* The model calls the tools when you ask for a check, such as "check customers.csv with veripii". It did not call them on its own: Claude Desktop loads tools of local servers only when the model looks for them.
+* The extension installs by opening the file, and its binary runs although it is not notarized.
+* The prompts (`check_file`, `check_text`) follow the MCP specification but have not been tried in Claude Desktop yet.
+
+### Other clients
+
+```bash
+claude mcp add veripii -- veripii mcp                # Claude Code
+veripii mcp install --client cursor                  # .cursor/mcp.json; --scope user: ~/.cursor/mcp.json
+veripii mcp install --client codex --scope user      # $CODEX_HOME or ~/.codex/config.toml; default: .codex/config.toml
+```
+
+A project file is usually shared, so it names the command `veripii`; a user file names the full path, because apps started from the Dock or the Start menu may not see your shell `PATH`. For Codex, the entry is added at the end of `config.toml` and the rest of the file is kept as it is. Cursor and Codex start the server in the project folder according to their documentation; this was not tested, so pass `--root` if `scan_file` cannot find your files.
+
+By hand, in Claude Desktop (`claude_desktop_config.json`), Cursor (`.cursor/mcp.json`) and other clients that use the same format:
 
 ```json
 {
   "mcpServers": {
     "veripii": {
       "command": "/opt/homebrew/bin/veripii",
-      "args": ["mcp", "--root", "/path/to/project"]
+      "args": ["mcp", "--root", "/path/to/project", "/another/folder"]
     }
   }
 }
@@ -576,7 +607,7 @@ Select the primary output format written to `stdout` via `--format <FORMAT>` (li
 
 ## CLI Reference (`--help`)
 
-> Keep this section synchronized with the output of `veripii --help`, `veripii scan --help`, `veripii scan git --help`, `veripii scan pre-push --help`, `veripii scan pre-receive --help`, `veripii hook --help`, `veripii hook install --help`, `veripii mcp --help`, and `veripii models --help` (see [AGENTS.md](AGENTS.md)).
+> Keep this section synchronized with the output of `veripii --help`, `veripii scan --help`, `veripii scan git --help`, `veripii scan pre-push --help`, `veripii scan pre-receive --help`, `veripii hook --help`, `veripii hook install --help`, `veripii mcp --help`, `veripii mcp install --help`, and `veripii models --help` (see [AGENTS.md](AGENTS.md)).
 
 ```text
 Autonomous offline PII/PCI scanner for Git & CI/CD
@@ -1101,19 +1132,86 @@ Options:
 ```text
 MCP server over stdio: tools for AI agents to check text, files and diffs
 
-Usage: veripii mcp [OPTIONS]
+Usage: veripii mcp [OPTIONS] [COMMAND]
+
+Commands:
+  install  Show the configuration changes, ask, then add the MCP server to a client
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
       --format <FORMAT>
           Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
-      --root <DIR>
-          Project folder: files outside it are not read, its veripii.toml is used
       --color <COLOR>
           Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --root <DIR>...
+          Folders whose files may be checked (one or more; repeatable). The first one's veripii.toml is used. Default: the current folder
       --quiet
           Suppress live progress output on stderr
       --ai
           Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+      --no-ai
+          Force-disable heuristic verification even if enabled in veripii.toml
+      --warn-exit-code
+          Exit with code 3 instead of 0 when WARN findings remain
+      --fail-on-inline-allow
+          Exit with code 1 if any inline `veripii:allow` suppression is used
+      --unsafe-unredacted
+          LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF, github, and gitlab-codequality always stay redacted
+      --report <FORMAT=PATH>
+          Write an additional report to a file (FORMAT=PATH; repeatable, does not affect stdout --format)
+      --decode-base64
+          Decode Base64 tokens (recursion depth = 1) and scan decoded text
+      --config <PATH>
+          Path to TOML config file (auto-loads ./veripii.toml if present)
+      --max-ai-calls <N>
+          Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>
+          Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --only <LIST>
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+      --exclude <LIST>
+          Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
+      --show-ai-unconfirmed
+          Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
+      --fail-on-skipped
+          Exit with code 2 if any files were skipped (e.g. non-text binary files)
+      --scan-commit-trailers
+          Scan names and emails in Git commit/tag trailers (Signed-off-by, Co-authored-by, etc.)
+      --no-path-ignores
+          Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
+      --name-email-line <NAME_EMAIL_LINE>
+          Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+  -h, --help
+          Print help
+```
+
+</details>
+
+<details>
+<summary><code>veripii mcp install --help</code></summary>
+
+```text
+Show the configuration changes, ask, then add the MCP server to a client
+
+Usage: veripii mcp install [OPTIONS] --client <CLIENT>
+
+Options:
+      --client <CLIENT>
+          Client to set up [possible values: claude-desktop, cursor, codex]
+      --format <FORMAT>
+          Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
+      --color <COLOR>
+          Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --scope <SCOPE>
+          Where to add the server: this project or your user settings (Claude Desktop has only user settings). Default: project, user for Claude Desktop [possible values: project, user]
+      --quiet
+          Suppress live progress output on stderr
+      --root <DIR>
+          Folders whose files may be checked (repeatable; required for Claude Desktop, which starts servers in the root of the disk)
+      --ai
+          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+      --yes
+          Apply without asking
       --no-ai
           Force-disable heuristic verification even if enabled in veripii.toml
       --warn-exit-code

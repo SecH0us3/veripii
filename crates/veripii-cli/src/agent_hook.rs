@@ -75,7 +75,7 @@ pub(crate) fn resolve(cwd: &Path, path: &str) -> PathBuf {
     cwd.join(path)
 }
 
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -611,15 +611,22 @@ fn settings_path(agent: Agent, user_scope: bool) -> Result<PathBuf, String> {
 }
 
 fn write_settings(path: &Path, settings: &Value) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    write_file(path, &format!("{text}\n"))
+}
+
+/// Replaces `path` with `text` in one step, keeping its permissions.
+pub(crate) fn write_file(path: &Path, text: &str) -> Result<(), String> {
     let fail = |e: std::io::Error| format!("cannot write '{}': {e}", path.display());
     // Follow a symlinked settings file instead of replacing the link.
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(fail)?;
     }
-    let tmp = target.with_extension(format!("json.veripii-{}", std::process::id()));
-    let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, format!("{text}\n")).map_err(fail)?;
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".veripii-{}", std::process::id()));
+    let tmp = target.with_file_name(name);
+    std::fs::write(&tmp, text).map_err(fail)?;
     if let Ok(metadata) = std::fs::metadata(&target) {
         std::fs::set_permissions(&tmp, metadata.permissions()).map_err(fail)?;
     }
@@ -657,17 +664,7 @@ fn try_install(agent: Agent, user_scope: bool, yes: bool) -> Result<(), String> 
         "These entries will be added to '{}':\n{preview}",
         path.display()
     );
-    if !yes {
-        print!("Apply? [y/N] ");
-        std::io::stdout().flush().map_err(|e| e.to_string())?;
-        let mut answer = String::new();
-        std::io::stdin()
-            .read_line(&mut answer)
-            .map_err(|e| e.to_string())?;
-        if !matches!(answer.trim(), "y" | "Y" | "yes") {
-            return Err("nothing was changed".to_string());
-        }
-    }
+    confirm(yes)?;
     write_settings(&path, &settings)?;
     println!("Saved '{}'.", path.display());
     if agent == Agent::Codex {
@@ -676,6 +673,24 @@ fn try_install(agent: Agent, user_scope: bool, yes: bool) -> Result<(), String> 
         );
     }
     Ok(())
+}
+
+/// Asks before a change, unless `yes`. No answer means no.
+pub(crate) fn confirm(yes: bool) -> Result<(), String> {
+    if yes {
+        return Ok(());
+    }
+    print!("Apply? [y/N] ");
+    std::io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| e.to_string())?;
+    if matches!(answer.trim(), "y" | "Y" | "yes") {
+        Ok(())
+    } else {
+        Err("nothing was changed".to_string())
+    }
 }
 
 pub fn install(agent: Agent, user_scope: bool, yes: bool) -> i32 {

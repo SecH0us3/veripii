@@ -5507,3 +5507,370 @@ mod codex_and_cursor_hooks {
         assert!(home.path().join(".cursor/hooks.json").is_file());
     }
 }
+
+mod mcp_desktop {
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::{Output, Stdio};
+
+    use serde_json::{Value, json};
+    use tempfile::tempdir;
+
+    use super::veripii_cmd;
+
+    // Split so the self-scan does not report the test card.
+    const PAN: &str = concat!("45320151", "12830366");
+
+    fn assert_no_card(text: &str) {
+        for part in [PAN, &PAN[..8], &PAN[8..]] {
+            assert!(!text.contains(part), "card leaked");
+        }
+    }
+
+    /// Runs `veripii mcp <args>` in `dir`, sends one request after the
+    /// handshake and returns its reply.
+    fn ask(dir: &Path, args: &[&str], method: &str, params: Value) -> Value {
+        let mut child = veripii_cmd()
+            .current_dir(dir)
+            .arg("mcp")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        for message in [
+            json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                   "params": {"protocolVersion": "2025-06-18", "capabilities": {}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+        ] {
+            writeln!(stdin, "{message}").unwrap();
+        }
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert_no_card(&stdout);
+        assert_no_card(&String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(0), "{stdout}");
+        let replies: Vec<Value> = stdout
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        replies[1].clone()
+    }
+
+    fn folders() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempdir().unwrap();
+        let one = dir.path().join("one");
+        let two = dir.path().join("two");
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        std::fs::write(one.join("notes.txt"), "nothing here\n").unwrap();
+        std::fs::write(two.join("customers.csv"), format!("name,card\nAnn,{PAN}\n")).unwrap();
+        (dir, one, two)
+    }
+
+    #[test]
+    fn several_folders_and_the_tools_name_them() {
+        let (dir, one, two) = folders();
+        let (a, b) = (one.to_str().unwrap(), two.to_str().unwrap());
+        // `--root` takes one or more folders, as an extension passes them.
+        for args in [vec!["--root", a, b], vec!["--root", a, "--root", b]] {
+            let file = |path: &str| {
+                ask(
+                    dir.path(),
+                    &args,
+                    "tools/call",
+                    json!({"name": "scan_file", "arguments": {"path": path}}),
+                )["result"]
+                    .clone()
+            };
+            let found = file("customers.csv");
+            assert_eq!(
+                found["structuredContent"]["verdict"], "hard_block",
+                "{found}"
+            );
+            let absolute = file(two.join("customers.csv").to_str().unwrap());
+            assert_eq!(absolute["structuredContent"]["verdict"], "hard_block");
+            assert_eq!(file("notes.txt")["structuredContent"]["verdict"], "clean");
+            let outside = file(dir.path().join("x.txt").to_str().unwrap());
+            assert_eq!(outside["isError"], true);
+        }
+
+        // The model is told which folders it may name, so it does not ask
+        // for other access first.
+        let tools = ask(dir.path(), &["--root", a, b], "tools/list", json!({}));
+        let scan_file = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "scan_file")
+            .unwrap()
+            .clone();
+        let described = scan_file["description"].as_str().unwrap();
+        for folder in [&one, &two] {
+            let shown = folder.canonicalize().unwrap();
+            assert!(described.contains(shown.to_str().unwrap()), "{described}");
+        }
+    }
+
+    #[test]
+    fn the_root_of_the_disk_is_refused() {
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        let out = veripii_cmd()
+            .current_dir(root)
+            .args(["mcp"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--root"));
+    }
+
+    #[test]
+    fn prompts_run_the_check_themselves() {
+        let (dir, one, two) = folders();
+        let args = ["--root", one.to_str().unwrap(), two.to_str().unwrap()];
+        let init = ask(dir.path(), &args, "ping", json!({}));
+        assert_eq!(init["result"], json!({}));
+
+        let list = ask(dir.path(), &args, "prompts/list", json!({}));
+        let prompts = list["result"]["prompts"].as_array().unwrap();
+        let names: Vec<&str> = prompts
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["check_file", "check_text"]);
+        for prompt in prompts {
+            assert_eq!(prompt["arguments"][0]["required"], true);
+        }
+
+        let get = |name: &str, arguments: Value| {
+            ask(
+                dir.path(),
+                &args,
+                "prompts/get",
+                json!({"name": name, "arguments": arguments}),
+            )
+        };
+        let file = get("check_file", json!({"path": "customers.csv"}));
+        let message = &file["result"]["messages"][0];
+        assert_eq!(message["role"], "user");
+        let text = message["content"]["text"].as_str().unwrap();
+        assert!(
+            text.contains("hard_block") && text.contains("pci.pan"),
+            "{text}"
+        );
+        assert!(text.contains("customers.csv"), "{text}");
+
+        // The text itself never reaches the model, only the result.
+        let secret = format!("call Ann, card {PAN}, ref QX-7781");
+        let checked = get("check_text", json!({"text": secret}));
+        let text = checked["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("pci.pan"), "{text}");
+        assert!(!text.contains("QX-7781"), "{text}");
+        let clean = get("check_text", json!({"text": "see you at noon"}));
+        let text = clean["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("clean") && !text.contains("noon"), "{text}");
+
+        assert_eq!(
+            get("check_file", json!({"path": "/etc/hosts"}))["error"]["code"],
+            -32602
+        );
+        assert_eq!(get("check_file", json!({}))["error"]["code"], -32602);
+        assert_eq!(get("nope", json!({}))["error"]["code"], -32602);
+    }
+
+    fn install(dir: &Path, home: &Path, args: &[&str], stdin: &str, path: Option<&str>) -> Output {
+        let mut cmd = veripii_cmd();
+        cmd.current_dir(dir)
+            .args(["mcp", "install"])
+            .args(args)
+            .env("HOME", home)
+            .env("APPDATA", home.join("AppData"))
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env_remove("CODEX_HOME")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(path) = path {
+            cmd.env("PATH", path);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+        child.wait_with_output().unwrap()
+    }
+
+    fn desktop_config(home: &Path) -> PathBuf {
+        let dir = if cfg!(target_os = "macos") {
+            home.join("Library/Application Support/Claude")
+        } else if cfg!(windows) {
+            home.join("AppData/Claude")
+        } else {
+            home.join(".config/Claude")
+        };
+        dir.join("claude_desktop_config.json")
+    }
+
+    fn json_of(path: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn install_for_claude_desktop() {
+        let (dir, one, two) = folders();
+        let home = tempdir().unwrap();
+        let d = dir.path();
+        let h = home.path();
+        let path = desktop_config(h);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"preferences":{"x":1},"mcpServers":{"other":{"command":"o"}}}"#,
+        )
+        .unwrap();
+
+        // The folders are required: the app starts servers in `/`.
+        let none = install(d, h, &["--client", "claude-desktop", "--yes"], "", None);
+        assert_eq!(none.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&none.stderr).contains("--root"));
+
+        let args = [
+            "--client",
+            "claude-desktop",
+            "--root",
+            one.to_str().unwrap(),
+            "--root",
+            two.to_str().unwrap(),
+        ];
+        let declined = install(d, h, &args, "n\n", None);
+        assert_eq!(declined.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&declined.stdout).contains("veripii"));
+        let yes = install(d, h, &args, "y\n", None);
+        assert_eq!(yes.status.code(), Some(0), "{yes:?}");
+        let json = json_of(&path);
+        assert_eq!(json["preferences"]["x"], 1);
+        assert_eq!(json["mcpServers"]["other"]["command"], "o");
+        let ours = &json["mcpServers"]["veripii"];
+        let command = PathBuf::from(ours["command"].as_str().unwrap());
+        assert!(command.is_absolute() && command.is_file(), "{ours}");
+        let expected = json!([
+            "mcp",
+            "--root",
+            one.canonicalize().unwrap(),
+            two.canonicalize().unwrap()
+        ]);
+        assert_eq!(ours["args"], expected);
+
+        let first = std::fs::read_to_string(&path).unwrap();
+        let again = install(d, h, &args, "", None);
+        assert_eq!(again.status.code(), Some(0));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+
+        std::fs::write(&path, "{ broken").unwrap();
+        let mut yes_args = args.to_vec();
+        yes_args.push("--yes");
+        assert_eq!(install(d, h, &yes_args, "", None).status.code(), Some(2));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
+    }
+
+    /// A link to veripii on PATH is written instead of the file it points
+    /// to, so that an upgrade by a package manager does not break it.
+    #[cfg(unix)]
+    #[test]
+    fn install_prefers_the_path_on_path() {
+        let (dir, one, _) = folders();
+        let home = tempdir().unwrap();
+        let bin = tempdir().unwrap();
+        let link = bin.path().join("veripii");
+        std::os::unix::fs::symlink(super::veripii_bin(), &link).unwrap();
+        let args = [
+            "--client",
+            "claude-desktop",
+            "--root",
+            one.to_str().unwrap(),
+            "--yes",
+        ];
+        let path = format!("{}:/usr/bin:/bin", bin.path().display());
+        let out = install(dir.path(), home.path(), &args, "", Some(&path));
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let json = json_of(&desktop_config(home.path()));
+        assert_eq!(json["mcpServers"]["veripii"]["command"], json!(link));
+    }
+
+    #[test]
+    fn install_for_cursor() {
+        let dir = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let (d, h) = (dir.path(), home.path());
+        let project = d.join(".cursor/mcp.json");
+        std::fs::create_dir_all(project.parent().unwrap()).unwrap();
+        std::fs::write(&project, r#"{"mcpServers":{"db":{"url":"http://x"}}}"#).unwrap();
+        let out = install(d, h, &["--client", "cursor", "--yes"], "", None);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let json = json_of(&project);
+        assert_eq!(json["mcpServers"]["db"]["url"], "http://x");
+        // The project file is shared, so it names the command, not a path
+        // on this machine.
+        assert_eq!(
+            json["mcpServers"]["veripii"],
+            json!({"command": "veripii", "args": ["mcp"]})
+        );
+
+        let user = install(
+            d,
+            h,
+            &["--client", "cursor", "--scope", "user", "--yes"],
+            "",
+            None,
+        );
+        assert_eq!(user.status.code(), Some(0));
+        let json = json_of(&h.join(".cursor/mcp.json"));
+        let command = PathBuf::from(json["mcpServers"]["veripii"]["command"].as_str().unwrap());
+        assert!(command.is_absolute());
+    }
+
+    #[test]
+    fn install_for_codex_keeps_the_file_as_written() {
+        let dir = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let (d, h) = (dir.path(), home.path());
+        let path = h.join(".codex/config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let before = "# my settings\nmodel = \"gpt-5\"   # keep this\n\n[mcp_servers.db]\ncommand = \"db\"\n";
+        std::fs::write(&path, before).unwrap();
+        let args = ["--client", "codex", "--scope", "user", "--yes"];
+        let out = install(d, h, &args, "", None);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.starts_with(before), "{after}");
+        let parsed: toml::Table = after.parse().unwrap();
+        let ours = &parsed["mcp_servers"]["veripii"];
+        assert!(Path::new(ours["command"].as_str().unwrap()).is_absolute());
+        assert_eq!(ours["args"].as_array().unwrap()[0].as_str(), Some("mcp"));
+
+        assert_eq!(install(d, h, &args, "", None).status.code(), Some(0));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+
+        let broken = "[mcp_servers\n";
+        std::fs::write(&path, broken).unwrap();
+        assert_eq!(install(d, h, &args, "", None).status.code(), Some(2));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+
+        let project = install(d, h, &["--client", "codex", "--yes"], "", None);
+        assert_eq!(project.status.code(), Some(0));
+        let text = std::fs::read_to_string(d.join(".codex/config.toml")).unwrap();
+        let parsed: toml::Table = text.parse().unwrap();
+        assert_eq!(
+            parsed["mcp_servers"]["veripii"]["command"].as_str(),
+            Some("veripii")
+        );
+    }
+}
