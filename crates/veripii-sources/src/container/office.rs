@@ -121,6 +121,10 @@ impl Walker {
                     Err(reason) => self.skip(&join(path, "xl/sharedStrings.xml"), reason),
                 }
             }
+            // Defined names, hidden ones too, are text of the workbook.
+            if let Some(workbook) = &workbook {
+                self.xml_part(path, "xl/workbook.xml", workbook, Mode::Prose);
+            }
             // Sheet names and links live here too.
             if let Some(rels) = &rels {
                 self.xml_part(path, "xl/_rels/workbook.xml.rels", rels, Mode::Prose);
@@ -207,10 +211,13 @@ impl Walker {
     fn xml_part(&mut self, container: &Path, name: &str, xml: &str, mode: Mode) {
         match extract(xml, mode, &mut self.bytes_left) {
             Ok(segments) => {
-                for (sheet, text) in segments {
-                    match sheet {
-                        Some(sheet) => self.text(join(container, &sheet), text, true),
-                        None => self.text(join(container, name), text, false),
+                for (segment, text) in segments {
+                    match segment {
+                        Segment::Table(sheet) => self.text(join(container, &sheet), text, true),
+                        Segment::Part => self.text(join(container, name), text, false),
+                        Segment::Unseen(suffix) => {
+                            self.text(join(container, &format!("{name}{suffix}")), text, false)
+                        }
                     }
                 }
             }
@@ -301,6 +308,20 @@ fn charge(budget: &mut u64, bytes: usize) -> Result<(), Reason> {
     Ok(())
 }
 
+/// Where a piece of text from one XML part goes.
+enum Segment {
+    /// The part itself.
+    Part,
+    /// A table of a spreadsheet, under its name.
+    Table(String),
+    /// Text the reader does not see: the part's name with this suffix.
+    Unseen(&'static str),
+}
+
+/// Suffixes of text a reader does not see.
+const DELETED: &str = " (deleted)";
+const HIDDEN: &str = " (hidden)";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     /// Text runs join; paragraphs and table rows end lines.
@@ -331,6 +352,14 @@ impl Writer {
         self.line_start = self.out.len();
     }
 
+    /// Ends the line only when it has text, so that pieces gathered from
+    /// many paragraphs do not leave empty lines between them.
+    fn end_text_line(&mut self) {
+        if !self.out[self.line_start..].trim().is_empty() {
+            self.end_line();
+        }
+    }
+
     fn end_cell(&mut self) {
         if self.out.len() > self.line_start && self.out.ends_with(' ') {
             self.out.pop();
@@ -351,14 +380,16 @@ impl Writer {
 }
 
 /// Segments of text; the name is set for tables of a spreadsheet.
-fn extract(
-    xml: &str,
-    mode: Mode,
-    budget: &mut u64,
-) -> Result<Vec<(Option<String>, String)>, Reason> {
+fn extract(xml: &str, mode: Mode, budget: &mut u64) -> Result<Vec<(Segment, String)>, Reason> {
     let mut reader = Reader::from_str(xml);
     let mut done = Vec::new();
     let mut outside = Writer::default();
+    // Deleted revisions and hidden runs, kept apart from the visible text.
+    let mut deleted = Writer::default();
+    let mut hidden = Writer::default();
+    let mut deleted_depth = 0usize;
+    let mut in_run = false;
+    let mut run_hidden = false;
     let mut table: Option<(String, Writer)> = None;
     let mut rows = 0usize;
     let mut row_repeat = 1usize;
@@ -396,6 +427,11 @@ fn extract(
                     .then(|| attribute(element, "val"))
                     .flatten(),
                 attribute(element, "string-value"),
+                // Alternative text of pictures and shapes.
+                attribute(element, "descr"),
+                matches!(name.as_str(), "docPr" | "cNvPr")
+                    .then(|| attribute(element, "title"))
+                    .flatten(),
             ]
             .into_iter()
             .flatten()
@@ -424,6 +460,16 @@ fn extract(
                     exact = attribute(element, "value").map(|v| plain_number(&v));
                 }
                 "annotation" if end.is_none() => notes += 1,
+                // Word revisions and OpenDocument tracked changes.
+                "del" | "moveFrom" | "deletion" if end.is_none() => deleted_depth += 1,
+                "r" if end.is_none() => {
+                    in_run = true;
+                    run_hidden = false;
+                }
+                "vanish" if in_run => {
+                    run_hidden =
+                        !matches!(attribute(element, "val").as_deref(), Some("0" | "false"));
+                }
                 "table" if mode == Mode::Sheets => {
                     if let Some(title) = attribute(element, "name") {
                         table = Some((flat(&title), Writer::default()));
@@ -437,13 +483,34 @@ fn extract(
         if let Some(text) = event_text(&event) {
             if exact.is_none() || notes > 0 {
                 charge(budget, text.len())?;
-                writer.push(&text);
-                has_text = true;
+                if deleted_depth > 0 {
+                    deleted.push(&text);
+                } else if run_hidden {
+                    hidden.push(&text);
+                } else {
+                    writer.push(&text);
+                    has_text = true;
+                }
             }
             continue;
         }
 
         let Some(name) = end else { continue };
+        match name.as_str() {
+            "del" | "moveFrom" | "deletion" => {
+                deleted_depth = deleted_depth.saturating_sub(1);
+                deleted.push(" ");
+            }
+            "r" => {
+                in_run = false;
+                run_hidden = false;
+            }
+            _ => {}
+        }
+        if matches!(name.as_str(), "p" | "h") {
+            deleted.end_text_line();
+            hidden.end_text_line();
+        }
         match name.as_str() {
             "p" | "h" if rows == 0 => writer.end_line(),
             // An exact cell value replaces the cell's text altogether.
@@ -472,7 +539,7 @@ fn extract(
             "comment" | "si" => writer.end_line(),
             "table" if mode == Mode::Sheets => {
                 if let Some((title, writer)) = table.take() {
-                    done.push((Some(title), writer.finish()));
+                    done.push((Segment::Table(title), writer.finish()));
                 }
             }
             _ if mode == Mode::Fields && has_text => writer.end_line(),
@@ -482,9 +549,11 @@ fn extract(
     }
 
     if let Some((title, writer)) = table {
-        done.push((Some(title), writer.finish()));
+        done.push((Segment::Table(title), writer.finish()));
     }
-    done.push((None, outside.finish()));
+    done.push((Segment::Part, outside.finish()));
+    done.push((Segment::Unseen(DELETED), deleted.finish()));
+    done.push((Segment::Unseen(HIDDEN), hidden.finish()));
     Ok(done)
 }
 
@@ -509,15 +578,21 @@ fn sheet_names_by_part(workbook: &str, rels: &str) -> HashMap<String, String> {
     let targets: HashMap<String, String> = elements(rels, "Relationship", ["Id", "Target"])
         .into_iter()
         .collect();
+    // Sheets hidden from the tabs (`hidden`, or `veryHidden` that only a macro shows).
+    let hidden: HashMap<String, String> = elements(workbook, "sheet", ["id", "state"])
+        .into_iter()
+        .filter(|(_, state)| state != "visible")
+        .collect();
     elements(workbook, "sheet", ["id", "name"])
         .into_iter()
         .filter_map(|(id, name)| {
+            let suffix = if hidden.contains_key(&id) { HIDDEN } else { "" };
             let target = targets.get(&id)?;
             let part = match target.strip_prefix('/') {
                 Some(absolute) => absolute.to_string(),
                 None => format!("xl/{target}"),
             };
-            Some((part, flat(&name)))
+            Some((part, format!("{}{suffix}", flat(&name))))
         })
         .collect()
 }

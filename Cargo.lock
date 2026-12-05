@@ -1662,6 +1662,7 @@ name = "veripii-cli"
 version = "0.4.0"
 dependencies = [
  "base64",
+ "cfb",
  "clap",
  "clap_complete",
  "flate2",
@@ -1728,6 +1729,7 @@ dependencies = [
  "base64",
  "bstr",
  "bytes",
+ "cfb",
  "flate2",
  "hayro-interpret",
  "ignore",

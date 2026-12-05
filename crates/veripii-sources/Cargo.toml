@@ -16,6 +16,7 @@ serde_json.workspace = true
 veripii-core.workspace = true
 zeroize.workspace = true
 zip.workspace = true
+cfb.workspace = true
 tar.workspace = true
 flate2.workspace = true
 quick-xml.workspace = true
@@ -33,4 +34,5 @@ pdf = ["dep:hayro-interpret", "dep:rlimit"]
 
 [dev-dependencies]
 tempfile.workspace = true
+cfb.workspace = true
 base64.workspace = true
