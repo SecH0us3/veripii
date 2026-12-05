@@ -180,7 +180,7 @@ veripii models pack --binary target/release/veripii --weights weights.onnx --out
 
 > **Note for macOS:** After running `veripii models pack` on a Mach-O binary, re-sign the output binary locally with `codesign -s - veripii-airgapped` if Gatekeeper/code-signing requires it.
 
-## Archives and Office Files
+## Archives, Office Files and Databases
 
 `veripii` opens these files in memory and scans what is inside, in `fs`, `stdin` and every Git mode (a binary file in a commit is read as a whole):
 
@@ -190,8 +190,9 @@ veripii models pack --binary target/release/veripii --weights weights.onnx --out
 | XLSX | cells of every sheet, shared strings, comments, pivot caches, properties | spreadsheet row |
 | ODS | cells of every sheet, cell comments, properties | spreadsheet row |
 | DOCX, PPTX, ODT, ODP | text, comments, form fields, properties, external links | paragraph or table row |
+| SQLite | rows of every table (also `WITHOUT ROWID`), text blobs, archives stored in blobs, the schema | 1 for the column names, then one per row |
 
-A finding is addressed as `report.zip!/data.xlsx!/Sheet1:12`. The first row of a sheet is used as the column header, like in CSV. In GitHub annotations, SARIF and GitLab Code Quality the finding points at the file in the repository and the message names the entry; `json` and `jsonl` add a `container` field with that file. The `binary.excel` and `binary.archive` rules still report the file itself.
+A finding is addressed as `report.zip!/data.xlsx!/Sheet1:12`. The first row of a sheet is used as the column header, like in CSV; for a database table, the column names are (`app.db!/users:12`). In GitHub annotations, SARIF and GitLab Code Quality the finding points at the file in the repository and the message names the entry; `json` and `jsonl` add a `container` field with that file. The `binary.excel`, `binary.archive` and `binary.sqlite_db` rules still report the file itself.
 
 `exclude_paths` and `[[scan.path_ignores]]` match the file (`**/*.docx`) as well as the entry inside it. Turn the feature off with:
 
@@ -202,9 +203,11 @@ extract_containers = false
 
 **Limits** per file: nesting 3, 10,000 entries, 512 MB unpacked, compression 100:1 (always allowed up to 10 MB), and archives of up to 512 MB (in Git history mode, the history blob limit). Memory use grows with the unpacked size: plan for a few times that. Nothing is written to disk.
 
-Whatever cannot be read is counted as skipped, never reported as clean (`--fail-on-skipped` makes it fail the scan): `limit_depth`, `limit_entries`, `limit_size`, `limit_ratio`, `encrypted`, `corrupt`, `unsupported`, `parser_panic`, `binary`.
+Whatever cannot be read is counted as skipped, never reported as clean (`--fail-on-skipped` makes it fail the scan): `limit_depth`, `limit_entries`, `limit_size`, `limit_ratio`, `encrypted`, `corrupt`, `unsupported`, `parser_panic`, `binary`, `deleted_rows`.
 
-**Not opened yet:** PDF, SQLite, Parquet, old `.doc`/`.xls`/`.ppt`, 7z, RAR, bzip2, xz, zstd, and code packages (`.jar`, `.war`, `.apk`, `.whl`, `.nupkg` and similar). Pictures inside documents are not read.
+**SQLite:** the file is read directly and no SQL is run. Deleted rows can remain in a database: if it has free pages it is counted as skipped (`deleted_rows`; run `VACUUM` to remove them), but leftovers inside pages that are still in use are neither read nor reported. `-wal` and `-journal` files are not read (they are skipped as `binary`), so recent changes that are only there are missed. An encrypted database (or another format named `.db`/`.sqlite`) is skipped as `unsupported`.
+
+**Not opened yet:** PDF, Parquet, old `.doc`/`.xls`/`.ppt`, 7z, RAR, bzip2, xz, zstd, and code packages (`.jar`, `.war`, `.apk`, `.whl`, `.nupkg` and similar). Pictures inside documents are not read.
 
 ## Git Hooks (`pre-push` and `pre-receive`)
 
