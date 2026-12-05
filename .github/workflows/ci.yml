@@ -72,10 +72,10 @@ jobs:
       - name: Run unit & integration tests
         run: cargo test --workspace --locked
 
-      - name: Build and test without optional features (no Parquet)
+      - name: Build and test without optional features (no Parquet, no PDF)
         run: |
           cargo clippy --locked -p veripii-cli -p veripii-sources --no-default-features --all-targets -- -D warnings
-          cargo test --locked -p veripii-sources --no-default-features --test parquet
+          cargo test --locked -p veripii-sources --no-default-features --test parquet --test pdf
 
       - name: Install cargo-audit and cargo-deny (SHA-256 verified)
         run: |

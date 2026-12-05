@@ -4317,6 +4317,66 @@ mod containers {
         assert_eq!(location["region"]["startLine"], 3, "{location}");
     }
 
+    /// A one-page PDF whose text is written in hexadecimal, so only a PDF
+    /// reader sees the card.
+    #[cfg(feature = "pdf")]
+    fn pdf() -> Vec<u8> {
+        let hex: String = format!("Card {PAN}")
+            .bytes()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let content = format!("BT /F1 12 Tf 72 700 Td (Customer) Tj 0 -20 Td <{hex}> Tj ET");
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R \
+             /Resources << /Font << /F1 5 0 R >> >> >>"
+                .to_string(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        let mut file = String::from("%PDF-1.7\n");
+        let mut offsets = Vec::new();
+        for (i, object) in objects.iter().enumerate() {
+            offsets.push(file.len());
+            file += &format!("{} 0 obj\n{object}\nendobj\n", i + 1);
+        }
+        let xref = file.len();
+        file += "xref\n0 6\n0000000000 65535 f \n";
+        for offset in offsets {
+            file += &format!("{offset:010} 00000 n \n");
+        }
+        file += &format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
+        file.into_bytes()
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn pdf_pages_are_read_by_a_child_process() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("invoice.pdf"), pdf()).unwrap();
+        let (out, stdout) = run(dir.path(), &["--format", "json", "scan", "fs", "."]);
+        assert_eq!(out.status.code(), Some(1), "{stdout}");
+        let report: Value = serde_json::from_str(&stdout).unwrap();
+        let card = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["rule_id"] == "pci.pan")
+            .expect("card found");
+        assert!(
+            card["location"]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("invoice.pdf!/page-1"),
+            "{card}"
+        );
+        assert_eq!(card["location"]["line"], 2);
+    }
+
     #[test]
     fn ci_formats_point_at_the_file_that_exists() {
         let dir = tempdir().unwrap();

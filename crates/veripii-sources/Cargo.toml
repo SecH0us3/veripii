@@ -21,10 +21,15 @@ flate2.workspace = true
 quick-xml.workspace = true
 parquet = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
+hayro-interpret = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rlimit = { workspace = true, optional = true }
 
 [features]
-default = ["parquet"]
+default = ["parquet", "pdf"]
 parquet = ["dep:parquet", "dep:bytes"]
+pdf = ["dep:hayro-interpret", "dep:rlimit"]
 
 [dev-dependencies]
 tempfile.workspace = true

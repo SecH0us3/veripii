@@ -7,6 +7,8 @@
 mod office;
 #[cfg(feature = "parquet")]
 mod parquet;
+#[cfg(feature = "pdf")]
+pub(crate) mod pdf;
 mod sqlite;
 
 use std::io::{Cursor, Read};
@@ -45,6 +47,7 @@ enum Format {
     Tar,
     Sqlite,
     Parquet,
+    Pdf,
     /// Named like a SQLite database but without its header: encrypted or other.
     OtherDatabase,
 }
@@ -65,6 +68,8 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
         Some(Format::Tar)
     } else if head.starts_with(b"PAR1") {
         Some(Format::Parquet)
+    } else if is_pdf(head) {
+        Some(Format::Pdf)
     } else if head.starts_with(sqlite::MAGIC) {
         Some(Format::Sqlite)
     } else if matches!(extension.as_str(), "db" | "sqlite" | "sqlite3") && head.contains(&0) {
@@ -72,6 +77,13 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
     } else {
         None
     }
+}
+
+/// Readers accept a header anywhere in the first kilobyte.
+fn is_pdf(head: &[u8]) -> bool {
+    head[..head.len().min(1024)]
+        .windows(5)
+        .any(|window| window == b"%PDF-")
 }
 
 fn is_tar(head: &[u8]) -> bool {
@@ -250,6 +262,10 @@ impl Walker {
             Format::Parquet => self.parquet(path, bytes, depth),
             #[cfg(not(feature = "parquet"))]
             Format::Parquet => Err("unsupported"),
+            #[cfg(feature = "pdf")]
+            Format::Pdf => self.pdf(path, bytes),
+            #[cfg(not(feature = "pdf"))]
+            Format::Pdf => Err("unsupported"),
             Format::OtherDatabase => Err("unsupported"),
         }));
         match parsed {

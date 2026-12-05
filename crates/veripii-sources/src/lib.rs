@@ -10,6 +10,10 @@ pub mod registry;
 pub mod stdin;
 
 pub use ci::CiAutoSource;
+#[cfg(feature = "pdf")]
+pub use container::pdf::{
+    PDF_WORKER_ARG, PdfWorker, run_pdf_worker, run_pdf_worker_with, set_pdf_worker,
+};
 pub use fs::FsSource;
 pub use git::{
     CliGitBackend, GitBackend, GitDiffSource, GitHistorySource, GitPushSource, PushRemote,
