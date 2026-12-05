@@ -4495,6 +4495,7 @@ mod containers {
         pdf_drawing(&card_text())
     }
 
+    #[cfg(feature = "pdf")]
     /// Draws "Customer" and, below it, a card number.
     fn card_text() -> String {
         let hex: String = format!("Card {PAN}")
@@ -4504,6 +4505,7 @@ mod containers {
         format!("BT /F1 12 Tf 72 700 Td (Customer) Tj 0 -20 Td <{hex}> Tj ET")
     }
 
+    #[cfg(feature = "pdf")]
     /// The card drawn, then covered with a black box.
     pub(super) fn covered_pdf() -> Vec<u8> {
         pdf_drawing(&format!(
@@ -4513,6 +4515,7 @@ mod containers {
         ))
     }
 
+    #[cfg(feature = "pdf")]
     /// The card drawn, then removed by an update appended to the file.
     pub(super) fn updated_pdf() -> Vec<u8> {
         let mut file = pdf();
@@ -4539,6 +4542,7 @@ mod containers {
         file
     }
 
+    #[cfg(feature = "pdf")]
     fn pdf_drawing(content: &str) -> Vec<u8> {
         let objects = [
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
@@ -4654,6 +4658,7 @@ mod containers {
         assert!(paths(&stdout).is_empty(), "{:?}", paths(&stdout));
     }
 
+    #[cfg(feature = "pdf")]
     #[test]
     fn earlier_versions_of_a_pdf_file_are_scanned() {
         let dir = tempdir().unwrap();
