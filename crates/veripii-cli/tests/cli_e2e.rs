@@ -4502,6 +4502,44 @@ mod containers {
     }
 
     #[test]
+    fn older_copies_inside_a_zip_file_are_scanned() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("export.zip"),
+            super::agent_hooks::fixture(include_str!(
+                "../../veripii-sources/tests/fixtures/dup.zip.gz.b64"
+            )),
+        )
+        .unwrap();
+        let paths = |stdout: &str| -> Vec<String> {
+            let report: Value = serde_json::from_str(stdout).unwrap();
+            report["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["rule_id"] == "pci.pan")
+                .map(|f| f["location"]["path"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let (_, stdout) = run(dir.path(), &["--format", "json", "scan", "fs", "."]);
+        let found = paths(&stdout);
+        assert!(
+            found
+                .iter()
+                .any(|p| p.ends_with("export.zip!/people.csv (deleted)")),
+            "{found:?}"
+        );
+
+        std::fs::write(
+            dir.path().join("veripii.toml"),
+            "[scan]\nexclude_paths = [\"**/*(deleted)\"]\n",
+        )
+        .unwrap();
+        let (_, stdout) = run(dir.path(), &["--format", "json", "scan", "fs", "."]);
+        assert!(paths(&stdout).is_empty(), "{:?}", paths(&stdout));
+    }
+
+    #[test]
     fn deleted_sqlite_rows_and_wal_files_are_scanned() {
         let dir = tempdir().unwrap();
         let fixture = super::agent_hooks::fixture;

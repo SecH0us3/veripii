@@ -186,7 +186,7 @@ veripii models pack --binary target/release/veripii --weights weights.onnx --out
 
 | Format | What is scanned | Line number |
 | :--- | :--- | :--- |
-| ZIP, TAR, GZ (`.tar.gz`) | every file inside, nested archives too | line of the inner file |
+| ZIP, TAR, GZ (`.tar.gz`) | every file inside, nested archives too; in ZIP also older copies, unlisted entries, bytes outside the entries and comments | line of the inner file |
 | XLSX | cells of every sheet, shared strings, comments, pivot caches, properties | spreadsheet row |
 | ODS | cells of every sheet, cell comments, properties | spreadsheet row |
 | DOCX, PPTX, ODT, ODP | text, comments, form fields, properties, external links | paragraph or table row |
@@ -207,6 +207,13 @@ extract_containers = false
 **Limits** per file: nesting 3, 10,000 entries, 512 MB unpacked, compression 100:1 (always allowed up to 10 MB), and archives of up to 512 MB (in Git history mode, the history blob limit). Memory use grows with the unpacked size: plan for a few times that. Nothing is written to disk.
 
 Whatever cannot be read is counted as skipped, never reported as clean (`--fail-on-skipped` makes it fail the scan): `limit_depth`, `limit_entries`, `limit_size`, `limit_ratio`, `limit_time`, `encrypted`, `corrupt`, `unsupported`, `parser_panic`, `parser_crash`, `binary`, `deleted_rows`, `no_text`.
+
+**ZIP: data outside the listed entries.** The directory at the end of a ZIP file names each entry once, but the file can hold more:
+- an older copy of an entry with the same name (Python's `zipfile` in append mode writes one; other readers show only the last copy);
+- an entry that a rewritten directory no longer lists;
+- bytes appended after the end of the archive, such as a second archive.
+
+`veripii` reads these from the bytes that no listed entry covers and reports them as `export.zip!/people.csv (deleted)` or `export.zip!/(outside entries)`. Older copies identical to the live entry are not repeated. Other binary bytes outside the entries (signing blocks, tool indexes) are passed over. Comments of the archive and of its entries are scanned as `export.zip!/(comments)`. Office files are ZIP files too and are checked the same way. `zip -u` and `zip -d` (Info-ZIP) rewrite the whole archive and leave nothing behind. To leave such data out of the report, add `"**/*(deleted)"` and `"**/*(outside entries)"` to `exclude_paths`.
 
 **SQLite:** the file is read directly and no SQL is run. An encrypted database (or another format named `.db`/`.sqlite`) is skipped as `unsupported`.
 
