@@ -17,7 +17,8 @@ flowchart TD
 
     FORMAT -->|"Zip, Gzip, Tar"| ARCH["Archive entries<br/>ZIP, GZ, TAR"]
     FORMAT -->|"Zip holding OOXML<br/>or OpenDocument"| DOC["Office documents<br/>text, comments, properties"]
-    FORMAT -->|"Sqlite, Parquet"| TAB["Tables<br/>rows under column names"]
+    FORMAT -->|"Sqlite, Parquet"| TAB["Tables<br/>rows under column names,<br/>deleted SQLite rows too"]
+    FORMAT -->|"SqliteWal, SqliteJournal"| OLD["Old SQLite pages<br/>rows, each once"]
     FORMAT -->|"Pdf"| PDF["PDF pages<br/>in a child process"]
     FORMAT -->|"OtherDatabase"| UNS["Skipped: unsupported"]
 
@@ -28,6 +29,7 @@ flowchart TD
 
     DOC --> TEXT["Text units"]
     TAB --> TEXT
+    OLD --> TEXT
     PDF --> TEXT
 
     classDef quiet stroke:#8c959f,stroke-dasharray:4 3
@@ -35,6 +37,8 @@ flowchart TD
     class LS,UNS quiet
     class PDF child
 ```
+
+Deleted SQLite rows are read back from free blocks, unused gaps and free pages of the database (`container/sqlite_pages.rs`). A row is kept only when its value types fit the table and its text is valid; values still in live rows are left out by comparing hashes, never copies. `-wal` and `-journal` files are read as sets of old pages without a schema.
 
 A parser panic inside one file is caught (`catch_unwind`) and reported as `parser_panic`; the scan goes on. Code packages (`.jar`, `.whl`, `.apk` and similar) are not opened.
 
@@ -52,7 +56,7 @@ A parser panic inside one file is caught (`catch_unwind`) and reported as `parse
 | PDF reading time | 30 seconds per file | `limit_time` |
 | PDF reader memory (Linux) | 2 GB plus the file size | `parser_crash` |
 
-Other reasons: `encrypted`, `corrupt`, `unsupported`, `parser_panic`, `binary` (a value or entry that is not text), `deleted_rows` (SQLite free pages), `no_text` (PDF pages with pictures only).
+Other reasons: `encrypted`, `corrupt`, `unsupported`, `parser_panic`, `binary` (a value or entry that is not text), `deleted_rows` (text of large deleted SQLite rows in overflow pages), `no_text` (PDF pages with pictures only).
 
 ## The PDF child process
 

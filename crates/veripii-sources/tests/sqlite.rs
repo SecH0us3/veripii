@@ -137,11 +137,13 @@ fn what_cannot_be_read_is_reported() {
         skipped(found).into_iter().map(|(_, r)| r).collect()
     };
 
-    // Deleted rows stay in free pages, which are not read.
+    // The rows of a dropped table are read back from the free pages.
     let freed = fixture(include_str!("fixtures/freed.db.gz.b64"));
     let found = units("f.db", &freed);
-    assert_eq!(reasons(&found), ["deleted_rows"]);
+    assert!(reasons(&found).is_empty(), "{:?}", reasons(&found));
     assert_eq!(text_at(&found, "f.db!/t").0, "x\nkept\n");
+    // The dropped table had the same shape as `t`, so its rows are listed there.
+    assert!(text_at(&found, "f.db!/t (deleted)").0.contains("\n0000"));
 
     let db = main_db();
     assert!(reasons(&units("cut.db", &db[..600])).contains(&"corrupt".to_string()));
@@ -174,4 +176,131 @@ fn page_cycles_end() {
             .iter()
             .any(|(_, r)| r == "corrupt")
     );
+}
+
+/// The synthetic card of `generate_sqlite.py`: 4, fourteen digits of `n`, Luhn check digit.
+fn card(n: u64) -> String {
+    let digits = format!("4{n:014}");
+    let total: u32 = digits
+        .chars()
+        .rev()
+        .enumerate()
+        .map(|(i, c)| {
+            let v = c.to_digit(10).unwrap();
+            if i % 2 == 0 {
+                let d = v * 2;
+                if d > 9 { d - 9 } else { d }
+            } else {
+                v
+            }
+        })
+        .sum();
+    format!("{digits}{}", (10 - total % 10) % 10)
+}
+
+/// All text under addresses that contain `part`, joined.
+fn texts_with(units: &[ScanUnit], part: &str) -> String {
+    units
+        .iter()
+        .filter_map(|u| match u {
+            ScanUnit::Text {
+                location, content, ..
+            } if location.path.to_string_lossy().contains(part) => {
+                Some(String::from_utf8_lossy(content).into_owned())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+#[test]
+fn deleted_rows_are_read_back_once() {
+    let db = fixture(include_str!("fixtures/deleted.db.gz.b64"));
+    let found = units("app.db", &db);
+    let deleted = text_at(&found, "app.db!/people (deleted)");
+    assert_eq!(
+        deleted.1.as_deref(),
+        Some("id\tname\temail\tcard\tnote"),
+        "column names of the table"
+    );
+    // SQLite reuses some of the freed space at once: count only the deleted
+    // cards whose bytes are still in the file.
+    let left: Vec<u64> = (10..=100)
+        .step_by(10)
+        .chain(200..240)
+        .filter(|&n| db.windows(16).any(|w| w == card(n).as_bytes()))
+        .collect();
+    assert!(
+        left.len() >= 30,
+        "the fixture lost too much: {}",
+        left.len()
+    );
+    let back = left
+        .iter()
+        .filter(|&&n| deleted.0.contains(&card(n)))
+        .count();
+    assert!(
+        back * 10 >= left.len() * 9,
+        "only {back} of {} deleted cards found",
+        left.len()
+    );
+    // Live values are not repeated, and nothing else is made up.
+    let live = text_at(&found, "app.db!/people").0;
+    for line in deleted.0.lines().skip(1) {
+        for value in line.split('\t').filter(|v| v.len() == 16) {
+            assert!(!live.contains(value), "live value repeated: {line}");
+            let n: u64 = value[1..15].parse().unwrap();
+            assert_eq!(value, card(n), "made-up card: {line}");
+        }
+    }
+    assert!(skipped(&found).is_empty(), "{:?}", skipped(&found));
+}
+
+#[test]
+fn a_database_without_deletes_has_no_deleted_rows() {
+    let db = fixture(include_str!("fixtures/inserts.db.gz.b64"));
+    let found = units("app.db", &db);
+    assert!(texts_with(&found, "(deleted)").is_empty());
+    assert_eq!(text_at(&found, "app.db!/people").0.lines().count(), 501);
+}
+
+#[test]
+fn old_pages_in_wal_and_journal_files_are_read() {
+    let wal = fixture(include_str!("fixtures/wal.db-wal.gz.b64"));
+    let found = units("app.db-wal", &wal);
+    let rows = text_at(&found, "app.db-wal!/rows").0;
+    assert!(rows.contains(&card(999)), "{rows}");
+    // Each row once, though its page is in the log several times.
+    assert_eq!(rows.matches(&card(999)).count(), 1);
+    // The database itself never had row 999 written to it.
+    let db = fixture(include_str!("fixtures/wal.db.gz.b64"));
+    assert!(!texts_with(&units("app.db", &db), "app.db").contains(&card(999)));
+
+    let journal = fixture(include_str!("fixtures/persist.db-journal.gz.b64"));
+    let found = units("app.db-journal", &journal);
+    assert!(
+        text_at(&found, "app.db-journal!/rows")
+            .0
+            .contains(&card(777))
+    );
+    // Another file with a zeroed start is not taken for a journal.
+    assert!(texts_with(&units("notes.bin", &journal), "!/rows").is_empty());
+}
+
+#[test]
+fn damaged_wal_and_journal_files_end() {
+    let wal = fixture(include_str!("fixtures/wal.db-wal.gz.b64"));
+    for cut in [0, 16, 40, 600, wal.len() - 1] {
+        let _ = units("app.db-wal", &wal[..cut.min(wal.len())]);
+    }
+    let mut noisy = wal.clone();
+    for (i, b) in noisy.iter_mut().enumerate().skip(32) {
+        *b ^= (i * 131 % 251) as u8;
+    }
+    let _ = units("app.db-wal", &noisy);
+    let journal = fixture(include_str!("fixtures/persist.db-journal.gz.b64"));
+    for cut in [0, 100, 512, 700] {
+        let _ = units("app.db-journal", &journal[..cut.min(journal.len())]);
+    }
 }
