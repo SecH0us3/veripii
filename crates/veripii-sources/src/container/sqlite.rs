@@ -5,6 +5,7 @@
 //! Free pages (deleted rows) and `-wal` files are not read.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::Path;
 
 use veripii_core::ScanUnit;
@@ -494,6 +495,14 @@ fn one_line(text: &str) -> String {
     text.replace(['\n', '\r', '\t'], " ")
 }
 
+/// Appends a value with line breaks and tabs turned into spaces.
+fn push_line(text: &mut String, value: &str) {
+    text.extend(value.chars().map(|c| match c {
+        '\n' | '\r' | '\t' => ' ',
+        c => c,
+    }));
+}
+
 struct Table {
     name: String,
     root: usize,
@@ -614,12 +623,17 @@ impl Walker {
                         if table.columns.rowid == Some(index)
                             && let Some(rowid) = rowid
                         {
-                            text.push_str(&rowid.to_string());
+                            let _ = write!(text, "{rowid}");
                         }
                     }
-                    Value::Integer(n) => text.push_str(&n.to_string()),
-                    Value::Real(n) => text.push_str(&n.to_string()),
-                    Value::Text(raw) => text.push_str(&one_line(&decode(encoding, raw))),
+                    // Written in place: no copies of values outside `text`.
+                    Value::Integer(n) => {
+                        let _ = write!(text, "{n}");
+                    }
+                    Value::Real(n) => {
+                        let _ = write!(text, "{n}");
+                    }
+                    Value::Text(raw) => push_line(&mut text, &decode(encoding, raw)),
                     Value::Blob(raw) => {
                         if format_of(Path::new("blob"), raw).is_some() {
                             let name = format!("row-{line}-column-{}", index + 1);
@@ -627,7 +641,7 @@ impl Walker {
                         } else if raw.contains(&0) {
                             binary = true;
                         } else {
-                            text.push_str(&one_line(&String::from_utf8_lossy(raw)));
+                            push_line(&mut text, &decode(Encoding::Utf8, raw));
                         }
                     }
                 }
