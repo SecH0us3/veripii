@@ -10,6 +10,7 @@ flowchart LR
     PRECOMMIT["Developer: pre-commit framework<br/>scan git --mode staged"]
     PREPUSH["Developer: pre-push hook<br/>scan pre-push"]
     AGENT["Developer: Claude Code hook<br/>veripii hook"]
+    MCP["AI agent: MCP client<br/>veripii mcp"]
     PRERECEIVE["Git server: pre-receive hook<br/>scan pre-receive"]
     ACTION["CI: GitHub Action<br/>scan ci, PR comment"]
     GITLAB["CI: GitLab template<br/>scan ci, SARIF artifact"]
@@ -25,6 +26,7 @@ flowchart LR
     PREPUSH --> PUSH["GitPushSource<br/>refs from the hook input"]
     PRERECEIVE --> PUSH
     AGENT --> MEM["Units built in memory<br/>from the agent's event"]
+    MCP --> MEM
 
     FS --> ENGINE["ScanEngine"]
     GIT --> ENGINE
@@ -34,7 +36,7 @@ flowchart LR
 
     classDef input stroke:#1f6feb,stroke-width:2px
     classDef hub stroke:#1f6feb,stroke-width:3px
-    class CLI,PRECOMMIT,PREPUSH,AGENT,PRERECEIVE,ACTION,GITLAB,GITCMD input
+    class CLI,PRECOMMIT,PREPUSH,AGENT,MCP,PRERECEIVE,ACTION,GITLAB,GITCMD input
     class ENGINE hub
 ```
 
@@ -50,6 +52,7 @@ flowchart LR
 | `veripii scan pre-push` | `GitPushSource` with the refs Git passes on stdin | `templates/hooks/pre-push`, pre-commit framework |
 | `veripii scan pre-receive` | `GitPushSource` for incoming refs on the server | `templates/hooks/pre-receive` |
 | `veripii hook` | Units built from the agent's event | Claude Code (`veripii hook install --agent claude`) |
+| `veripii mcp` | Units built from a tool call: text (`StdinSource`), a file inside the project folder, or a patch (`units_from_patch`) | Any MCP client: Claude Code, Claude Desktop, Cursor, Codex |
 | `veripii rules`, `config`, `models`, `completions` | none: rule lists and self-tests, configuration check, verifier metadata, shell completion | People and CI setup |
 
 Git is read through the `git` command (`CliGitBackend`), not a library: it handles shallow and partial clones, LFS and every pack format. Blobs are read with one `git cat-file --batch` process and each blob is scanned once.
@@ -74,3 +77,24 @@ sequenceDiagram
 ```
 
 If the hook fails or times out, the installed entries ask Claude Code to block (`"onFailure": "block"`). Limits of this approach are listed in the README section "AI Agents".
+
+## The MCP server
+
+`veripii mcp` keeps one process and the loaded rules for the whole session. It shares the scanner with the hook (`crates/veripii-cli/src/scanner.rs`). The model decides whether to call it, so it helps an agent check data but does not guard anything.
+
+```mermaid
+sequenceDiagram
+    participant M as Model
+    participant C as MCP client
+    participant S as veripii mcp
+
+    C->>S: initialize (protocol version), stdin, one JSON message per line
+    S-->>C: version, tools capability, instructions
+    C->>S: tools/list
+    S-->>C: scan_text, scan_file, scan_diff, redact_text with input and output schemas
+    M->>C: call scan_file with path
+    C->>S: tools/call
+    Note over S: path resolved and links followed,<br/>refused outside the project folder,<br/>scanned like the hook reads a file
+    S-->>C: verdict, rule, place, line and column, never the value
+    C-->>M: result
+```

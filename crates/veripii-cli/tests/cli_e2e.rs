@@ -4796,3 +4796,308 @@ mod containers {
         assert_eq!(gitlab[0]["location"]["path"], "report.docx");
     }
 }
+
+mod mcp_server {
+    use std::io::Write;
+    use std::path::Path;
+    use std::process::Stdio;
+
+    use serde_json::{Value, json};
+    use tempfile::tempdir;
+
+    use super::veripii_cmd;
+
+    // Split so the self-scan does not report the test card.
+    const PAN: &str = concat!("45320151", "12830366");
+
+    /// Sends the lines, closes stdin, returns each reply line as JSON. No
+    /// stream may repeat the card or a part of it.
+    fn session(dir: &Path, lines: &[String]) -> Vec<Value> {
+        let mut child = veripii_cmd()
+            .current_dir(dir)
+            .args(["mcp"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        for line in lines {
+            stdin.write_all(line.as_bytes()).unwrap();
+            stdin.write_all(b"\n").unwrap();
+        }
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for part in [PAN, &PAN[..8], &PAN[8..]] {
+            assert!(
+                !stdout.contains(part) && !stderr.contains(part),
+                "card leaked"
+            );
+        }
+        stdout
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn request(id: u64, method: &str, params: Value) -> String {
+        json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string()
+    }
+
+    fn init() -> String {
+        request(
+            0,
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {},
+                   "clientInfo": {"name": "test", "version": "1"}}),
+        )
+    }
+
+    /// Calls one tool after the handshake and returns its result.
+    fn call(dir: &Path, tool: &str, arguments: Value) -> Value {
+        let replies = session(
+            dir,
+            &[
+                init(),
+                json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
+                request(
+                    1,
+                    "tools/call",
+                    json!({"name": tool, "arguments": arguments}),
+                ),
+            ],
+        );
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert_eq!(replies[1]["id"], 1);
+        let result = replies[1]["result"].clone();
+        // Clients without structured output read the same JSON as text.
+        if result["isError"] != true {
+            let text: Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(text, result["structuredContent"]);
+        }
+        result
+    }
+
+    #[test]
+    fn the_handshake_and_the_tool_list() {
+        let dir = tempdir().unwrap();
+        let replies = session(
+            dir.path(),
+            &[
+                init(),
+                json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
+                request(1, "ping", json!({})),
+                request(2, "tools/list", json!({})),
+                request(
+                    3,
+                    "initialize",
+                    json!({"protocolVersion": "1999-01-01", "capabilities": {}}),
+                ),
+            ],
+        );
+        assert_eq!(replies.len(), 4, "{replies:?}");
+        assert_eq!(replies[0]["id"], 0);
+        assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(replies[0]["result"]["serverInfo"]["name"], "veripii");
+        assert!(replies[0]["result"]["capabilities"]["tools"].is_object());
+        assert_eq!(replies[1]["result"], json!({}));
+        let tools: Vec<&str> = replies[2]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            tools,
+            ["scan_text", "scan_file", "scan_diff", "redact_text"]
+        );
+        for tool in replies[2]["result"]["tools"].as_array().unwrap() {
+            assert_eq!(tool["inputSchema"]["type"], "object");
+            assert_eq!(tool["outputSchema"]["type"], "object");
+            assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        }
+        // An unknown version gets the newest one this server knows.
+        assert_eq!(replies[3]["result"]["protocolVersion"], "2025-11-25");
+    }
+
+    #[test]
+    fn bad_requests_get_errors() {
+        let dir = tempdir().unwrap();
+        let replies = session(
+            dir.path(),
+            &[
+                "{not json".to_string(),
+                request(1, "no/such/method", json!({})),
+                request(
+                    2,
+                    "tools/call",
+                    json!({"name": "no_such_tool", "arguments": {}}),
+                ),
+                request(
+                    3,
+                    "tools/call",
+                    json!({"name": "scan_text", "arguments": {}}),
+                ),
+                json!({"jsonrpc": "2.0", "method": "notifications/cancelled"}).to_string(),
+            ],
+        );
+        assert_eq!(replies.len(), 4, "{replies:?}");
+        assert_eq!(replies[0]["error"]["code"], -32700);
+        assert_eq!(replies[0]["id"], Value::Null);
+        assert_eq!(replies[1]["error"]["code"], -32601);
+        assert_eq!(replies[2]["error"]["code"], -32602);
+        assert_eq!(replies[3]["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn text_is_scanned_without_repeating_values() {
+        let dir = tempdir().unwrap();
+        let result = call(
+            dir.path(),
+            "scan_text",
+            json!({"text": format!("hello\npay with {PAN} today\n")}),
+        );
+        let report = &result["structuredContent"];
+        assert_eq!(report["verdict"], "hard_block", "{report}");
+        let finding = &report["findings"][0];
+        assert_eq!(finding["rule_id"], "pci.pan");
+        assert_eq!(finding["line"], 2);
+        assert_eq!(finding["column"], 10);
+
+        let clean = call(dir.path(), "scan_text", json!({"text": "nothing here"}));
+        assert_eq!(clean["structuredContent"]["verdict"], "clean");
+        assert_eq!(clean["structuredContent"]["findings"], json!([]));
+    }
+
+    #[test]
+    fn text_is_redacted() {
+        let dir = tempdir().unwrap();
+        let result = call(
+            dir.path(),
+            "redact_text",
+            json!({"text": format!("first line\npay with {PAN} today\nlast")}),
+        );
+        let report = &result["structuredContent"];
+        assert_eq!(
+            report["redacted_text"],
+            "first line\npay with [veripii:pci.pan] today\nlast"
+        );
+        assert_eq!(report["findings"][0]["rule_id"], "pci.pan");
+
+        let clean = call(dir.path(), "redact_text", json!({"text": "plain"}));
+        assert_eq!(clean["structuredContent"]["redacted_text"], "plain");
+    }
+
+    #[test]
+    fn files_inside_the_project_are_scanned() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("memo.docx"), super::containers::docx()).unwrap();
+        std::fs::write(project.join("notes.txt"), "nothing\n").unwrap();
+        std::fs::write(dir.path().join("outside.txt"), format!("{PAN}\n")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside.txt"), project.join("link.txt"))
+            .unwrap();
+        std::fs::create_dir(project.join("sub")).unwrap();
+
+        let result = call(&project, "scan_file", json!({"path": "memo.docx"}));
+        let report = &result["structuredContent"];
+        assert_eq!(report["verdict"], "hard_block", "{report}");
+        assert_eq!(
+            report["findings"][0]["place"],
+            "memo.docx!/word/document.xml"
+        );
+
+        let clean = call(&project, "scan_file", json!({"path": "notes.txt"}));
+        assert_eq!(clean["structuredContent"]["verdict"], "clean");
+
+        for path in ["../outside.txt", "link.txt", "missing.txt", "sub"] {
+            let result = call(&project, "scan_file", json!({"path": path}));
+            assert_eq!(result["isError"], true, "{path}: {result}");
+        }
+        let absolute = dir.path().join("outside.txt");
+        let result = call(&project, "scan_file", json!({"path": absolute}));
+        assert_eq!(result["isError"], true);
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn what_cannot_be_read_is_unchecked() {
+        let dir = tempdir().unwrap();
+        let scan = super::agent_hooks::fixture(include_str!(
+            "../../veripii-sources/tests/fixtures/scan.pdf.gz.b64"
+        ));
+        std::fs::write(dir.path().join("scan.pdf"), scan).unwrap();
+        let result = call(dir.path(), "scan_file", json!({"path": "scan.pdf"}));
+        let report = &result["structuredContent"];
+        assert_eq!(report["verdict"], "unchecked", "{report}");
+        assert_eq!(report["skipped"][0]["reason"], "no_text");
+    }
+
+    #[test]
+    fn only_added_lines_of_a_diff_are_scanned() {
+        let dir = tempdir().unwrap();
+        let diff = format!(
+            "diff --git a/app/users.txt b/app/users.txt\n\
+             --- a/app/users.txt\n\
+             +++ b/app/users.txt\n\
+             @@ -1,3 +1,3 @@\n \
+             keep\n\
+             -old {PAN}\n\
+             +new {PAN}\n \
+             end\n"
+        );
+        let result = call(dir.path(), "scan_diff", json!({"diff": diff}));
+        let report = &result["structuredContent"];
+        assert_eq!(report["verdict"], "hard_block", "{report}");
+        let findings = report["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{report}");
+        assert_eq!(findings[0]["path"], "app/users.txt");
+        assert_eq!(findings[0]["line"], 2);
+
+        // Removed lines and context only.
+        let removed = format!(
+            "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,1 @@\n {PAN}\n-{PAN}\n"
+        );
+        let result = call(dir.path(), "scan_diff", json!({"diff": removed}));
+        assert_eq!(result["structuredContent"]["verdict"], "clean");
+
+        // A patch does not hold the contents of binary files.
+        let binary = "diff --git a/users.db b/users.db\nnew file mode 100644\n\
+                      Binary files /dev/null and b/users.db differ\n";
+        let result = call(dir.path(), "scan_diff", json!({"diff": binary}));
+        let report = &result["structuredContent"];
+        assert_eq!(report["verdict"], "unchecked", "{report}");
+        assert_eq!(report["skipped"][0]["place"], "users.db");
+        // Images are not scanned at all, as in a Git scan.
+        let image = "diff --git a/logo.png b/logo.png\n\
+                     Binary files /dev/null and b/logo.png differ\n";
+        let result = call(dir.path(), "scan_diff", json!({"diff": image}));
+        assert_eq!(result["structuredContent"]["verdict"], "clean");
+
+        let result = call(dir.path(), "scan_diff", json!({"diff": "just words"}));
+        assert_eq!(result["isError"], true);
+    }
+
+    #[test]
+    fn the_project_config_applies() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("veripii.toml"),
+            "[scan]\nexclude_paths = [\"fixtures/**\"]\n",
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("fixtures")).unwrap();
+        std::fs::write(dir.path().join("fixtures/cards.txt"), format!("{PAN}\n")).unwrap();
+        let result = call(
+            dir.path(),
+            "scan_file",
+            json!({"path": "fixtures/cards.txt"}),
+        );
+        assert_eq!(result["structuredContent"]["verdict"], "clean", "{result}");
+    }
+}

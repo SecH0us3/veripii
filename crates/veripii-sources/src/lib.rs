@@ -17,6 +17,7 @@ pub use container::pdf::{
 pub use fs::FsSource;
 pub use git::{
     CliGitBackend, GitBackend, GitDiffSource, GitHistorySource, GitPushSource, PushRemote,
+    units_from_patch,
 };
 pub use push::{PushUpdate, parse_pre_push, parse_pre_receive};
 pub use registry::DefaultSourceRegistry;

@@ -2,23 +2,15 @@
 //!
 //! Nothing written here may contain a matched value: answers go back to the model.
 
-use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use serde_json::{Map, Value, json};
-use veripii_core::{
-    Finding, NameEmailLineMode, NoopVerifier, PathIgnoreRule, ProgressEvent, ProgressSink,
-    ReportError, Reporter, ScanConfig, ScanEngine, ScanSummary, ScanUnit, Source, SourceError,
-    Verdict,
-};
-use veripii_sources::StdinSource;
 
-use crate::load_effective_rules;
+use crate::scanner::Scanner;
 
-const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const HOOK_COMMAND: &str = "veripii hook --agent claude";
 const HOOK_TIMEOUT_SECONDS: u64 = 10;
 /// Time for one PDF file inside the hook, well under `HOOK_TIMEOUT_SECONDS`.
@@ -29,199 +21,22 @@ const MIN_CLAUDE_VERSION: [u64; 3] = [2, 1, 295];
 
 /// Documents, archives and databases that often hold customer data but cannot be opened yet.
 /// Keynote files are not listed because `.key` is also a PEM key.
-const UNOPENED_EXTENSIONS: &[&str] = &[
+pub(crate) const UNOPENED_EXTENSIONS: &[&str] = &[
     "doc", "xls", "xlsb", "ppt", "pages", "numbers", "pst", "bz2", "xz", "zst", "7z", "rar", "jar",
     "mdb", "accdb", "dump", "bak", "avro", "orc",
 ];
 
-/// Containers with these documents, archives and tables are opened and judged
-/// by what is inside, so the `binary.*` rule for the file type itself is off.
-/// Database dumps and backups keep theirs: they cannot be opened.
-const BINARY_RULES_KEPT: &[&str] = &["binary.pg_dump", "binary.database_backup"];
-
 /// Opened when `extract_containers` is on; denied unread when it is off.
-const OPENED_EXTENSIONS: &[&str] = &[
+pub(crate) const OPENED_EXTENSIONS: &[&str] = &[
     "pdf", "docx", "docm", "xlsx", "xlsm", "pptx", "odt", "ods", "odp", "zip", "tar", "gz", "tgz",
     "sqlite", "sqlite3", "db", "parquet",
 ];
-const OPENED_MAGIC: &[&[u8]] = &[b"%PDF-", b"PK\x03\x04", b"SQLite format 3\0", b"PAR1"];
+pub(crate) const OPENED_MAGIC: &[&[u8]] = &[b"%PDF-", b"PK\x03\x04", b"SQLite format 3\0", b"PAR1"];
 
 /// Parts of a file that may stay unchecked: pictures and deleted rows. The
 /// agent reads pictures as pictures, which no hook checks anyway.
-const UNCHECKED_BUT_ALLOWED: &[&str] = &["binary", "no_text", "deleted_rows", "old_versions"];
-
-struct Scanner {
-    engine: ScanEngine,
-    config: ScanConfig,
-    extract_containers: bool,
-}
-
-/// Units already built in memory; the engine reads them once.
-struct Units(Mutex<Option<Vec<ScanUnit>>>);
-
-impl Source for Units {
-    fn name(&self) -> &'static str {
-        "agent-hook"
-    }
-
-    fn stream(
-        &self,
-    ) -> Result<Box<dyn Iterator<Item = Result<ScanUnit, SourceError>> + Send>, SourceError> {
-        let units = self
-            .0
-            .lock()
-            .ok()
-            .and_then(|mut u| u.take())
-            .ok_or_else(|| SourceError::Config("hook input was already consumed".to_string()))?;
-        Ok(Box::new(units.into_iter().map(Ok)))
-    }
-}
-
-struct NoProgress;
-impl ProgressSink for NoProgress {
-    fn emit(&self, _event: ProgressEvent) {}
-}
-
-/// A blocking finding: rule id, the place inside a document, line.
-type Found = (String, Option<String>, Option<u32>);
-
-#[derive(Default)]
-struct Collect(Vec<Found>);
-
-impl Reporter for Collect {
-    fn write_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
-        if finding.inline_allowed != Some(true)
-            && matches!(finding.verdict, Verdict::Block | Verdict::HardBlock)
-        {
-            // Inside a document the path names the part: `report.docx!/word/document.xml`.
-            let place = finding
-                .location
-                .container
-                .is_some()
-                .then(|| finding.location.path.display().to_string());
-            self.0
-                .push((finding.rule_id.clone(), place, finding.location.line));
-        }
-        Ok(())
-    }
-
-    fn finish(&mut self, _summary: &ScanSummary) -> Result<(), ReportError> {
-        Ok(())
-    }
-}
-
-struct Scan {
-    found: Vec<Found>,
-    /// Parts that were not read, as (place, reason).
-    skipped: Vec<(String, String)>,
-}
-
-impl Scan {
-    fn describe(&self) -> String {
-        let mut items: Vec<String> = Vec::new();
-        for (rule, place, line) in &self.found {
-            let item = match (place, line) {
-                (Some(place), Some(line)) => format!("{rule} ({place}, line {line})"),
-                (Some(place), None) => format!("{rule} ({place})"),
-                (None, Some(line)) => format!("{rule} (line {line})"),
-                (None, None) => rule.clone(),
-            };
-            if !items.contains(&item) {
-                items.push(item);
-            }
-        }
-        let more = items.len().saturating_sub(10);
-        items.truncate(10);
-        let mut text = items.join(", ");
-        if more > 0 {
-            text.push_str(&format!(" and {more} more"));
-        }
-        text
-    }
-}
-
-impl Scanner {
-    fn new(cwd: &Path, explicit_config: Option<&Path>) -> Result<Self, String> {
-        // The config belongs to the project the agent works in.
-        let project_config = cwd.join("veripii.toml");
-        let config_path = explicit_config
-            .map(Path::to_path_buf)
-            .or_else(|| project_config.exists().then_some(project_config));
-        let (file_cfg, _, rules) = load_effective_rules(config_path.as_deref())?;
-        let name_email_line = match file_cfg.scan.name_email_line.as_deref() {
-            Some("block") | None => NameEmailLineMode::Block,
-            Some("warn") => NameEmailLineMode::Warn,
-            Some("off") => NameEmailLineMode::Off,
-            Some(_) => return Err("invalid scan.name_email_line in config".to_string()),
-        };
-        let extract_containers = file_cfg.scan.extract_containers.unwrap_or(true);
-        let enabled_binary_rules = extract_containers.then(|| {
-            BINARY_RULES_KEPT
-                .iter()
-                .map(|r| r.to_string())
-                .collect::<HashSet<_>>()
-        });
-        let config = ScanConfig {
-            enabled_binary_rules,
-            exclude_paths: file_cfg.scan.exclude_paths,
-            custom_synthetic_values: file_cfg.allowlist.synthetic_values,
-            decode_base64: file_cfg.scan.decode_base64.unwrap_or(false),
-            builtin_path_ignores: file_cfg.scan.builtin_path_ignores.unwrap_or(true),
-            path_ignores: file_cfg
-                .scan
-                .path_ignores
-                .into_iter()
-                .map(|pi| PathIgnoreRule {
-                    paths: pi.paths,
-                    rules: pi.rules,
-                    reason: pi.reason,
-                })
-                .collect(),
-            name_email_line,
-            ..ScanConfig::default()
-        };
-        let engine = ScanEngine::new(rules.clone(), veripii_validators::default_validators())
-            .with_all_rules_context(&rules);
-        Ok(Self {
-            engine,
-            config,
-            extract_containers,
-        })
-    }
-
-    fn scan(&self, content: &[u8], name: &Path) -> Result<Scan, String> {
-        let units =
-            StdinSource::from_reader_with(content, name.to_path_buf(), self.extract_containers)
-                .map_err(|e| format!("cannot read input: {e}"))?;
-        let skipped = units
-            .iter()
-            .filter_map(|u| match u {
-                ScanUnit::Skipped { location, reason } => {
-                    Some((location.path.display().to_string(), reason.clone()))
-                }
-                _ => None,
-            })
-            .collect();
-        let mut collect = Collect::default();
-        let summary = self
-            .engine
-            .run(
-                &Units(Mutex::new(Some(units))),
-                &NoopVerifier,
-                &NoProgress,
-                &mut collect,
-                &self.config,
-            )
-            .map_err(|_| "scan failed".to_string())?;
-        if summary.scan_errors > 0 {
-            return Err("scan failed".to_string());
-        }
-        Ok(Scan {
-            found: collect.0,
-            skipped,
-        })
-    }
-}
+pub(crate) const UNCHECKED_BUT_ALLOWED: &[&str] =
+    &["binary", "no_text", "deleted_rows", "old_versions"];
 
 enum FileCheck {
     Allow,

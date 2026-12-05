@@ -1,0 +1,240 @@
+//! The scanner shared by the agent hook and the MCP server: rules loaded once,
+//! text and files scanned in memory, findings kept without their values.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Mutex;
+
+use veripii_core::{
+    Finding, NameEmailLineMode, NoopVerifier, PathIgnoreRule, ProgressEvent, ProgressSink,
+    ReportError, Reporter, ScanConfig, ScanEngine, ScanSummary, ScanUnit, Source, SourceError,
+    Verdict,
+};
+use veripii_sources::StdinSource;
+
+use crate::load_effective_rules;
+
+/// Containers with these documents, archives and tables are opened and judged
+/// by what is inside, so the `binary.*` rule for the file type itself is off.
+/// Database dumps and backups keep theirs: they cannot be opened.
+const BINARY_RULES_KEPT: &[&str] = &["binary.pg_dump", "binary.database_backup"];
+
+pub(crate) struct Scanner {
+    engine: ScanEngine,
+    config: ScanConfig,
+    pub(crate) extract_containers: bool,
+}
+
+/// Units already built in memory; the engine reads them once.
+struct Units(Mutex<Option<Vec<ScanUnit>>>);
+
+impl Source for Units {
+    fn name(&self) -> &'static str {
+        "agent-hook"
+    }
+
+    fn stream(
+        &self,
+    ) -> Result<Box<dyn Iterator<Item = Result<ScanUnit, SourceError>> + Send>, SourceError> {
+        let units = self
+            .0
+            .lock()
+            .ok()
+            .and_then(|mut u| u.take())
+            .ok_or_else(|| SourceError::Config("hook input was already consumed".to_string()))?;
+        Ok(Box::new(units.into_iter().map(Ok)))
+    }
+}
+
+struct NoProgress;
+impl ProgressSink for NoProgress {
+    fn emit(&self, _event: ProgressEvent) {}
+}
+
+/// A blocking finding: rule id, the place inside a document, line.
+pub(crate) type Found = (String, Option<String>, Option<u32>);
+
+/// A finding without its value.
+pub(crate) struct Hit {
+    pub(crate) rule_id: String,
+    pub(crate) category: String,
+    pub(crate) verdict: Verdict,
+    /// Inside a document, the part: `report.docx!/word/document.xml`.
+    pub(crate) place: Option<String>,
+    /// The file, for units that name one (a diff names several).
+    pub(crate) path: String,
+    pub(crate) line: Option<u32>,
+    /// 1-based byte column of the match in its line.
+    pub(crate) column: Option<u32>,
+    /// Length of the match in bytes.
+    pub(crate) length: usize,
+}
+
+impl Hit {
+    pub(crate) fn blocks(&self) -> bool {
+        matches!(self.verdict, Verdict::Block | Verdict::HardBlock)
+    }
+}
+
+#[derive(Default)]
+struct Collect(Vec<Hit>);
+
+impl Reporter for Collect {
+    fn write_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
+        if finding.inline_allowed != Some(true)
+            && matches!(
+                finding.verdict,
+                Verdict::Block | Verdict::HardBlock | Verdict::Warn
+            )
+        {
+            let place = finding
+                .location
+                .container
+                .is_some()
+                .then(|| finding.location.path.display().to_string());
+            self.0.push(Hit {
+                rule_id: finding.rule_id.clone(),
+                category: finding.category.0.to_string(),
+                verdict: finding.verdict,
+                place,
+                path: finding.location.path.display().to_string(),
+                line: finding.location.line,
+                column: finding.location.column,
+                length: finding.redacted.length,
+            });
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, _summary: &ScanSummary) -> Result<(), ReportError> {
+        Ok(())
+    }
+}
+
+pub(crate) struct Scan {
+    /// Blocking findings, as the hook reports them.
+    pub(crate) found: Vec<Found>,
+    /// Every finding that is not allowed, warnings included.
+    pub(crate) hits: Vec<Hit>,
+    /// Parts that were not read, as (place, reason).
+    pub(crate) skipped: Vec<(String, String)>,
+}
+
+impl Scan {
+    pub(crate) fn describe(&self) -> String {
+        let mut items: Vec<String> = Vec::new();
+        for (rule, place, line) in &self.found {
+            let item = match (place, line) {
+                (Some(place), Some(line)) => format!("{rule} ({place}, line {line})"),
+                (Some(place), None) => format!("{rule} ({place})"),
+                (None, Some(line)) => format!("{rule} (line {line})"),
+                (None, None) => rule.clone(),
+            };
+            if !items.contains(&item) {
+                items.push(item);
+            }
+        }
+        let more = items.len().saturating_sub(10);
+        items.truncate(10);
+        let mut text = items.join(", ");
+        if more > 0 {
+            text.push_str(&format!(" and {more} more"));
+        }
+        text
+    }
+}
+
+impl Scanner {
+    pub(crate) fn new(cwd: &Path, explicit_config: Option<&Path>) -> Result<Self, String> {
+        // The config belongs to the project the agent works in.
+        let project_config = cwd.join("veripii.toml");
+        let config_path = explicit_config
+            .map(Path::to_path_buf)
+            .or_else(|| project_config.exists().then_some(project_config));
+        let (file_cfg, _, rules) = load_effective_rules(config_path.as_deref())?;
+        let name_email_line = match file_cfg.scan.name_email_line.as_deref() {
+            Some("block") | None => NameEmailLineMode::Block,
+            Some("warn") => NameEmailLineMode::Warn,
+            Some("off") => NameEmailLineMode::Off,
+            Some(_) => return Err("invalid scan.name_email_line in config".to_string()),
+        };
+        let extract_containers = file_cfg.scan.extract_containers.unwrap_or(true);
+        let enabled_binary_rules = extract_containers.then(|| {
+            BINARY_RULES_KEPT
+                .iter()
+                .map(|r| r.to_string())
+                .collect::<HashSet<_>>()
+        });
+        let config = ScanConfig {
+            enabled_binary_rules,
+            exclude_paths: file_cfg.scan.exclude_paths,
+            custom_synthetic_values: file_cfg.allowlist.synthetic_values,
+            decode_base64: file_cfg.scan.decode_base64.unwrap_or(false),
+            builtin_path_ignores: file_cfg.scan.builtin_path_ignores.unwrap_or(true),
+            path_ignores: file_cfg
+                .scan
+                .path_ignores
+                .into_iter()
+                .map(|pi| PathIgnoreRule {
+                    paths: pi.paths,
+                    rules: pi.rules,
+                    reason: pi.reason,
+                })
+                .collect(),
+            name_email_line,
+            ..ScanConfig::default()
+        };
+        let engine = ScanEngine::new(rules.clone(), veripii_validators::default_validators())
+            .with_all_rules_context(&rules);
+        Ok(Self {
+            engine,
+            config,
+            extract_containers,
+        })
+    }
+
+    pub(crate) fn scan(&self, content: &[u8], name: &Path) -> Result<Scan, String> {
+        let units =
+            StdinSource::from_reader_with(content, name.to_path_buf(), self.extract_containers)
+                .map_err(|e| format!("cannot read input: {e}"))?;
+        self.scan_units(units)
+    }
+
+    /// Scans units built elsewhere, such as the files of a diff.
+    pub(crate) fn scan_units(&self, units: Vec<ScanUnit>) -> Result<Scan, String> {
+        let skipped = units
+            .iter()
+            .filter_map(|u| match u {
+                ScanUnit::Skipped { location, reason } => {
+                    Some((location.path.display().to_string(), reason.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut collect = Collect::default();
+        let summary = self
+            .engine
+            .run(
+                &Units(Mutex::new(Some(units))),
+                &NoopVerifier,
+                &NoProgress,
+                &mut collect,
+                &self.config,
+            )
+            .map_err(|_| "scan failed".to_string())?;
+        if summary.scan_errors > 0 {
+            return Err("scan failed".to_string());
+        }
+        let found = collect
+            .0
+            .iter()
+            .filter(|h| h.blocks())
+            .map(|h| (h.rule_id.clone(), h.place.clone(), h.line))
+            .collect();
+        Ok(Scan {
+            found,
+            hits: collect.0,
+            skipped,
+        })
+    }
+}

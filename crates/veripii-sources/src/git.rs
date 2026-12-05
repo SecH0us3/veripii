@@ -786,6 +786,17 @@ fn parse_numstat_z_binary_paths(raw: &[u8]) -> VecDeque<String> {
     out
 }
 
+/// Units of a unified diff given as text, without the repository it came
+/// from: the added lines of each file. Binary files are skipped as
+/// `binary`, since a patch does not hold their contents.
+pub fn units_from_patch(raw: &[u8]) -> Result<Vec<ScanUnit>, SourceError> {
+    parse_unified_diff_with_bins(raw, None, None, "", None, None, false, &|_| {
+        Err(SourceError::Config(
+            "a patch holds no file contents".to_string(),
+        ))
+    })
+}
+
 #[cfg(test)]
 fn parse_unified_diff(
     raw: &[u8],
@@ -1012,7 +1023,25 @@ fn parse_unified_diff_with_bins(
             if is_ignored_dir_or_file(&p) {
                 continue;
             }
-            let blob = resolve_new_blob(&rel)?;
+            let blob = match resolve_new_blob(&rel) {
+                Ok(blob) => blob,
+                // A patch on its own has no file contents to read.
+                Err(_) if path_oids.is_none() && blob_rev_prefix.is_empty() => {
+                    units.push(ScanUnit::Skipped {
+                        location: Location {
+                            path: p,
+                            line: None,
+                            column: None,
+                            commit_oid: commit_oid.map(String::from),
+                            is_binary: true,
+                            container: None,
+                        },
+                        reason: "binary".to_string(),
+                    });
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let mut found = classify_in_memory_blob(
                 p,
                 commit_oid.map(String::from),
