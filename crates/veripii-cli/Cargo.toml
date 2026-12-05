@@ -12,9 +12,11 @@ path = "src/main.rs"
 workspace = true
 
 [features]
-default = ["parquet"]
+default = ["parquet", "pdf"]
 # Reads Parquet files. Off: they are skipped as `unsupported`.
 parquet = ["veripii-sources/parquet"]
+# Reads text from PDF files. Off: they are skipped as `unsupported`.
+pdf = ["veripii-sources/pdf"]
 
 [dependencies]
 clap.workspace = true

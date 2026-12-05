@@ -368,6 +368,20 @@ enum ModelsAction {
 }
 
 fn main() -> ExitCode {
+    // The same binary reads PDF files in a child process (see `veripii-sources`).
+    #[cfg(feature = "pdf")]
+    {
+        if std::env::args_os().nth(1).as_deref()
+            == Some(std::ffi::OsStr::new(veripii_sources::PDF_WORKER_ARG))
+        {
+            std::panic::set_hook(Box::new(|_| {}));
+            return ExitCode::from(veripii_sources::run_pdf_worker() as u8);
+        }
+        if let Some(worker) = veripii_sources::PdfWorker::current_exe() {
+            veripii_sources::set_pdf_worker(worker);
+        }
+    }
+
     std::panic::set_hook(Box::new(|info| {
         let loc = info
             .location()
