@@ -5,6 +5,7 @@ pub mod ci;
 mod container;
 pub mod fs;
 pub mod git;
+pub mod image;
 pub mod push;
 pub mod registry;
 pub mod stdin;
@@ -19,6 +20,7 @@ pub use git::{
     CliGitBackend, GitBackend, GitDiffSource, GitHistorySource, GitPushSource, PushRemote,
     units_from_patch,
 };
+pub use image::ImageSource;
 pub use push::{PushUpdate, parse_pre_push, parse_pre_receive};
 pub use registry::DefaultSourceRegistry;
 pub use stdin::StdinSource;

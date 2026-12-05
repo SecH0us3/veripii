@@ -36,3 +36,6 @@ cfb.workspace = true
 tempfile.workspace = true
 base64.workspace = true
 flate2.workspace = true
+tar.workspace = true
+sha2.workspace = true
+hex.workspace = true

@@ -969,6 +969,7 @@ fn p2_3_readme_help_blocks_match_live_cli_output() {
         vec!["--help"],
         vec!["scan", "--help"],
         vec!["scan", "git", "--help"],
+        vec!["scan", "image", "--help"],
         vec!["models", "--help"],
     ] {
         let out = veripii_cmd().args(&args).output().unwrap();
@@ -4368,7 +4369,7 @@ mod containers {
 
     use super::veripii_cmd;
 
-    const PAN: &str = "4532015112830366";
+    pub(super) const PAN: &str = "4532015112830366";
 
     pub(super) fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -5871,6 +5872,123 @@ mod mcp_desktop {
         assert_eq!(
             parsed["mcp_servers"]["veripii"]["command"].as_str(),
             Some("veripii")
+        );
+    }
+}
+
+/// `scan image --input`: a container image saved to a file.
+mod container_images {
+    use std::path::Path;
+
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use tempfile::tempdir;
+
+    use super::containers::PAN;
+    use super::veripii_cmd;
+
+    const CONTACT: &str = "Owner: Jonathan Whitaker <jonathan.whitaker@example-corp.io>\n";
+
+    fn tar_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, data) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(data.len() as u64);
+            builder.append_data(&mut header, path, *data).unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    fn sha(data: &[u8]) -> String {
+        hex::encode(Sha256::digest(data))
+    }
+
+    /// An OCI image layout folder with these uncompressed layers.
+    fn image(root: &Path, layers: &[Vec<u8>]) {
+        let config = serde_json::to_vec(&json!({
+            "architecture": "amd64", "os": "linux", "config": {},
+            "rootfs": {"type": "layers",
+                       "diff_ids": layers.iter().map(|l| format!("sha256:{}", sha(l))).collect::<Vec<_>>()},
+        }))
+        .unwrap();
+        let manifest = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "config": {"digest": format!("sha256:{}", sha(&config)), "size": config.len()},
+            "layers": layers.iter().map(|l| json!({"digest": format!("sha256:{}", sha(l)), "size": l.len()})).collect::<Vec<_>>(),
+        }))
+        .unwrap();
+        let blobs = root.join("blobs/sha256");
+        std::fs::create_dir_all(&blobs).unwrap();
+        for blob in layers.iter().chain([&config, &manifest]) {
+            std::fs::write(blobs.join(sha(blob)), blob).unwrap();
+        }
+        let index = json!({"schemaVersion": 2, "manifests": [{
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": format!("sha256:{}", sha(&manifest)), "size": manifest.len()}]});
+        std::fs::write(root.join("index.json"), index.to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_card_deleted_by_a_later_layer_is_found() {
+        let dir = tempdir().unwrap();
+        let one = tar_of(&[
+            ("app/secret.txt", format!("card {PAN}\n").as_bytes()),
+            ("usr/share/doc/tool/README", CONTACT.as_bytes()),
+            ("app/team.txt", CONTACT.as_bytes()),
+        ]);
+        let two = tar_of(&[("app/.wh.secret.txt", b"")]);
+        image(dir.path(), &[one.clone(), two]);
+        let out = veripii_cmd()
+            .args(["--format", "json", "scan", "image", "--input"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains(PAN), "card leaked");
+        assert_eq!(out.status.code(), Some(1), "{stdout}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let paths: Vec<(String, String)> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                let path = f["location"]["path"].as_str().unwrap();
+                let inside = path.split_once("!/").unwrap().1.to_string();
+                (f["rule_id"].as_str().unwrap().to_string(), inside)
+            })
+            .collect();
+        let layer = &sha(&one)[..12];
+        assert!(
+            paths.contains(&(
+                "pci.pan".to_string(),
+                format!("{layer}/app/secret.txt (deleted)")
+            )),
+            "{paths:?}"
+        );
+        // Contacts in the documentation of installed software are not
+        // reported; the same line in the application is.
+        assert!(
+            paths.iter().any(|(_, p)| p.ends_with("app/team.txt")),
+            "{paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|(_, p)| p.contains("usr/share/doc")),
+            "{paths:?}"
+        );
+    }
+
+    #[test]
+    fn a_registry_reference_needs_a_saved_file() {
+        let out = veripii_cmd()
+            .args(["scan", "image", "ghcr.io/org/app:1.2"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("docker save") && stderr.contains("--input"),
+            "{stderr}"
         );
     }
 }
