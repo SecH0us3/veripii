@@ -10,6 +10,7 @@ mod parquet;
 #[cfg(feature = "pdf")]
 pub(crate) mod pdf;
 mod sqlite;
+mod sqlite_pages;
 
 use std::io::{Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -46,6 +47,10 @@ enum Format {
     Gzip,
     Tar,
     Sqlite,
+    /// A SQLite write-ahead log (`-wal`): recent page versions.
+    SqliteWal,
+    /// A SQLite rollback journal (`-journal`): old page versions.
+    SqliteJournal,
     Parquet,
     Pdf,
     /// Named like a SQLite database but without its header: encrypted or other.
@@ -72,6 +77,10 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
         Some(Format::Pdf)
     } else if head.starts_with(sqlite::MAGIC) {
         Some(Format::Sqlite)
+    } else if sqlite::WAL_MAGIC.iter().any(|m| head.starts_with(m)) {
+        Some(Format::SqliteWal)
+    } else if is_journal(path, head) {
+        Some(Format::SqliteJournal)
     } else if matches!(extension.as_str(), "db" | "sqlite" | "sqlite3") && head.contains(&0) {
         Some(Format::OtherDatabase)
     } else {
@@ -84,6 +93,18 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
 /// a PDF and lose its own scan.
 fn is_pdf(head: &[u8]) -> bool {
     head.starts_with(b"%PDF-")
+}
+
+/// A rollback journal is named `<database>-journal`. Its header is zeroed
+/// when the journal is kept after a commit (`journal_mode=PERSIST`).
+fn is_journal(path: &Path, head: &[u8]) -> bool {
+    let named = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with("-journal"));
+    named
+        && (head.starts_with(sqlite::JOURNAL_MAGIC)
+            || (head.len() >= 512 && head[..28].iter().all(|&b| b == 0)))
 }
 
 fn is_tar(head: &[u8]) -> bool {
@@ -258,6 +279,8 @@ impl Walker {
             Format::Gzip => self.gzip(path, bytes, depth),
             Format::Tar => self.tar(path, bytes, bytes.len() as u64, depth),
             Format::Sqlite => self.sqlite(path, bytes, depth),
+            Format::SqliteWal => self.sqlite_wal(path, bytes),
+            Format::SqliteJournal => self.sqlite_journal(path, bytes),
             #[cfg(feature = "parquet")]
             Format::Parquet => self.parquet(path, bytes, depth),
             #[cfg(not(feature = "parquet"))]

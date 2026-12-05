@@ -3959,7 +3959,7 @@ mod agent_hooks {
     }
 
     /// A fixture of `veripii-sources`: gzip, then base64.
-    fn fixture(encoded: &str) -> Vec<u8> {
+    pub(super) fn fixture(encoded: &str) -> Vec<u8> {
         use base64::Engine as _;
         use std::io::Read as _;
         let packed = base64::engine::general_purpose::STANDARD
@@ -4024,19 +4024,11 @@ mod agent_hooks {
         assert!(denied(&out), "{out:?}");
         assert!(reason(&out).contains("app.sqlite!/users"), "{out:?}");
 
-        // Deleted rows cannot be read yet: allowed, with a warning.
+        // Deleted rows are read too; these hold nothing personal.
         let freed = fixture(include_str!(
             "../../veripii-sources/tests/fixtures/freed.db.gz.b64"
         ));
-        let out = read("freed.db", &freed);
-        assert!(!denied(&out), "{out:?}");
-        assert!(
-            out.1["systemMessage"]
-                .as_str()
-                .unwrap()
-                .contains("deleted rows"),
-            "{out:?}"
-        );
+        assert_eq!(read("freed.db", &freed), (0, Value::Null));
 
         // A part that could not be checked denies the read.
         for (name, bytes) in [
@@ -4507,6 +4499,62 @@ mod containers {
         }
         file += &format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
         file.into_bytes()
+    }
+
+    #[test]
+    fn deleted_sqlite_rows_and_wal_files_are_scanned() {
+        let dir = tempdir().unwrap();
+        let fixture = super::agent_hooks::fixture;
+        std::fs::write(
+            dir.path().join("app.db"),
+            fixture(include_str!(
+                "../../veripii-sources/tests/fixtures/deleted.db.gz.b64"
+            )),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("cache.db-wal"),
+            fixture(include_str!(
+                "../../veripii-sources/tests/fixtures/wal.db-wal.gz.b64"
+            )),
+        )
+        .unwrap();
+        let paths = |stdout: &str| -> Vec<String> {
+            let report: Value = serde_json::from_str(stdout).unwrap();
+            report["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["rule_id"] == "pci.pan")
+                .map(|f| f["location"]["path"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let (_, stdout) = run(dir.path(), &["--format", "json", "scan", "fs", "."]);
+        let found = paths(&stdout);
+        assert!(
+            found
+                .iter()
+                .any(|p| p.ends_with("app.db!/people (deleted)")),
+            "{found:?}"
+        );
+        assert!(
+            found.iter().any(|p| p.ends_with("cache.db-wal!/rows")),
+            "{found:?}"
+        );
+
+        // Deleted rows can be left out of the report.
+        std::fs::write(
+            dir.path().join("veripii.toml"),
+            "[scan]\nexclude_paths = [\"**/*(deleted)\"]\n",
+        )
+        .unwrap();
+        let (_, stdout) = run(dir.path(), &["--format", "json", "scan", "fs", "."]);
+        let found = paths(&stdout);
+        assert!(!found.iter().any(|p| p.contains("(deleted)")), "{found:?}");
+        assert!(
+            found.iter().any(|p| p.ends_with("app.db!/people")),
+            "{found:?}"
+        );
     }
 
     #[cfg(feature = "pdf")]

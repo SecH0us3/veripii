@@ -2,24 +2,40 @@
 //! (<https://www.sqlite.org/fileformat2.html>). No SQL is executed.
 //!
 //! Every page is visited at most once, so damaged or hostile page links end.
-//! Free pages (deleted rows) and `-wal` files are not read.
+//! Deleted rows are read back from free blocks, unused gaps and free pages
+//! (see `sqlite_pages`), and old page versions from `-wal` and `-journal` files.
 
 use std::collections::HashSet;
+use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::hash::BuildHasher;
+use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
 
+use super::sqlite_pages::{
+    self, MAX_COLUMNS as MAX_RECORD_COLUMNS, NULL, Pattern, Recovered, Work, fits, header_offset,
+    kind_of, leaf_cells, leftovers, pattern_of,
+};
 use super::{CHUNK_BYTES, Reason, Walker, format_of, join, push_line};
 use crate::binary::{Utf16Encoding, decode_utf16_bytes};
 
 pub(super) const MAGIC: &[u8] = b"SQLite format 3\0";
+/// Write-ahead log, with big-endian or little-endian checksums.
+pub(super) const WAL_MAGIC: [&[u8]; 2] = [&[0x37, 0x7f, 0x06, 0x82], &[0x37, 0x7f, 0x06, 0x83]];
+/// Rollback journal header.
+pub(super) const JOURNAL_MAGIC: &[u8] = &[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+/// Values of live rows remembered to leave out their old copies; past this,
+/// copies may be reported twice.
+const MAX_LIVE_VALUES: usize = 4_000_000;
+/// Integers this large may be a card or an ID; smaller ones are counters.
+const LARGE_INTEGER: i64 = 100_000;
 
 /// Most columns `CREATE TABLE` can declare.
 const MAX_COLUMNS: usize = 32_767;
 
 #[derive(Clone, Copy)]
-enum Encoding {
+pub(super) enum Encoding {
     Utf8,
     Utf16(Utf16Encoding),
 }
@@ -33,12 +49,14 @@ struct Database<'a> {
     visited: Vec<bool>,
     /// Payload bytes that may still be copied: many cells can point at one record.
     budget: u64,
+    /// Table leaf pages seen by the last `walk`.
+    leaves: Vec<usize>,
 }
 
 /// Receives the rowid (if the table has one) and the record of a row.
 type RowVisitor<'a> = dyn FnMut(Option<i64>, &[u8]) -> Result<(), Reason> + 'a;
 
-enum Value<'a> {
+pub(super) enum Value<'a> {
     Null,
     Integer(i64),
     Real(f64),
@@ -46,7 +64,7 @@ enum Value<'a> {
     Blob(&'a [u8]),
 }
 
-fn be16(bytes: &[u8], at: usize) -> Result<usize, Reason> {
+pub(super) fn be16(bytes: &[u8], at: usize) -> Result<usize, Reason> {
     match bytes.get(at..at + 2) {
         Some(b) => Ok(usize::from(u16::from_be_bytes([b[0], b[1]]))),
         None => Err("corrupt"),
@@ -61,7 +79,7 @@ fn be32(bytes: &[u8], at: usize) -> Result<usize, Reason> {
 }
 
 /// SQLite's big-endian variable integer of up to nine bytes.
-fn varint(bytes: &[u8], at: &mut usize) -> Result<u64, Reason> {
+pub(super) fn varint(bytes: &[u8], at: &mut usize) -> Result<u64, Reason> {
     let mut value = 0u64;
     for i in 0..9 {
         let byte = *bytes.get(*at).ok_or("corrupt")?;
@@ -104,7 +122,42 @@ impl<'a> Database<'a> {
             encoding,
             visited: vec![false; bytes.len() / page_size + 1],
             budget,
+            leaves: Vec::new(),
         })
+    }
+
+    fn pages(&self) -> usize {
+        self.bytes.len() / self.page_size
+    }
+
+    /// A page as it is, without marking it used.
+    fn raw_page(&self, number: usize) -> Option<&'a [u8]> {
+        let start = number.checked_sub(1)?.checked_mul(self.page_size)?;
+        self.bytes.get(start..start + self.page_size)
+    }
+
+    /// Pages on the free list that no table uses, and whether each is a trunk
+    /// page (with how many leaf numbers it lists).
+    fn free_pages(&self) -> Vec<(usize, Option<usize>)> {
+        let mut out = Vec::new();
+        let mut seen = vec![false; self.pages() + 1];
+        let mut trunk = be32(self.bytes, 32).unwrap_or(0);
+        while let Some(page) = self.raw_page(trunk) {
+            if std::mem::replace(&mut seen[trunk], true) {
+                break;
+            }
+            let listed = be32(page, 4).unwrap_or(0).min((self.usable - 8) / 4);
+            out.push((trunk, Some(listed)));
+            for i in 0..listed {
+                let leaf = be32(page, 8 + 4 * i).unwrap_or(0);
+                if (1..=self.pages()).contains(&leaf) && !std::mem::replace(&mut seen[leaf], true) {
+                    out.push((leaf, None));
+                }
+            }
+            trunk = be32(page, 0).unwrap_or(0);
+        }
+        out.retain(|&(n, _)| !self.visited.get(n).copied().unwrap_or(true));
+        out
     }
 
     /// Marks a page as used and returns it.
@@ -189,6 +242,7 @@ impl<'a> Database<'a> {
             match kind {
                 // Table leaf: payload size, rowid, payload.
                 13 => {
+                    self.leaves.push(number);
                     for i in 0..cells {
                         let mut at = cell(i)?;
                         let length = varint(page, &mut at)?;
@@ -263,25 +317,30 @@ fn values(record: &[u8]) -> Result<Vec<Value<'_>>, Reason> {
         let end = body.checked_add(size).ok_or("corrupt")?;
         let raw = record.get(body..end).ok_or("corrupt")?;
         body = end;
-        let integer = || {
-            let sign = if raw.first().is_some_and(|b| b & 0x80 != 0) {
-                -1i64
-            } else {
-                0
-            };
-            raw.iter().fold(sign, |v, &b| (v << 8) | i64::from(b))
-        };
-        out.push(match kind {
-            0 => Value::Null,
-            1..=6 => Value::Integer(integer()),
-            7 => Value::Real(f64::from_bits(integer() as u64)),
-            8 => Value::Integer(0),
-            9 => Value::Integer(1),
-            n if n % 2 == 0 => Value::Blob(raw),
-            _ => Value::Text(raw),
-        });
+        out.push(value(kind, raw));
     }
     Ok(out)
+}
+
+/// The value of serial type `kind` stored in `raw` (which has the right size).
+pub(super) fn value(kind: u64, raw: &[u8]) -> Value<'_> {
+    let integer = || {
+        let sign = if raw.first().is_some_and(|b| b & 0x80 != 0) {
+            -1i64
+        } else {
+            0
+        };
+        raw.iter().fold(sign, |v, &b| (v << 8) | i64::from(b))
+    };
+    match kind {
+        0 => Value::Null,
+        1..=6 => Value::Integer(integer()),
+        7 => Value::Real(f64::from_bits(integer() as u64)),
+        8 => Value::Integer(0),
+        9 => Value::Integer(1),
+        n if n % 2 == 0 => Value::Blob(raw),
+        _ => Value::Text(raw),
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -495,14 +554,115 @@ struct Table {
     name: String,
     root: usize,
     columns: Columns,
+    /// Kinds of values seen per column in live rows.
+    pattern: Pattern,
+    /// Leaf pages of the table.
+    leaves: Vec<usize>,
+}
+
+/// Hashes of values in live rows (never the values), so that old copies of
+/// them are not reported as deleted data.
+struct Live {
+    seen: HashSet<u64>,
+    state: RandomState,
+}
+
+impl Live {
+    fn new() -> Self {
+        Self {
+            seen: HashSet::new(),
+            state: RandomState::new(),
+        }
+    }
+
+    fn key(&self, value: &Value) -> Option<u64> {
+        Some(match value {
+            Value::Null => return None,
+            Value::Integer(n) => self.state.hash_one((0u8, n)),
+            Value::Real(n) => self.state.hash_one((1u8, n.to_bits())),
+            Value::Text(raw) => self.state.hash_one((2u8, raw)),
+            Value::Blob(raw) => self.state.hash_one((3u8, raw)),
+        })
+    }
+
+    fn add(&mut self, value: &Value) {
+        if self.seen.len() < MAX_LIVE_VALUES
+            && let Some(key) = self.key(value)
+        {
+            self.seen.insert(key);
+        }
+    }
+
+    fn has(&self, value: &Value) -> bool {
+        self.key(value).is_some_and(|k| self.seen.contains(&k))
+    }
+}
+
+fn kind_bit(value: &Value) -> u8 {
+    match value {
+        Value::Null => NULL,
+        Value::Integer(_) => kind_of(1).unwrap_or(NULL),
+        Value::Real(_) => kind_of(7).unwrap_or(NULL),
+        Value::Text(_) => kind_of(13).unwrap_or(NULL),
+        Value::Blob(_) => kind_of(12).unwrap_or(NULL),
+    }
+}
+
+/// Whether a value could be personal data: text, bytes or a long number.
+fn worth_reporting(value: &Value) -> bool {
+    match value {
+        Value::Text(raw) | Value::Blob(raw) => !raw.is_empty(),
+        Value::Integer(n) => n.unsigned_abs() >= LARGE_INTEGER as u64,
+        Value::Null | Value::Real(_) => false,
+    }
+}
+
+/// One tab-separated line for a recovered row. Values in `live` are left
+/// empty; `None` when nothing worth reporting is left.
+fn recovered_line(
+    row: &Recovered,
+    encoding: Encoding,
+    rowid_column: Option<usize>,
+    live: Option<&Live>,
+) -> Option<Zeroizing<String>> {
+    let mut line = Zeroizing::new(String::new());
+    let mut worth = false;
+    for (index, value) in row.values.iter().enumerate() {
+        if index > 0 {
+            line.push('\t');
+        }
+        if live.is_some_and(|l| l.has(value)) {
+            continue;
+        }
+        worth |= worth_reporting(value);
+        match value {
+            Value::Null => {
+                if rowid_column == Some(index)
+                    && let Some(rowid) = row.rowid
+                {
+                    let _ = write!(line, "{rowid}");
+                }
+            }
+            Value::Integer(n) => {
+                let _ = write!(line, "{n}");
+            }
+            Value::Real(n) => {
+                let _ = write!(line, "{n}");
+            }
+            Value::Text(raw) => push_line(&mut line, &decode(encoding, raw)),
+            // Bytes with a zero are not text; archives in old cells are not opened.
+            Value::Blob(raw) if !raw.contains(&0) => {
+                push_line(&mut line, &decode(Encoding::Utf8, raw));
+            }
+            Value::Blob(_) => {}
+        }
+    }
+    worth.then_some(line)
 }
 
 impl Walker {
     pub(super) fn sqlite(&mut self, path: &Path, bytes: &[u8], depth: usize) -> Result<(), Reason> {
         let mut db = Database::open(bytes, self.bytes_left)?;
-        if be32(bytes, 36)? > 0 {
-            self.skip(path, "deleted_rows");
-        }
 
         // The schema table lists every other table.
         let schema_path = join(path, "sqlite_schema");
@@ -533,6 +693,8 @@ impl Walker {
                     name: one_line(&field(1)),
                     root: usize::try_from(root).map_err(|_| "corrupt")?,
                     columns: columns(&sql),
+                    pattern: Pattern::new(),
+                    leaves: Vec::new(),
                 });
             }
         }
@@ -540,12 +702,18 @@ impl Walker {
             self.rows(schema_path, std::mem::take(&mut *schema), None, 1);
         }
 
-        for table in tables {
+        let mut live = Live::new();
+        let mut complete = true;
+        for table in &mut tables {
             if !self.take_entry(path) {
+                complete = false;
                 break;
             }
             let address = join(path, &table.name);
-            if let Err(reason) = self.table(&mut db, &table, &address, depth) {
+            let walked = self.table(&mut db, table, &address, depth, &mut live);
+            table.leaves = std::mem::take(&mut db.leaves);
+            if let Err(reason) = walked {
+                complete = false;
                 let failed = if reason == "limit_size" {
                     path
                 } else {
@@ -554,6 +722,259 @@ impl Walker {
                 self.skip(failed, reason);
             }
         }
+        // Copies of live values would be reported as deleted when a table
+        // was not read to the end.
+        if complete && !self.exhausted {
+            self.deleted(&db, path, &tables, &live)?;
+        }
+        Ok(())
+    }
+
+    /// Rows that deleted or changed cells left in the database file.
+    fn deleted(
+        &mut self,
+        db: &Database,
+        path: &Path,
+        tables: &[Table],
+        live: &Live,
+    ) -> Result<(), Reason> {
+        let encoding = db.encoding;
+        let work = Work::for_bytes(db.bytes.len());
+        // One bucket per table, and one for rows that fit no single table.
+        let mut buckets: Vec<Vec<Recovered>> = tables.iter().map(|_| Vec::new()).collect();
+        let mut unknown: Vec<Recovered> = Vec::new();
+        for (index, table) in tables.iter().enumerate() {
+            let width = table.columns.names.len().max(table.pattern.len());
+            for &number in &table.leaves {
+                if let Some(page) = db.raw_page(number) {
+                    buckets[index].extend(leftovers(
+                        page,
+                        header_offset(number),
+                        &table.pattern,
+                        width.max(1),
+                        encoding,
+                        &work,
+                    ));
+                }
+            }
+        }
+
+        let mut overflow_left = false;
+        for (number, trunk) in db.free_pages() {
+            let Some(page) = db.raw_page(number) else {
+                continue;
+            };
+            let found = match trunk {
+                // A trunk page keeps old cells after its list of leaf pages.
+                Some(listed) => sqlite_pages::cells_in(
+                    page,
+                    8 + 4 * listed,
+                    page.len(),
+                    MAX_RECORD_COLUMNS,
+                    encoding,
+                    &work,
+                ),
+                None if page.first() == Some(&13) => {
+                    let mut cells = leaf_cells(page, 0, MAX_RECORD_COLUMNS, encoding, &work);
+                    let pattern = pattern_of(&cells);
+                    cells.extend(leftovers(
+                        page,
+                        0,
+                        &pattern,
+                        MAX_RECORD_COLUMNS,
+                        encoding,
+                        &work,
+                    ));
+                    cells
+                }
+                // Overflow pages of large deleted rows: text without its record.
+                None => {
+                    overflow_left |= page.first() == Some(&0) && page[4..].iter().any(|&b| b != 0);
+                    Vec::new()
+                }
+            };
+            for row in found {
+                let mut owners = tables.iter().enumerate().filter(|(_, t)| {
+                    if t.pattern.is_empty() {
+                        row.types.len() <= t.columns.names.len()
+                    } else {
+                        fits(&row.types, &t.pattern)
+                    }
+                });
+                match (owners.next(), owners.next()) {
+                    (Some((index, _)), None) => buckets[index].push(row),
+                    _ => unknown.push(row),
+                }
+            }
+        }
+        if overflow_left || work.exhausted() {
+            self.skip(path, "deleted_rows");
+        }
+
+        for (table, rows) in tables.iter().zip(&buckets) {
+            let header = table
+                .columns
+                .names
+                .iter()
+                .map(|n| one_line(n))
+                .collect::<Vec<_>>()
+                .join("\t");
+            let address = join(path, &format!("{} (deleted)", table.name));
+            self.recovered_rows(
+                address,
+                rows,
+                Some(&header),
+                table.columns.rowid,
+                live,
+                encoding,
+            )?;
+        }
+        self.recovered_rows(
+            join(path, "(deleted)"),
+            &unknown,
+            None,
+            None,
+            live,
+            encoding,
+        )
+    }
+
+    /// Scans recovered rows as a table under `address`; the same line twice is kept once.
+    fn recovered_rows(
+        &mut self,
+        address: PathBuf,
+        rows: &[Recovered],
+        header: Option<&str>,
+        rowid_column: Option<usize>,
+        live: &Live,
+        encoding: Encoding,
+    ) -> Result<(), Reason> {
+        let state = RandomState::new();
+        let mut lines = HashSet::new();
+        let mut text = Zeroizing::new(String::new());
+        if let Some(header) = header {
+            text.push_str(header);
+            text.push('\n');
+        }
+        let start = text.len();
+        for row in rows {
+            let Some(line) = recovered_line(row, encoding, rowid_column, Some(live)) else {
+                continue;
+            };
+            if lines.insert(state.hash_one(line.as_bytes())) {
+                self.charge(line.len() + 1)?;
+                text.push_str(&line);
+                text.push('\n');
+            }
+        }
+        if text.len() > start {
+            self.rows(address, std::mem::take(&mut *text), header, 1);
+        }
+        Ok(())
+    }
+
+    /// A write-ahead log: a 32-byte header, then frames of a 24-byte header
+    /// and one page each.
+    pub(super) fn sqlite_wal(&mut self, path: &Path, bytes: &[u8]) -> Result<(), Reason> {
+        let page_size = be32(bytes, 8)?;
+        if !(512..=65_536).contains(&page_size) || !page_size.is_power_of_two() {
+            return Err("corrupt");
+        }
+        let frames = bytes
+            .get(32..)
+            .unwrap_or_default()
+            .chunks_exact(24 + page_size)
+            .filter_map(|frame| Some((be32(frame, 0).ok()?, &frame[24..])));
+        self.old_pages(path, frames.collect())
+    }
+
+    /// A rollback journal: a header sector, then records of a page number,
+    /// the page and a checksum. A journal kept with `journal_mode=PERSIST`
+    /// has its header zeroed; then the sizes are guessed from the records.
+    pub(super) fn sqlite_journal(&mut self, path: &Path, bytes: &[u8]) -> Result<(), Reason> {
+        let sizes: Vec<(usize, usize)> = if bytes.starts_with(JOURNAL_MAGIC) {
+            vec![(be32(bytes, 20)?.max(512), be32(bytes, 24)?)]
+        } else {
+            let powers = (9..=16).map(|p| 1usize << p);
+            powers
+                .clone()
+                .flat_map(|sector| powers.clone().map(move |page| (sector, page)))
+                .collect()
+        };
+        let first_page = |sector: usize, page: usize| -> Option<()> {
+            let number = be32(bytes, sector).ok()?;
+            let kind = *bytes.get(sector + 4 + header_offset(number))?;
+            ((1..=1 << 31).contains(&number)
+                && matches!(kind, 2 | 5 | 10 | 13)
+                && bytes.len() >= sector + page + 8)
+                .then_some(())
+        };
+        let Some((sector, page_size)) = sizes
+            .into_iter()
+            .filter(|&(_, p)| (512..=65_536).contains(&p) && p.is_power_of_two())
+            .find(|&(s, p)| first_page(s, p).is_some())
+        else {
+            return Err("corrupt");
+        };
+        let records = bytes[sector..]
+            .chunks_exact(page_size + 8)
+            .filter_map(|record| Some((be32(record, 0).ok()?, &record[4..4 + page_size])));
+        self.old_pages(path, records.collect())
+    }
+
+    /// Rows of old copies of pages, without a schema: no column names. Each
+    /// row is reported once, however many copies of its page there are.
+    fn old_pages(&mut self, path: &Path, pages: Vec<(usize, &[u8])>) -> Result<(), Reason> {
+        // The first page tells the text encoding.
+        let encoding = pages
+            .iter()
+            .find(|(number, page)| *number == 1 && page.starts_with(MAGIC))
+            .and_then(|(_, page)| be32(page, 56).ok())
+            .map_or(Encoding::Utf8, |e| match e {
+                2 => Encoding::Utf16(Utf16Encoding::Le),
+                3 => Encoding::Utf16(Utf16Encoding::Be),
+                _ => Encoding::Utf8,
+            });
+        let total: usize = pages.iter().map(|(_, p)| p.len()).sum();
+        let work = Work::for_bytes(total);
+        let state = RandomState::new();
+        let mut lines = HashSet::new();
+        let mut text = Zeroizing::new(String::new());
+        let (mut first, mut count) = (1u32, 0u32);
+        for (number, page) in pages {
+            let header = header_offset(number);
+            let mut cells = leaf_cells(page, header, MAX_RECORD_COLUMNS, encoding, &work);
+            let pattern = pattern_of(&cells);
+            cells.extend(leftovers(
+                page,
+                header,
+                &pattern,
+                MAX_RECORD_COLUMNS,
+                encoding,
+                &work,
+            ));
+            for row in &cells {
+                let Some(line) = recovered_line(row, encoding, None, None) else {
+                    continue;
+                };
+                if lines.insert(state.hash_one(line.as_bytes())) {
+                    self.charge(line.len() + 1)?;
+                    text.push_str(&line);
+                    text.push('\n');
+                    count = count.saturating_add(1);
+                    if text.len() >= CHUNK_BYTES {
+                        self.rows(join(path, "rows"), std::mem::take(&mut *text), None, first);
+                        first = count.saturating_add(1);
+                    }
+                }
+            }
+        }
+        if !text.is_empty() {
+            self.rows(join(path, "rows"), std::mem::take(&mut *text), None, first);
+        }
+        if work.exhausted() {
+            self.skip(path, "deleted_rows");
+        }
         Ok(())
     }
 
@@ -561,9 +982,10 @@ impl Walker {
     fn table(
         &mut self,
         db: &mut Database,
-        table: &Table,
+        table: &mut Table,
         address: &Path,
         depth: usize,
+        live: &mut Live,
     ) -> Result<(), Reason> {
         let header = table
             .columns
@@ -579,11 +1001,17 @@ impl Walker {
         let mut binary = false;
         let mut attachments = Vec::new();
         let encoding = db.encoding;
+        let pattern = &mut table.pattern;
 
         let walked = db.walk(table.root, &mut |rowid, record| {
             let start = text.len();
             line = line.saturating_add(1);
             for (index, value) in values(record)?.into_iter().enumerate() {
+                if index == pattern.len() {
+                    pattern.push(NULL);
+                }
+                pattern[index] |= kind_bit(&value);
+                live.add(&value);
                 if index > 0 {
                     text.push('\t');
                 }
