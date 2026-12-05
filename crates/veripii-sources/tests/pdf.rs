@@ -256,6 +256,18 @@ fn hostile_files_lose_only_themselves() {
     assert!(!skipped(&found).is_empty() || !texts(&found).is_empty());
 }
 
+#[test]
+fn text_that_mentions_the_pdf_header_is_still_text() {
+    let card = concat!("45320151", "12830366");
+    let notes = format!("A PDF starts with %PDF-1.7 in its header.\ncard {card}\n");
+    let found = units("notes.md", notes.as_bytes());
+    assert!(skipped(&found).is_empty(), "{:?}", skipped(&found));
+    assert!(found.iter().any(|u| matches!(
+        u,
+        ScanUnit::Text { content, .. } if content == notes.as_bytes()
+    )));
+}
+
 #[cfg(not(feature = "pdf"))]
 #[test]
 fn without_the_pdf_feature_files_are_skipped() {

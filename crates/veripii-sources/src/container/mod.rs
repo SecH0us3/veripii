@@ -79,11 +79,11 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
     }
 }
 
-/// Readers accept a header anywhere in the first kilobyte.
+/// Only a header at the very start: readers accept one anywhere in the
+/// first kilobyte, but then a text file that mentions it would be taken for
+/// a PDF and lose its own scan.
 fn is_pdf(head: &[u8]) -> bool {
-    head[..head.len().min(1024)]
-        .windows(5)
-        .any(|window| window == b"%PDF-")
+    head.starts_with(b"%PDF-")
 }
 
 fn is_tar(head: &[u8]) -> bool {
