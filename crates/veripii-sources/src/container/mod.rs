@@ -5,6 +5,7 @@
 //! archive headers are not trusted. Whatever cannot be read becomes `Skipped`.
 
 mod office;
+mod ole;
 #[cfg(feature = "parquet")]
 mod parquet;
 #[cfg(feature = "pdf")]
@@ -54,6 +55,8 @@ enum Format {
     SqliteJournal,
     Parquet,
     Pdf,
+    /// An OLE compound file inside an office file or archive (`oleObject1.bin`).
+    Ole,
     /// Named like a SQLite database but without its header: encrypted or other.
     OtherDatabase,
 }
@@ -243,7 +246,11 @@ impl Walker {
 
     /// A file found inside a container: open it again or scan it as it is.
     fn entry(&mut self, path: PathBuf, mut data: Zeroizing<Vec<u8>>, depth: usize) {
-        match format_of(&path, &data) {
+        // Compound files are opened only inside a container: on their own
+        // they are old `.doc`, `.xls`, `.msi` and similar, which are not read.
+        let format =
+            format_of(&path, &data).or_else(|| data.starts_with(ole::MAGIC).then_some(Format::Ole));
+        match format {
             Some(format) => {
                 self.artifact(&path, &data);
                 self.open(format, &path, &data, depth + 1);
@@ -290,6 +297,7 @@ impl Walker {
             Format::Pdf => self.pdf(path, bytes),
             #[cfg(not(feature = "pdf"))]
             Format::Pdf => Err("unsupported"),
+            Format::Ole => self.ole(path, bytes, depth),
             Format::OtherDatabase => Err("unsupported"),
         }));
         match parsed {

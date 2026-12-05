@@ -16,7 +16,7 @@ flowchart TD
     ART --> FORMAT{"Format"}
 
     FORMAT -->|"Zip, Gzip, Tar"| ARCH["Archive entries<br/>ZIP, GZ, TAR,<br/>hidden ZIP data too"]
-    FORMAT -->|"Zip holding OOXML<br/>or OpenDocument"| DOC["Office documents<br/>text, comments, properties"]
+    FORMAT -->|"Zip holding OOXML<br/>or OpenDocument"| DOC["Office documents<br/>text, comments, properties,<br/>deleted and hidden text"]
     FORMAT -->|"Sqlite, Parquet"| TAB["Tables<br/>rows under column names,<br/>deleted SQLite rows too"]
     FORMAT -->|"SqliteWal, SqliteJournal"| OLD["Old SQLite pages<br/>rows, each once"]
     FORMAT -->|"Pdf"| PDF["PDF pages<br/>in a child process"]
@@ -37,6 +37,8 @@ flowchart TD
     class LS,UNS quiet
     class PDF child
 ```
+
+Office text that a reader does not see (deleted revisions, hidden runs, hidden sheets) is kept in separate units with `(deleted)` or `(hidden)` in the address (`container/office.rs`). An OLE compound file found inside a container (`Ole`, never a top-level `.doc` or `.xls`) is opened with the `cfb` crate (`container/ole.rs`): an inserted file (`\x01Ole10Native`) or a whole document (`Package`, `CONTENTS`) goes back to the entry step; other streams are skipped as `binary`.
 
 In a ZIP file, the bytes that no listed entry or directory record covers are searched for local entry headers (older copies with the same name, unlisted entries); what is left, when it is text or another container, is read as a piece outside the entries (`container/zip_hidden.rs`). Archive and entry comments become one text unit.
 

@@ -4009,6 +4009,22 @@ mod agent_hooks {
             reason(&out).contains("report.docx!/word/document.xml"),
             "{out:?}"
         );
+
+        // A deleted revision and a file inside an embedded object are named as such.
+        let deleted = super::containers::zip_of(&[(
+            "word/document.xml",
+            format!(
+                "<w:document><w:p><w:del><w:r><w:delText>{}</w:delText></w:r></w:del></w:p></w:document>",
+                PAN
+            )
+            .as_bytes(),
+        )]);
+        let out = read("revised.docx", &deleted);
+        assert!(denied(&out), "{out:?}");
+        assert!(
+            reason(&out).contains("revised.docx!/word/document.xml (deleted)"),
+            "{out:?}"
+        );
         let card_zip =
             super::containers::zip_of(&[("dump/users.csv", format!("card\n{PAN}\n").as_bytes())]);
         let out = read("export.zip", &card_zip);
@@ -4499,6 +4515,55 @@ mod containers {
         }
         file += &format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
         file.into_bytes()
+    }
+
+    #[test]
+    fn files_inside_embedded_objects_are_scanned() {
+        let dir = tempdir().unwrap();
+        // A compound file with an inserted CSV, as Word keeps it.
+        let csv = format!("name,card\nAnn,{PAN}\n");
+        let mut body = 2u16.to_le_bytes().to_vec();
+        body.extend(b"people.csv\0C:\\people.csv\0\0\0\x03\0");
+        body.extend(4u32.to_le_bytes());
+        body.extend(b"tmp\0");
+        body.extend((csv.len() as u32).to_le_bytes());
+        body.extend(csv.as_bytes());
+        let mut native = (body.len() as u32).to_le_bytes().to_vec();
+        native.extend(body);
+        let mut object = cfb::CompoundFile::create(std::io::Cursor::new(Vec::new())).unwrap();
+        object
+            .create_stream("/\u{1}Ole10Native")
+            .unwrap()
+            .write_all(&native)
+            .unwrap();
+        object.flush().unwrap();
+        let object = object.into_inner().into_inner();
+        std::fs::write(
+            dir.path().join("memo.docx"),
+            zip_of(&[
+                (
+                    "word/document.xml",
+                    b"<w:document><w:p><w:r><w:t>memo</w:t></w:r></w:p></w:document>",
+                ),
+                ("word/embeddings/oleObject1.bin", &object),
+            ]),
+        )
+        .unwrap();
+        let (_, stdout) = run(dir.path(), &["--format", "json", "scan", "fs", "."]);
+        let report: Value = serde_json::from_str(&stdout).unwrap();
+        let paths: Vec<&str> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["rule_id"] == "pci.pan")
+            .map(|f| f["location"]["path"].as_str().unwrap())
+            .collect();
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.ends_with("memo.docx!/word/embeddings/oleObject1.bin!/people.csv")),
+            "{paths:?}"
+        );
     }
 
     #[test]

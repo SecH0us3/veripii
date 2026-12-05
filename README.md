@@ -187,9 +187,10 @@ veripii models pack --binary target/release/veripii --weights weights.onnx --out
 | Format | What is scanned | Line number |
 | :--- | :--- | :--- |
 | ZIP, TAR, GZ (`.tar.gz`) | every file inside, nested archives too; in ZIP also older copies, unlisted entries, bytes outside the entries and comments | line of the inner file |
-| XLSX | cells of every sheet, shared strings, comments, pivot caches, properties | spreadsheet row |
+| XLSX | cells of every sheet (hidden ones too), shared strings, comments, pivot caches, defined names, external link caches, properties | spreadsheet row |
 | ODS | cells of every sheet, cell comments, properties | spreadsheet row |
-| DOCX, PPTX, ODT, ODP | text, comments, form fields, properties, external links | paragraph or table row |
+| DOCX, PPTX, ODT, ODP | text (deleted revisions and hidden text too), comments, form fields, alternative text of pictures, properties, external links | paragraph or table row |
+| Embedded objects (`oleObject1.bin` in DOCX, XLSX, PPTX) | the file inserted as an object, or the whole document inside it | line of the inner file |
 | SQLite | rows of every table (also `WITHOUT ROWID`), text blobs, archives stored in blobs, the schema, deleted rows still in the file | 1 for the column names, then one per row |
 | SQLite `-wal`, `-journal` | rows in the old and recent page versions these files keep | one per row |
 | Parquet | rows of every row group, nested lists, structs and maps, text binary values, archives stored in values | 1 for the column names, then one per row |
@@ -207,6 +208,8 @@ extract_containers = false
 **Limits** per file: nesting 3, 10,000 entries, 512 MB unpacked, compression 100:1 (always allowed up to 10 MB), and archives of up to 512 MB (in Git history mode, the history blob limit). Memory use grows with the unpacked size: plan for a few times that. Nothing is written to disk.
 
 Whatever cannot be read is counted as skipped, never reported as clean (`--fail-on-skipped` makes it fail the scan): `limit_depth`, `limit_entries`, `limit_size`, `limit_ratio`, `limit_time`, `encrypted`, `corrupt`, `unsupported`, `parser_panic`, `parser_crash`, `binary`, `deleted_rows`, `no_text`.
+
+**Office files: text a reader does not see.** Deleted revisions of tracked changes (Word, OpenDocument) and text formatted as hidden in Word stay in the file. They are scanned apart from the visible text, as `memo.docx!/word/document.xml (deleted)` and `… (hidden)`, so the address tells why the value is not on the page. A hidden or very hidden sheet is addressed as `book.xlsx!/Salaries (hidden)`. Hidden rows and columns are read with their sheet. An object inserted into a document (`word/embeddings/oleObject1.bin`) is opened: the file it holds is scanned as `memo.docx!/word/embeddings/oleObject1.bin!/people.csv`. An embedded old `.xls` or `.doc` and macros (`vbaProject.bin`) are not read and are skipped as `binary`; so is an object that cannot be opened.
 
 **ZIP: data outside the listed entries.** The directory at the end of a ZIP file names each entry once, but the file can hold more:
 - an older copy of an entry with the same name (Python's `zipfile` in append mode writes one; other readers show only the last copy);
@@ -285,7 +288,7 @@ The project scope writes `.claude/settings.json`, which is usually committed. Ev
 | A tool returns output | every string in the output | the lines are hidden before the model sees them |
 
 * `WARN` findings pass. `veripii:allow` works. `veripii.toml` is read from the project directory.
-* Documents, archives and databases that `veripii` can open (see [Archives, Office Files and Databases](#archives-office-files-and-databases)) are checked by what is inside them. A finding names the place, such as `report.pdf!/page-2, line 5`, never the value. If a part cannot be checked (`encrypted`, `corrupt`, `limit_*`, `parser_crash` and similar), reading the file is denied. Pictures inside a document, PDF pages without text and large deleted SQLite rows (`deleted_rows`) are not checked; the read is allowed with a warning. A PDF file gets 5 seconds instead of 30.
+* Documents, archives and databases that `veripii` can open (see [Archives, Office Files and Databases](#archives-office-files-and-databases)) are checked by what is inside them. A finding names the place, such as `report.pdf!/page-2, line 5`, never the value. If a part cannot be checked (`encrypted`, `corrupt`, `limit_*`, `parser_crash` and similar), reading the file is denied. Pictures inside a document, embedded old `.xls`/`.doc` objects and macros, PDF pages without text and large deleted SQLite rows (`deleted_rows`) are not checked; the read is allowed with a warning. A PDF file gets 5 seconds instead of 30.
 * Formats `veripii` cannot open yet (`.doc`, `.xls`, `.ppt`, 7z, RAR, `.pst`, Access, database dumps and backups, and similar) are denied. So is every document, archive and database when `extract_containers = false`.
 * Files over 10 MB are denied. Images and other binary files are allowed with a warning.
 * If the hook fails or times out, `"onFailure": "block"` in the installed entries stops the prompt or tool call. Older Claude Code versions ignore it and let the action through.
