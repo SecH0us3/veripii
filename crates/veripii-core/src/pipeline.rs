@@ -284,13 +284,17 @@ impl ScanEngine {
         });
 
         const PARALLEL_BATCH_SIZE: usize = 32;
+        // Scanning needs memory in proportion to the units in flight; archives
+        // can hand over many large ones at once.
+        const PARALLEL_BATCH_BYTES: usize = 64 * 1024 * 1024;
         let mut iter = source.stream()?;
         let mut batch: Vec<ScanUnit> = Vec::with_capacity(PARALLEL_BATCH_SIZE);
         let mut candidate_mask = vec![false; self.rules.len()];
 
         loop {
             batch.clear();
-            while batch.len() < PARALLEL_BATCH_SIZE {
+            let mut batch_bytes = 0usize;
+            while batch.len() < PARALLEL_BATCH_SIZE && batch_bytes < PARALLEL_BATCH_BYTES {
                 let Some(unit_res) = iter.next() else {
                     break;
                 };
@@ -302,22 +306,30 @@ impl ScanEngine {
                         continue;
                     }
                 };
-                let unit_path = match &unit {
-                    ScanUnit::BinaryArtifact { location, .. } => &location.path,
-                    ScanUnit::Text { location, .. } => &location.path,
-                    ScanUnit::GitMessage { location, .. } => &location.path,
-                    ScanUnit::DiffLines { location, .. } => &location.path,
-                    ScanUnit::Skipped { location, .. } => &location.path,
+                let unit_location = match &unit {
+                    ScanUnit::BinaryArtifact { location, .. }
+                    | ScanUnit::Text { location, .. }
+                    | ScanUnit::GitMessage { location, .. }
+                    | ScanUnit::DiffLines { location, .. }
+                    | ScanUnit::Skipped { location, .. } => location,
                 };
+                let unit_path = &unit_location.path;
                 if let Some(ref set) = exclude_set {
-                    let norm = normalize_path_for_glob(unit_path);
-                    if set.is_match(unit_path) || set.is_match(&norm) {
+                    let excluded = |path: &Path| {
+                        set.is_match(path) || set.is_match(normalize_path_for_glob(path))
+                    };
+                    if excluded(unit_path)
+                        || unit_location.container.as_deref().is_some_and(excluded)
+                    {
                         continue;
                     }
                 }
                 if let ScanUnit::Skipped { reason, .. } = &unit {
                     summary.record_skipped(reason);
                     continue;
+                }
+                if let ScanUnit::Text { content, .. } = &unit {
+                    batch_bytes += content.len();
                 }
                 batch.push(unit);
             }
@@ -954,6 +966,7 @@ impl ScanEngine {
                         if !config.no_path_ignores
                             && let Some((reason, _)) = match_path_ignore(
                                 &location.path,
+                                location.container.as_deref(),
                                 &rule.id,
                                 config.builtin_path_ignores,
                                 path_ignores,
@@ -1066,6 +1079,7 @@ impl ScanEngine {
                 if !config.no_path_ignores
                     && let Some((reason, track_bulk_email)) = match_path_ignore(
                         &location.path,
+                        location.container.as_deref(),
                         &rule.id,
                         config.builtin_path_ignores,
                         path_ignores,
@@ -1571,6 +1585,7 @@ fn make_location(base: &Location, line_no: u32, col: usize) -> Location {
         column: Some(col as u32),
         commit_oid: base.commit_oid.clone(),
         is_binary: false,
+        container: base.container.clone(),
     }
 }
 
@@ -2018,6 +2033,7 @@ fn build_compiled_path_ignores(
 
 fn match_path_ignore<'a>(
     path: &Path,
+    container: Option<&Path>,
     rule_id: &str,
     builtin_enabled: bool,
     custom: &'a [CompiledPathIgnore],
@@ -2030,7 +2046,11 @@ fn match_path_ignore<'a>(
         }
         let matched = entry.glob_set.is_match(path)
             || entry.glob_set.is_match(&norm)
-            || file_name.is_some_and(|fnm| entry.glob_set.is_match(fnm));
+            || file_name.is_some_and(|fnm| entry.glob_set.is_match(fnm))
+            || container.is_some_and(|o| {
+                entry.glob_set.is_match(normalize_path_for_glob(o))
+                    || o.file_name().is_some_and(|f| entry.glob_set.is_match(f))
+            });
         if matched {
             return Some((entry.reason.as_str(), false));
         }
@@ -2229,6 +2249,7 @@ mod tests {
                 column: None,
                 commit_oid: None,
                 is_binary: false,
+                container: None,
             },
             content: b"pesel ID-1234\nID-5678\npesel ID-9999 // veripii:allow test.ctx_id reason=\"mock\"\n".to_vec(),
             added_lines: None,
@@ -2285,6 +2306,7 @@ mod tests {
                     column: None,
                     commit_oid: None,
                     is_binary: false,
+                    container: None,
                 },
                 content: format!("b64={encoded}\nTOK-2222\n").into_bytes(),
                 added_lines: None,
@@ -2297,6 +2319,7 @@ mod tests {
                     column: None,
                     commit_oid: None,
                     is_binary: false,
+                    container: None,
                 },
                 content: b"TOK-3333\n".to_vec(),
                 added_lines: None,
@@ -2464,6 +2487,7 @@ mod tests {
                 column: None,
                 commit_oid: None,
                 is_binary: false,
+                container: None,
             },
             content: b"tok=TOK-1111".to_vec(),
             added_lines: None,
@@ -2511,6 +2535,7 @@ mod tests {
                 column: None,
                 commit_oid: None,
                 is_binary: false,
+                container: None,
             },
             content: content.to_vec(),
             added_lines: None,
@@ -2628,6 +2653,7 @@ mod tests {
                 column: None,
                 commit_oid: None,
                 is_binary: false,
+                container: None,
             },
             content: email.as_bytes().to_vec(),
             added_lines: None,
@@ -2713,6 +2739,7 @@ mod tests {
                 column: None,
                 commit_oid: None,
                 is_binary: false,
+                container: None,
             },
             content: long_line.into_bytes(),
             added_lines: None,
@@ -2764,6 +2791,7 @@ mod tests {
                     column: None,
                     commit_oid: None,
                     is_binary: false,
+                    container: None,
                 },
                 content: format!("let email_{i} = \"user.{i}@acme-corp.io\";\n").into_bytes(),
                 added_lines: None,
@@ -2842,6 +2870,7 @@ mod tests {
                 column: None,
                 commit_oid: None,
                 is_binary: false,
+                container: None,
             },
             content: b"user=alice@acme-corp.io phone=+491701234567\n".to_vec(),
             added_lines: None,
@@ -2877,6 +2906,7 @@ mod tests {
                     column: None,
                     commit_oid: None,
                     is_binary: false,
+                    container: None,
                 },
                 content: b"email,phone,full_name,dob\na@x.io,+491701112233,Alice,1990-01-01\nb@x.io,+491701112234,Bob,1991-02-02\nc@x.io,+491701112235,Carol,1992-03-03\n".to_vec(),
                 added_lines: None,
@@ -2889,6 +2919,7 @@ mod tests {
                     column: None,
                     commit_oid: None,
                     is_binary: false,
+                    container: None,
                 },
                 content: b"email,phone\na@x.io,+491701112233\n".to_vec(),
                 added_lines: None,
@@ -2925,6 +2956,7 @@ mod tests {
                 column: None,
                 commit_oid: None,
                 is_binary: false,
+                container: None,
             },
             content: b"username,income,marital_status,ethnicity,employer\nu1,90000,married,x,Acme\nu2,80000,single,y,Beta\nu3,70000,single,z,Gamma\n".to_vec(),
             added_lines: None,

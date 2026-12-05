@@ -56,6 +56,8 @@ pub struct SourceOptions {
     pub diff_mode: Option<GitDiffMode>,
     pub virtual_name: Option<PathBuf>,
     pub max_file_size_bytes: Option<u64>,
+    /// Leave archives and office files closed.
+    pub skip_containers: bool,
 }
 
 pub trait SourceDescriptor: Send + Sync {

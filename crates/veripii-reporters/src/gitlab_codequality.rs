@@ -92,7 +92,11 @@ impl<W: Write> Reporter for GitlabCodeQualityReporter<W> {
         let mut issues = Vec::with_capacity(sorted.len());
 
         for (f, norm_path, severity, label) in sorted {
-            let line = f.location.line.map(|l| l.max(1)).unwrap_or(1);
+            let container = f.location.container.clone();
+            let line = match container {
+                Some(_) => 1,
+                None => f.location.line.map(|l| l.max(1)).unwrap_or(1),
+            };
             let line_hash = f
                 .redacted_line_hash
                 .clone()
@@ -120,7 +124,9 @@ impl<W: Write> Reporter for GitlabCodeQualityReporter<W> {
                 fingerprint,
                 severity,
                 location: CodeQualityLocation {
-                    path: norm_path,
+                    path: container
+                        .as_deref()
+                        .map_or(norm_path, normalize_relative_path),
                     lines: CodeQualityLines { begin: line },
                 },
             });
@@ -159,6 +165,7 @@ mod tests {
                 column: line.map(|_| 4),
                 commit_oid: None,
                 is_binary: line.is_none(),
+                container: None,
             },
             redacted: RedactedMatch::from_raw(rule_id, &secret, unsafe_unredacted),
             ai_decision: None,

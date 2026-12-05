@@ -39,6 +39,7 @@ impl Source for MemSource {
                     column: None,
                     commit_oid: None,
                     is_binary: false,
+                    container: None,
                 },
                 content,
                 added_lines: None,

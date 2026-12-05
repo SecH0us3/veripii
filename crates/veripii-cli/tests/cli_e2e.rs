@@ -4185,3 +4185,161 @@ mod agent_hooks {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
     }
 }
+
+mod containers {
+    use std::io::{Cursor, Write};
+    use std::path::Path;
+    use std::process::{Command, Output};
+
+    use serde_json::Value;
+    use tempfile::tempdir;
+    use zip::write::SimpleFileOptions;
+
+    use super::veripii_cmd;
+
+    const PAN: &str = "4532015112830366";
+
+    fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in entries {
+            writer
+                .start_file(*name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn docx() -> Vec<u8> {
+        let xml = format!("<w:document><w:p><w:r><w:t>card {PAN}</w:t></w:r></w:p></w:document>");
+        zip_of(&[("word/document.xml", xml.as_bytes())])
+    }
+
+    /// Runs a command and asserts that the card is not repeated anywhere.
+    fn run(dir: &Path, args: &[&str]) -> (Output, String) {
+        let out = veripii_cmd().current_dir(dir).args(args).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stdout.contains(PAN) && !stderr.contains(PAN),
+            "card leaked"
+        );
+        (out, stdout)
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .env("GIT_CONFIG_GLOBAL", null)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn data_inside_a_document_is_found_with_its_address() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("report.docx"), docx()).unwrap();
+        let (out, stdout) = run(dir.path(), &["scan", "fs", "."]);
+        assert_eq!(out.status.code(), Some(1), "{stdout}");
+        assert!(
+            stdout.contains("report.docx!/word/document.xml:1"),
+            "{stdout}"
+        );
+    }
+
+    #[test]
+    fn config_turns_extraction_off_and_excludes_cover_the_whole_file() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("report.docx"), docx()).unwrap();
+        let config = dir.path().join("veripii.toml");
+
+        std::fs::write(&config, "[scan]\nextract_containers = false\n").unwrap();
+        let (out, stdout) = run(dir.path(), &["scan", "fs", "."]);
+        assert_eq!(out.status.code(), Some(0), "{stdout}");
+
+        std::fs::write(&config, "[scan]\nexclude_paths = [\"**/*.docx\"]\n").unwrap();
+        let (out, stdout) = run(dir.path(), &["scan", "fs", "."]);
+        assert_eq!(out.status.code(), Some(0), "{stdout}");
+    }
+
+    #[test]
+    fn git_diff_history_and_staged_scans_open_committed_files() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-qm", "one"]);
+        std::fs::write(repo.join("report.docx"), docx()).unwrap();
+        git(repo, &["add", "."]);
+
+        let address = "report.docx!/word/document.xml";
+        let (out, stdout) = run(repo, &["scan", "git", "--mode", "staged"]);
+        assert_eq!(out.status.code(), Some(1), "{stdout}");
+        assert!(stdout.contains(address), "{stdout}");
+
+        git(repo, &["commit", "-qm", "two"]);
+        for args in [
+            &["scan", "git"][..],
+            &["scan", "git", "--mode", "net-diff"],
+            &["scan", "git", "--all-history"],
+        ] {
+            let (out, stdout) = run(repo, args);
+            assert_eq!(out.status.code(), Some(1), "{args:?}: {stdout}");
+            assert!(stdout.contains(address), "{args:?}: {stdout}");
+        }
+    }
+
+    #[test]
+    fn a_directory_named_with_an_exclamation_mark_is_an_ordinary_path() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("odd!")).unwrap();
+        std::fs::write(
+            dir.path().join("odd!").join("x.txt"),
+            format!("\n\ncard {PAN}\n"),
+        )
+        .unwrap();
+        let (_, stdout) = run(dir.path(), &["--format", "sarif", "scan", "fs", "."]);
+        let sarif: Value = serde_json::from_str(&stdout).unwrap();
+        let location = &sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"];
+        assert_eq!(
+            location["artifactLocation"]["uri"], "odd%21/x.txt",
+            "{location}"
+        );
+        assert_eq!(location["region"]["startLine"], 3, "{location}");
+    }
+
+    #[test]
+    fn ci_formats_point_at_the_file_that_exists() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("report.docx"), docx()).unwrap();
+        let scan = |format: &str| run(dir.path(), &["--format", format, "scan", "fs", "."]).1;
+
+        let github = scan("github");
+        assert!(github.contains("file=report.docx,title="), "{github}");
+        assert!(github.contains("report.docx!/word/document.xml:1"));
+
+        let sarif: Value = serde_json::from_str(&scan("sarif")).unwrap();
+        let result = &sarif["runs"][0]["results"][0];
+        let location = &result["locations"][0]["physicalLocation"];
+        assert_eq!(location["artifactLocation"]["uri"], "report.docx");
+        assert!(location["region"].is_null());
+        assert!(
+            result["message"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("word/document.xml:1")
+        );
+
+        let gitlab: Value = serde_json::from_str(&scan("gitlab-codequality")).unwrap();
+        assert_eq!(gitlab[0]["location"]["path"], "report.docx");
+    }
+}

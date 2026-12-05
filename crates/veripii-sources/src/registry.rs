@@ -20,7 +20,10 @@ impl SourceDescriptor for FsDescriptor {
         false
     }
     fn build(&self, target: &str, opts: &SourceOptions) -> Result<Box<dyn Source>, SourceError> {
-        Ok(Box::new(FsSource::new(target, opts.max_file_size_bytes)))
+        Ok(Box::new(
+            FsSource::new(target, opts.max_file_size_bytes)
+                .extract_containers(!opts.skip_containers),
+        ))
     }
 }
 
@@ -33,7 +36,9 @@ impl SourceDescriptor for StdinDescriptor {
         !std::io::stdin().is_terminal()
     }
     fn build(&self, _target: &str, opts: &SourceOptions) -> Result<Box<dyn Source>, SourceError> {
-        Ok(Box::new(StdinSource::new(opts.virtual_name.clone())))
+        Ok(Box::new(
+            StdinSource::new(opts.virtual_name.clone()).extract_containers(!opts.skip_containers),
+        ))
     }
 }
 
@@ -53,7 +58,9 @@ impl SourceDescriptor for GitDescriptor {
         let head = opts.head_ref.clone().unwrap_or_else(|| "HEAD".to_string());
         let mode = opts.diff_mode.unwrap_or(GitDiffMode::PerCommit);
         let path = if target.is_empty() { "." } else { target };
-        Ok(Box::new(GitDiffSource::new(path, base, head, mode)))
+        Ok(Box::new(
+            GitDiffSource::new(path, base, head, mode).extract_containers(!opts.skip_containers),
+        ))
     }
 }
 
@@ -66,13 +73,15 @@ impl SourceDescriptor for CiDescriptor {
         std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
             || std::env::var("GITLAB_CI").as_deref() == Ok("true")
     }
-    fn build(&self, target: &str, _opts: &SourceOptions) -> Result<Box<dyn Source>, SourceError> {
+    fn build(&self, target: &str, opts: &SourceOptions) -> Result<Box<dyn Source>, SourceError> {
         let path = if target.is_empty() {
             PathBuf::from(".")
         } else {
             PathBuf::from(target)
         };
-        Ok(Box::new(CiAutoSource::from_env(path)?))
+        Ok(Box::new(
+            CiAutoSource::from_env(path)?.extract_containers(!opts.skip_containers),
+        ))
     }
 }
 

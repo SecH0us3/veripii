@@ -591,7 +591,8 @@ fn run_scan_with_reports(
     let scan_binaries = !analyzers.enabled_binary_rules.is_empty();
 
     let registry = DefaultSourceRegistry::default();
-    let source = match resolve_source(&registry, &cli.command) {
+    let extract_containers = file_cfg.scan.extract_containers.unwrap_or(true);
+    let source = match resolve_source(&registry, &cli.command, extract_containers) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: {e}");
@@ -1190,13 +1191,18 @@ fn pre_commit_updates<F: Fn(&str) -> Option<String>>(
 fn resolve_source(
     registry: &DefaultSourceRegistry,
     command: &Option<Commands>,
+    extract_containers: bool,
 ) -> Result<Box<dyn veripii_core::Source>, veripii_core::SourceError> {
+    let defaults = SourceOptions {
+        skip_containers: !extract_containers,
+        ..SourceOptions::default()
+    };
     match command {
-        None => registry.resolve(None, &SourceOptions::default()),
+        None => registry.resolve(None, &defaults),
         Some(Commands::Scan { target, raw_target }) => match target {
             Some(ScanTarget::Fs { path }) => {
                 let target_str = format!("fs://{}", path.display());
-                registry.resolve(Some(&target_str), &SourceOptions::default())
+                registry.resolve(Some(&target_str), &defaults)
             }
             Some(ScanTarget::Git {
                 repo,
@@ -1206,13 +1212,15 @@ fn resolve_source(
                 all_history,
             }) => {
                 if *all_history {
-                    return Ok(Box::new(GitHistorySource::new(repo, None)));
+                    return Ok(Box::new(
+                        GitHistorySource::new(repo, None).extract_containers(extract_containers),
+                    ));
                 }
                 let opts = SourceOptions {
                     base_ref: base.clone(),
                     head_ref: head.clone(),
                     diff_mode: Some(mode.unwrap_or(CliGitMode::Commits).into()),
-                    ..SourceOptions::default()
+                    ..defaults.clone()
                 };
                 let target_str = format!("git://{}", repo.display());
                 registry.resolve(Some(&target_str), &opts)
@@ -1220,7 +1228,7 @@ fn resolve_source(
             Some(ScanTarget::Stdin { name }) => {
                 let opts = SourceOptions {
                     virtual_name: name.clone(),
-                    ..SourceOptions::default()
+                    ..defaults.clone()
                 };
                 registry.resolve(Some("stdin://"), &opts)
             }
@@ -1234,25 +1242,23 @@ fn resolve_source(
                     let name = remote.clone().or_else(|| url.clone()).unwrap_or_default();
                     (updates, name)
                 };
-                Ok(Box::new(GitPushSource::new(
-                    &hook.repo,
-                    updates,
-                    PushRemote::Tracking(remote),
-                )))
+                Ok(Box::new(
+                    GitPushSource::new(&hook.repo, updates, PushRemote::Tracking(remote))
+                        .extract_containers(extract_containers),
+                ))
             }
             Some(ScanTarget::PreReceive { hook }) => {
                 let updates = read_hook_stdin().and_then(|input| parse_pre_receive(&input))?;
-                Ok(Box::new(GitPushSource::new(
-                    &hook.repo,
-                    updates,
-                    PushRemote::AllRefs,
-                )))
+                Ok(Box::new(
+                    GitPushSource::new(&hook.repo, updates, PushRemote::AllRefs)
+                        .extract_containers(extract_containers),
+                ))
             }
             Some(ScanTarget::Ci { repo }) => {
                 let target_str = format!("ci://{}", repo.display());
-                registry.resolve(Some(&target_str), &SourceOptions::default())
+                registry.resolve(Some(&target_str), &defaults)
             }
-            None => registry.resolve(raw_target.as_deref(), &SourceOptions::default()),
+            None => registry.resolve(raw_target.as_deref(), &defaults),
         },
         Some(
             Commands::Rules { .. }

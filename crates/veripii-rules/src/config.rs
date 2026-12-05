@@ -68,6 +68,8 @@ pub struct ScanSection {
     pub builtin_path_ignores: Option<bool>,
     pub path_ignores: Vec<PathIgnoreConfig>,
     pub name_email_line: Option<String>,
+    /// Open archives and office files and scan what is inside (default: true).
+    pub extract_containers: Option<bool>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]

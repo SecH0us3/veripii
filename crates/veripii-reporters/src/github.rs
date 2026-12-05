@@ -67,8 +67,15 @@ fn format_annotation(finding: &Finding, display_path: &str) -> String {
         }
     };
 
-    let mut props = format!("file={}", escape_github_property(display_path));
-    if let Some(line) = finding.location.line {
+    // An entry of an archive has no file or line in the repository to mark.
+    let container = finding.location.container.clone();
+    let file = container
+        .as_deref()
+        .map_or_else(|| display_path.to_string(), normalize_display_path);
+    let mut props = format!("file={}", escape_github_property(&file));
+    if container.is_none()
+        && let Some(line) = finding.location.line
+    {
         let line_num = line.max(1);
         props.push_str(&format!(",line={line_num}"));
         if let Some(col) = finding.location.column {
@@ -159,6 +166,7 @@ mod tests {
                 column: line.map(|_| 1),
                 commit_oid: None,
                 is_binary: line.is_none(),
+                container: None,
             },
             redacted: RedactedMatch::from_raw(rule_id, &secret, unsafe_unredacted),
             ai_decision: None,

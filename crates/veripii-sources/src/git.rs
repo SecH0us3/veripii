@@ -11,6 +11,7 @@ use crate::binary::{
     classify_in_memory_blob, decode_utf16_bytes, detect_dangerous_binary, detect_utf16,
     is_probably_binary,
 };
+use crate::container::is_container;
 use crate::fs::is_ignored_dir_or_file;
 use crate::push::PushUpdate;
 
@@ -232,6 +233,7 @@ pub struct GitDiffSource {
     head_ref: String,
     mode: GitDiffMode,
     backend: std::sync::Arc<dyn GitBackend>,
+    extract_containers: bool,
     #[cfg(test)]
     spawn_count: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
@@ -249,9 +251,16 @@ impl GitDiffSource {
             head_ref: head_ref.into(),
             mode,
             backend: std::sync::Arc::new(CliGitBackend::default()),
+            extract_containers: true,
             #[cfg(test)]
             spawn_count: None,
         }
+    }
+
+    /// Whether archives and office files are opened (default: yes).
+    pub fn extract_containers(mut self, on: bool) -> Self {
+        self.extract_containers = on;
+        self
     }
 
     #[cfg(test)]
@@ -270,6 +279,7 @@ impl GitDiffSource {
             backend: std::sync::Arc::new(CliGitBackend {
                 spawn_count: Some(std::sync::Arc::clone(&spawn_count)),
             }),
+            extract_containers: true,
             spawn_count: Some(spawn_count),
         }
     }
@@ -460,6 +470,7 @@ struct GitPerCommitIter {
     batch_reader: RefCell<BatchBlobReader>,
     commits: std::vec::IntoIter<(String, Vec<u8>)>,
     pending: std::collections::VecDeque<Result<ScanUnit, SourceError>>,
+    extract_containers: bool,
 }
 
 impl Iterator for GitPerCommitIter {
@@ -480,6 +491,7 @@ impl Iterator for GitPerCommitIter {
                         column: None,
                         commit_oid: Some(oid.clone()),
                         is_binary: false,
+                        container: None,
                     },
                     content: msg_trimmed.to_vec(),
                 }));
@@ -518,6 +530,7 @@ impl Iterator for GitPerCommitIter {
                         &prefix,
                         bin_paths.as_mut(),
                         path_oids.as_ref(),
+                        self.extract_containers,
                         &|spec| self.batch_reader.borrow_mut().read_blob(spec),
                     ) {
                         Ok(diff_units) => {
@@ -567,6 +580,7 @@ impl Source for GitDiffSource {
                     batch_reader: RefCell::new(self.new_batch_reader()),
                     commits: commits.into_iter(),
                     pending: std::collections::VecDeque::new(),
+                    extract_containers: self.extract_containers,
                 }))
             }
             GitDiffMode::NetDiff => {
@@ -607,6 +621,7 @@ impl Source for GitDiffSource {
                     &prefix,
                     bin_paths.as_mut(),
                     path_oids.as_ref(),
+                    self.extract_containers,
                     &|spec| batch_reader.borrow_mut().read_blob(spec),
                 )?;
                 Ok(Box::new(units.into_iter().map(Ok)))
@@ -638,6 +653,7 @@ impl Source for GitDiffSource {
                     ":0:",
                     bin_paths.as_mut(),
                     path_oids.as_ref(),
+                    self.extract_containers,
                     &|spec| batch_reader.borrow_mut().read_blob(spec),
                 )?;
                 Ok(Box::new(units.into_iter().map(Ok)))
@@ -785,10 +801,12 @@ fn parse_unified_diff(
         blob_rev_prefix,
         None,
         None,
+        true,
         read_blob,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_unified_diff_with_bins(
     raw: &[u8],
     commit_oid: Option<&str>,
@@ -796,6 +814,7 @@ fn parse_unified_diff_with_bins(
     blob_rev_prefix: &str,
     mut binary_paths: Option<&mut VecDeque<String>>,
     path_oids: Option<&PathOidMap>,
+    extract_containers: bool,
     read_blob: &dyn Fn(&str) -> Result<Vec<u8>, SourceError>,
 ) -> Result<Vec<ScanUnit>, SourceError> {
     let resolve_new_blob = |rel: &str| -> Result<Vec<u8>, SourceError> {
@@ -855,6 +874,7 @@ fn parse_unified_diff_with_bins(
                         column: None,
                         commit_oid: commit_oid.map(String::from),
                         is_binary: false,
+                        container: None,
                     },
                     content: full_blob,
                     added_lines: Some(added_line_nos),
@@ -868,6 +888,7 @@ fn parse_unified_diff_with_bins(
                         column: None,
                         commit_oid: commit_oid.map(String::from),
                         is_binary: false,
+                        container: None,
                     },
                     lines: std::mem::take(lines),
                 });
@@ -992,12 +1013,20 @@ fn parse_unified_diff_with_bins(
                 continue;
             }
             let blob = resolve_new_blob(&rel)?;
-            let mut unit = classify_in_memory_blob(p, commit_oid.map(String::from), blob, None);
-            if let ScanUnit::Text {
-                content: ref new_bytes,
-                added_lines: ref mut added_out,
-                ..
-            } = unit
+            let mut found = classify_in_memory_blob(
+                p,
+                commit_oid.map(String::from),
+                blob,
+                None,
+                extract_containers,
+            );
+            // Only a plain text file can be narrowed to its added lines.
+            if let [unit] = found.as_mut_slice()
+                && let ScanUnit::Text {
+                    content: new_bytes,
+                    added_lines: added_out,
+                    ..
+                } = unit
                 && let Some(old_rel) = old_rel_opt
                 && let Some(Ok(old_blob)) = resolve_old_blob(&old_rel)
             {
@@ -1013,7 +1042,7 @@ fn parse_unified_diff_with_bins(
                     *added_out = Some(compute_added_line_numbers(&old_bytes, new_bytes));
                 }
             }
-            units.push(unit);
+            units.append(&mut found);
             continue;
         }
         if let Some((old_cnt, new_start, new_cnt)) = parse_hunk_header(line) {
@@ -1102,6 +1131,7 @@ const DEFAULT_MAX_HISTORY_BLOB_BYTES: u64 = 10 * 1024 * 1024;
 pub struct GitHistorySource {
     repo_path: PathBuf,
     max_file_size_bytes: u64,
+    extract_containers: bool,
 }
 
 impl GitHistorySource {
@@ -1109,7 +1139,14 @@ impl GitHistorySource {
         Self {
             repo_path: repo_path.into(),
             max_file_size_bytes: max_file_size_bytes.unwrap_or(DEFAULT_MAX_HISTORY_BLOB_BYTES),
+            extract_containers: true,
         }
+    }
+
+    /// Whether archives and office files are opened (default: yes).
+    pub fn extract_containers(mut self, on: bool) -> Self {
+        self.extract_containers = on;
+        self
     }
 
     fn run_git(&self, args: &[&str]) -> Result<Vec<u8>, SourceError> {
@@ -1135,6 +1172,7 @@ struct GitCatFileIterator {
     writer_handle: Option<JoinHandle<Result<(), std::io::Error>>>,
     oid_to_paths: HashMap<String, Vec<PathBuf>>,
     max_file_size_bytes: u64,
+    extract_containers: bool,
     finished: bool,
 }
 
@@ -1145,6 +1183,7 @@ impl GitCatFileIterator {
         unique_oids: Vec<String>,
         oid_to_paths: HashMap<String, Vec<PathBuf>>,
         max_file_size_bytes: u64,
+        extract_containers: bool,
     ) -> Result<Self, SourceError> {
         let mut child = Command::new("git")
             .arg("-C")
@@ -1182,6 +1221,7 @@ impl GitCatFileIterator {
             writer_handle: Some(writer_handle),
             oid_to_paths,
             max_file_size_bytes,
+            extract_containers,
             finished: false,
         })
     }
@@ -1284,23 +1324,37 @@ impl Iterator for GitCatFileIterator {
                 paths.push(PathBuf::from(&oid));
             }
 
-            if let Some(kind) = detect_dangerous_binary(&paths[0], &head) {
+            // An archive within the size limit is read in full and opened below.
+            let open_it = self.extract_containers
+                && (size as u64) <= self.max_file_size_bytes
+                && paths.iter().any(|p| is_container(p, &head));
+            if !open_it && let Some(kind) = detect_dangerous_binary(&paths[0], &head) {
                 if let Err(e) = drain_cat_file_rest(&mut self.stdout, size - head_len) {
                     self.finished = true;
                     return Some(Err(SourceError::Io(e)));
                 }
                 for p in paths {
+                    let unopened = self.extract_containers && is_container(&p, &head);
+                    let location = Location {
+                        path: p,
+                        line: None,
+                        column: None,
+                        commit_oid: Some(oid.clone()),
+                        is_binary: true,
+                        container: None,
+                    };
                     self.pending_units.push_back(ScanUnit::BinaryArtifact {
-                        location: Location {
-                            path: p,
-                            line: None,
-                            column: None,
-                            commit_oid: Some(oid.clone()),
-                            is_binary: true,
-                        },
+                        location: location.clone(),
                         detected_kind: kind,
                         size_bytes: size as u64,
                     });
+                    // `binary.*` alone would not say that the inside was never read.
+                    if unopened {
+                        self.pending_units.push_back(ScanUnit::Skipped {
+                            location,
+                            reason: "limit_size".to_string(),
+                        });
+                    }
                 }
                 if let Some(u) = self.pending_units.pop_front() {
                     return Some(Ok(u));
@@ -1321,6 +1375,7 @@ impl Iterator for GitCatFileIterator {
                             column: None,
                             commit_oid: Some(oid.clone()),
                             is_binary: false,
+                            container: None,
                         },
                         reason: "too_large".to_string(),
                     });
@@ -1356,11 +1411,12 @@ impl Iterator for GitCatFileIterator {
                 } else {
                     payload.clone()
                 };
-                self.pending_units.push_back(classify_in_memory_blob(
+                self.pending_units.extend(classify_in_memory_blob(
                     p,
                     Some(oid.clone()),
                     blob_data,
                     Some(self.max_file_size_bytes),
+                    self.extract_containers,
                 ));
             }
             if let Some(u) = self.pending_units.pop_front() {
@@ -1505,6 +1561,7 @@ pub struct GitPushSource {
     repo_path: PathBuf,
     updates: Vec<PushUpdate>,
     remote: PushRemote,
+    extract_containers: bool,
 }
 
 impl GitPushSource {
@@ -1517,7 +1574,14 @@ impl GitPushSource {
             repo_path: repo_path.into(),
             updates,
             remote,
+            extract_containers: true,
         }
+    }
+
+    /// Whether archives and office files are opened (default: yes).
+    pub fn extract_containers(mut self, on: bool) -> Self {
+        self.extract_containers = on;
+        self
     }
 
     /// Follows a chain of annotated tags down to a commit, collecting tag messages.
@@ -1552,6 +1616,7 @@ impl GitPushSource {
                                 column: None,
                                 commit_oid: Some(oid.clone()),
                                 is_binary: false,
+                                container: None,
                             },
                             content: body.to_vec(),
                         });
@@ -1639,6 +1704,7 @@ impl Source for GitPushSource {
             batch_reader: RefCell::new(BatchBlobReader::new(&self.repo_path)),
             commits: commits.into_iter(),
             pending: std::collections::VecDeque::new(),
+            extract_containers: self.extract_containers,
         };
         Ok(Box::new(
             messages.into_iter().map(Ok).chain(per_commit).chain(errors),
@@ -1673,6 +1739,7 @@ impl Source for GitHistorySource {
                         column: None,
                         commit_oid: Some(oid),
                         is_binary: false,
+                        container: None,
                     },
                     content: msg_trimmed.to_vec(),
                 });
@@ -1718,6 +1785,7 @@ impl Source for GitHistorySource {
                         column: None,
                         commit_oid: Some(tag_oid),
                         is_binary: false,
+                        container: None,
                     },
                     content: body.to_vec(),
                 });
@@ -1809,6 +1877,7 @@ impl Source for GitHistorySource {
             unique_oids,
             oid_to_paths,
             self.max_file_size_bytes,
+            self.extract_containers,
         )?;
         Ok(Box::new(iter))
     }
@@ -2508,6 +2577,7 @@ mod tests {
             vec!["0000000000000000000000000000000000000000".to_string()],
             HashMap::new(),
             1024 * 1024,
+            true,
         )
         .unwrap();
         let items: Vec<_> = iter.collect();

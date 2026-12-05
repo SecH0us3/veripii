@@ -7,25 +7,34 @@ use crate::binary::{
     decode_utf16_bytes, detect_dangerous_binary, detect_utf16, extract_csv_header_if_applicable,
     is_probably_binary,
 };
+use crate::container::{MAX_CONTAINER_BYTES, expand, is_container};
 
 const STDIN_CHUNK_BYTES: usize = 1024 * 1024;
 
 pub struct StdinSource {
     virtual_name: PathBuf,
+    extract_containers: bool,
 }
 
 impl StdinSource {
     pub fn new(virtual_name: Option<PathBuf>) -> Self {
         Self {
             virtual_name: virtual_name.unwrap_or_else(|| PathBuf::from("<stdin>")),
+            extract_containers: true,
         }
+    }
+
+    /// Whether archives and office files are opened (default: yes).
+    pub fn extract_containers(mut self, on: bool) -> Self {
+        self.extract_containers = on;
+        self
     }
 
     pub fn from_reader<R: Read>(
         reader: R,
         virtual_name: PathBuf,
     ) -> Result<Vec<ScanUnit>, SourceError> {
-        StdinStreamIter::new(reader, virtual_name)?.collect()
+        StdinStreamIter::new(reader, virtual_name, true)?.collect()
     }
 }
 
@@ -47,26 +56,85 @@ struct StdinStreamIter<R: Read> {
     reader: Option<StdinReader<R>>,
     virtual_name: PathBuf,
     one_shot: Option<ScanUnit>,
+    /// Units of an opened archive or document.
+    unpacked: std::vec::IntoIter<ScanUnit>,
     csv_header: Option<Vec<u8>>,
     next_line: u32,
     done: bool,
 }
 
 impl<R: Read> StdinStreamIter<R> {
-    fn new(mut reader: R, virtual_name: PathBuf) -> Result<Self, SourceError> {
+    fn new(
+        mut reader: R,
+        virtual_name: PathBuf,
+        extract_containers: bool,
+    ) -> Result<Self, SourceError> {
         let mut head = [0u8; 8192];
-        let n = reader.read(&mut head)?;
+        let mut n = reader.read(&mut head)?;
+        // A pipe may deliver less than the 512 bytes that identify an archive.
+        while n > 0 && n < 512 {
+            let more = reader.read(&mut head[n..])?;
+            if more == 0 {
+                break;
+            }
+            n += more;
+        }
         if n == 0 {
             return Ok(Self {
                 reader: None,
                 virtual_name,
                 one_shot: None,
                 csv_header: None,
+                unpacked: Vec::new().into_iter(),
                 next_line: 1,
                 done: true,
             });
         }
         let head_slice = &head[..n];
+
+        if extract_containers && is_container(&virtual_name, head_slice) {
+            let mut bytes = zeroize::Zeroizing::new(head_slice.to_vec());
+            (&mut reader)
+                .take(MAX_CONTAINER_BYTES)
+                .read_to_end(&mut bytes)?;
+            let units = if (bytes.len() as u64) < MAX_CONTAINER_BYTES {
+                expand(&virtual_name, None, &bytes)
+            } else {
+                let location = Location {
+                    path: virtual_name.clone(),
+                    line: None,
+                    column: None,
+                    commit_oid: None,
+                    is_binary: true,
+                    container: None,
+                };
+                // Too large to open, but `binary.*` still reports the file itself.
+                let artifact =
+                    detect_dangerous_binary(&virtual_name, &bytes[..bytes.len().min(8192)]).map(
+                        |kind| ScanUnit::BinaryArtifact {
+                            location: location.clone(),
+                            detected_kind: kind,
+                            size_bytes: bytes.len() as u64,
+                        },
+                    );
+                artifact
+                    .into_iter()
+                    .chain([ScanUnit::Skipped {
+                        location,
+                        reason: "limit_size".to_string(),
+                    }])
+                    .collect()
+            };
+            return Ok(Self {
+                reader: None,
+                virtual_name,
+                one_shot: None,
+                csv_header: None,
+                unpacked: units.into_iter(),
+                next_line: 1,
+                done: false,
+            });
+        }
 
         if let Some(kind) = detect_dangerous_binary(&virtual_name, head_slice) {
             return Ok(Self {
@@ -79,11 +147,13 @@ impl<R: Read> StdinStreamIter<R> {
                         column: None,
                         commit_oid: None,
                         is_binary: true,
+                        container: None,
                     },
                     detected_kind: kind,
                     size_bytes: n as u64,
                 }),
                 csv_header: None,
+                unpacked: Vec::new().into_iter(),
                 next_line: 1,
                 done: false,
             });
@@ -100,6 +170,7 @@ impl<R: Read> StdinStreamIter<R> {
                     virtual_name,
                     one_shot: None,
                     csv_header: None,
+                    unpacked: Vec::new().into_iter(),
                     next_line: 1,
                     done: false,
                 });
@@ -114,10 +185,12 @@ impl<R: Read> StdinStreamIter<R> {
                         column: None,
                         commit_oid: None,
                         is_binary: true,
+                        container: None,
                     },
                     reason: "binary".to_string(),
                 }),
                 csv_header: None,
+                unpacked: Vec::new().into_iter(),
                 next_line: 1,
                 done: false,
             });
@@ -134,10 +207,12 @@ impl<R: Read> StdinStreamIter<R> {
                         column: None,
                         commit_oid: None,
                         is_binary: true,
+                        container: None,
                     },
                     reason: "binary".to_string(),
                 }),
                 csv_header: None,
+                unpacked: Vec::new().into_iter(),
                 next_line: 1,
                 done: false,
             });
@@ -149,6 +224,7 @@ impl<R: Read> StdinStreamIter<R> {
             virtual_name,
             one_shot: None,
             csv_header: None,
+            unpacked: Vec::new().into_iter(),
             next_line: 1,
             done: false,
         })
@@ -159,6 +235,9 @@ impl<R: Read> Iterator for StdinStreamIter<R> {
     type Item = Result<ScanUnit, SourceError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some(unit) = self.unpacked.next() {
+            return Some(Ok(unit));
+        }
         if let Some(unit) = self.one_shot.take() {
             self.done = true;
             return Some(Ok(unit));
@@ -209,6 +288,7 @@ impl<R: Read> Iterator for StdinStreamIter<R> {
                 column: None,
                 commit_oid: None,
                 is_binary: false,
+                container: None,
             },
             content,
             added_lines: None,
@@ -225,7 +305,11 @@ impl Source for StdinSource {
     fn stream(
         &self,
     ) -> Result<Box<dyn Iterator<Item = Result<ScanUnit, SourceError>> + Send>, SourceError> {
-        let iter = StdinStreamIter::new(std::io::stdin(), self.virtual_name.clone())?;
+        let iter = StdinStreamIter::new(
+            std::io::stdin(),
+            self.virtual_name.clone(),
+            self.extract_containers,
+        )?;
         Ok(Box::new(iter))
     }
 }
