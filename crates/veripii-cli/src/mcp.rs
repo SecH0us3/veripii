@@ -498,37 +498,10 @@ fn redact(scanner: &Scanner, text: &str, name: &Path, scan: &Scan) -> String {
             slot.push((start, start + hit.length, &hit.rule_id));
         }
     }
-    for (line, mut spans) in lines.iter_mut().zip(spans) {
-        if spans.is_empty() {
-            continue;
-        }
-        spans.sort_by_key(|s| s.0);
-        let mut out = String::with_capacity(line.len());
-        let mut at = 0;
-        let mut whole = false;
-        for (start, end, rule) in spans {
-            if start < at {
-                // Overlaps the previous match, which is already replaced.
-                at = at.max(end.min(line.len()));
-                continue;
-            }
-            match line.get(at..start).zip(line.get(start..end)) {
-                Some((before, _)) => {
-                    out.push_str(before);
-                    out.push_str(&format!("[veripii:{rule}]"));
-                    at = end;
-                }
-                None => {
-                    whole = true;
-                    break;
-                }
-            }
-        }
-        if whole {
-            *line = "[veripii: line hidden]".to_string();
-        } else {
-            out.push_str(&line[at..]);
-            *line = out;
+    for (line, spans) in lines.iter_mut().zip(spans) {
+        if !spans.is_empty() {
+            *line =
+                replace_spans(line, spans).unwrap_or_else(|| "[veripii: line hidden]".to_string());
         }
     }
     let mut cleaned = lines.join("\n");
@@ -555,6 +528,28 @@ fn redact(scanner: &Scanner, text: &str, name: &Path, scan: &Scan) -> String {
     hidden_all()
 }
 
+/// `line` with each byte range `start..end` replaced by a marker for its
+/// rule; overlapping ranges become one marker. `None` when a range is not on
+/// character boundaries of the line.
+fn replace_spans(line: &str, mut spans: Vec<(usize, usize, &str)>) -> Option<String> {
+    spans.sort_by_key(|s| s.0);
+    let mut out = String::with_capacity(line.len());
+    let mut at = 0;
+    for (start, end, rule) in spans {
+        line.get(start..end)?;
+        if start < at {
+            // Overlaps a match that is already replaced: extend it.
+            at = at.max(end);
+            continue;
+        }
+        out.push_str(line.get(at..start)?);
+        out.push_str(&format!("[veripii:{rule}]"));
+        at = end;
+    }
+    out.push_str(line.get(at..)?);
+    Some(out)
+}
+
 fn rules_of(hits: &[Hit]) -> String {
     let mut rules: Vec<&str> = Vec::new();
     for hit in hits {
@@ -563,4 +558,45 @@ fn rules_of(hits: &[Hit]) -> String {
         }
     }
     rules.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::replace_spans;
+
+    #[test]
+    fn spans_are_replaced_in_place() {
+        assert_eq!(
+            replace_spans("pay 1234 now", vec![(4, 8, "pci.pan")]).as_deref(),
+            Some("pay [veripii:pci.pan] now")
+        );
+        // Two matches, given out of order.
+        assert_eq!(
+            replace_spans("a 12 b 34", vec![(7, 9, "y"), (2, 4, "x")]).as_deref(),
+            Some("a [veripii:x] b [veripii:y]")
+        );
+    }
+
+    #[test]
+    fn overlapping_spans_become_one_marker() {
+        assert_eq!(
+            replace_spans("x 123456 y", vec![(2, 6, "a"), (4, 8, "b")]).as_deref(),
+            Some("x [veripii:a] y")
+        );
+        // The second ends inside a two-byte letter.
+        assert_eq!(
+            replace_spans("x 12é y", vec![(2, 4, "a"), (3, 5, "b")]),
+            None
+        );
+    }
+
+    #[test]
+    fn ranges_off_the_line_or_inside_a_letter_are_refused() {
+        assert_eq!(replace_spans("short", vec![(2, 40, "a")]), None);
+        assert_eq!(replace_spans("é1234", vec![(1, 3, "a")]), None);
+        assert_eq!(
+            replace_spans("é1234", vec![(2, 6, "a")]).as_deref(),
+            Some("é[veripii:a]")
+        );
+    }
 }
