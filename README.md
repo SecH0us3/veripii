@@ -269,7 +269,7 @@ repos:
 
 Then run `pre-commit install --hook-type pre-push`. The framework does not pass Git's ref list to hooks, so it is weaker than the plain hook. Observed with pre-commit 4.7.0: when several branches are pushed at once, only one of them is reported to the hook, and pushing a tag of an already pushed commit does not run it. Use the plain `pre-push` hook when you need full coverage.
 
-## AI Agents (Claude Code)
+## AI Agents (Claude Code, Codex, Cursor)
 
 `veripii` can run as a [Claude Code hook](https://code.claude.com/docs/en/hooks), so that personal data and card numbers are stopped before they reach the model. It needs veripii `v0.4.0` or newer and Claude Code `2.1.295` or newer.
 
@@ -305,7 +305,29 @@ The project scope writes `.claude/settings.json`, which is usually committed. Ev
 * A blocked prompt may stay in the local Claude Code history.
 * The agent can edit `veripii.toml` or the hook settings, or rewrite data (for example with Base64) before printing it.
 
-Tested with Claude Code `2.1.331`. Codex and Cursor hooks are not supported yet; the [MCP server](#mcp-server) works with any MCP client.
+Tested with Claude Code `2.1.331`. The [MCP server](#mcp-server) works with any MCP client.
+
+### Codex and Cursor
+
+> [!WARNING]
+> These hooks follow the [Codex](https://learn.chatgpt.com/docs/hooks) and [Cursor](https://cursor.com/docs/hooks) documentation as of December 2026. They have not been tested with a running Codex or Cursor yet.
+
+```bash
+veripii hook install --agent codex                # .codex/hooks.json; --scope user: $CODEX_HOME or ~/.codex/hooks.json
+veripii hook install --agent cursor               # .cursor/hooks.json; --scope user: ~/.cursor/hooks.json
+```
+
+The checks are those of the Claude Code hook. What each agent lets a hook do differs:
+
+| Moment | Codex | Cursor |
+| :--- | :--- | :--- |
+| You send a prompt | the text and files you mention with `@`; the prompt is blocked | the text, files mentioned with `@` and attached files; the prompt is blocked |
+| The agent reads a file | Codex reads files with commands: see the last row | the file is checked before the read, which is denied |
+| A command, a file edit (`apply_patch` in Codex) or an MCP call | the arguments; the call is denied | the arguments, and project files the command names (`cat users.csv`); the call is denied |
+| A tool returns output | **the whole output** is replaced with the reason, because Codex cannot replace single lines | only MCP output: lines are hidden. Command output cannot be changed, so it is checked only through the files the command names |
+
+* **Codex** runs a new or changed hook only after you trust it: open Codex and review it with `/hooks`. Until then nothing is checked. A Codex hook that answers in a way Codex does not support is ignored and the action goes ahead, so `veripii` writes only documented fields. Files that are allowed but not checked (pictures, binary files) pass without a warning, because Codex has no place to show one.
+* **Cursor** entries use `"failClosed": true`, so a crash or timeout of the hook blocks the prompt, read or call. In early 2026 Cursor users [reported](https://forum.cursor.com/) that a denied file read was still carried out; add sensitive files to `.cursorignore` as well. A command that reads a file without naming it (`cat $(ls *.csv)`, a script) is not caught.
 
 ## MCP Server
 
@@ -906,7 +928,7 @@ Options:
       --format <FORMAT>
           Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
       --agent <AGENT>
-          Agent that sends the hook event on stdin [possible values: claude]
+          Agent that sends the hook event on stdin [possible values: claude, codex, cursor]
       --color <COLOR>
           Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
       --quiet
@@ -961,7 +983,7 @@ Usage: veripii hook install [OPTIONS] --agent <AGENT>
 
 Options:
       --agent <AGENT>
-          Agent to set up [possible values: claude]
+          Agent to set up [possible values: claude, codex, cursor]
       --format <FORMAT>
           Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
       --color <COLOR>
