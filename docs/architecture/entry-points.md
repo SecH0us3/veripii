@@ -67,7 +67,7 @@ sequenceDiagram
     A->>H: UserPromptSubmit
     H-->>A: block on BLOCK or HARD_BLOCK (the value is not echoed)
     A->>H: PreToolUse (read a file, run a command, write, MCP call)
-    H-->>A: deny on a finding, documents, archives, databases and files over 10 MB are denied
+    H-->>A: deny on a finding, documents opened and checked inside, files over 10 MB denied
     A->>H: PostToolUse (tool output)
     H-->>A: lines with findings hidden
     A->>M: only what passed
