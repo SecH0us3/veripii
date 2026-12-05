@@ -2,6 +2,7 @@
 //!
 //! Nothing written here may contain a matched value: answers go back to the model.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -20,22 +21,39 @@ use crate::load_effective_rules;
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const HOOK_COMMAND: &str = "veripii hook --agent claude";
 const HOOK_TIMEOUT_SECONDS: u64 = 10;
+/// Time for one PDF file inside the hook, well under `HOOK_TIMEOUT_SECONDS`.
+#[cfg(feature = "pdf")]
+pub(crate) const HOOK_PDF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// First Claude Code version that honours `"onFailure": "block"`.
 const MIN_CLAUDE_VERSION: [u64; 3] = [2, 1, 295];
 
-/// Documents, archives and databases: they often hold customer data and cannot be read yet.
-/// Keynote files are not listed because `.key` is also a PEM key; their ZIP header is caught.
-const DOCUMENT_EXTENSIONS: &[&str] = &[
-    "pdf", "doc", "docx", "docm", "xls", "xlsx", "xlsm", "xlsb", "ppt", "pptx", "odt", "ods",
-    "odp", "pages", "numbers", "pst", "zip", "tar", "gz", "tgz", "bz2", "xz", "zst", "7z", "rar",
-    "jar", "sqlite", "sqlite3", "db", "mdb", "accdb", "dump", "bak", "parquet", "avro", "orc",
+/// Documents, archives and databases that often hold customer data but cannot be opened yet.
+/// Keynote files are not listed because `.key` is also a PEM key.
+const UNOPENED_EXTENSIONS: &[&str] = &[
+    "doc", "xls", "xlsb", "ppt", "pages", "numbers", "pst", "bz2", "xz", "zst", "7z", "rar", "jar",
+    "mdb", "accdb", "dump", "bak", "avro", "orc",
 ];
 
-const DOCUMENT_MAGIC: &[&[u8]] = &[b"%PDF-", b"PK\x03\x04", b"SQLite format 3\0", b"PAR1"];
+/// Containers with these documents, archives and tables are opened and judged
+/// by what is inside, so the `binary.*` rule for the file type itself is off.
+/// Database dumps and backups keep theirs: they cannot be opened.
+const BINARY_RULES_KEPT: &[&str] = &["binary.pg_dump", "binary.database_backup"];
+
+/// Opened when `extract_containers` is on; denied unread when it is off.
+const OPENED_EXTENSIONS: &[&str] = &[
+    "pdf", "docx", "docm", "xlsx", "xlsm", "pptx", "odt", "ods", "odp", "zip", "tar", "gz", "tgz",
+    "sqlite", "sqlite3", "db", "parquet",
+];
+const OPENED_MAGIC: &[&[u8]] = &[b"%PDF-", b"PK\x03\x04", b"SQLite format 3\0", b"PAR1"];
+
+/// Parts of a file that may stay unchecked: pictures and deleted rows. The
+/// agent reads pictures as pictures, which no hook checks anyway.
+const UNCHECKED_BUT_ALLOWED: &[&str] = &["binary", "no_text", "deleted_rows"];
 
 struct Scanner {
     engine: ScanEngine,
     config: ScanConfig,
+    extract_containers: bool,
 }
 
 /// Units already built in memory; the engine reads them once.
@@ -64,16 +82,25 @@ impl ProgressSink for NoProgress {
     fn emit(&self, _event: ProgressEvent) {}
 }
 
+/// A blocking finding: rule id, the place inside a document, line.
+type Found = (String, Option<String>, Option<u32>);
+
 #[derive(Default)]
-struct Collect(Vec<(String, Option<u32>)>);
+struct Collect(Vec<Found>);
 
 impl Reporter for Collect {
     fn write_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
         if finding.inline_allowed != Some(true)
             && matches!(finding.verdict, Verdict::Block | Verdict::HardBlock)
         {
+            // Inside a document the path names the part: `report.docx!/word/document.xml`.
+            let place = finding
+                .location
+                .container
+                .is_some()
+                .then(|| finding.location.path.display().to_string());
             self.0
-                .push((finding.rule_id.clone(), finding.location.line));
+                .push((finding.rule_id.clone(), place, finding.location.line));
         }
         Ok(())
     }
@@ -84,19 +111,20 @@ impl Reporter for Collect {
 }
 
 struct Scan {
-    /// Blocking findings as (rule id, line).
-    found: Vec<(String, Option<u32>)>,
-    /// Part of the input could not be read as text.
-    unread: bool,
+    found: Vec<Found>,
+    /// Parts that were not read, as (place, reason).
+    skipped: Vec<(String, String)>,
 }
 
 impl Scan {
     fn describe(&self) -> String {
         let mut items: Vec<String> = Vec::new();
-        for (rule, line) in &self.found {
-            let item = match line {
-                Some(line) => format!("{rule} (line {line})"),
-                None => rule.clone(),
+        for (rule, place, line) in &self.found {
+            let item = match (place, line) {
+                (Some(place), Some(line)) => format!("{rule} ({place}, line {line})"),
+                (Some(place), None) => format!("{rule} ({place})"),
+                (None, Some(line)) => format!("{rule} (line {line})"),
+                (None, None) => rule.clone(),
             };
             if !items.contains(&item) {
                 items.push(item);
@@ -126,7 +154,15 @@ impl Scanner {
             Some("off") => NameEmailLineMode::Off,
             Some(_) => return Err("invalid scan.name_email_line in config".to_string()),
         };
+        let extract_containers = file_cfg.scan.extract_containers.unwrap_or(true);
+        let enabled_binary_rules = extract_containers.then(|| {
+            BINARY_RULES_KEPT
+                .iter()
+                .map(|r| r.to_string())
+                .collect::<HashSet<_>>()
+        });
         let config = ScanConfig {
+            enabled_binary_rules,
             exclude_paths: file_cfg.scan.exclude_paths,
             custom_synthetic_values: file_cfg.allowlist.synthetic_values,
             decode_base64: file_cfg.scan.decode_base64.unwrap_or(false),
@@ -146,18 +182,26 @@ impl Scanner {
         };
         let engine = ScanEngine::new(rules.clone(), veripii_validators::default_validators())
             .with_all_rules_context(&rules);
-        Ok(Self { engine, config })
+        Ok(Self {
+            engine,
+            config,
+            extract_containers,
+        })
     }
 
     fn scan(&self, content: &[u8], name: &Path) -> Result<Scan, String> {
-        let units = StdinSource::from_reader(content, name.to_path_buf())
-            .map_err(|e| format!("cannot read input: {e}"))?;
-        let unread = units.iter().any(|u| {
-            matches!(
-                u,
-                ScanUnit::Skipped { .. } | ScanUnit::BinaryArtifact { .. }
-            )
-        });
+        let units =
+            StdinSource::from_reader_with(content, name.to_path_buf(), self.extract_containers)
+                .map_err(|e| format!("cannot read input: {e}"))?;
+        let skipped = units
+            .iter()
+            .filter_map(|u| match u {
+                ScanUnit::Skipped { location, reason } => {
+                    Some((location.path.display().to_string(), reason.clone()))
+                }
+                _ => None,
+            })
+            .collect();
         let mut collect = Collect::default();
         let summary = self
             .engine
@@ -174,7 +218,7 @@ impl Scanner {
         }
         Ok(Scan {
             found: collect.0,
-            unread,
+            skipped,
         })
     }
 }
@@ -225,8 +269,13 @@ fn check_file(scanner: &Scanner, cwd: &Path, path: &Path) -> Result<FileCheck, S
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    if DOCUMENT_EXTENSIONS.contains(&extension.as_str()) {
-        return deny("is a document, archive or database that veripii cannot check");
+    if UNOPENED_EXTENSIONS.contains(&extension.as_str()) {
+        return deny("is a document, archive or database in a format veripii cannot open yet");
+    }
+    let turned_off = "is a document, archive or database, and opening them is turned off \
+                      (extract_containers = false)";
+    if !scanner.extract_containers && OPENED_EXTENSIONS.contains(&extension.as_str()) {
+        return deny(turned_off);
     }
     if metadata.len() > MAX_FILE_BYTES {
         return deny("is too large to check (over 10 MB)");
@@ -235,8 +284,8 @@ fn check_file(scanner: &Scanner, cwd: &Path, path: &Path) -> Result<FileCheck, S
     File::open(path)
         .and_then(|f| f.take(MAX_FILE_BYTES + 1).read_to_end(&mut content))
         .map_err(|e| format!("cannot read '{}': {}", shown.display(), e.kind()))?;
-    if DOCUMENT_MAGIC.iter().any(|m| content.starts_with(m)) {
-        return deny("is a document, archive or database that veripii cannot check");
+    if !scanner.extract_containers && OPENED_MAGIC.iter().any(|m| content.starts_with(m)) {
+        return deny(turned_off);
     }
     let scan = scanner.scan(&content, shown)?;
     if !scan.found.is_empty() {
@@ -246,13 +295,53 @@ fn check_file(scanner: &Scanner, cwd: &Path, path: &Path) -> Result<FileCheck, S
             scan.describe()
         )));
     }
-    if scan.unread {
+    let (allowed, unchecked): (Vec<_>, Vec<_>) = scan
+        .skipped
+        .iter()
+        .partition(|(_, reason)| UNCHECKED_BUT_ALLOWED.contains(&reason.as_str()));
+    if !unchecked.is_empty() {
+        return deny(&format!(
+            "has parts that could not be checked: {}",
+            describe_skipped(&unchecked)
+        ));
+    }
+    if !allowed.is_empty() {
+        let what = if allowed.len() == 1 && allowed[0].0 == shown.display().to_string() {
+            match allowed[0].1.as_str() {
+                "no_text" => "holds only pictures, which were not checked".to_string(),
+                "deleted_rows" => "may hold deleted rows, which were not checked".to_string(),
+                _ => "is binary and was not checked".to_string(),
+            }
+        } else {
+            format!(
+                "has parts that were not checked: {}",
+                describe_skipped(&allowed)
+            )
+        };
         return Ok(FileCheck::Unchecked(format!(
-            "veripii: '{}' is binary and was not checked",
+            "veripii: '{}' {what}",
             shown.display()
         )));
     }
     Ok(FileCheck::Allow)
+}
+
+/// `report.pdf!/page-3 (no_text)`, at most five, then how many more.
+fn describe_skipped(parts: &[&(String, String)]) -> String {
+    let mut items: Vec<String> = Vec::new();
+    for (place, reason) in parts {
+        let item = format!("{place} ({reason})");
+        if !items.contains(&item) {
+            items.push(item);
+        }
+    }
+    let more = items.len().saturating_sub(5);
+    items.truncate(5);
+    let mut text = items.join(", ");
+    if more > 0 {
+        text.push_str(&format!(" and {more} more"));
+    }
+    text
 }
 
 /// Paths written as `@path` or `@"path with spaces"`. Claude Code attaches these
@@ -361,14 +450,18 @@ fn redact(scanner: &Scanner, text: &str, name: &Path) -> Option<String> {
     let Ok(scan) = scanner.scan(text.as_bytes(), name) else {
         return Some(HIDDEN.to_string());
     };
-    if scan.unread {
+    if !scan.skipped.is_empty() {
         return Some(HIDDEN.to_string());
     }
     if scan.found.is_empty() {
         return None;
     }
+    // Lines of a document inside the output are not lines of the output.
+    if scan.found.iter().any(|(_, place, _)| place.is_some()) {
+        return Some(format!("[veripii: output hidden, {}]", scan.describe()));
+    }
     let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
-    for (rule, line) in &scan.found {
+    for (rule, _, line) in &scan.found {
         if let Some(slot) = line.and_then(|n| lines.get_mut((n as usize).checked_sub(1)?)) {
             *slot = format!("[veripii: line hidden, {rule}]");
         }

@@ -34,7 +34,17 @@ impl StdinSource {
         reader: R,
         virtual_name: PathBuf,
     ) -> Result<Vec<ScanUnit>, SourceError> {
-        StdinStreamIter::new(reader, virtual_name, true)?.collect()
+        Self::from_reader_with(reader, virtual_name, true)
+    }
+
+    /// Like [`Self::from_reader`]; `extract_containers` says whether archives,
+    /// office files, databases and PDF files are opened.
+    pub fn from_reader_with<R: Read>(
+        reader: R,
+        virtual_name: PathBuf,
+        extract_containers: bool,
+    ) -> Result<Vec<ScanUnit>, SourceError> {
+        StdinStreamIter::new(reader, virtual_name, extract_containers)?.collect()
     }
 }
 

@@ -3958,21 +3958,177 @@ mod agent_hooks {
         );
     }
 
+    /// A fixture of `veripii-sources`: gzip, then base64.
+    fn fixture(encoded: &str) -> Vec<u8> {
+        use base64::Engine as _;
+        use std::io::Read as _;
+        let packed = base64::engine::general_purpose::STANDARD
+            .decode(encoded.split_whitespace().collect::<String>())
+            .unwrap();
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(packed.as_slice())
+            .read_to_end(&mut out)
+            .unwrap();
+        out
+    }
+
+    fn reason(result: &(i32, Value)) -> String {
+        result.1["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
     #[test]
-    fn unreadable_documents_are_denied_but_images_pass_with_a_warning() {
+    fn documents_are_checked_by_their_content() {
         let dir = tempdir().unwrap();
+        let read = |name: &str, bytes: &[u8]| {
+            let file = dir.path().join(name);
+            std::fs::write(&file, bytes).unwrap();
+            hook(dir.path(), pre("Read", json!({"file_path": file})))
+        };
+
+        // Clean documents, archives and tables are read like any other file.
+        let clean_docx = super::containers::zip_of(&[(
+            "word/document.xml",
+            b"<w:document><w:p><w:r><w:t>hello</w:t></w:r></w:p></w:document>",
+        )]);
+        assert_eq!(read("clean.docx", &clean_docx), (0, Value::Null));
+        let clean_xlsx = super::containers::zip_of(&[(
+            "xl/sharedStrings.xml",
+            b"<sst><si><t>total</t></si></sst>",
+        )]);
+        assert_eq!(read("clean.XLSX", &clean_xlsx), (0, Value::Null));
+        let clean_zip = super::containers::zip_of(&[("notes.txt", b"nothing here\n")]);
+        assert_eq!(read("clean.zip", &clean_zip), (0, Value::Null));
+
+        // Data inside is denied, named by its place and never repeated.
+        let out = read("report.docx", &super::containers::docx());
+        assert!(denied(&out), "{out:?}");
+        assert!(
+            reason(&out).contains("report.docx!/word/document.xml"),
+            "{out:?}"
+        );
+        let card_zip =
+            super::containers::zip_of(&[("dump/users.csv", format!("card\n{PAN}\n").as_bytes())]);
+        let out = read("export.zip", &card_zip);
+        assert!(denied(&out), "{out:?}");
+        assert!(
+            reason(&out).contains("export.zip!/dump/users.csv"),
+            "{out:?}"
+        );
+        let main_db = fixture(include_str!(
+            "../../veripii-sources/tests/fixtures/main.db.gz.b64"
+        ));
+        let out = read("app.sqlite", &main_db);
+        assert!(denied(&out), "{out:?}");
+        assert!(reason(&out).contains("app.sqlite!/users"), "{out:?}");
+
+        // Deleted rows cannot be read yet: allowed, with a warning.
+        let freed = fixture(include_str!(
+            "../../veripii-sources/tests/fixtures/freed.db.gz.b64"
+        ));
+        let out = read("freed.db", &freed);
+        assert!(!denied(&out), "{out:?}");
+        assert!(
+            out.1["systemMessage"]
+                .as_str()
+                .unwrap()
+                .contains("deleted rows"),
+            "{out:?}"
+        );
+
+        // A part that could not be checked denies the read.
         for (name, bytes) in [
             ("a.pdf", &b"%PDF-1.7\nhello"[..]),
             ("b.docx", &b"PK\x03\x04\x00\x00"[..]),
-            ("c.XLSX", &b"PK\x03\x04\x00\x00"[..]),
             ("d.sqlite", &b"SQLite format 3\x00"[..]),
             ("renamed.txt", &b"%PDF-1.7\n\x00\x01"[..]),
         ] {
+            let out = read(name, bytes);
+            assert!(denied(&out), "{name}: {out:?}");
+            assert!(
+                reason(&out).contains("could not be checked"),
+                "{name}: {out:?}"
+            );
+        }
+
+        // Formats veripii cannot open are still denied.
+        for name in ["old.doc", "old.XLS", "backup.7z", "mail.pst"] {
+            let out = read(name, b"\xd0\xcf\x11\xe0 anything");
+            assert!(denied(&out), "{name}: {out:?}");
+            assert!(reason(&out).contains("cannot open"), "{name}: {out:?}");
+        }
+
+        // A database dump stays denied for what it is.
+        let out = read("prod.bin", b"PGDMP\x01\x0e\x00");
+        assert!(denied(&out), "{out:?}");
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn pdf_files_are_checked_in_a_child_process() {
+        let dir = tempdir().unwrap();
+        let read = |name: &str, bytes: &[u8]| {
             let file = dir.path().join(name);
             std::fs::write(&file, bytes).unwrap();
-            let out = hook(dir.path(), pre("Read", json!({"file_path": file})));
-            assert!(denied(&out), "{name}: {out:?}");
-        }
+            hook(dir.path(), pre("Read", json!({"file_path": file})))
+        };
+        let out = read("invoice.pdf", &super::containers::pdf());
+        assert!(denied(&out), "{out:?}");
+        assert!(reason(&out).contains("invoice.pdf!/page-1"), "{out:?}");
+        let password = fixture(include_str!(
+            "../../veripii-sources/tests/fixtures/password.pdf.gz.b64"
+        ));
+        let out = read("locked.pdf", &password);
+        assert!(denied(&out), "{out:?}");
+        assert!(reason(&out).contains("encrypted"), "{out:?}");
+        let scan = fixture(include_str!(
+            "../../veripii-sources/tests/fixtures/scan.pdf.gz.b64"
+        ));
+        let out = read("scan.pdf", &scan);
+        assert!(!denied(&out), "{out:?}");
+        assert!(
+            out.1["systemMessage"]
+                .as_str()
+                .unwrap()
+                .contains("pictures"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn documents_mentioned_in_a_prompt_are_checked() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("report.docx"), super::containers::docx()).unwrap();
+        let out = hook(dir.path(), prompt("summarize @report.docx"));
+        assert!(blocked(&out), "{out:?}");
+        assert!(
+            out.1["reason"]
+                .as_str()
+                .unwrap()
+                .contains("report.docx!/word/document.xml")
+        );
+    }
+
+    #[test]
+    fn documents_are_denied_when_containers_are_turned_off() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("veripii.toml"),
+            "[scan]\nextract_containers = false\n",
+        )
+        .unwrap();
+        let file = dir.path().join("clean.docx");
+        let clean_docx = super::containers::zip_of(&[("word/document.xml", b"<w:t>hello</w:t>")]);
+        std::fs::write(&file, clean_docx).unwrap();
+        let out = hook(dir.path(), pre("Read", json!({"file_path": file})));
+        assert!(denied(&out), "{out:?}");
+    }
+
+    #[test]
+    fn images_pass_with_a_warning_and_big_files_are_denied() {
+        let dir = tempdir().unwrap();
         let image = dir.path().join("shot.png");
         std::fs::write(&image, b"\x89PNG\r\n\x1a\n\x00\x00\x00\x01").unwrap();
         let out = hook(dir.path(), pre("Read", json!({"file_path": image})));
@@ -4199,7 +4355,7 @@ mod containers {
 
     const PAN: &str = "4532015112830366";
 
-    fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(super) fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for (name, data) in entries {
             writer
@@ -4210,7 +4366,7 @@ mod containers {
         writer.finish().unwrap().into_inner()
     }
 
-    fn docx() -> Vec<u8> {
+    pub(super) fn docx() -> Vec<u8> {
         let xml = format!("<w:document><w:p><w:r><w:t>card {PAN}</w:t></w:r></w:p></w:document>");
         zip_of(&[("word/document.xml", xml.as_bytes())])
     }
@@ -4320,7 +4476,7 @@ mod containers {
     /// A one-page PDF whose text is written in hexadecimal, so only a PDF
     /// reader sees the card.
     #[cfg(feature = "pdf")]
-    fn pdf() -> Vec<u8> {
+    pub(super) fn pdf() -> Vec<u8> {
         let hex: String = format!("Card {PAN}")
             .bytes()
             .map(|b| format!("{b:02x}"))

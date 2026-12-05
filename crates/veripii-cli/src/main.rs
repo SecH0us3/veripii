@@ -377,9 +377,6 @@ fn main() -> ExitCode {
             std::panic::set_hook(Box::new(|_| {}));
             return ExitCode::from(veripii_sources::run_pdf_worker() as u8);
         }
-        if let Some(worker) = veripii_sources::PdfWorker::current_exe() {
-            veripii_sources::set_pdf_worker(worker);
-        }
     }
 
     std::panic::set_hook(Box::new(|info| {
@@ -391,6 +388,14 @@ fn main() -> ExitCode {
     }));
 
     let cli = Cli::parse();
+    #[cfg(feature = "pdf")]
+    if let Some(mut worker) = veripii_sources::PdfWorker::current_exe() {
+        // An agent hook must answer before its own timeout.
+        if matches!(cli.command, Some(Commands::Hook { action: None, .. })) {
+            worker.timeout = agent_hook::HOOK_PDF_TIMEOUT;
+        }
+        veripii_sources::set_pdf_worker(worker);
+    }
     let code = run(cli);
     ExitCode::from(code as u8)
 }

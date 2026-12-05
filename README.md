@@ -273,7 +273,9 @@ The project scope writes `.claude/settings.json`, which is usually committed. Ev
 | A tool returns output | every string in the output | the lines are hidden before the model sees them |
 
 * `WARN` findings pass. `veripii:allow` works. `veripii.toml` is read from the project directory.
-* Documents, archives and databases (PDF, Word, Excel, ZIP, SQLite and similar) are not checked by the hook yet, so reading them is denied. Files over 10 MB are denied. Images and other binary files are allowed with a warning.
+* Documents, archives and databases that `veripii` can open (see [Archives, Office Files and Databases](#archives-office-files-and-databases)) are checked by what is inside them. A finding names the place, such as `report.pdf!/page-2, line 5`, never the value. If a part cannot be checked (`encrypted`, `corrupt`, `limit_*`, `parser_crash` and similar), reading the file is denied. Pictures inside a document, PDF pages without text and deleted SQLite rows are not checked; the read is allowed with a warning. A PDF file gets 5 seconds instead of 30.
+* Formats `veripii` cannot open yet (`.doc`, `.xls`, `.ppt`, 7z, RAR, `.pst`, Access, database dumps and backups, and similar) are denied. So is every document, archive and database when `extract_containers = false`.
+* Files over 10 MB are denied. Images and other binary files are allowed with a warning.
 * If the hook fails or times out, `"onFailure": "block"` in the installed entries stops the prompt or tool call. Older Claude Code versions ignore it and let the action through.
 
 **Limits.** Hooks are a safety net, not a complete boundary:
