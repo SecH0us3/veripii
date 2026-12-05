@@ -1,0 +1,56 @@
+# Data safety
+
+[← Architecture](../ARCHITECTURE.md)
+
+A scanner of personal data must not become a way to leak it. Raw values exist only in memory, only for as long as a check needs them, and they never reach a report, a log or the AI agent.
+
+```mermaid
+flowchart TD
+    subgraph MEM["Scanner memory: raw values"]
+        BYTES["File, blob or tool output<br/>(container data in buffers wiped on drop)"]
+        MATCH["Match<br/>SensitiveText: no Display, no Serialize,<br/>no Clone, wiped on drop"]
+        CTX["Context for the --ai pass<br/>sanitized before scoring"]
+    end
+
+    subgraph CHILD["PDF child process"]
+        PDFTEXT["Page text"]
+    end
+
+    BYTES --> MATCH
+    BYTES --> CTX
+    BYTES -->|"PDF bytes on stdin"| PDFTEXT
+    PDFTEXT -->|"framed text on stdout,<br/>stderr closed"| BYTES
+
+    MATCH --> RED["RedactedMatch<br/>length and a 16-hex fingerprint:<br/>keyed BLAKE3 of rule and value"]
+    MATCH --> LINEHASH["Line with every match replaced by &lt;REDACTED&gt;,<br/>then hashed"]
+
+    RED --> REPORTS["Reports and logs<br/>human, json, jsonl, markdown, html,<br/>sarif, github, gitlab-codequality"]
+    LINEHASH --> SARIF["SARIF partialFingerprints<br/>stable between runs"]
+    SARIF --> REPORTS
+    RED --> HOOKOUT["Agent hook answers<br/>rule and place only"]
+
+    MATCH -. "--unsafe-unredacted (local debugging):<br/>preview in human, json, jsonl, markdown, html only" .-> REPORTS
+
+    classDef raw stroke:#cf222e,stroke-width:2px
+    classDef safe stroke:#1a7f37,stroke-width:2px
+    class BYTES,MATCH,CTX,PDFTEXT raw
+    class RED,LINEHASH,REPORTS,SARIF,HOOKOUT safe
+```
+
+## Rules the code keeps
+
+| Rule | Where |
+| :--- | :--- |
+| A raw match is a `SensitiveText`: it cannot be printed, serialized or cloned, and its memory is wiped when it is dropped | `crates/veripii-core/src/sensitive.rs` |
+| Reports get `length` and `fingerprint` only. The fingerprint key is random per process, so a fingerprint cannot be looked up in a table of known cards; set `VERIPII_FINGERPRINT_KEY` to compare fingerprints across runs | `RedactedMatch::from_raw` |
+| SARIF fingerprints are built from the rule, the path, the occurrence and the line with matches replaced, never from the value | `stable_sarif_fingerprint` |
+| Data read from containers sits in buffers that are wiped (`Zeroizing`), the PDF reply included | `crates/veripii-sources/src/container/` |
+| The panic hook prints only the place in the code, not the message, which could hold data | `crates/veripii-cli/src/main.rs` |
+| The agent hook never repeats a matched value in its answer: the answer goes back to the model | `crates/veripii-cli/src/agent_hook.rs` |
+| `--unsafe-unredacted` adds the value as `preview` to human, JSON, JSONL, Markdown and HTML reports; SARIF, GitHub and GitLab formats ignore it | `crates/veripii-reporters/` |
+| No network access in any mode; the `--ai` model is built into the binary | `crates/veripii-ai/` |
+
+## What is not covered
+
+* Memory the operating system or a library copies on its own (pipe buffers, the PDF library inside the child, decompressor windows) is not wiped by `veripii`. The child process ends right after the file, and its memory goes with it.
+* A blocked prompt can stay in the agent's own history; see the README section "AI Agents".

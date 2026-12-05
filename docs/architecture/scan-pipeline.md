@@ -1,0 +1,89 @@
+# Scan pipeline
+
+[← Architecture](../ARCHITECTURE.md)
+
+`ScanEngine::run` in `crates/veripii-core/src/pipeline.rs` drives every scan. It pulls scan units from one source, checks them in parallel, writes certain findings to the report as soon as they are found, and decides the uncertain ones in a second pass at the end.
+
+## From a source to a report
+
+```mermaid
+flowchart TD
+    SOURCE["Source.stream()<br/>fs, git, stdin, ci, pre-push, pre-receive"]
+    SOURCE --> EXCL{"exclude_paths<br/>matches the file<br/>or its container?"}
+    EXCL -->|"yes"| DROP["Dropped"]
+    EXCL -->|"no"| UNITS{"ScanUnit kind"}
+
+    UNITS -->|"Skipped"| SKIP["Counted by reason<br/>--fail-on-skipped makes it exit 2"]
+    UNITS -->|"other kinds"| BATCH["Batches of 32 units or 64 MB<br/>checked in parallel (rayon)"]
+    BATCH -->|"BinaryArtifact"| BIN["binary.* rule<br/>database, dump, spreadsheet, archive"]
+    BATCH -->|"Text, DiffLines, GitMessage"| LINES["Each line: see the next diagram<br/>Text: every line, CSV header kept as context<br/>DiffLines: added lines only<br/>GitMessage: commit and tag messages"]
+
+    LINES --> CERTAIN["HARD_BLOCK, BLOCK, IGNORED"]
+    LINES --> UNCERTAIN["UNCERTAIN<br/>kept with its context"]
+    BIN --> CERTAIN
+    CERTAIN --> WRITE["Reporter.write_finding<br/>at once, while scanning goes on"]
+
+    UNCERTAIN --> PASS2{"Second pass<br/>--ai on?"}
+    PASS2 -->|"no"| W1["WARN"]
+    PASS2 -->|"yes"| GUARD["guard: cache by context hash,<br/>budget --max-ai-calls"]
+    GUARD -->|"over budget"| W1
+    GUARD --> MODEL["sanitize context,<br/>score with the built-in model"]
+    MODEL -->|"score 0.85 or more"| B2["BLOCK"]
+    MODEL -->|"between"| W1
+    MODEL -->|"score 0.10 or less"| S2["SUPPRESSED_BY_AI"]
+    W1 --> WRITE
+    B2 --> WRITE
+    S2 --> WRITE
+
+    WRITE --> FINISH["Reporter.finish: summary<br/>exit code"]
+    SKIP --> FINISH
+
+    classDef block stroke:#cf222e,stroke-width:2px
+    classDef warn stroke:#bf8700,stroke-width:2px
+    classDef quiet stroke:#8c959f,stroke-dasharray:4 3
+    class CERTAIN,B2 block
+    class W1,UNCERTAIN warn
+    class SKIP,DROP,S2 quiet
+```
+
+Progress (`ProgressEvent`) goes to stderr all along: units scanned, findings by category, the `M/N` count of the second pass. The report goes to stdout, extra `--report FORMAT=PATH` files to disk.
+
+## Checks on one line
+
+```mermaid
+flowchart TD
+    LINE["One line of a unit"] --> PRE{"Keyword prefilter<br/>(Aho-Corasick)<br/>any rule worth running?"}
+    PRE -->|"no"| NONE["Nothing to do"]
+    LINE -.->|"--decode-base64"| DECODE["Base64 tokens decoded once,<br/>the decoded text goes<br/>through the same checks"]
+    PRE -->|"yes"| REGEX["Regular expressions<br/>of the candidate rules only"]
+    REGEX --> VALID["Validator<br/>Luhn, IBAN, national ID checksums,<br/>known test values"]
+    VALID --> CONTEXT["Context words<br/>on the line, in the CSV header,<br/>on the line before"]
+    CONTEXT --> ALLOW{"Allowed?<br/>inline veripii:allow,<br/>[scan] allowlist, test value,<br/>path ignore for names and emails"}
+    ALLOW -->|"yes"| IGN["IGNORED<br/>with the reason"]
+    ALLOW -->|"no"| BASE{"Rule's base verdict<br/>and what the checks found"}
+    BASE -->|"valid checksum"| HB["HARD_BLOCK"]
+    BASE -->|"strong match"| BL["BLOCK"]
+    BASE -->|"weak match"| UN["UNCERTAIN"]
+    HB --> COMP["Composite rules<br/>several kinds of data on one line,<br/>a table header full of personal columns,<br/>many emails together,<br/>name next to email"]
+    BL --> COMP
+    UN --> COMP
+
+    classDef block stroke:#cf222e,stroke-width:2px
+    classDef warn stroke:#bf8700,stroke-width:2px
+    classDef quiet stroke:#8c959f,stroke-dasharray:4 3
+    class HB,BL block
+    class UN warn
+    class IGN,NONE quiet
+```
+
+## Verdicts and exit codes
+
+| Verdict | Meaning | Exit code |
+| :--- | :--- | :--- |
+| `HARD_BLOCK` | Certain: a valid checksum, a database dump. The second pass cannot lower it | `1` |
+| `BLOCK` | Strong match, or confirmed by the second pass | `1` |
+| `WARN` | Not sure, and the second pass is off, over budget, or undecided | `0`, or `3` with `--warn-exit-code` |
+| `SUPPRESSED_BY_AI` | The second pass scored it as not personal data; kept in machine-readable reports | `0` |
+| `IGNORED` | Test value, allowlist, inline `veripii:allow`, path ignore; counted for audit | `0` (`1` for `veripii:allow` with `--fail-on-inline-allow`) |
+
+Exit code `2` means a configuration, Git or runtime error, or skipped files with `--fail-on-skipped`.

@@ -1,0 +1,83 @@
+# Containers
+
+[← Architecture](../ARCHITECTURE.md)
+
+Archives, office files, databases and PDF files are opened in memory by `crates/veripii-sources/src/container/`. Nothing is written to disk; names from inside a file are used only as addresses, such as `report.zip!/data.xlsx!/Sheet1:12`. Every limit counts bytes actually read, so headers that lie do not help. Whatever cannot be read becomes a `Skipped` unit with a reason.
+
+## Opening a file
+
+```mermaid
+flowchart TD
+    FILE["A file from fs, stdin or a Git blob"] --> KNOWN{"extract_containers on<br/>and recognised by its first bytes?"}
+    KNOWN -->|"no"| PLAIN["Scanned as text<br/>or reported as binary"]
+    KNOWN -->|"yes"| BIG{"512 MB or less?"}
+    BIG -->|"no"| LS["Skipped: limit_size"]
+    BIG -->|"yes"| ART["binary.* finding for the file itself,<br/>when the format is a risky one"]
+    ART --> FORMAT{"Format"}
+
+    FORMAT -->|"Zip, Gzip, Tar"| ARCH["Archive entries<br/>ZIP, GZ, TAR"]
+    FORMAT -->|"Zip holding OOXML<br/>or OpenDocument"| DOC["Office documents<br/>text, comments, properties"]
+    FORMAT -->|"Sqlite, Parquet"| TAB["Tables<br/>rows under column names"]
+    FORMAT -->|"Pdf"| PDF["PDF pages<br/>in a child process"]
+    FORMAT -->|"OtherDatabase"| UNS["Skipped: unsupported"]
+
+    ARCH --> ENTRY["Each entry"]
+    TAB -->|"blobs and values<br/>that are files"| ENTRY
+    ENTRY -.->|"another container,<br/>nesting 3 at most"| FORMAT
+    ENTRY -->|"anything else"| PLAIN
+
+    DOC --> TEXT["Text units"]
+    TAB --> TEXT
+    PDF --> TEXT
+
+    classDef quiet stroke:#8c959f,stroke-dasharray:4 3
+    classDef child stroke:#8250df,stroke-width:2px
+    class LS,UNS quiet
+    class PDF child
+```
+
+A parser panic inside one file is caught (`catch_unwind`) and reported as `parser_panic`; the scan goes on. Code packages (`.jar`, `.whl`, `.apk` and similar) are not opened.
+
+## Limits
+
+| Limit | Value | Reason when hit |
+| :--- | :--- | :--- |
+| Nesting | 3 containers deep | `limit_depth` |
+| Entries | 10,000 per top-level file | `limit_entries` |
+| Unpacked bytes, text from rows and pages included | 512 MB per top-level file | `limit_size` |
+| Compression ratio | 100:1, always allowed up to 10 MB | `limit_ratio` |
+| File read into memory | 512 MB | `limit_size` |
+| Parquet footer | 64 MB | `limit_size` |
+| Schema nesting (Parquet) | 64 levels | `unsupported` |
+| PDF reading time | 30 seconds per file | `limit_time` |
+| PDF reader memory (Linux) | 2 GB plus the file size | `parser_crash` |
+
+Other reasons: `encrypted`, `corrupt`, `unsupported`, `parser_panic`, `binary` (a value or entry that is not text), `deleted_rows` (SQLite free pages), `no_text` (PDF pages with pictures only).
+
+## The PDF child process
+
+A PDF page is a small program: forms can draw other forms, streams can unpack to gigabytes, and the PDF library cannot be stopped from outside. So the binary starts itself again for each PDF file and reads it there. A hang or a crash costs only that file.
+
+```mermaid
+sequenceDiagram
+    participant W as Walker (scanner process)
+    participant C as veripii __pdf-worker (child)
+
+    W->>C: start with stdin and stdout piped, stderr closed
+    W->>C: stdin: byte budget (u64), then the PDF
+    Note over C: Linux: memory limit set first (rlimit)
+    C->>W: magic line "veripii-pdf-1"
+    loop each page
+        C->>W: frame M (properties), P (page text) or S (page skipped)
+    end
+    C->>W: frame E (end, with a reason or empty)
+    Note over W: frame lengths checked against the byte budget,<br/>text kept in buffers wiped after use
+    alt no end frame within 30 seconds
+        W->>C: kill
+        Note over W: Skipped: limit_time
+    else child dies without an end frame
+        Note over W: Skipped: parser_crash
+    end
+```
+
+Each frame is a tag byte, a little-endian `u32` length and the payload. Nothing from the child is trusted: unknown tags make the file `corrupt`, unknown reasons become `corrupt`, and a reply over the budget becomes `limit_size`. Tests use the test binary itself as the child (`tests/pdf.rs`).
