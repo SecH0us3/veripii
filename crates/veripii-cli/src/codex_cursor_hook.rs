@@ -171,7 +171,7 @@ fn cursor_pre_tool(scanner: &Scanner, cwd: &Path, event: &Value) -> Result<Value
         "Shell" => {
             let dir = input["working_directory"]
                 .as_str()
-                .map(PathBuf::from)
+                .map(|d| resolve(cwd, d))
                 .unwrap_or_else(|| cwd.to_path_buf());
             command_files(cwd, &dir, input["command"].as_str().unwrap_or_default())
         }
@@ -227,12 +227,10 @@ fn command_files(root: &Path, dir: &Path, command: &str) -> Vec<PathBuf> {
     files
 }
 
-/// Only the output of MCP tools can be replaced in Cursor.
+/// Only the output of MCP tools can be replaced in Cursor. The answer is
+/// given for every tool: the documentation does not show how MCP tools
+/// are named, and Cursor ignores the field for its own tools.
 fn cursor_post_tool(scanner: &Scanner, event: &Value) -> Option<Value> {
-    let tool = event["tool_name"].as_str().unwrap_or_default();
-    if !tool.to_ascii_lowercase().starts_with("mcp") {
-        return None;
-    }
     let output = event.get("tool_output")?;
     // The output comes as JSON in a string; it goes back the same way.
     let parsed = output

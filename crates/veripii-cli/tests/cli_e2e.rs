@@ -5403,17 +5403,20 @@ mod codex_and_cursor_hooks {
         let dir = tempdir().unwrap();
         let d = dir.path();
         let output = json!({"rows": [format!("Ann {PAN}"), "Bob none"]}).to_string();
-        let event = cursor(
-            d,
-            "postToolUse",
-            json!({"tool_name": "MCP:db", "tool_input": {"q": "select"},
-                   "tool_output": output, "duration": 5, "cwd": d}),
-        );
-        let out = hook("cursor", d, event);
-        assert_eq!(out.0, 0);
-        let replaced = out.1["updated_mcp_tool_output"].as_str().unwrap();
-        assert!(replaced.contains("Bob none"), "{replaced}");
-        assert!(replaced.contains("pci.pan"), "{replaced}");
+        // The documentation does not show how MCP tools are named, so the name is not relied on.
+        for tool in ["MCP:db", "query_rows"] {
+            let event = cursor(
+                d,
+                "postToolUse",
+                json!({"tool_name": tool, "tool_input": {"q": "select"},
+                       "tool_output": output, "duration": 5, "cwd": d}),
+            );
+            let out = hook("cursor", d, event);
+            assert_eq!(out.0, 0);
+            let replaced = out.1["updated_mcp_tool_output"].as_str().unwrap();
+            assert!(replaced.contains("Bob none"), "{tool}: {replaced}");
+            assert!(replaced.contains("pci.pan"), "{tool}: {replaced}");
+        }
 
         let shell = cursor(
             d,
