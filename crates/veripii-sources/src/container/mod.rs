@@ -11,6 +11,7 @@ mod parquet;
 pub(crate) mod pdf;
 mod sqlite;
 mod sqlite_pages;
+mod zip_hidden;
 
 use std::io::{Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -346,16 +347,17 @@ impl Walker {
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| "corrupt")?;
         if let Some(kind) = office::Kind::of(&archive) {
             self.office(kind, &mut archive, path, depth);
-            return Ok(());
-        }
-        for index in 0..archive.len() {
-            if !self.take_entry(path) {
-                break;
+        } else {
+            for index in 0..archive.len() {
+                if !self.take_entry(path) {
+                    break;
+                }
+                if let Some((name, data)) = self.zip_entry(&mut archive, index, path) {
+                    self.entry(join(path, &name), data, depth);
+                }
             }
-            if let Some((name, data)) = self.zip_entry(&mut archive, index, path) {
-                self.entry(join(path, &name), data, depth);
-            }
         }
+        self.zip_hidden(&mut archive, path, bytes, depth);
         Ok(())
     }
 

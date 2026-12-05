@@ -15,7 +15,7 @@ flowchart TD
     BIG -->|"yes"| ART["binary.* finding for the file itself,<br/>when the format is a risky one"]
     ART --> FORMAT{"Format"}
 
-    FORMAT -->|"Zip, Gzip, Tar"| ARCH["Archive entries<br/>ZIP, GZ, TAR"]
+    FORMAT -->|"Zip, Gzip, Tar"| ARCH["Archive entries<br/>ZIP, GZ, TAR,<br/>hidden ZIP data too"]
     FORMAT -->|"Zip holding OOXML<br/>or OpenDocument"| DOC["Office documents<br/>text, comments, properties"]
     FORMAT -->|"Sqlite, Parquet"| TAB["Tables<br/>rows under column names,<br/>deleted SQLite rows too"]
     FORMAT -->|"SqliteWal, SqliteJournal"| OLD["Old SQLite pages<br/>rows, each once"]
@@ -37,6 +37,8 @@ flowchart TD
     class LS,UNS quiet
     class PDF child
 ```
+
+In a ZIP file, the bytes that no listed entry or directory record covers are searched for local entry headers (older copies with the same name, unlisted entries); what is left, when it is text or another container, is read as a piece outside the entries (`container/zip_hidden.rs`). Archive and entry comments become one text unit.
 
 Deleted SQLite rows are read back from free blocks, unused gaps and free pages of the database (`container/sqlite_pages.rs`). A row is kept only when its value types fit the table and its text is valid; values still in live rows are left out by comparing hashes, never copies. `-wal` and `-journal` files are read as sets of old pages without a schema.
 
