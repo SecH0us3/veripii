@@ -1,0 +1,43 @@
+{
+  "manifest_version": "0.3",
+  "name": "veripii",
+  "display_name": "veripii",
+  "version": "0.0.0",
+  "description": "Checks text, files and diffs for personal and card data on this machine, offline.",
+  "long_description": "Tools and prompts that check text, files and diffs for personal data and card numbers before you share or send them. Findings name the rule and the place, never the value. Files are read only inside the folders you choose. Nothing leaves your machine. This does not stop data you paste or attach in a chat from reaching the model.",
+  "author": {"name": "veripii contributors", "url": "https://github.com/SecH0us3/veripii"},
+  "repository": {"type": "git", "url": "https://github.com/SecH0us3/veripii"},
+  "homepage": "https://github.com/SecH0us3/veripii",
+  "documentation": "https://github.com/SecH0us3/veripii#mcp-server",
+  "license": "Apache-2.0",
+  "keywords": ["privacy", "pii", "pci", "redaction", "offline"],
+  "server": {
+    "type": "binary",
+    "entry_point": "server/veripii",
+    "mcp_config": {
+      "command": "${__dirname}/server/veripii",
+      "args": ["mcp", "--root", "${user_config.folders}"],
+      "platform_overrides": {
+        "win32": {"command": "${__dirname}/server/veripii.exe"}
+      }
+    }
+  },
+  "user_config": {
+    "folders": {
+      "type": "directory",
+      "title": "Folders to check",
+      "description": "scan_file and the check_file prompt read only files inside these folders. The first folder's veripii.toml is used.",
+      "multiple": true,
+      "required": true,
+      "default": ["${DOCUMENTS}"]
+    }
+  },
+  "tools": [
+    {"name": "scan_text", "description": "Check text for personal and card data"},
+    {"name": "scan_file", "description": "Check a file inside the chosen folders, including documents, archives, databases and PDF files"},
+    {"name": "scan_diff", "description": "Check the lines a diff adds"},
+    {"name": "redact_text", "description": "Return the text with personal and card data replaced by markers"}
+  ],
+  "prompts_generated": true,
+  "compatibility": {"platforms": ["darwin", "win32"]}
+}

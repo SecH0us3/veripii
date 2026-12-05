@@ -3,6 +3,7 @@
 mod agent_hook;
 mod codex_cursor_hook;
 mod mcp;
+mod mcp_install;
 mod scanner;
 
 use std::collections::HashMap;
@@ -243,9 +244,12 @@ enum Commands {
     },
     /// MCP server over stdio: tools for AI agents to check text, files and diffs
     Mcp {
-        /// Project folder: files outside it are not read, its veripii.toml is used
-        #[arg(long, value_name = "DIR")]
-        root: Option<PathBuf>,
+        #[command(subcommand)]
+        action: Option<McpAction>,
+        /// Folders whose files may be checked (one or more; repeatable). The first
+        /// one's veripii.toml is used. Default: the current folder
+        #[arg(long, value_name = "DIR", num_args = 1.., action = clap::ArgAction::Append)]
+        root: Vec<PathBuf>,
     },
     /// Generate shell autocompletion script for fish, zsh, bash, elvish, or powershell
     Completions {
@@ -291,6 +295,44 @@ enum HookAction {
         #[arg(long)]
         yes: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum McpAction {
+    /// Show the configuration changes, ask, then add the MCP server to a client
+    Install {
+        /// Client to set up
+        #[arg(long, value_enum)]
+        client: CliMcpClient,
+        /// Where to add the server: this project or your user settings (Claude
+        /// Desktop has only user settings). Default: project, user for Claude Desktop
+        #[arg(long, value_enum)]
+        scope: Option<CliHookScope>,
+        /// Folders whose files may be checked (repeatable; required for Claude
+        /// Desktop, which starts servers in the root of the disk)
+        #[arg(long, value_name = "DIR")]
+        root: Vec<PathBuf>,
+        /// Apply without asking
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
+enum CliMcpClient {
+    ClaudeDesktop,
+    Cursor,
+    Codex,
+}
+
+impl From<CliMcpClient> for mcp_install::Client {
+    fn from(client: CliMcpClient) -> Self {
+        match client {
+            CliMcpClient::ClaudeDesktop => mcp_install::Client::ClaudeDesktop,
+            CliMcpClient::Cursor => mcp_install::Client::Cursor,
+            CliMcpClient::Codex => mcp_install::Client::Codex,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -455,8 +497,21 @@ fn run(cli: Cli) -> i32 {
         return 0;
     }
 
-    if let Some(Commands::Mcp { root }) = &cli.command {
-        return mcp::run(root.as_deref(), cli.global.config.as_deref());
+    if let Some(Commands::Mcp { action, root }) = &cli.command {
+        return match action {
+            None => mcp::run(root, cli.global.config.as_deref()),
+            Some(McpAction::Install {
+                client,
+                scope,
+                root,
+                yes,
+            }) => mcp_install::install(
+                (*client).into(),
+                scope.map(|s| s == CliHookScope::User),
+                root,
+                *yes,
+            ),
+        };
     }
 
     if let Some(Commands::Hook { action, agent }) = &cli.command {
