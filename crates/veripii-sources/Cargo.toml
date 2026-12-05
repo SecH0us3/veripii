@@ -19,6 +19,12 @@ zip.workspace = true
 tar.workspace = true
 flate2.workspace = true
 quick-xml.workspace = true
+parquet = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+
+[features]
+default = ["parquet"]
+parquet = ["dep:parquet", "dep:bytes"]
 
 [dev-dependencies]
 tempfile.workspace = true

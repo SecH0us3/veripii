@@ -14,6 +14,11 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.8
+# Public domain. Used only while compiling, inside a macro of `const-random`
+# (pulled in by `parquet` through `ahash`); none of it is in the binary.
+exceptions = [
+    { crate = "tiny-keccak", allow = ["CC0-1.0"] },
+]
 
 [bans]
 multiple-versions = "warn"

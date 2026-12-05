@@ -8,19 +8,15 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use veripii_core::ScanUnit;
 use zeroize::Zeroizing;
 
-use super::{Reason, Walker, format_of, join};
+use super::{CHUNK_BYTES, Reason, Walker, format_of, join, push_line};
 use crate::binary::{Utf16Encoding, decode_utf16_bytes};
 
 pub(super) const MAGIC: &[u8] = b"SQLite format 3\0";
 
 /// Most columns `CREATE TABLE` can declare.
 const MAX_COLUMNS: usize = 32_767;
-
-/// Rows are handed to the scanner in pieces of about this size.
-const CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 enum Encoding {
@@ -495,14 +491,6 @@ fn one_line(text: &str) -> String {
     text.replace(['\n', '\r', '\t'], " ")
 }
 
-/// Appends a value with line breaks and tabs turned into spaces.
-fn push_line(text: &mut String, value: &str) {
-    text.extend(value.chars().map(|c| match c {
-        '\n' | '\r' | '\t' => ' ',
-        c => c,
-    }));
-}
-
 struct Table {
     name: String,
     root: usize,
@@ -567,25 +555,6 @@ impl Walker {
             }
         }
         Ok(())
-    }
-
-    fn charge(&mut self, bytes: usize) -> Result<(), Reason> {
-        self.bytes_left = self
-            .bytes_left
-            .checked_sub(bytes as u64)
-            .ok_or("limit_size")?;
-        Ok(())
-    }
-
-    fn rows(&mut self, address: std::path::PathBuf, text: String, header: Option<&str>, line: u32) {
-        let mut location = self.location(&address, false);
-        location.line = (line > 1).then_some(line);
-        self.units.push(ScanUnit::Text {
-            location,
-            content: text.into_bytes(),
-            added_lines: None,
-            csv_header: header.map(|h| h.as_bytes().to_vec()),
-        });
     }
 
     /// One line per row under a line of column names.

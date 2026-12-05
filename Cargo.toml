@@ -49,11 +49,13 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2-zli
 tar = { version = "0.4", default-features = false }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 quick-xml = "0.42"
+parquet = { version = "60.2", default-features = false, features = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
+bytes = "1"
 
 veripii-core = { version = "0.3.0", path = "crates/veripii-core" }
 veripii-validators = { version = "0.3.0", path = "crates/veripii-validators" }
 veripii-rules = { version = "0.3.0", path = "crates/veripii-rules" }
-veripii-sources = { version = "0.3.0", path = "crates/veripii-sources" }
+veripii-sources = { version = "0.3.0", path = "crates/veripii-sources", default-features = false }
 veripii-ai = { version = "0.3.0", path = "crates/veripii-ai" }
 veripii-reporters = { version = "0.3.0", path = "crates/veripii-reporters" }
 

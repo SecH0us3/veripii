@@ -5,6 +5,8 @@
 //! archive headers are not trusted. Whatever cannot be read becomes `Skipped`.
 
 mod office;
+#[cfg(feature = "parquet")]
+mod parquet;
 mod sqlite;
 
 use std::io::{Cursor, Read};
@@ -28,6 +30,8 @@ const MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_RATIO: u64 = 100;
 /// Small files may compress better than `MAX_RATIO` without being a bomb.
 const RATIO_FLOOR_BYTES: u64 = 10 * 1024 * 1024;
+/// Table rows are handed to the scanner in pieces of about this size.
+const CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Packages of program code, not of user data.
 const CODE_PACKAGES: &[&str] = &[
@@ -40,6 +44,7 @@ enum Format {
     Gzip,
     Tar,
     Sqlite,
+    Parquet,
     /// Named like a SQLite database but without its header: encrypted or other.
     OtherDatabase,
 }
@@ -58,6 +63,8 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
         Some(Format::Gzip)
     } else if is_tar(head) {
         Some(Format::Tar)
+    } else if head.starts_with(b"PAR1") {
+        Some(Format::Parquet)
     } else if head.starts_with(sqlite::MAGIC) {
         Some(Format::Sqlite)
     } else if matches!(extension.as_str(), "db" | "sqlite" | "sqlite3") && head.contains(&0) {
@@ -179,6 +186,27 @@ impl Walker {
         Ok(data)
     }
 
+    /// Counts text made from a container against the unpacked-size limit.
+    fn charge(&mut self, bytes: usize) -> Result<(), Reason> {
+        self.bytes_left = self
+            .bytes_left
+            .checked_sub(bytes as u64)
+            .ok_or("limit_size")?;
+        Ok(())
+    }
+
+    /// A piece of a table: tab-separated rows starting at `line`.
+    fn rows(&mut self, address: PathBuf, text: String, header: Option<&str>, line: u32) {
+        let mut location = self.location(&address, false);
+        location.line = (line > 1).then_some(line);
+        self.units.push(ScanUnit::Text {
+            location,
+            content: text.into_bytes(),
+            added_lines: None,
+            csv_header: header.map(|h| h.as_bytes().to_vec()),
+        });
+    }
+
     /// A file found inside a container: open it again or scan it as it is.
     fn entry(&mut self, path: PathBuf, mut data: Zeroizing<Vec<u8>>, depth: usize) {
         match format_of(&path, &data) {
@@ -218,6 +246,10 @@ impl Walker {
             Format::Gzip => self.gzip(path, bytes, depth),
             Format::Tar => self.tar(path, bytes, bytes.len() as u64, depth),
             Format::Sqlite => self.sqlite(path, bytes, depth),
+            #[cfg(feature = "parquet")]
+            Format::Parquet => self.parquet(path, bytes, depth),
+            #[cfg(not(feature = "parquet"))]
+            Format::Parquet => Err("unsupported"),
             Format::OtherDatabase => Err("unsupported"),
         }));
         match parsed {
@@ -346,4 +378,12 @@ fn join(container: &Path, name: &str) -> PathBuf {
         .map(|c| if c.is_control() { '?' } else { c })
         .collect();
     PathBuf::from(format!("{}!/{clean}", container.display()))
+}
+
+/// Appends a value with line breaks and tabs turned into spaces.
+fn push_line(text: &mut String, value: &str) {
+    text.extend(value.chars().map(|c| match c {
+        '\n' | '\r' | '\t' => ' ',
+        c => c,
+    }));
 }
