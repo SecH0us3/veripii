@@ -299,7 +299,8 @@ Tested with Claude Code `2.1.331`. Codex, Cursor and an MCP server are not suppo
 
 ## Documentation & Integrations
 
-* Architecture & Threat Model: [docs/RFC-001-architecture.md](docs/RFC-001-architecture.md)
+* Architecture diagrams (overview and detailed pages): [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+* Original design & Threat Model: [docs/RFC-001-architecture.md](docs/RFC-001-architecture.md)
 * Security Policy & Vulnerability Reporting: [SECURITY.md](SECURITY.md)
 * Agent instructions (`README` <-> `--help` sync): [AGENTS.md](AGENTS.md)
 * GitHub Actions workflow template: [templates/github/veripii-pr.yml](templates/github/veripii-pr.yml)

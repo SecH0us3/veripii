@@ -54,6 +54,8 @@
 
 ## 1. Pipeline Architecture (Multi-Stage Funnel)
 
+> The diagram below is the original design. For the architecture as it is in the code now, see [ARCHITECTURE.md](ARCHITECTURE.md).
+
 Design principle: **filter aggressively at cheap stages** so $< 0.1\%$ of input volume reaches Stage 4.
 
 The pipeline runs in **two distinct passes**:

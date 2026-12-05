@@ -101,6 +101,9 @@ jobs:
       - name: Run veripii self-scan
         run: cargo run --locked --bin veripii -- --config .github/veripii-self.toml scan fs .
 
+      - name: Check that the architecture pages cover the code
+        run: bash scripts/check-architecture.sh
+
   docker-lint:
     name: Dockerfile Lint (Hadolint)
     runs-on: ubuntu-26.04
