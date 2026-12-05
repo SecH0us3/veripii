@@ -420,7 +420,7 @@ fn is_ignored_entry(name: &str) -> bool {
 }
 
 /// `outer!/inner`. Control characters from an archive never reach a terminal.
-fn join(container: &Path, name: &str) -> PathBuf {
+pub(crate) fn join(container: &Path, name: &str) -> PathBuf {
     let clean: String = name
         .trim_start_matches('/')
         .chars()

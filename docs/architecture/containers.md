@@ -62,6 +62,32 @@ A parser panic inside one file is caught (`catch_unwind`) and reported as `parse
 
 Other reasons: `encrypted`, `corrupt`, `unsupported`, `parser_panic`, `binary` (a value or entry that is not text), `deleted_rows` (text of large deleted SQLite rows in overflow pages), `old_versions` (earlier versions of a PDF file not read: out of time, over the size limit or a reader failure after the current version was sent), `no_text` (PDF pages with pictures only).
 
+## Container images
+
+`veripii scan image --input` reads an image saved to a file (`ImageSource`, `crates/veripii-sources/src/image.rs`): a `docker save` or `podman save` archive, or an OCI image layout as a tar or a folder. A registry reference is refused with exit code `2`: downloading belongs to a separate `veripii-net` build, so the default binary has no network code.
+
+```mermaid
+flowchart TD
+    FILE["Image file or folder"] --> LIST["1 List the entries<br/>offsets of each blob"]
+    LIST --> MANIFEST["index.json or manifest.json<br/>manifest, settings, layer order<br/>one platform (--platform)"]
+    MANIFEST --> SETTINGS["Settings as text<br/>config (env), (labels),<br/>(entrypoint), (history)"]
+    MANIFEST --> DIGEST["2 Check each layer's sha256<br/>mismatch: Skipped corrupt"]
+    DIGEST --> HEADERS["3 Read the layers' file lists<br/>whiteouts .wh.name and .wh..wh..opq"]
+    HEADERS --> FATE["Mark each file: kept,<br/>(deleted) or (replaced) by a later layer"]
+    FATE --> BASE{"Layer in --base-image?"}
+    BASE -- yes --> SKIPBASE["Not read"]
+    BASE -- no --> FILES["4 Read the files one at a time<br/>text, or opened as a container"]
+    SETTINGS --> ENGINE["ScanEngine"]
+    FILES --> ENGINE
+```
+
+- The archive is never loaded whole: each blob is read from its offset, the layers are read three times (digest, file list, files) and a thread hands units to the engine through a queue of 32.
+- Layers are gzip, zstd (`ruzstd`, pure Rust) or plain tar, told apart by their first bytes.
+- Addresses: `app.tar!/<12 characters of the layer digest>/etc/app.conf`, with ` (deleted)` or ` (replaced)` when a later layer removes or overwrites the file. Files inside a document or archive go on as usual: `…/report.docx!/word/document.xml`.
+- A file over 10 MB is `limit_size`; a binary file is `binary` after reading its first 8 KB. Symbolic links, devices and whiteout markers are not read. At most 1,000,000 files per image (`limit_entries`).
+- Archives and databases inside an image are opened, but the `binary.*` rules, which flag such files in a repository, do not apply.
+- Names and email addresses in the folders of installed software (`share/doc`, `share/licenses`, `share/man`, `usr/include`, `lib/gcc`, package databases of apk, dpkg, rpm and pacman, Python `.dist-info`) are not reported. The rule applies to any path inside an archive or image (`builtin_system_file`); cards, documents and secrets are still found there.
+
 ## The PDF child process
 
 A PDF page is a small program: forms can draw other forms, streams can unpack to gigabytes, and the PDF library cannot be stopped from outside. So the binary starts itself again for each PDF file and reads it there. A hang or a crash costs only that file.

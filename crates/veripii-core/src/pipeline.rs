@@ -2007,6 +2007,37 @@ fn is_builtin_path_ignore_file(path: &Path) -> Option<bool> {
     None
 }
 
+/// Folders that installed software fills with its documentation, headers
+/// and package lists, full of authors' names and addresses. Only paths
+/// inside an archive or image count: in a repository these are the
+/// project's own files.
+const SYSTEM_FOLDERS: &[&str] = &[
+    "/share/doc/",
+    "/share/licenses/",
+    "/share/common-licenses/",
+    "/share/man/",
+    "/share/info/",
+    "/usr/include/",
+    "/usr/local/include/",
+    "/lib/gcc/",
+    "/libexec/gcc/",
+    "/lib/apk/db/",
+    "/var/lib/dpkg/",
+    "/var/lib/rpm/",
+    "/var/lib/pacman/",
+    ".dist-info/",
+    ".egg-info/",
+];
+
+fn is_builtin_system_path(path: &Path) -> bool {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let Some((_, inside)) = text.split_once("!/") else {
+        return false;
+    };
+    let inside = format!("/{inside}");
+    SYSTEM_FOLDERS.iter().any(|folder| inside.contains(folder))
+}
+
 fn build_compiled_path_ignores(
     rules: &[PathIgnoreRule],
 ) -> Result<Vec<CompiledPathIgnore>, Box<dyn std::error::Error>> {
@@ -2056,11 +2087,13 @@ fn match_path_ignore<'a>(
         }
     }
 
-    if builtin_enabled
-        && is_name_or_email_rule(rule_id)
-        && let Some(bulk_exempt) = is_builtin_path_ignore_file(path)
-    {
-        return Some(("builtin_metadata_file", !bulk_exempt));
+    if builtin_enabled && is_name_or_email_rule(rule_id) {
+        if let Some(bulk_exempt) = is_builtin_path_ignore_file(path) {
+            return Some(("builtin_metadata_file", !bulk_exempt));
+        }
+        if is_builtin_system_path(path) {
+            return Some(("builtin_system_file", false));
+        }
     }
 
     None
@@ -2120,6 +2153,24 @@ fn cluster_uncertain_hits<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn system_folders_count_only_inside_archives() {
+        use super::is_builtin_system_path as system;
+        assert!(system(Path::new(
+            "a.tar!/0123456789ab/usr/share/doc/x/README"
+        )));
+        assert!(system(Path::new(
+            "a.tar!/l/usr/lib/gcc/x/15/plugin/include/a.h"
+        )));
+        assert!(system(Path::new(
+            "a.tar!/l/usr/lib/python3/site-packages/x-1.dist-info/METADATA"
+        )));
+        assert!(system(Path::new("a.tar!/usr/include/stdio.h")));
+        assert!(!system(Path::new("a.tar!/l/app/team.txt")));
+        assert!(!system(Path::new("usr/share/doc/README")));
+        assert!(!system(Path::new("docs/share/doc/README")));
+    }
+
     use std::path::PathBuf;
 
     use regex::bytes::Regex;

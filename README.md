@@ -9,7 +9,7 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, 
 * **Zero-Leak by Construction (with Explicit Scope):** raw PII/PCI values are wrapped in `SensitiveText` (zeroized on drop, never serialized or logged). `ScanUnit::Text` file/diff buffers and Base64-decoded buffers are also zeroized on drop. Output only contains file, line, rule ID, length, and a **keyed BLAKE3** fingerprint (using an ephemeral random key per run by default; set `VERIPII_FINGERPRINT_KEY` for stable cross-run fingerprints; `--unsafe-unredacted` is strictly opt-in). In `sarif`, `github`, `gitlab-codequality`, step summaries, and PR comments, raw values, lengths, and short fingerprints are never emitted even when `--unsafe-unredacted` is set.
   * **Limitations:** OS pipe/subprocess (`git`) buffers, regex/formatter temporaries, and buffers inside the decompression libraries cannot be guaranteed to be erased. As in all existing formats, PII embedded inside filenames themselves is not redacted, though control characters and format markup (workflow commands, Markdown, HTML) are escaped.
 * **Multi-Stage Funnel:**
-  1. **Sources (`SourceRegistry`):** auto-detection order is `ci` (GitHub Actions / GitLab CI) → `stdin` pipe → `fs` (inside CI, pass explicit `veripii scan -` or `veripii scan stdin` when piping); Unix `stdin` pipe (`cat file | veripii`), filesystem (`.gitignore`-aware + dangerous binary magic-bytes detection for `.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`), Git diff (`--mode commits` per-commit by default like Gitleaks/Betterleaks, plus `net-diff` and `staged`), Git full history (`--all-history` with blob OID deduplication), and auto-detected CI PR/MR (`scan ci` for GitHub Actions / GitLab CI).
+  1. **Sources (`SourceRegistry`):** auto-detection order is `ci` (GitHub Actions / GitLab CI) → `stdin` pipe → `fs` (inside CI, pass explicit `veripii scan -` or `veripii scan stdin` when piping); Unix `stdin` pipe (`cat file | veripii`), filesystem (`.gitignore`-aware + dangerous binary magic-bytes detection for `.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`), Git diff (`--mode commits` per-commit by default like Gitleaks/Betterleaks, plus `net-diff` and `staged`), Git full history (`--all-history` with blob OID deduplication), auto-detected CI PR/MR (`scan ci` for GitHub Actions / GitLab CI), and container images saved to a file (`scan image --input`: every layer, deleted files, image settings).
   2. **Fast Pre-filter:** SIMD `aho-corasick` + linear-time `regex` (no ReDoS).
   3. **Native Checksums & Synthetic Allowlists:** Visa/MC/Amex/Discover/UnionPay/Mir/JCB/Diners (Luhn), CVV (context-required), IBAN (ISO 7064 mod 97), US ABA routing (3-7-1), US SSN/ITIN, DE Steuer-IdNr & RVNR, FR NIR (incl. `2A`/`2B`), UK NINO, ES DNI/NIE, IT Codice Fiscale, PL PESEL, NL BSN, SE Personnummer, Email, E.164 phones, and inline `veripii:allow [rule_id]`.
   4. **Optional Built-in Heuristic Verifier (`--ai` / `--no-ai`):** deterministic rule/feature-based weighted scorer (no neural network) running as a dedicated Pass 2 over `UNCERTAIN` findings, outputting a heuristic `p_real_pii` score + `reason_code`, with prompt-injection sanitization, path+context-hash cache, call budget, and safe fallback to `WARN`. `HARD_BLOCK` findings can never be downgraded. `veripii models pack` is experimental and appends a verified trailer without changing the runtime heuristic scorer.
@@ -166,6 +166,10 @@ veripii scan fs ./crates
 veripii scan git --base origin/main --head HEAD
 veripii scan git --all-history
 
+# 3a. Container image saved to a file: every layer and the image settings
+docker save -o app.tar ghcr.io/org/app:1.2
+veripii scan image --input app.tar
+
 # 4. Auto-detect GitHub Actions / GitLab CI PR/MR range with AI verification
 veripii --ai scan ci --format sarif > veripii.sarif
 
@@ -231,6 +235,32 @@ Whatever cannot be read is counted as skipped, never reported as clean (`--fail-
 *PDF: earlier versions and covered text.* A program that saves a PDF quickly, fills in a form or signs it appends the changes to the end of the file; the earlier version stays in front of them. `veripii` reads up to 16 earlier versions, the newest first, and reports lines that are not in the current version as `invoice.pdf!/page-1 (deleted)` or `invoice.pdf!/metadata (deleted)`. If the earlier versions cannot all be read (out of time or of the size limit, or the reader fails on them), the current one is still reported and the file gets `invoice.pdf!/(old versions)` skipped as `old_versions`. A dark box drawn over text hides it on screen but leaves it in the file. Words that such a box, drawn after them, covers completely are reported apart, as `invoice.pdf!/page-1 (hidden)`. Light and see-through boxes (shading, highlights) do not count, and a word only partly covered stays in the visible text. To really remove text, use a redaction tool that deletes it (for example *Redact* in Acrobat) and save the file as a new one, not as an update. To leave such text out of the report, add `"**/*(deleted)"` or `"**/*(hidden)"` to `exclude_paths`. Release builds include PDF support; it adds about 3.6 MB. To build without it, use `cargo build --release --no-default-features --features parquet` (PDF files are then skipped as `unsupported`).
 
 **Not opened yet:** old `.doc`/`.xls`/`.ppt`, 7z, RAR, bzip2, xz, zstd, and code packages (`.jar`, `.war`, `.apk`, `.whl`, `.nupkg` and similar). Pictures inside documents are not read.
+
+## Container Images
+
+`veripii scan image` checks a container image without Docker running and without unpacking it to disk. It reads an image saved to a file:
+
+```bash
+docker save -o app.tar ghcr.io/org/app:1.2      # or: podman save -o app.tar ...
+skopeo copy docker://ghcr.io/org/app:1.2 oci:app # an OCI image layout folder
+veripii scan image --input app.tar
+veripii scan image --input app --base-image base.tar --format sarif > image.sarif
+```
+
+**What is checked**
+- **Every layer, not only the final file system.** A file deleted by a later layer (`RUN rm`) is still in the image: anyone who pulls it can read it. Such files are reported as `app.tar!/3d971ddbca23/app/customers.csv (deleted)`, and older versions of a file that a later layer overwrote as `… (replaced)`. The 12 characters after the file name are the start of the layer digest.
+- **The image settings:** environment variables (`app.tar!/config (env)`), labels (`(labels)`), the entry point, command and health check (`(entrypoint)`), and the build commands of every layer (`(history)`), where `ENV`, `ARG` and `RUN` values stay.
+- **Documents and archives inside layers** are opened as in `scan fs` (`…/app/report.docx!/word/document.xml`). The `binary.*` rules, which flag a database or archive kept in a repository, do not apply inside an image: packages ship such files.
+
+**Formats:** `docker save` (Docker 25 and later write an OCI layout inside it; older archives with `manifest.json` work too), `podman save`, `skopeo copy … docker-archive:` and OCI image layouts as a tar or a folder. Layers can be gzip, zstd or plain tar. The digest of every layer is checked; a layer that does not match is skipped as `corrupt` and the others are read. For an image built for several platforms, the first one is read; choose another with `--platform linux/arm64`.
+
+**Base image:** `--base-image base.tar` (repeatable) leaves out the layers the image shares with its base, so only what your build added is reported. Base files that your layers delete or replace are not reported either: their content came from the base. Save the base with `docker save -o base.tar alpine:3`.
+
+**Noise from installed software:** names and email addresses in the documentation, licences, headers and package databases of installed software (`usr/share/doc`, `usr/share/licenses`, `usr/share/man`, `usr/include`, `usr/lib/gcc`, `lib/apk/db`, `var/lib/dpkg`, `var/lib/rpm`, Python `.dist-info` and similar) are not reported, inside images and other archives. Cards, IBANs, national IDs and other data are still found there. `--no-path-ignores` turns this off. On `alpine:3` the scan reports one WARN; on `rust:1.100.1-alpine` (1 GB) it takes about a second and 75 MB of memory.
+
+**Limits:** files over 10 MB are skipped as `limit_size`, programs and other binary files as `binary` after reading their first 8 KB, and at most 1,000,000 files are read per image (`limit_entries`). Symbolic links and devices are not read. The file is read in place, layer by layer; nothing is written to disk.
+
+**Registries:** `veripii scan image ghcr.io/org/app:1.2` is refused with exit code `2` and a hint to save the image first. Downloading from a registry will be part of a separate `veripii-net` build, so the default binary keeps no network code.
 
 ## Git Hooks (`pre-push` and `pre-receive`)
 
@@ -607,7 +637,7 @@ Select the primary output format written to `stdout` via `--format <FORMAT>` (li
 
 ## CLI Reference (`--help`)
 
-> Keep this section synchronized with the output of `veripii --help`, `veripii scan --help`, `veripii scan git --help`, `veripii scan pre-push --help`, `veripii scan pre-receive --help`, `veripii hook --help`, `veripii hook install --help`, `veripii mcp --help`, `veripii mcp install --help`, and `veripii models --help` (see [AGENTS.md](AGENTS.md)).
+> Keep this section synchronized with the output of `veripii --help`, `veripii scan --help`, `veripii scan git --help`, `veripii scan image --help`, `veripii scan pre-push --help`, `veripii scan pre-receive --help`, `veripii hook --help`, `veripii hook install --help`, `veripii mcp --help`, `veripii mcp install --help`, and `veripii models --help` (see [AGENTS.md](AGENTS.md)).
 
 ```text
 Autonomous offline PII/PCI scanner for Git & CI/CD
@@ -615,7 +645,7 @@ Autonomous offline PII/PCI scanner for Git & CI/CD
 Usage: veripii [OPTIONS] [COMMAND]
 
 Commands:
-  scan         Scan a specific source (fs, git, stdin, ci, or '-' for stdin)
+  scan         Scan a specific source (fs, git, image, stdin, ci, or '-' for stdin)
   rules        List or verify built-in and custom rules
   config       Validate veripii.toml configuration and run rule self-tests
   models       Inspect heuristic verifier metadata or verify/pack external payloads
@@ -688,13 +718,14 @@ Examples:
 <summary><code>veripii scan --help</code></summary>
 
 ```text
-Scan a specific source (fs, git, stdin, ci, or '-' for stdin)
+Scan a specific source (fs, git, image, stdin, ci, or '-' for stdin)
 
 Usage: veripii scan [OPTIONS] [TARGET] [COMMAND]
 
 Commands:
   fs           Scan local filesystem directory or file (.gitignore aware)
   git          Scan Git diff / commit range or full history
+  image        Scan a container image saved to a file: every layer, files deleted or replaced by later layers, and the image settings
   stdin        Scan data piped via stdin
   pre-push     Git pre-push hook: scan the commits and tags that are about to be pushed
   pre-receive  Git pre-receive hook: scan incoming commits and tags on a Git server
@@ -778,6 +809,70 @@ Options:
           Git diff scanning mode (commits, net-diff, or staged; default: commits) [possible values: commits, net-diff, staged]
       --all-history
           Scan all reachable commits and blobs across full Git history
+      --no-ai
+          Force-disable heuristic verification even if enabled in veripii.toml
+      --warn-exit-code
+          Exit with code 3 instead of 0 when WARN findings remain
+      --fail-on-inline-allow
+          Exit with code 1 if any inline `veripii:allow` suppression is used
+      --unsafe-unredacted
+          LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF, github, and gitlab-codequality always stay redacted
+      --report <FORMAT=PATH>
+          Write an additional report to a file (FORMAT=PATH; repeatable, does not affect stdout --format)
+      --decode-base64
+          Decode Base64 tokens (recursion depth = 1) and scan decoded text
+      --config <PATH>
+          Path to TOML config file (auto-loads ./veripii.toml if present)
+      --max-ai-calls <N>
+          Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>
+          Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --only <LIST>
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+      --exclude <LIST>
+          Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
+      --show-ai-unconfirmed
+          Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
+      --fail-on-skipped
+          Exit with code 2 if any files were skipped (e.g. non-text binary files)
+      --scan-commit-trailers
+          Scan names and emails in Git commit/tag trailers (Signed-off-by, Co-authored-by, etc.)
+      --no-path-ignores
+          Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
+      --name-email-line <NAME_EMAIL_LINE>
+          Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+  -h, --help
+          Print help
+```
+
+</details>
+
+<details>
+<summary><code>veripii scan image --help</code></summary>
+
+```text
+Scan a container image saved to a file: every layer, files deleted or replaced by later layers, and the image settings
+
+Usage: veripii scan image [OPTIONS] [REFERENCE]
+
+Arguments:
+  [REFERENCE]  Image in a registry (needs the veripii-net build; save it with `docker save` and use --input instead)
+
+Options:
+      --format <FORMAT>
+          Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
+      --input <PATH>
+          Image file from `docker save`/`podman save`, or an OCI image layout (tar or folder)
+      --base-image <PATH>
+          Image this one is built on: its layers are not scanned (repeatable)
+      --color <COLOR>
+          Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --platform <PLATFORM>
+          Platform to read from a multi-platform image, as os/arch[/variant] (default: the first)
+      --quiet
+          Suppress live progress output on stderr
+      --ai
+          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
       --no-ai
           Force-disable heuristic verification even if enabled in veripii.toml
       --warn-exit-code

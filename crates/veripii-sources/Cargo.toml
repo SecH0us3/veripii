@@ -20,6 +20,9 @@ cfb.workspace = true
 tar.workspace = true
 flate2.workspace = true
 quick-xml.workspace = true
+ruzstd.workspace = true
+sha2.workspace = true
+hex.workspace = true
 parquet = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 hayro-interpret = { workspace = true, optional = true }

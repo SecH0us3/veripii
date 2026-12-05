@@ -29,8 +29,8 @@ use veripii_reporters::{
 };
 use veripii_rules::config::VeripiiConfig;
 use veripii_sources::{
-    DefaultSourceRegistry, GitHistorySource, GitPushSource, PushRemote, PushUpdate, parse_pre_push,
-    parse_pre_receive,
+    DefaultSourceRegistry, GitHistorySource, GitPushSource, ImageSource, PushRemote, PushUpdate,
+    parse_pre_push, parse_pre_receive,
 };
 
 #[derive(Parser)]
@@ -210,7 +210,7 @@ impl From<CliGitMode> for GitDiffMode {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Scan a specific source (fs, git, stdin, ci, or '-' for stdin)
+    /// Scan a specific source (fs, git, image, stdin, ci, or '-' for stdin)
     Scan {
         #[command(subcommand)]
         target: Option<ScanTarget>,
@@ -360,6 +360,21 @@ enum ScanTarget {
         /// Scan all reachable commits and blobs across full Git history
         #[arg(long, conflicts_with_all = ["base", "head", "mode"])]
         all_history: bool,
+    },
+    /// Scan a container image saved to a file: every layer, files deleted or replaced by later layers, and the image settings
+    Image {
+        /// Image in a registry (needs the veripii-net build; save it with `docker save` and use --input instead)
+        #[arg(value_name = "REFERENCE", conflicts_with = "input")]
+        reference: Option<String>,
+        /// Image file from `docker save`/`podman save`, or an OCI image layout (tar or folder)
+        #[arg(long, value_name = "PATH", required_unless_present = "reference")]
+        input: Option<PathBuf>,
+        /// Image this one is built on: its layers are not scanned (repeatable)
+        #[arg(long = "base-image", value_name = "PATH")]
+        base_image: Vec<PathBuf>,
+        /// Platform to read from a multi-platform image, as os/arch[/variant] (default: the first)
+        #[arg(long, value_name = "PLATFORM")]
+        platform: Option<String>,
     },
     /// Scan data piped via stdin
     Stdin {
@@ -1326,6 +1341,27 @@ fn resolve_source(
                 };
                 let target_str = format!("git://{}", repo.display());
                 registry.resolve(Some(&target_str), &opts)
+            }
+            Some(ScanTarget::Image {
+                reference,
+                input,
+                base_image,
+                platform,
+            }) => {
+                let Some(input) = input else {
+                    return Err(veripii_core::SourceError::Config(format!(
+                        "this build does not download images; save '{}' to a file with \
+                         `docker save -o image.tar {0}` (or `skopeo copy docker://{0} \
+                         docker-archive:image.tar`) and run `veripii scan image --input image.tar`",
+                        reference.as_deref().unwrap_or_default()
+                    )));
+                };
+                Ok(Box::new(
+                    ImageSource::new(input.clone())
+                        .with_base_images(base_image.clone())
+                        .with_platform(platform.clone())
+                        .with_extract_containers(extract_containers),
+                ))
             }
             Some(ScanTarget::Stdin { name }) => {
                 let opts = SourceOptions {
