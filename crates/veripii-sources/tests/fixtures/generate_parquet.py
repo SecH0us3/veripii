@@ -39,7 +39,15 @@ pq.write_table(
     data_page_size=64 << 20,
     write_statistics=False,
 )
-for name in ["people", "polars", "bomb"]:
+# Two row groups: the first has a text value that is not UTF-8, the second a card.
+damaged = pa.table({"note": pa.array([b"ok", b"\xff bad", b"fine", PAN.encode()], type=pa.binary())})
+pq.write_table(damaged.cast(pa.schema([("note", pa.string())]), safe=False), "damaged.parquet", row_group_size=2)
+# 1,001 columns: read in two parts. A UUID column and the card in the last.
+wide = {f"c{i}": pa.array([1, 2], type=pa.int8()) for i in range(1, 1000)}
+wide["id"] = pa.array([bytes(range(16)), bytes(range(16, 32))], type=pa.uuid())
+wide["card"] = ["none", PAN]
+pq.write_table(pa.table(wide), "wide.parquet", write_statistics=False)
+for name in ["people", "polars", "bomb", "damaged", "wide"]:
     data = open(f"{name}.parquet", "rb").read()
     text = base64.b64encode(gzip.compress(data, 9, mtime=0)).decode()
     with open(f"{name}.parquet.gz.b64", "w") as out:

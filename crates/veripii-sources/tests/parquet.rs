@@ -127,7 +127,7 @@ fn zstd_files_and_files_inside_archives_are_read() {
 
 /// A footer whose schema nests `depth` groups, written by hand.
 #[cfg(feature = "parquet")]
-fn deep_schema(depth: usize) -> Vec<u8> {
+fn footer_only(depth: usize, encrypted: bool) -> Vec<u8> {
     fn varint(mut n: u64, out: &mut Vec<u8>) {
         loop {
             let byte = (n & 0x7f) as u8;
@@ -152,6 +152,10 @@ fn deep_schema(depth: usize) -> Vec<u8> {
     meta.extend([0x15, 0x02, 0x25, 0x02, 0x18, 0x01, b'x', 0x00]);
     meta.extend([0x16, 0x00]); // num_rows 0
     meta.extend([0x19, 0x0c]); // no row groups
+    if encrypted {
+        // How the columns are encrypted (field 8), the footer being plain.
+        meta.extend([0x4c, 0x00]);
+    }
     meta.push(0x00);
     let mut file = b"PAR1".to_vec();
     file.extend(&meta);
@@ -184,11 +188,85 @@ fn what_cannot_be_read_is_reported() {
 
     // The library builds the schema recursively: a deep one would overflow
     // the stack, so it never gets there.
-    assert!(reasons(&units("ok.parquet", &deep_schema(10))).is_empty());
+    assert!(reasons(&units("ok.parquet", &footer_only(10, false))).is_empty());
     assert_eq!(
-        reasons(&units("deep.parquet", &deep_schema(100_000))),
+        reasons(&units("deep.parquet", &footer_only(100_000, false))),
         ["unsupported"]
     );
+    // Encrypted columns behind a plain footer.
+    assert_eq!(
+        reasons(&units("e2.parquet", &footer_only(1, true))),
+        ["encrypted"]
+    );
+
+    // The library takes several times the footer's size: a huge one is refused.
+    let mut huge = b"PAR1".to_vec();
+    huge.extend((70u32 << 20).to_le_bytes());
+    huge.extend(b"PAR1");
+    assert_eq!(reasons(&units("h.parquet", &huge)), ["limit_size"]);
+}
+
+#[cfg(feature = "parquet")]
+fn texts(units: &[ScanUnit]) -> Vec<(String, Option<u32>, String)> {
+    units
+        .iter()
+        .filter_map(|u| match u {
+            ScanUnit::Text {
+                location, content, ..
+            } => Some((
+                location.path.display().to_string(),
+                location.line,
+                String::from_utf8_lossy(content).into_owned(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(feature = "parquet")]
+#[test]
+fn a_damaged_row_group_loses_only_its_rows() {
+    // The library refuses the rest of the first row group at a value that is
+    // not UTF-8; the second row group is still read, on its own lines.
+    let damaged = fixture(include_str!("fixtures/damaged.parquet.gz.b64"));
+    let found = units("d.parquet", &damaged);
+    assert_eq!(
+        texts(&found),
+        [
+            (
+                "d.parquet!/rows".to_string(),
+                None,
+                "note\nok\n".to_string()
+            ),
+            (
+                "d.parquet!/rows".to_string(),
+                Some(4),
+                format!("fine\n{PAN}\n")
+            ),
+        ]
+    );
+    assert_eq!(
+        skipped(&found),
+        [("d.parquet!/rows".to_string(), "corrupt".to_string())]
+    );
+}
+
+#[cfg(feature = "parquet")]
+#[test]
+fn wide_files_are_read_a_thousand_columns_at_a_time() {
+    let wide = fixture(include_str!("fixtures/wide.parquet.gz.b64"));
+    let found = units("w.parquet", &wide);
+    let (first, header) = text_at(&found, "w.parquet!/rows, columns 1-1000");
+    assert!(header.unwrap().ends_with("\tc999\tid"));
+    // UUIDs are written in their usual form.
+    let lines: Vec<&str> = first.lines().collect();
+    assert!(lines[1].ends_with("\t1\t00010203-0405-0607-0809-0a0b0c0d0e0f"));
+    assert_eq!(lines.len(), 3);
+    assert_eq!(
+        text_at(&found, "w.parquet!/rows, columns 1001-1001").0,
+        format!("card\nnone\n{PAN}\n")
+    );
+    assert!(skipped(&found).is_empty());
 }
 
 #[cfg(not(feature = "parquet"))]

@@ -5,12 +5,15 @@
 //! before the library decompresses anything.
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bytes::Bytes;
+use parquet::basic::{ConvertedType, LogicalType, Type as PhysicalType};
 use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::reader::{FileReader, SerializedFileReader};
-use parquet::record::Field;
+use parquet::record::{Field, Row};
+use parquet::schema::types::{Type, TypePtr};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{
@@ -29,6 +32,13 @@ const MAX_VALUE_NESTING: usize = 64;
 /// Deepest schema handed to the library, which builds it recursively:
 /// a deeper one could overflow the stack, which cannot be caught.
 const MAX_SCHEMA_DEPTH: usize = 64;
+/// Leaf columns read at once: the library keeps buffers for each (about
+/// 16 KB), so 60,000 columns of one row took 1 GB.
+const SLICE_LEAVES: usize = 1_000;
+/// A single top-level column with more leaves than this is not read.
+const MAX_FIELD_LEAVES: usize = 10_000;
+/// Largest footer handed to the library, which takes several times its size.
+const MAX_FOOTER_BYTES: usize = 64 * 1024 * 1024;
 
 /// Reads just enough of Thrift's compact protocol to find page sizes.
 struct Thrift<'a> {
@@ -166,20 +176,26 @@ impl Thrift<'_> {
     }
 }
 
-/// How deep the schema in the footer nests, read before the library sees it.
-fn schema_depth(bytes: &[u8]) -> Result<usize, Reason> {
+/// Reads the footer before the library does: its size, whether the columns
+/// are encrypted, and how deep the schema nests.
+fn check_footer(bytes: &[u8]) -> Result<(), Reason> {
     let end = bytes.len() - 8;
     let length = u32::from_le_bytes([bytes[end], bytes[end + 1], bytes[end + 2], bytes[end + 3]]);
-    let start = end
-        .checked_sub(usize::try_from(length).map_err(|_| "corrupt")?)
-        .ok_or("corrupt")?;
+    let length = usize::try_from(length).map_err(|_| "corrupt")?;
+    if length > MAX_FOOTER_BYTES {
+        return Err("limit_size");
+    }
+    let start = end.checked_sub(length).ok_or("corrupt")?;
     let mut reader = Thrift {
         bytes: &bytes[start..end],
         at: 0,
     };
     let mut children: Vec<i64> = Vec::new();
     let mut deepest = 0;
+    let mut encrypted = false;
     reader.fields(0, |t, id, kind| {
+        // Field 8: how columns are encrypted, with the footer itself in plain text.
+        encrypted |= id == 8;
         // Field 2 of the file metadata: the schema, one element per node in
         // depth-first order, each with its number of children (field 5).
         if (id, kind) != (2, 9) {
@@ -219,7 +235,10 @@ fn schema_depth(bytes: &[u8]) -> Result<usize, Reason> {
         }
         Ok(true)
     })?;
-    Ok(deepest)
+    if encrypted {
+        return Err("encrypted");
+    }
+    Ok(())
 }
 
 /// Unpacked size of the pages of a row group, from their headers. Fails when
@@ -253,6 +272,121 @@ fn unpacked_size(bytes: &[u8], group: &RowGroupMetaData, allowed: u64) -> Result
     Ok(total)
 }
 
+/// Columns read together, under their own address when a file has more.
+struct Slice {
+    projection: Type,
+    address: PathBuf,
+    header: String,
+    /// Top-level columns holding UUIDs, written in their usual form.
+    uuid: Vec<bool>,
+    text: Zeroizing<String>,
+    first_line: u32,
+    line: u32,
+}
+
+fn leaves(field: &Type) -> usize {
+    if field.is_primitive() {
+        1
+    } else {
+        field.get_fields().iter().map(|f| leaves(f)).sum()
+    }
+}
+
+/// The same field with text columns read as bytes: the library refuses a
+/// whole column for one value that is not UTF-8, the bytes are decoded here.
+fn text_as_bytes(field: &TypePtr) -> Result<TypePtr, Reason> {
+    let info = field.get_basic_info();
+    let built = if field.is_primitive() {
+        let text = matches!(
+            info.converted_type(),
+            ConvertedType::UTF8 | ConvertedType::ENUM | ConvertedType::JSON
+        );
+        if !text || field.get_physical_type() != PhysicalType::BYTE_ARRAY {
+            return Ok(field.clone());
+        }
+        Type::primitive_type_builder(info.name(), PhysicalType::BYTE_ARRAY)
+            .with_repetition(info.repetition())
+            .with_id(info.has_id().then(|| info.id()))
+            .build()
+    } else {
+        let fields = field
+            .get_fields()
+            .iter()
+            .map(text_as_bytes)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut group = Type::group_type_builder(info.name())
+            .with_converted_type(info.converted_type())
+            .with_logical_type(info.logical_type_ref().cloned())
+            .with_id(info.has_id().then(|| info.id()))
+            .with_fields(fields);
+        if info.has_repetition() {
+            group = group.with_repetition(info.repetition());
+        }
+        group.build()
+    };
+    built.map(Arc::new).map_err(|_| "corrupt")
+}
+
+/// Splits the top-level columns so that one read holds at most
+/// `SLICE_LEAVES` leaf columns: the library keeps buffers for each.
+fn slices(root: &Type, path: &Path) -> Result<Vec<Slice>, Reason> {
+    let mut groups: Vec<Vec<(usize, TypePtr)>> = Vec::new();
+    let mut count = 0;
+    for (index, field) in root.get_fields().iter().enumerate() {
+        let n = leaves(field);
+        if n > MAX_FIELD_LEAVES {
+            return Err("unsupported");
+        }
+        match groups.last_mut() {
+            Some(group) if count + n <= SLICE_LEAVES => group.push((index, field.clone())),
+            _ => {
+                groups.push(vec![(index, field.clone())]);
+                count = 0;
+            }
+        }
+        count += n;
+    }
+    let several = groups.len() > 1;
+    groups
+        .into_iter()
+        .map(|group| {
+            let first = group.first().map_or(0, |(i, _)| i + 1);
+            let last = group.last().map_or(0, |(i, _)| i + 1);
+            let header = group
+                .iter()
+                .map(|(_, f)| f.name().replace(['\n', '\r', '\t'], " "))
+                .collect::<Vec<_>>()
+                .join("\t");
+            let uuid = group
+                .iter()
+                .map(|(_, f)| f.get_basic_info().logical_type_ref() == Some(&LogicalType::Uuid))
+                .collect();
+            let fields = group
+                .iter()
+                .map(|(_, f)| text_as_bytes(f))
+                .collect::<Result<Vec<_>, _>>()?;
+            let projection = Type::group_type_builder(root.name())
+                .with_fields(fields)
+                .build()
+                .map_err(|_| "corrupt")?;
+            let name = if several {
+                format!("rows, columns {first}-{last}")
+            } else {
+                "rows".to_string()
+            };
+            Ok(Slice {
+                projection,
+                address: join(path, &name),
+                text: Zeroizing::new(format!("{header}\n")),
+                header,
+                uuid,
+                first_line: 1,
+                line: 1,
+            })
+        })
+        .collect()
+}
+
 impl Walker {
     pub(super) fn parquet(
         &mut self,
@@ -266,6 +400,7 @@ impl Walker {
         if bytes.len() < 12 || !bytes.ends_with(b"PAR1") {
             return Err("corrupt");
         }
+        check_footer(bytes)?;
         // The library needs an owned buffer; it is wiped when done.
         let data = Bytes::from(bytes.to_vec());
         let result = self.parquet_rows(path, bytes, data.clone(), depth);
@@ -282,62 +417,50 @@ impl Walker {
         data: Bytes,
         depth: usize,
     ) -> Result<(), Reason> {
-        schema_depth(bytes)?;
         let reader = SerializedFileReader::new(data).map_err(|_| "corrupt")?;
+        let mut slices = slices(
+            reader
+                .metadata()
+                .file_metadata()
+                .schema_descr()
+                .root_schema(),
+            path,
+        )?;
         // Pages to unpack, counted apart from the text they give (as for SQLite).
         let mut unpack_left = self.bytes_left;
-
-        let header = reader
-            .metadata()
-            .file_metadata()
-            .schema_descr()
-            .root_schema()
-            .get_fields()
-            .iter()
-            .map(|f| f.name().replace(['\n', '\r', '\t'], " "))
-            .collect::<Vec<_>>()
-            .join("\t");
-        let address = join(path, "rows");
-        let mut text = Zeroizing::new(format!("{header}\n"));
-        let mut first_line = 1u32;
-        let mut line = 1u32;
-        let mut binary = false;
+        let mut binary = Vec::new();
         let mut attachments = Vec::new();
+        let mut damaged = Vec::new();
 
         let mut read = || -> Result<(), Reason> {
-            for (index, group) in reader.metadata().row_groups().iter().enumerate() {
+            for (index, meta) in reader.metadata().row_groups().iter().enumerate() {
                 // Sizes are checked before the library unpacks anything.
-                unpack_left -= unpacked_size(bytes, group, unpack_left)?;
+                unpack_left -= unpacked_size(bytes, meta, unpack_left)?;
                 let group = reader.get_row_group(index).map_err(|_| "corrupt")?;
-                for row in group.get_row_iter(None).map_err(|_| "corrupt")? {
-                    let row = row.map_err(|_| "corrupt")?;
-                    let start = text.len();
-                    line = line.saturating_add(1);
-                    for (index, (_, value)) in row.get_column_iter().enumerate() {
-                        if index > 0 {
-                            text.push('\t');
+                for slice in &mut slices {
+                    let before = slice.line;
+                    let mut slice_rows = || -> Result<(), Reason> {
+                        let rows = group
+                            .get_row_iter(Some(slice.projection.clone()))
+                            .map_err(|_| "corrupt")?;
+                        for row in rows {
+                            let row = row.map_err(|_| "corrupt")?;
+                            self.parquet_row(slice, &row, &mut binary, &mut attachments)?;
                         }
-                        let mut blob = |raw: &[u8], text: &mut String| {
-                            if format_of(Path::new("value"), raw).is_some() {
-                                let name = format!("row-{line}-column-{}", index + 1);
-                                attachments.push((name, Zeroizing::new(raw.to_vec())));
-                            } else if raw.contains(&0) {
-                                binary = true;
-                            } else {
-                                push_line(
-                                    text,
-                                    &Zeroizing::new(String::from_utf8_lossy(raw).into_owned()),
-                                );
-                            }
-                        };
-                        write_value(&mut text, value, &mut blob, 0);
-                    }
-                    text.push('\n');
-                    self.charge((text.len() - start).max(ROW_COST))?;
-                    if text.len() >= CHUNK_BYTES {
-                        let chunk = std::mem::take(&mut *text);
-                        self.rows(address.clone(), chunk, Some(&header), first_line);
-                        first_line = line.saturating_add(1);
+                        Ok(())
+                    };
+                    match slice_rows() {
+                        Ok(()) => {}
+                        Err("corrupt") => {
+                            // A bad value or page loses the rest of this row group
+                            // only; later rows keep their line numbers.
+                            damaged.push(slice.address.clone());
+                            self.flush(slice);
+                            let rows = u32::try_from(meta.num_rows()).unwrap_or(u32::MAX);
+                            slice.line = before.saturating_add(rows);
+                            slice.first_line = slice.line.saturating_add(1);
+                        }
+                        Err(reason) => return Err(reason),
                     }
                 }
             }
@@ -345,21 +468,103 @@ impl Walker {
         };
         let walked = read();
 
-        // Rows read before a damaged page are still scanned.
-        if !text.is_empty() && line > 1 {
-            let chunk = std::mem::take(&mut *text);
-            self.rows(address.clone(), chunk, Some(&header), first_line);
+        for slice in &mut slices {
+            // Rows read before a limit or a damaged page are still scanned.
+            self.flush(slice);
         }
-        if binary {
+        damaged.dedup();
+        for address in damaged {
+            self.skip(&address, "corrupt");
+        }
+        binary.dedup();
+        for address in binary {
             self.skip(&address, "binary");
         }
-        for (name, data) in attachments {
+        for (address, data) in attachments {
             if !self.take_entry(path) {
                 break;
             }
-            self.entry(join(&address, &name), data, depth);
+            self.entry(address, data, depth);
         }
         walked
+    }
+
+    /// Hands the rows collected so far to the scanner.
+    fn flush(&mut self, slice: &mut Slice) {
+        // The first piece starts with the column names; it needs a row as well.
+        let has_rows = slice.first_line > 1 || slice.line > 1;
+        if has_rows && !slice.text.is_empty() {
+            let chunk = std::mem::take(&mut *slice.text);
+            self.rows(
+                slice.address.clone(),
+                chunk,
+                Some(&slice.header),
+                slice.first_line,
+            );
+        }
+        slice.text.clear();
+    }
+
+    /// Adds one row to its slice; hands the slice to the scanner when it is large.
+    fn parquet_row(
+        &mut self,
+        slice: &mut Slice,
+        row: &Row,
+        binary: &mut Vec<PathBuf>,
+        attachments: &mut Vec<(PathBuf, Zeroizing<Vec<u8>>)>,
+    ) -> Result<(), Reason> {
+        let start = slice.text.len();
+        slice.line = slice.line.saturating_add(1);
+        let line = slice.line;
+        for (index, (_, value)) in row.get_column_iter().enumerate() {
+            if index > 0 {
+                slice.text.push('\t');
+            }
+            if let (Some(true), Field::Bytes(b)) = (slice.uuid.get(index), value)
+                && let Ok(raw) = <[u8; 16]>::try_from(b.data())
+            {
+                let _ = write!(slice.text, "{}", Uuid(raw));
+                continue;
+            }
+            let mut blob = |raw: &[u8], text: &mut String| {
+                if format_of(Path::new("value"), raw).is_some() {
+                    let name = format!("row-{line}-column-{}", index + 1);
+                    attachments.push((join(&slice.address, &name), Zeroizing::new(raw.to_vec())));
+                } else if raw.contains(&0) {
+                    if binary.last() != Some(&slice.address) {
+                        binary.push(slice.address.clone());
+                    }
+                } else {
+                    push_line(
+                        text,
+                        &Zeroizing::new(String::from_utf8_lossy(raw).into_owned()),
+                    );
+                }
+            };
+            write_value(&mut slice.text, value, &mut blob, 0);
+        }
+        slice.text.push('\n');
+        self.charge((slice.text.len() - start).max(ROW_COST))?;
+        if slice.text.len() >= CHUNK_BYTES {
+            self.flush(slice);
+            slice.first_line = line.saturating_add(1);
+        }
+        Ok(())
+    }
+}
+
+/// A UUID in its usual form: `8-4-4-4-12` hexadecimal digits.
+struct Uuid([u8; 16]);
+
+impl std::fmt::Display for Uuid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, byte) in self.0.iter().enumerate() {
+            if matches!(i, 4 | 6 | 8 | 10) {
+                f.write_str("-")?;
+            }
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
     }
 }
 
