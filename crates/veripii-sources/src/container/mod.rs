@@ -1,10 +1,11 @@
-//! Opens archives and office files in memory, so data inside them is scanned.
+//! Opens archives, office files and databases in memory, so data inside them is scanned.
 //!
 //! Nothing is written to disk: names from an archive are only used as addresses
 //! (`report.zip!/data.xlsx!/Sheet1`). Every limit counts bytes actually read,
 //! archive headers are not trusted. Whatever cannot be read becomes `Skipped`.
 
 mod office;
+mod sqlite;
 
 use std::io::{Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -38,6 +39,9 @@ enum Format {
     Zip,
     Gzip,
     Tar,
+    Sqlite,
+    /// Named like a SQLite database but without its header: encrypted or other.
+    OtherDatabase,
 }
 
 fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
@@ -54,6 +58,10 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
         Some(Format::Gzip)
     } else if is_tar(head) {
         Some(Format::Tar)
+    } else if head.starts_with(sqlite::MAGIC) {
+        Some(Format::Sqlite)
+    } else if matches!(extension.as_str(), "db" | "sqlite" | "sqlite3") && head.contains(&0) {
+        Some(Format::OtherDatabase)
     } else {
         None
     }
@@ -209,6 +217,8 @@ impl Walker {
             Format::Zip => self.zip(path, bytes, depth),
             Format::Gzip => self.gzip(path, bytes, depth),
             Format::Tar => self.tar(path, bytes, bytes.len() as u64, depth),
+            Format::Sqlite => self.sqlite(path, bytes, depth),
+            Format::OtherDatabase => Err("unsupported"),
         }));
         match parsed {
             Ok(Ok(())) => {}

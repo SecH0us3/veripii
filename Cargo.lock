@@ -1150,6 +1150,7 @@ dependencies = [
 name = "veripii-sources"
 version = "0.3.0"
 dependencies = [
+ "base64",
  "bstr",
  "flate2",
  "ignore",

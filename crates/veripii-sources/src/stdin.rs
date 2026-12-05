@@ -332,13 +332,18 @@ mod tests {
         sqlite.extend_from_slice(&[0u8; 32]);
         let bin_units =
             StdinSource::from_reader(sqlite.as_slice(), PathBuf::from("<stdin>")).unwrap();
-        assert_eq!(bin_units.len(), 1);
+        // The file is reported, and the truncated inside is marked as unread.
+        assert_eq!(bin_units.len(), 2);
         assert!(matches!(
             bin_units[0],
             ScanUnit::BinaryArtifact {
                 detected_kind: BinaryKind::SqliteDb,
                 ..
             }
+        ));
+        assert!(matches!(
+            &bin_units[1],
+            ScanUnit::Skipped { reason, .. } if reason == "corrupt"
         ));
     }
 
