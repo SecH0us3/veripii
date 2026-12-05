@@ -83,7 +83,7 @@ fn folder(root: &Path) -> Result<String, String> {
     if !real.is_dir() {
         return Err(format!("'{}' is not a folder", root.display()));
     }
-    Ok(real.to_string_lossy().into_owned())
+    Ok(plain(&real).to_string_lossy().into_owned())
 }
 
 /// The running veripii. A link to it on PATH is preferred, such as
@@ -96,11 +96,11 @@ pub(crate) fn absolute_command() -> Result<PathBuf, String> {
         for dir in std::env::split_paths(&path).filter(|d| d.is_absolute()) {
             let candidate = dir.join(name);
             if candidate.canonicalize().is_ok_and(|c| c == real) {
-                return Ok(candidate);
+                return Ok(plain(&candidate));
             }
         }
     }
-    Ok(real)
+    Ok(plain(&real))
 }
 
 fn config_path(client: Client, user_scope: bool) -> Result<PathBuf, String> {
@@ -234,4 +234,46 @@ fn add_to_toml(path: &Path, command: &str, args: &[String], yes: bool) -> Result
     write_file(path, &new)?;
     println!("Saved '{}'.", path.display());
     Ok(())
+}
+
+/// A canonical Windows path without its `\\?\` prefix, as people and other
+/// programs write it: `\\?\C:\x` is `C:\x`, `\\?\UNC\host\share` is
+/// `\\host\share`. Other paths are returned as they are.
+pub(crate) fn plain(path: &Path) -> PathBuf {
+    if !cfg!(windows) {
+        return path.to_path_buf();
+    }
+    PathBuf::from(plain_text(&path.to_string_lossy()))
+}
+
+fn plain_text(path: &str) -> String {
+    let Some(rest) = path.strip_prefix(r"\\?\") else {
+        return path.to_string();
+    };
+    if let Some(share) = rest.strip_prefix(r"UNC\") {
+        return format!(r"\\{share}");
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return rest.to_string();
+    }
+    path.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain_text;
+
+    #[test]
+    fn windows_verbatim_prefixes_are_dropped() {
+        assert_eq!(
+            plain_text(r"\\?\C:\Users\a\bin\veripii.exe"),
+            r"C:\Users\a\bin\veripii.exe"
+        );
+        assert_eq!(plain_text(r"\\?\UNC\host\share\docs"), r"\\host\share\docs");
+        assert_eq!(plain_text(r"C:\plain"), r"C:\plain");
+        assert_eq!(plain_text("/usr/bin/veripii"), "/usr/bin/veripii");
+        // Device paths have no plain form.
+        assert_eq!(plain_text(r"\\?\Volume{1234}\x"), r"\\?\Volume{1234}\x");
+    }
 }

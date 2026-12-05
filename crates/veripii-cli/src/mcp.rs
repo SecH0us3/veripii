@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use veripii_core::Verdict;
 
 use crate::agent_hook::{MAX_FILE_BYTES, OPENED_EXTENSIONS, OPENED_MAGIC, UNOPENED_EXTENSIONS};
+use crate::mcp_install::plain;
 use crate::scanner::{Hit, Scan, Scanner};
 
 /// Protocol versions this server speaks, the newest first.
@@ -286,7 +287,7 @@ impl Server {
         let shown = if self.roots.len() == 1 {
             real.strip_prefix(root).unwrap_or(&real).to_path_buf()
         } else {
-            real.clone()
+            plain(&real)
         };
         let metadata = std::fs::metadata(&real)
             .map_err(|e| format!("'{path}' cannot be opened: {}", e.kind()))?;
@@ -361,7 +362,7 @@ fn initialize(params: &Value) -> Value {
 fn folder_list(roots: &[PathBuf]) -> String {
     roots
         .iter()
-        .map(|r| r.display().to_string())
+        .map(|r| plain(r).display().to_string())
         .collect::<Vec<_>>()
         .join(", ")
 }
