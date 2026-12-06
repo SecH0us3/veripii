@@ -254,8 +254,11 @@ def render_markdown(mode: str, data: dict, max_bytes: int, existing_bytes: int, 
         return ""
 
     active, hb, b, w = active_findings_and_counts(data, base_dir)
-    total = len(active)
+    # Counted from the summary: past --max-findings-per-file, findings are
+    # counted but not listed.
+    total = max(len(active), hb + b + w)
     err_total = hb + b
+    omitted = (data.get("summary") or {}).get("omitted_findings")
 
     lines = []
     if mode == "comment":
@@ -281,6 +284,10 @@ def render_markdown(mode: str, data: dict, max_bytes: int, existing_bytes: int, 
     lines.append(
         f"- **Summary:** `hard_block={hb}` | `block={b}` | `warn={w}` | `active={total}`"
     )
+    if isinstance(omitted, int) and not isinstance(omitted, bool) and omitted > 0:
+        lines.append(
+            f"- **Not listed:** {omitted} findings over the per-file limit (`--max-findings-per-file`); they are counted above."
+        )
     if mode == "summary" and (err_total > 10 or w > 10):
         lines.append(
             "- **Annotations:** GitHub inline annotations are capped at 10 errors and 10 warnings (highest severity first); remaining findings appear below."
