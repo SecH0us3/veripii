@@ -37,6 +37,18 @@ inputs:
     description: "GitHub token used when comment-pr is true"
     required: false
     default: "${{ github.token }}"
+  image:
+    description: "Container image saved to a file (docker save, podman save) or an OCI image layout (tar or folder), relative to the workspace. When set, the Action runs 'scan image --input' instead of 'scan ci'; needs a release with 'scan image' (newer than v0.4.0)"
+    required: false
+    default: ""
+  base-image:
+    description: "Saved base image whose layers are not scanned, one path per line (only with image)"
+    required: false
+    default: ""
+  platform:
+    description: "Platform to read from a multi-platform image, as os/arch[/variant] (only with image; default: the first)"
+    required: false
+    default: ""
 
 outputs:
   exit-code:
@@ -67,7 +79,7 @@ runs:
         VERIPII_BIN="$("${ACTION_PATH}/scripts/install-verified-release.sh")"
         echo "veripii_bin=${VERIPII_BIN}" >> "$GITHUB_OUTPUT"
 
-    - name: Run veripii CI scan
+    - name: Run veripii scan
       id: scan
       shell: bash
       env:
@@ -78,6 +90,9 @@ runs:
         INPUT_WARN_EXIT_CODE: ${{ inputs.warn-exit-code }}
         INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
         INPUT_COMMENT_PR: ${{ inputs.comment-pr }}
+        INPUT_IMAGE: ${{ inputs.image }}
+        INPUT_BASE_IMAGE: ${{ inputs.base-image }}
+        INPUT_PLATFORM: ${{ inputs.platform }}
         RUNNER_TEMP: ${{ runner.temp }}
       run: '"${ACTION_PATH}/scripts/run-action-scan.sh"'
 

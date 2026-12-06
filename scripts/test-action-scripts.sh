@@ -817,6 +817,241 @@ for case_pair in \
 done
 pass "scan wrapper: legacy binary works with defaults and rejects unsupported Stage 3 options with exit 2"
 
+# --- Image scan through the Action (`image`, `base-image`, `platform` inputs) ---
+# make_image <out.tar> <layer source dir>...: a `docker save` archive (manifest.json,
+# config.json and one <n>/layer.tar per directory), built without Docker.
+make_image() {
+  local out="$1"
+  shift
+  local pack n=0 src sum layers="" diff_ids=""
+  pack="$(mktemp -d "${WORK}/image_pack.XXXXXX")"
+  local -a parts=(manifest.json config.json)
+  for src in "$@"; do
+    n=$((n + 1))
+    mkdir -p "${pack}/${n}"
+    COPYFILE_DISABLE=1 tar -C "${src}" -cf "${pack}/${n}/layer.tar" .
+    sum="$(compute_sha256 "${pack}/${n}/layer.tar")"
+    layers="${layers:+${layers},}\"${n}/layer.tar\""
+    diff_ids="${diff_ids:+${diff_ids},}\"sha256:${sum}\""
+    parts+=("${n}")
+  done
+  printf '{"architecture":"amd64","os":"linux","config":{},"rootfs":{"type":"layers","diff_ids":[%s]},"history":[]}' \
+    "${diff_ids}" > "${pack}/config.json"
+  printf '[{"Config":"config.json","RepoTags":["app:ci"],"Layers":[%s]}]' "${layers}" > "${pack}/manifest.json"
+  COPYFILE_DISABLE=1 tar -C "${pack}" -cf "${out}" "${parts[@]}"
+}
+
+IMG_SRC_BASE="${WORK}/image_src_base"
+IMG_SRC_APP="${WORK}/image_src_app"
+mkdir -p "${IMG_SRC_BASE}/srv" "${IMG_SRC_APP}/app"
+printf 'card=%s%s\n' "45320151" "12830366" > "${IMG_SRC_BASE}/srv/customers.txt"
+printf 'contact %s@%s\n' "user" "acme-corp.io" > "${IMG_SRC_APP}/app/contact.txt"
+# Names with a space and a leading '-' must reach veripii as one path, not a flag.
+IMG_DIR="${WORK}/image dir"
+mkdir -p "${IMG_DIR}"
+IMG_APP="${IMG_DIR}/-app.tar"
+IMG_BASE="${IMG_DIR}/base.tar"
+make_image "${IMG_APP}" "${IMG_SRC_BASE}" "${IMG_SRC_APP}"
+make_image "${IMG_BASE}" "${IMG_SRC_BASE}"
+
+# Runs the wrapper without arguments, as action.yml does; prints the outputs file.
+run_image_action() {
+  local out="$1"
+  shift
+  : > "${out}"
+  env VERIPII_BIN="${VERIPII_BIN}" INPUT_AI="false" GITHUB_OUTPUT="${out}" RUNNER_TEMP="${WORK}" "$@" \
+    "${SCAN_WRAPPER}" >/dev/null 2>"${out}.err"
+}
+sarif_results() {
+  awk '/"results"[[:space:]]*:[[:space:]]*\[/ { r = 1 } r && /"level"[[:space:]]*:[[:space:]]*"(error|warning)"/ { n++ } END { print n + 0 }' "$1"
+}
+output_of() {
+  awk -F= -v key="$2" '$1 == key { print substr($0, length(key) + 2) }' "$1"
+}
+
+# Every layer is read: the card in the first layer and the email in the second.
+GH_IMG="${WORK}/gh_img.txt"
+for fmt in human json; do
+  run_image_action "${GH_IMG}" INPUT_FORMAT="${fmt}" INPUT_IMAGE="${IMG_APP}"
+  [ "$(output_of "${GH_IMG}" exit_code)" = "1" ] || fail "image (${fmt}): expected exit_code=1, got '$(output_of "${GH_IMG}" exit_code)'"
+  [ "$(output_of "${GH_IMG}" findings)" = "2" ] || fail "image (${fmt}): expected findings=2, got '$(output_of "${GH_IMG}" findings)'"
+done
+
+# Surrounding whitespace and a trailing newline (YAML block scalar) are ignored.
+run_image_action "${GH_IMG}" INPUT_FORMAT="human" INPUT_IMAGE="  ${IMG_APP}
+"
+[ "$(output_of "${GH_IMG}" findings)" = "2" ] || fail "image with surrounding whitespace: expected findings=2"
+
+# SARIF report, as with `scan ci`.
+IMG_SARIF="${WORK}/image.sarif"
+run_image_action "${GH_IMG}" INPUT_FORMAT="sarif" INPUT_SARIF_FILE="${IMG_SARIF}" INPUT_IMAGE="${IMG_APP}"
+[ "$(output_of "${GH_IMG}" exit_code)" = "1" ] || fail "image (sarif): expected exit_code=1"
+[ "$(output_of "${GH_IMG}" report_path)" = "${IMG_SARIF}" ] && [ -s "${IMG_SARIF}" ] || fail "image (sarif): missing report"
+[ "$(output_of "${GH_IMG}" findings)" = "2" ] || fail "image (sarif): expected findings=2"
+grep -qF -- '-app.tar!/' "${IMG_SARIF}" || fail "image (sarif): findings must point into the image file"
+
+# The base image's layer is left out: only the email in the second layer remains.
+run_image_action "${GH_IMG}" INPUT_FORMAT="json" INPUT_IMAGE="${IMG_APP}" INPUT_BASE_IMAGE="
+${IMG_BASE}
+
+"
+[ "$(output_of "${GH_IMG}" exit_code)" = "0" ] || fail "image + base-image: expected exit_code=0, got '$(output_of "${GH_IMG}" exit_code)'"
+[ "$(output_of "${GH_IMG}" findings)" = "1" ] || fail "image + base-image: expected findings=1, got '$(output_of "${GH_IMG}" findings)'"
+
+# The summary JSON for the PR comment and step summary is written for images too.
+run_image_action "${GH_IMG}" INPUT_FORMAT="human" INPUT_COMMENT_PR="true" INPUT_IMAGE="${IMG_APP}"
+IMG_SUMMARY="$(output_of "${GH_IMG}" summary_json_path)"
+[ -n "${IMG_SUMMARY}" ] && [ -s "${IMG_SUMMARY}" ] || fail "image + comment-pr: missing summary JSON"
+[ "$("${RENDER_SUMMARY}" --count-findings "${IMG_SUMMARY}")" = "2" ] || fail "image + comment-pr: summary must count 2 findings"
+rm -f "${IMG_SUMMARY}"
+
+# A platform that the image does not have stops the scan with exit code 2.
+run_image_action "${GH_IMG}" INPUT_FORMAT="human" INPUT_IMAGE="${IMG_APP}" INPUT_PLATFORM="linux/s390x"
+[ "$(output_of "${GH_IMG}" exit_code)" = "2" ] || fail "image + unknown platform: expected exit_code=2, got '$(output_of "${GH_IMG}" exit_code)'"
+[ -z "$(output_of "${GH_IMG}" findings)" ] || fail "image + unknown platform: expected empty findings"
+
+# Configuration errors: exit_code=2 before veripii runs, with a message.
+for bad in \
+  "INPUT_IMAGE=${WORK}/missing.tar|not found" \
+  "INPUT_BASE_IMAGE=${IMG_BASE}|only with the 'image' input" \
+  "INPUT_PLATFORM=linux/amd64|only with the 'image' input"; do
+  assignment="${bad%%|*}"
+  message="${bad#*|}"
+  run_image_action "${GH_IMG}" INPUT_FORMAT="human" "${assignment}"
+  [ "$(output_of "${GH_IMG}" exit_code)" = "2" ] || fail "image config error (${assignment}): expected exit_code=2"
+  grep -qF -- "${message}" "${GH_IMG}.err" || fail "image config error (${assignment}): expected '${message}'"
+done
+run_image_action "${GH_IMG}" INPUT_FORMAT="human" INPUT_IMAGE="${IMG_APP}" INPUT_BASE_IMAGE="${WORK}/missing-base.tar"
+[ "$(output_of "${GH_IMG}" exit_code)" = "2" ] || fail "image + missing base: expected exit_code=2"
+grep -qF "base image" "${GH_IMG}.err" || fail "image + missing base: expected a message"
+run_image_action "${GH_IMG}" INPUT_FORMAT="human" INPUT_IMAGE="${IMG_APP}" INPUT_PLATFORM="linux/amd64
+--evil"
+[ "$(output_of "${GH_IMG}" exit_code)" = "2" ] || fail "image + multi-line platform: expected exit_code=2"
+
+# A release without `scan image` is refused with a clear message, not scanned as a path.
+run_image_action "${GH_IMG}" VERIPII_BIN="${OLD_BIN}" INPUT_FORMAT="human" INPUT_IMAGE="${IMG_APP}"
+[ "$(output_of "${GH_IMG}" exit_code)" = "2" ] || fail "image + old binary: expected exit_code=2"
+grep -qF "does not support 'scan image'" "${GH_IMG}.err" || fail "image + old binary: expected unsupported message"
+
+# Exact arguments: --flag=value for every path, one --base-image per line, in order.
+ARGS_BIN="${WORK}/args_veripii"
+ARGS_LOG="${WORK}/args.log"
+cat > "${ARGS_BIN}" <<EOF
+#!/usr/bin/env bash
+if [ "\$1" = "scan" ] && [ "\$2" = "--help" ]; then
+  printf 'Commands:\n  fs     Scan\n  image  Scan a container image\n'
+  exit 0
+fi
+printf '%s\n' "\$@" > "${ARGS_LOG}"
+echo "Summary: units=1 bytes=1 hard_block=0 block=0 warn=0 ai_checked=0 ai_confirmed=0 suppressed_ai=0 ignored=0 inline_allow=0 duration=1ms"
+exit 0
+EOF
+chmod +x "${ARGS_BIN}"
+run_image_action "${GH_IMG}" VERIPII_BIN="${ARGS_BIN}" INPUT_FORMAT="human" INPUT_IMAGE="${IMG_APP}" \
+  INPUT_BASE_IMAGE="${IMG_BASE}"$'\r\n'"  ${IMG_APP}  " INPUT_PLATFORM=" linux/arm64/v8 "
+# The wrapper hands absolute paths to a Windows binary in Windows form.
+native() {
+  if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi
+}
+EXPECTED_ARGS="--format
+human
+--no-ai
+scan
+image
+--input=$(native "${IMG_APP}")
+--base-image=$(native "${IMG_BASE}")
+--base-image=$(native "${IMG_APP}")
+--platform=linux/arm64/v8"
+[ "$(cat "${ARGS_LOG}")" = "${EXPECTED_ARGS}" ] || fail "image arguments: got '$(cat "${ARGS_LOG}")'"
+[ "$(output_of "${GH_IMG}" exit_code)" = "0" ] || fail "image arguments: expected exit_code=0"
+
+# Arguments after the script name still replace the scan command, image or not.
+: > "${ARGS_LOG}"
+env VERIPII_BIN="${ARGS_BIN}" INPUT_FORMAT="human" INPUT_IMAGE="${IMG_APP}" GITHUB_OUTPUT="${GH_IMG}" \
+  "${SCAN_WRAPPER}" scan fs "${SCAN_FILE}" >/dev/null
+[ "$(sed -n '4,5p' "${ARGS_LOG}" | tr '\n' ' ')" = "scan fs " ] || fail "explicit arguments must win over the image input"
+
+# Without `image`, the Action keeps running `scan ci`.
+env VERIPII_BIN="${ARGS_BIN}" INPUT_FORMAT="human" GITHUB_OUTPUT="${GH_IMG}" "${SCAN_WRAPPER}" >/dev/null
+[ "$(sed -n '4,$p' "${ARGS_LOG}" | tr '\n' ' ')" = "scan ci " ] || fail "no image input: expected 'scan ci', got '$(cat "${ARGS_LOG}")'"
+pass "scan wrapper: image, base-image and platform inputs run 'scan image' with the existing outputs"
+
+# action.yml passes the image inputs to the wrapper.
+for input in image base-image platform; do
+  grep -qE "^  ${input}:\$" "${ACTION_FILE}" || fail "action.yml must define the ${input} input"
+done
+grep -qF 'INPUT_IMAGE: ${{ inputs.image }}' "${ACTION_FILE}" || fail "action.yml must pass inputs.image through env"
+grep -qF 'INPUT_BASE_IMAGE: ${{ inputs.base-image }}' "${ACTION_FILE}" || fail "action.yml must pass inputs.base-image through env"
+grep -qF 'INPUT_PLATFORM: ${{ inputs.platform }}' "${ACTION_FILE}" || fail "action.yml must pass inputs.platform through env"
+if grep -nE 'run:.*\$\{\{ *inputs\.' "${ACTION_FILE}"; then
+  fail "action.yml must not expand inputs inside run scripts"
+fi
+pass "action.yml: image inputs reach the wrapper only through env"
+
+# The GitLab image template installs veripii exactly like the MR template.
+GITLAB_IMAGE_TPL="${ROOT_DIR}/templates/gitlab/veripii-image.gitlab-ci.yml"
+grep -qF "VERIPII_VERSION: \"v${CRATE_VERSION}\"" "${GITLAB_IMAGE_TPL}" \
+  || fail "GitLab image template must install v${CRATE_VERSION}"
+[ "$("${GITLAB_EXTRACTOR}" --image "${GITLAB_IMAGE_TPL}")" = "$("${GITLAB_EXTRACTOR}" --image "${GITLAB_TPL_FILE}")" ] \
+  || fail "GitLab image template must use the same pinned image as the MR template"
+"${GITLAB_EXTRACTOR}" --script "${GITLAB_TPL_FILE}" | grep -v '^export ' > "${WORK}/gl_mr_install.sh"
+"${GITLAB_EXTRACTOR}" --script "${GITLAB_IMAGE_TPL}" | grep -v '^export ' > "${WORK}/gl_image_install.sh"
+cmp -s "${WORK}/gl_mr_install.sh" "${WORK}/gl_image_install.sh" \
+  || fail "GitLab image template before_script must match the MR template (Cosign + SHA-256 verified install)"
+for var in COSIGN_VERSION COSIGN_SHA256; do
+  [ "$("${GITLAB_EXTRACTOR}" --var "${var}" "${GITLAB_IMAGE_TPL}")" = "$("${GITLAB_EXTRACTOR}" --var "${var}" "${GITLAB_TPL_FILE}")" ] \
+    || fail "GitLab image template ${var} must match the MR template"
+done
+grep -qF "when: always" "${GITLAB_IMAGE_TPL}" || fail "GitLab image template must keep artifacts when: always"
+if grep -qE '^[ ]*sarif:' "${GITLAB_IMAGE_TPL}"; then
+  fail "GitLab image template must not contain reports:sarif"
+fi
+pass "GitLab image template: same pinned image and verified install as the MR template"
+
+# Run the GitLab image job's script with the local binary against the synthetic image.
+GL_IMAGE_SCRIPT="${WORK}/gl_image_script.sh"
+awk '
+  /^  script:$/ { in_script = 1; next }
+  in_script && /^  [a-z_]+:/ { exit }
+  in_script && /^    - \|$/ { in_block = 1; next }
+  in_script && in_block { sub(/^      /, ""); print }
+' "${GITLAB_IMAGE_TPL}" > "${GL_IMAGE_SCRIPT}"
+grep -qF "scan image" "${GL_IMAGE_SCRIPT}" || fail "GitLab image template: could not read the script block"
+sh -n "${GL_IMAGE_SCRIPT}" || fail "GitLab image template: script failed sh -n"
+GL_BIN_DIR="${WORK}/gl_bin"
+mkdir -p "${GL_BIN_DIR}"
+printf '#!/usr/bin/env bash\nexec "%s" "$@"\n' "${VERIPII_BIN}" > "${GL_BIN_DIR}/veripii"
+chmod +x "${GL_BIN_DIR}/veripii"
+GL_RUN_DIR="${WORK}/gl_run"
+mkdir -p "${GL_RUN_DIR}"
+cp "${IMG_APP}" "${GL_RUN_DIR}/image.tar"
+cp "${IMG_BASE}" "${GL_RUN_DIR}/base.tar"
+run_gitlab_image_job() {
+  (
+    cd "${GL_RUN_DIR}" && rm -f veripii-image.sarif \
+      && env PATH="${GL_BIN_DIR}:${PATH}" VERIPII_VERSION="test" VERIPII_IMAGE_INPUT="image.tar" "$@" \
+        sh "${GL_IMAGE_SCRIPT}" >/dev/null 2>&1
+  )
+}
+set +e
+run_gitlab_image_job VERIPII_BASE_IMAGES="" VERIPII_PLATFORM=""
+GL_RC=$?
+set -e
+[ "${GL_RC}" -eq 1 ] || fail "GitLab image job: expected exit 1 on a HARD_BLOCK, got ${GL_RC}"
+[ "$(sarif_results "${GL_RUN_DIR}/veripii-image.sarif")" = "2" ] || fail "GitLab image job: expected 2 SARIF results"
+set +e
+run_gitlab_image_job VERIPII_BASE_IMAGES="base.tar" VERIPII_PLATFORM="linux/amd64"
+GL_RC=$?
+set -e
+[ "${GL_RC}" -eq 3 ] || fail "GitLab image job + base image: expected exit 3 (WARN only, allowed to fail), got ${GL_RC}"
+[ "$(sarif_results "${GL_RUN_DIR}/veripii-image.sarif")" = "1" ] || fail "GitLab image job + base image: expected 1 SARIF result"
+set +e
+run_gitlab_image_job VERIPII_IMAGE_INPUT="missing.tar" VERIPII_BASE_IMAGES="" VERIPII_PLATFORM=""
+GL_RC=$?
+set -e
+[ "${GL_RC}" -eq 2 ] || fail "GitLab image job + missing image: expected exit 2, got ${GL_RC}"
+pass "GitLab image template: job script scans the saved image, honours base images and exit codes"
+
 # Stage 3 real binary + Action format=github across 0, 10, 11, and 500 findings
 PAN_STR="45320151""12830366"
 EMAIL_STR="alice@acme-corp.io"

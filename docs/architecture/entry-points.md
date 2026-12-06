@@ -14,12 +14,14 @@ flowchart LR
     AGENT["Developer: Claude Code,<br/>Codex or Cursor hook<br/>veripii hook"]
     MCP["AI agent: MCP client<br/>or Claude Desktop extension<br/>veripii mcp"]
     PRERECEIVE["Git server: pre-receive hook<br/>scan pre-receive"]
-    ACTION["CI: GitHub Action<br/>scan ci, PR comment"]
-    GITLAB["CI: GitLab template<br/>scan ci, SARIF artifact"]
+    ACTION["CI: GitHub Action<br/>scan ci, or scan image<br/>with the image input,<br/>PR comment"]
+    GITLAB["CI: GitLab templates<br/>scan ci, or scan image<br/>on a saved image artifact,<br/>SARIF artifact"]
     GITCMD["CI: any<br/>scan git --base --head<br/>or --all-history"]
 
     CLI --> FS["FsSource<br/>StdinSource"]
     IMAGE --> IMG["ImageSource<br/>every layer and the settings"]
+    ACTION --> IMG
+    GITLAB --> IMG
     PULL --> NETIMG["NetImageSource<br/>downloads to a temporary folder"]
     NETIMG --> IMG
     PRECOMMIT --> GIT["GitDiffSource"]
@@ -52,7 +54,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | `veripii scan fs <path>` | `FsSource`: walks a directory, respects `.gitignore` | Local checks, any CI |
 | `veripii scan stdin`, `veripii scan -`, a pipe | `StdinSource` | Shell pipelines |
-| `veripii scan image --input <file or folder>` | `ImageSource`: a container image saved by `docker save`, `podman save` or `skopeo copy`, every layer and the image settings; see [Containers](containers.md#container-images) | Local checks, CI after the image build |
+| `veripii scan image --input <file or folder>` | `ImageSource`: a container image saved by `docker save`, `podman save` or `skopeo copy`, every layer and the image settings; see [Containers](containers.md#container-images) | Local checks, GitHub Action (`image` input), `templates/gitlab/veripii-image.gitlab-ci.yml` |
 | `veripii-net scan image <reference>` | `NetImageSource` (`veripii-net` build only): downloads one platform of the image into a temporary OCI layout, then `ImageSource`; `--base-image` may be a reference too; see [Containers](containers.md#images-from-a-registry) | CI after the image is pushed, without Docker |
 | `veripii scan git --base A --head B` | `GitDiffSource`: every commit in `A..B` (`--mode commits`), the net diff (`--mode net-diff`) or the index (`--mode staged`) | CI, pre-commit |
 | `veripii scan git --all-history` | `GitHistorySource`: every reachable blob once, commit and tag messages | Audits |
@@ -65,6 +67,26 @@ flowchart LR
 | `veripii rules`, `config`, `models`, `completions` | none: rule lists and self-tests, configuration check, verifier metadata, shell completion | People and CI setup |
 
 Git is read through the `git` command (`CliGitBackend`), not a library: it handles shallow and partial clones, LFS and every pack format. Blobs are read with one `git cat-file --batch` process and each blob is scanned once.
+
+## Container images in CI
+
+Neither CI entry point pulls an image: the build job saves it to a file, and the scan reads that file, so the released binary keeps no network code.
+
+```mermaid
+sequenceDiagram
+    participant B as Build job
+    participant A as GitHub Action or<br/>GitLab image job
+    participant V as veripii
+
+    B->>B: docker build, then docker save -o image.tar
+    B->>A: image.tar (same runner, or a GitLab artifact)
+    A->>A: install the release (Cosign + SHA-256),<br/>check that image.tar exists and<br/>that the release has scan image
+    A->>V: scan image --input=image.tar<br/>--base-image=... --platform=...
+    V-->>A: report (SARIF, github, summary JSON) and exit code
+    Note over A: SARIF upload or artifact, PR comment,<br/>job fails on the exit code
+```
+
+The Action builds the arguments in `scripts/run-action-scan.sh` from the `image`, `base-image` (one path per line) and `platform` inputs, which reach the script only through environment variables. Each value is passed as `--flag=value`, so a path that starts with `-` stays a path. A release without `scan image` (`v0.4.0` and older) stops with exit code `2` and a message instead of reading `image` as a path. The GitLab job (`templates/gitlab/veripii-image.gitlab-ci.yml`) installs the release exactly like the merge request template and takes `VERIPII_IMAGE_INPUT`, `VERIPII_BASE_IMAGES` (separated by spaces) and `VERIPII_PLATFORM`.
 
 ## The agent hook
 

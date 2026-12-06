@@ -81,6 +81,9 @@ The composite GitHub Action downloads the release for the runner's OS/architectu
 | `sarif-file` | `veripii.sarif` | Path to write SARIF output when `format: sarif` |
 | `comment-pr` | `false` | Post or update a single zero-leak PR summary comment (requires `pull-requests: write` and a supporting release; never use `pull_request_target`) |
 | `github-token` | `${{ github.token }}` | GitHub token used when `comment-pr` is `true` |
+| `image` | empty | Container image saved to a file (`docker save`, `podman save`) or an OCI image layout, relative to the workspace. When set, the Action runs `scan image --input` instead of `scan ci` (needs a release newer than `v0.4.0`) |
+| `base-image` | empty | Saved base image whose layers are not scanned, one path per line (only with `image`) |
+| `platform` | empty | Platform of a multi-platform image, as `os/arch[/variant]` (only with `image`; default: the first) |
 
 | Output | Description |
 | :--- | :--- |
@@ -142,6 +145,36 @@ jobs:
           upload-sarif: "true"
           sarif-file: veripii.sarif
 ```
+
+Example that scans the image a workflow builds (see [Container Images](#container-images); the image is saved to a file, so the scan needs no registry access or credentials):
+
+```yaml
+permissions:
+  contents: read
+
+jobs:
+  image-scan:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write # required only when upload-sarif is true
+    steps:
+      - uses: actions/checkout@<40-char-sha>
+      - name: Build and save the image
+        run: |
+          docker build -t app:ci .
+          docker save -o image.tar app:ci
+      - uses: SecH0us3/veripii@<40-char-sha>
+        with:
+          version: <release-with-scan-image>
+          image: image.tar
+          # base-image: base.tar   # e.g. docker save -o base.tar <the FROM image>
+          # platform: linux/arm64  # for an image built for several platforms
+          format: sarif
+          upload-sarif: "true"
+```
+
+`format: github` and `comment-pr` work with `image` as well; findings point into the image file (`image.tar!/<layer>/app/customers.csv`). A missing `image` or `base-image` file, `base-image` or `platform` without `image`, or a release without `scan image` stop the step with exit code `2`.
 
 ### Docker (GitHub Container Registry)
 
@@ -262,6 +295,35 @@ veripii scan image --input app --base-image base.tar --format sarif > image.sari
 **Noise from installed software:** names and email addresses in the documentation, licences, headers and package databases of installed software (`usr/share/doc`, `usr/share/licenses`, `usr/share/man`, `usr/include`, `usr/lib/gcc`, `lib/apk/db`, `var/lib/dpkg`, `var/lib/rpm`, Python `.dist-info` and similar) are not reported, inside images and other archives. Cards, IBANs, national IDs and other data are still found there. `--no-path-ignores` turns this off. On `alpine:3` the scan reports one WARN; on `rust:1.100.1-alpine` (1 GB) it takes about a second and 75 MB of memory.
 
 **Limits:** files over 10 MB are skipped as `limit_size`, programs and other binary files as `binary` after reading their first 8 KB, and at most 1,000,000 files are read per image (`limit_entries`). Symbolic links and devices are not read. The file is read in place, layer by layer; nothing is written to disk.
+
+**In CI:** save the image in the build job and scan the file. The GitHub Action takes it as the `image` input (see [GitHub Action](#github-action)); for GitLab, include [templates/gitlab/veripii-image.gitlab-ci.yml](templates/gitlab/veripii-image.gitlab-ci.yml), which scans `image.tar` left as an artifact by an earlier job:
+
+```yaml
+include:
+  - local: ci/veripii-image.gitlab-ci.yml # your copy of templates/gitlab/veripii-image.gitlab-ci.yml
+
+build_image:
+  stage: build
+  # Pin the Docker images by digest.
+  image: docker:<version>@sha256:<digest>
+  services:
+    - docker:<version>-dind@sha256:<digest>
+  script:
+    - docker build -t app:ci .
+    - docker save -o image.tar app:ci
+  artifacts:
+    paths: [image.tar]
+    expire_in: 1 day
+
+veripii_image_scan:
+  needs: [build_image]
+  variables:
+    VERIPII_IMAGE_INPUT: image.tar  # the default
+    VERIPII_BASE_IMAGES: ""         # saved base images, separated by spaces
+    VERIPII_PLATFORM: ""            # os/arch[/variant] of a multi-platform image
+```
+
+The job writes `veripii-image.sarif` as an artifact, fails on `HARD_BLOCK` and `BLOCK` findings (exit code `1`) and is allowed to fail on `WARN` only (exit code `3`), like the merge request template. It needs a release newer than `v0.4.0`.
 
 ### From a registry (`veripii-net` build)
 
@@ -511,6 +573,7 @@ Tested with Claude Code `2.1.331`.
 * Agent instructions (`README` <-> `--help` sync): [AGENTS.md](AGENTS.md)
 * GitHub Actions workflow template: [templates/github/veripii-pr.yml](templates/github/veripii-pr.yml)
 * GitLab CI template (requires `v0.2.0+` musl release; stores `veripii.sarif` as a regular artifact): [templates/gitlab/veripii.gitlab-ci.yml](templates/gitlab/veripii.gitlab-ci.yml)
+* GitLab CI template for a saved container image (requires a release newer than `v0.4.0`; stores `veripii-image.sarif`): [templates/gitlab/veripii-image.gitlab-ci.yml](templates/gitlab/veripii-image.gitlab-ci.yml)
 * Pre-commit hooks: [.pre-commit-hooks.yaml](.pre-commit-hooks.yaml)
 * Git hook templates: [templates/hooks](templates/hooks)
 
