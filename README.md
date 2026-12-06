@@ -25,12 +25,12 @@ Download the archive for your OS and architecture from [GitHub Releases](https:/
 * **Linux (static musl / Alpine, available in `v0.2.0+`):** `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` (`.tar.gz`)
 * **macOS:** `aarch64-apple-darwin` (Apple Silicon) (`.tar.gz`)
 * **Windows:** `x86_64-pc-windows-msvc` (`.zip`). Windows on ARM is not supported.
-* **`veripii-net`** (from the first release after `v0.4.0`): `veripii-net-<version>-<target>` archives for the same targets hold the `veripii-net` binary, which can also download container images from a registry ([Container Images](#from-a-registry-veripii-net-build)). The `veripii` binary has no network code.
+* **`veripii-net`** (from `v0.5.0`): `veripii-net-<version>-<target>` archives for the same targets hold the `veripii-net` binary, which can also download container images from a registry ([Container Images](#from-a-registry-veripii-net-build)). The `veripii` binary has no network code.
 
 Verify the Cosign keyless OIDC signature on `SHA256SUMS.txt` first (pinning the exact workflow and release tag), then verify the archive's SHA-256 checksum:
 
 ```bash
-VERSION="v0.4.0"
+VERSION="v0.5.0"
 ARCHIVE="veripii-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
 
 cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json \
@@ -73,7 +73,7 @@ The composite GitHub Action downloads the release for the runner's OS/architectu
 
 | Input | Default | Description |
 | :--- | :--- | :--- |
-| `version` | `v0.4.0` | Release tag to download and verify |
+| `version` | `v0.5.0` | Release tag to download and verify |
 | `ai` | `false` | Enable built-in offline heuristic verifier (`--ai`) |
 | `format` | `human` | Output format (`human`, `jsonl`, `json`, `sarif`, `markdown`, `html`, `github`, `gitlab-codequality`; `github` and `gitlab-codequality` require a supporting release) |
 | `warn-exit-code` | `false` | Return exit code `3` when `WARN` findings are present |
@@ -81,7 +81,7 @@ The composite GitHub Action downloads the release for the runner's OS/architectu
 | `sarif-file` | `veripii.sarif` | Path to write SARIF output when `format: sarif` |
 | `comment-pr` | `false` | Post or update a single zero-leak PR summary comment (requires `pull-requests: write` and a supporting release; never use `pull_request_target`) |
 | `github-token` | `${{ github.token }}` | GitHub token used when `comment-pr` is `true` |
-| `image` | empty | Container image saved to a file (`docker save`, `podman save`) or an OCI image layout, relative to the workspace. When set, the Action runs `scan image --input` instead of `scan ci` (needs a release newer than `v0.4.0`) |
+| `image` | empty | Container image saved to a file (`docker save`, `podman save`) or an OCI image layout, relative to the workspace. When set, the Action runs `scan image --input` instead of `scan ci` (needs `v0.5.0` or newer) |
 | `base-image` | empty | Saved base image whose layers are not scanned, one path per line (only with `image`) |
 | `platform` | empty | Platform of a multi-platform image, as `os/arch[/variant]` (only with `image`; default: the first) |
 
@@ -140,7 +140,7 @@ jobs:
           fetch-depth: 0
       - uses: SecH0us3/veripii@<40-char-sha>
         with:
-          version: v0.4.0
+          version: v0.5.0
           format: sarif
           upload-sarif: "true"
           sarif-file: veripii.sarif
@@ -323,7 +323,7 @@ veripii_image_scan:
     VERIPII_PLATFORM: ""            # os/arch[/variant] of a multi-platform image
 ```
 
-The job writes `veripii-image.sarif` as an artifact, fails on `HARD_BLOCK` and `BLOCK` findings (exit code `1`) and is allowed to fail on `WARN` only (exit code `3`), like the merge request template. It needs a release newer than `v0.4.0`.
+The job writes `veripii-image.sarif` as an artifact, fails on `HARD_BLOCK` and `BLOCK` findings (exit code `1`) and is allowed to fail on `WARN` only (exit code `3`), like the merge request template. It needs `v0.5.0` or newer.
 
 ### From a registry (`veripii-net` build)
 
@@ -403,7 +403,7 @@ cp templates/hooks/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push
 ```yaml
 repos:
   - repo: https://github.com/SecH0us3/veripii
-    rev: v0.4.0
+    rev: v0.5.0
     hooks:
       - id: veripii-pre-push
 ```
@@ -573,7 +573,7 @@ Tested with Claude Code `2.1.331`.
 * Agent instructions (`README` <-> `--help` sync): [AGENTS.md](AGENTS.md)
 * GitHub Actions workflow template: [templates/github/veripii-pr.yml](templates/github/veripii-pr.yml)
 * GitLab CI template (requires `v0.2.0+` musl release; stores `veripii.sarif` as a regular artifact): [templates/gitlab/veripii.gitlab-ci.yml](templates/gitlab/veripii.gitlab-ci.yml)
-* GitLab CI template for a saved container image (requires a release newer than `v0.4.0`; stores `veripii-image.sarif`): [templates/gitlab/veripii-image.gitlab-ci.yml](templates/gitlab/veripii-image.gitlab-ci.yml)
+* GitLab CI template for a saved container image (requires `v0.5.0` or newer; stores `veripii-image.sarif`): [templates/gitlab/veripii-image.gitlab-ci.yml](templates/gitlab/veripii-image.gitlab-ci.yml)
 * Pre-commit hooks: [.pre-commit-hooks.yaml](.pre-commit-hooks.yaml)
 * Git hook templates: [templates/hooks](templates/hooks)
 

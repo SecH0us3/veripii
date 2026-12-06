@@ -8,7 +8,7 @@ inputs:
   version:
     description: "Release tag to download and verify"
     required: false
-    default: "v0.4.0"
+    default: "v0.5.0"
   ai:
     description: "Enable built-in offline heuristic verifier (--ai)"
     required: false
@@ -38,7 +38,7 @@ inputs:
     required: false
     default: "${{ github.token }}"
   image:
-    description: "Container image saved to a file (docker save, podman save) or an OCI image layout (tar or folder), relative to the workspace. When set, the Action runs 'scan image --input' instead of 'scan ci'; needs a release with 'scan image' (newer than v0.4.0)"
+    description: "Container image saved to a file (docker save, podman save) or an OCI image layout (tar or folder), relative to the workspace. When set, the Action runs 'scan image --input' instead of 'scan ci'; needs a release with 'scan image' (v0.5.0 or newer)"
     required: false
     default: ""
   base-image:

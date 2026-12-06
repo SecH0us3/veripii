@@ -15,14 +15,14 @@
 # and `needs: [build_image]` to start right after it.
 veripii_image_scan:
   stage: test
-  # Needs a release with `scan image` (newer than v0.4.0).
+  # Needs a release with `scan image` (v0.5.0 or newer).
   # Same image and verified install as veripii.gitlab-ci.yml.
   image:
     name: alpine/git:v2.47.2@sha256:062a01ad7a0eb17cff382bc5e26086b4d710e56dfdfdf001109a49b6d9bd378c
     entrypoint: [""]
   variables:
     GIT_DEPTH: "1"
-    VERIPII_VERSION: "v0.4.0"
+    VERIPII_VERSION: "v0.5.0"
     COSIGN_VERSION: "v2.5.0"
     COSIGN_SHA256: "1f6c194dd0891eb345b436bb71ff9f996768355f5e0ce02dde88567029ac2188"
     # Saved image (docker save, podman save) or OCI image layout (tar or folder).
