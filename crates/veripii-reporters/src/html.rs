@@ -96,6 +96,10 @@ impl<W: Write> Reporter for HtmlReporter<W> {
             String::new()
         };
 
+        let base_image_html = crate::base_image_line(summary)
+            .map(|line| format!(" | Base image: <strong>{}</strong>", escape_html(&line)))
+            .unwrap_or_default();
+
         let not_scanned_html = if summary.skipped > 0 {
             let reasons: Vec<String> = summary
                 .skipped_by_reason
@@ -134,7 +138,7 @@ impl<W: Write> Reporter for HtmlReporter<W> {
 </head>
 <body>
 <h1>veripii Scan Report <span class="badge {badge_class}">exit={code}</span></h1>
-<p>Units: <strong>{}</strong> | Bytes: <strong>{}</strong> | Hard Block: <strong>{}</strong> | Block: <strong>{}</strong> | Warn: <strong>{}</strong> | AI Checked: <strong>{}</strong> | AI Confirmed: <strong>{}</strong> | Suppressed by AI: <strong>{}</strong> | Ignored: <strong>{}</strong>{trailers_html}{path_ignored_html}{not_scanned_html}</p>"#,
+<p>Units: <strong>{}</strong> | Bytes: <strong>{}</strong> | Hard Block: <strong>{}</strong> | Block: <strong>{}</strong> | Warn: <strong>{}</strong> | AI Checked: <strong>{}</strong> | AI Confirmed: <strong>{}</strong> | Suppressed by AI: <strong>{}</strong> | Ignored: <strong>{}</strong>{trailers_html}{path_ignored_html}{base_image_html}{not_scanned_html}</p>"#,
             summary.units_scanned,
             summary.bytes_scanned,
             summary.hard_blocks,

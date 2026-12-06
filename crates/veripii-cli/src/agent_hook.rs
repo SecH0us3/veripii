@@ -766,6 +766,9 @@ fn try_install(agent: Agent, user_scope: bool, absolute: bool, yes: bool) -> Res
         println!(
             "Codex runs new hooks only after you trust them: open Codex and review them with /hooks."
         );
+        if !user_scope {
+            println!("Codex reads project hooks only in a project you trust.");
+        }
     }
     Ok(())
 }

@@ -5529,8 +5529,11 @@ mod codex_and_cursor_hooks {
     fn cursor_mcp_output_is_redacted() {
         let dir = tempdir().unwrap();
         let d = dir.path();
-        let output = json!({"rows": [format!("Ann {PAN}"), "Bob none"]}).to_string();
-        // The documentation does not show how MCP tools are named, so the name is not relied on.
+        // Cursor sends the result as JSON in a string and documents the
+        // replacement as a JSON object.
+        let output = json!({"content": [{"type": "text", "text": format!("Ann {PAN}\nBob none")}]})
+            .to_string();
+        // Only cloud agents are documented to name MCP tools `MCP:<tool>`.
         for tool in ["MCP:db", "query_rows"] {
             let event = cursor(
                 d,
@@ -5540,9 +5543,31 @@ mod codex_and_cursor_hooks {
             );
             let out = hook("cursor", d, event);
             assert_eq!(out.0, 0);
-            let replaced = out.1["updated_mcp_tool_output"].as_str().unwrap();
-            assert!(replaced.contains("Bob none"), "{tool}: {replaced}");
-            assert!(replaced.contains("pci.pan"), "{tool}: {replaced}");
+            only_keys(&out.1, &["updated_mcp_tool_output"]);
+            let replaced = &out.1["updated_mcp_tool_output"];
+            assert_eq!(replaced["content"][0]["type"], "text", "{tool}: {replaced}");
+            let text = replaced["content"][0]["text"].as_str().unwrap();
+            assert_eq!(text, "[veripii: line hidden, pci.pan]\nBob none", "{tool}");
+            assert!(!replaced.to_string().contains(PAN), "{tool}");
+        }
+        // Text goes back as text, also when it reads as a JSON number.
+        for text in [format!("Ann {PAN}"), PAN.to_string()] {
+            let plain = cursor(
+                d,
+                "postToolUse",
+                json!({"tool_name": "MCP:db", "tool_input": {},
+                       "tool_output": text, "duration": 5, "cwd": d}),
+            );
+            let out = hook("cursor", d, plain);
+            assert_eq!(
+                out,
+                (
+                    0,
+                    json!({"updated_mcp_tool_output": "[veripii: line hidden, pci.pan]"})
+                ),
+                "{}",
+                text.len()
+            );
         }
 
         let shell = cursor(
@@ -6102,6 +6127,149 @@ mod container_images {
             !paths.iter().any(|(_, p)| p.contains("usr/share/doc")),
             "{paths:?}"
         );
+    }
+
+    /// A base image of two layers and an image built on it with one more.
+    fn built_on_a_base(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let base = [
+            tar_of(&[("etc/os-release", b"NAME=synthetic\n")]),
+            tar_of(&[("etc/tools.txt", b"tools\n")]),
+        ];
+        let ours = tar_of(&[("app/main.txt", b"hello\n")]);
+        let base_dir = root.join("base");
+        let app_dir = root.join("app");
+        image(&base_dir, &base);
+        image(&app_dir, &[base[0].clone(), base[1].clone(), ours]);
+        (base_dir, app_dir)
+    }
+
+    #[test]
+    fn the_report_counts_the_layers_left_out_for_the_base_image() {
+        let dir = tempdir().unwrap();
+        let (base, app) = built_on_a_base(dir.path());
+        let out = veripii_cmd()
+            .args(["--format", "json", "scan", "image", "--input"])
+            .arg(&app)
+            .arg("--base-image")
+            .arg(&base)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            report["summary"]["base_image"],
+            json!({"layers": 3, "skipped_layers": 2})
+        );
+        // Base layers are left out on purpose: not "not scanned".
+        assert_eq!(report["summary"]["skipped"], 0);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("base-image"), "{stderr}");
+
+        let human = veripii_cmd()
+            .args(["--color", "never", "scan", "image", "--input"])
+            .arg(&app)
+            .arg("--base-image")
+            .arg(&base)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&human.stdout);
+        assert!(
+            stdout.contains("base_image: 2 of 3 layers skipped\n"),
+            "{stdout}"
+        );
+
+        let sarif = veripii_cmd()
+            .args(["--format", "sarif", "scan", "image", "--input"])
+            .arg(&app)
+            .arg("--base-image")
+            .arg(&base)
+            .output()
+            .unwrap();
+        let sarif: Value = serde_json::from_slice(&sarif.stdout).unwrap();
+        assert_eq!(
+            sarif["runs"][0]["properties"]["baseImage"],
+            json!({"layers": 3, "skippedLayers": 2})
+        );
+
+        let markdown = veripii_cmd()
+            .args(["--format", "markdown", "scan", "image", "--input"])
+            .arg(&app)
+            .arg("--base-image")
+            .arg(&base)
+            .output()
+            .unwrap();
+        let markdown = String::from_utf8_lossy(&markdown.stdout);
+        assert!(
+            markdown.contains("- **Base image:** 2 of 3 layers skipped\n"),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn a_base_image_that_matches_no_layer_is_warned_about() {
+        let dir = tempdir().unwrap();
+        let (_, app) = built_on_a_base(dir.path());
+        let unrelated = dir.path().join("unrelated");
+        image(&unrelated, &[tar_of(&[("etc/other.txt", b"other\n")])]);
+        let out = veripii_cmd()
+            .args(["--format", "json", "scan", "image", "--input"])
+            .arg(&app)
+            .arg("--base-image")
+            .arg(&unrelated)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            report["summary"]["base_image"],
+            json!({"layers": 3, "skipped_layers": 0})
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("WARNING: no layer of the image is in --base-image"),
+            "{stderr}"
+        );
+
+        let human = veripii_cmd()
+            .args(["--color", "never", "scan", "image", "--input"])
+            .arg(&app)
+            .arg("--base-image")
+            .arg(&unrelated)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&human.stdout);
+        assert!(
+            stdout.contains(
+                "base_image: 0 of 3 layers skipped (no layer matched --base-image; all were scanned)"
+            ),
+            "{stdout}"
+        );
+    }
+
+    #[test]
+    fn without_a_base_image_the_report_has_no_base_image_line() {
+        let dir = tempdir().unwrap();
+        let (_, app) = built_on_a_base(dir.path());
+        let out = veripii_cmd()
+            .args(["--format", "json", "scan", "image", "--input"])
+            .arg(&app)
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            report["summary"].get("base_image").is_none(),
+            "{}",
+            report["summary"]
+        );
+        let human = veripii_cmd()
+            .args(["--color", "never", "scan", "image", "--input"])
+            .arg(&app)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&human.stdout);
+        assert!(!stdout.contains("base_image"), "{stdout}");
+        let stderr = String::from_utf8_lossy(&human.stderr);
+        assert!(!stderr.contains("base-image"), "{stderr}");
     }
 
     #[cfg(not(feature = "net"))]

@@ -13,9 +13,10 @@ mod reference;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use tempfile::TempDir;
-use veripii_core::{ScanUnit, Source, SourceError};
+use veripii_core::{BaseImageSummary, ScanSummary, ScanUnit, Source, SourceError};
 use veripii_sources::ImageSource;
 
 pub use auth::{EnvFn, process_env};
@@ -40,6 +41,8 @@ pub struct NetImageSource {
     platform: Option<String>,
     extract_containers: bool,
     env: EnvFn,
+    /// What the `ImageSource` made by `stream` counted for the summary.
+    base_summary: Mutex<Option<BaseImageSummary>>,
 }
 
 impl NetImageSource {
@@ -50,6 +53,7 @@ impl NetImageSource {
             platform: None,
             extract_containers: true,
             env: process_env(),
+            base_summary: Mutex::new(None),
         }
     }
 
@@ -122,6 +126,19 @@ impl<I: Iterator> Iterator for KeepDir<I> {
     }
 }
 
+impl NetImageSource {
+    /// `ImageSource` counts the base layers in `stream`; the count is kept
+    /// here because that source does not live until the report is written.
+    fn keep_summary(&self, source: &ImageSource) {
+        let mut summary = ScanSummary::default();
+        source.summarize(&mut summary);
+        *self
+            .base_summary
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = summary.base_image;
+    }
+}
+
 impl Source for NetImageSource {
     fn name(&self) -> &'static str {
         "image"
@@ -132,11 +149,15 @@ impl Source for NetImageSource {
     ) -> Result<Box<dyn Iterator<Item = Result<ScanUnit, SourceError>> + Send>, SourceError> {
         let fail = SourceError::Config;
         match &self.target {
-            ImageTarget::File(path) => ImageSource::new(path.clone())
-                .with_base_layers(self.base_layers(self.platform.as_deref()).map_err(fail)?)
-                .with_platform(self.platform.clone())
-                .with_extract_containers(self.extract_containers)
-                .stream(),
+            ImageTarget::File(path) => {
+                let source = ImageSource::new(path.clone())
+                    .with_base_layers(self.base_layers(self.platform.as_deref()).map_err(fail)?)
+                    .with_platform(self.platform.clone())
+                    .with_extract_containers(self.extract_containers);
+                let units = source.stream()?;
+                self.keep_summary(&source);
+                Ok(units)
+            }
             ImageTarget::Registry(text) => {
                 // `scan image app.tar` or `scan image ./app`: a saved image.
                 if Path::new(text).exists() || looks_like_file(text) {
@@ -152,16 +173,24 @@ impl Source for NetImageSource {
                     pull::resolve(&mut client, self.platform.as_deref()).map_err(fail)?;
                 let base = self.base_layers(Some(&resolved.platform)).map_err(fail)?;
                 let pulled = pull::download(&mut client, resolved, &base).map_err(fail)?;
-                let units = ImageSource::new(pulled.dir.path().to_path_buf())
+                let source = ImageSource::new(pulled.dir.path().to_path_buf())
                     .with_name(PathBuf::from(&pulled.name))
                     .with_base_layers(base)
-                    .with_extract_containers(self.extract_containers)
-                    .stream()?;
+                    .with_extract_containers(self.extract_containers);
+                let units = source.stream()?;
+                self.keep_summary(&source);
                 Ok(Box::new(KeepDir {
                     units,
                     _dir: pulled.dir,
                 }))
             }
         }
+    }
+
+    fn summarize(&self, summary: &mut ScanSummary) {
+        summary.base_image = *self
+            .base_summary
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
     }
 }

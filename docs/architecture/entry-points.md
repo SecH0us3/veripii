@@ -91,7 +91,7 @@ Codex and Cursor use the same checks (`crates/veripii-cli/src/codex_cursor_hook.
 
 | Step | Claude Code | Codex | Cursor |
 | :--- | :--- | :--- | :--- |
-| Prompt | `UserPromptSubmit` | `UserPromptSubmit` | `beforeSubmitPrompt` (also attached files) |
+| Prompt | `UserPromptSubmit` | `UserPromptSubmit` | `beforeSubmitPrompt` (also attached files; not sent by `cursor-agent -p`) |
 | File read | `PreToolUse` `Read` | none: files are read with commands | `beforeReadFile`, `preToolUse` `Read` |
 | Command, edit, MCP call | `PreToolUse` | `PreToolUse` (`Bash`, `apply_patch`, `mcp__*`) | `preToolUse`; for `Shell` also the project files the command names |
 | Tool output | `PostToolUse`: lines hidden | `PostToolUse`: whole output replaced | `postToolUse`: lines hidden in MCP output only |

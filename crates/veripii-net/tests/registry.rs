@@ -278,12 +278,20 @@ fn layers_of_a_base_image_reference_are_not_downloaded() {
         &[base_tar, tar_of(&[("app/data.txt", card.as_bytes())])],
     );
     assert_eq!(base.layers[0], app.layers[0]);
-    let units = scan(
-        &source(format!("{}/test/app:2", registry.host))
-            .with_base_images(vec![format!("{}/test/app:1", registry.host)]),
-    )
-    .unwrap();
+    let image = source(format!("{}/test/app:2", registry.host))
+        .with_base_images(vec![format!("{}/test/app:1", registry.host)]);
+    let units = scan(&image).unwrap();
     assert!(units.iter().any(|(_, text)| text.contains(PAN)));
+    // The report says how many layers the base accounts for.
+    let mut summary = veripii_core::ScanSummary::default();
+    image.summarize(&mut summary);
+    assert_eq!(
+        summary.base_image,
+        Some(veripii_core::BaseImageSummary {
+            layers: 2,
+            skipped_layers: 1
+        })
+    );
     assert!(
         !units.iter().any(|(path, _)| path.contains("base.txt")),
         "{units:?}"

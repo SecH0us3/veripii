@@ -228,6 +228,19 @@ pub struct ScanSummary {
     pub path_ignored_by_reason: BTreeMap<String, usize>,
     pub scan_errors: usize,
     pub by_category: BTreeMap<String, usize>,
+    /// `scan image --base-image` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_image: Option<BaseImageSummary>,
+}
+
+/// Layers of a scanned container image left out because a base image has
+/// them. Only what the image added on top of its base is scanned.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct BaseImageSummary {
+    /// Layers of the image (of every image read, when the file holds several).
+    pub layers: usize,
+    /// Layers found in a base image and not scanned.
+    pub skipped_layers: usize,
 }
 
 fn is_zero_usize(v: &usize) -> bool {
