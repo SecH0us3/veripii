@@ -20,6 +20,8 @@ exceptions = [
     { crate = "tiny-keccak", allow = ["CC0-1.0"] },
     # Mozilla's root certificates as data, in the veripii-net build only.
     { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+    # The Rust port of libbzip2 keeps its BSD-style licence; bzip2 files only.
+    { crate = "libbz2-rs-sys", allow = ["bzip2-1.0.6"] },
 ]
 
 [bans]

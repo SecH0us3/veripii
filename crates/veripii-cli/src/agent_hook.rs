@@ -21,16 +21,27 @@ const MIN_CLAUDE_VERSION: [u64; 3] = [2, 1, 295];
 /// Documents, archives and databases that often hold customer data but cannot be opened yet.
 /// Keynote files are not listed because `.key` is also a PEM key.
 pub(crate) const UNOPENED_EXTENSIONS: &[&str] = &[
-    "doc", "xls", "xlsb", "ppt", "pages", "numbers", "pst", "bz2", "xz", "zst", "7z", "rar", "jar",
-    "mdb", "accdb", "dump", "bak", "avro", "orc",
+    "doc", "xls", "xlsb", "ppt", "pages", "numbers", "pst", "7z", "rar", "jar", "mdb", "accdb",
+    "dump", "bak", "avro", "orc",
 ];
 
 /// Opened when `extract_containers` is on; denied unread when it is off.
 pub(crate) const OPENED_EXTENSIONS: &[&str] = &[
     "pdf", "docx", "docm", "xlsx", "xlsm", "pptx", "odt", "ods", "odp", "zip", "tar", "gz", "tgz",
-    "sqlite", "sqlite3", "db", "parquet",
+    "sqlite", "sqlite3", "db", "parquet", "zst", "zstd", "tzst", "xz", "txz", "bz2", "tbz2", "tbz",
+    "msg",
 ];
-pub(crate) const OPENED_MAGIC: &[&[u8]] = &[b"%PDF-", b"PK\x03\x04", b"SQLite format 3\0", b"PAR1"];
+/// `.eml` and `.mbox` are not listed: they are text and still checked as
+/// such when opening is turned off.
+pub(crate) const OPENED_MAGIC: &[&[u8]] = &[
+    b"%PDF-",
+    b"PK\x03\x04",
+    b"SQLite format 3\0",
+    b"PAR1",
+    b"\x28\xb5\x2f\xfd",
+    b"\xfd7zXZ\0",
+    b"BZh",
+];
 
 /// Parts of a file that may stay unchecked: pictures and deleted rows. The
 /// agent reads pictures as pictures, which no hook checks anyway.

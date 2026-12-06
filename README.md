@@ -227,6 +227,8 @@ veripii models pack --binary target/release/veripii --weights weights.onnx --out
 | Format | What is scanned | Line number |
 | :--- | :--- | :--- |
 | ZIP, TAR, GZ (`.tar.gz`) | every file inside, nested archives too; in ZIP also older copies, unlisted entries, bytes outside the entries and comments | line of the inner file |
+| zstd, xz, bzip2 (`.zst`, `.xz`, `.bz2`, `.tar.zst`, `.txz`, `.tbz2`) | the file inside, or every file of the TAR inside | line of the inner file |
+| E-mail: `.eml`, mailboxes (`.mbox`, Thunderbird `Inbox`), Outlook `.msg` | subject and body text (HTML turned into text), attachments (archives and documents opened in turn), attached messages; not the addresses in the header | line in the subject and body, or in the attachment |
 | XLSX | cells of every sheet (hidden ones too), shared strings, comments, pivot caches, defined names, external link caches, properties | spreadsheet row |
 | ODS | cells of every sheet, cell comments, properties | spreadsheet row |
 | DOCX, PPTX, ODT, ODP | text (deleted revisions and hidden text too), comments, form fields, alternative text of pictures, properties, external links | paragraph or table row |
@@ -270,7 +272,9 @@ Whatever cannot be read is counted as skipped, never reported as clean (`--fail-
 
 *PDF: earlier versions and covered text.* A program that saves a PDF quickly, fills in a form or signs it appends the changes to the end of the file; the earlier version stays in front of them. `veripii` reads up to 16 earlier versions, the newest first, and reports lines that are not in the current version as `invoice.pdf!/page-1 (deleted)` or `invoice.pdf!/metadata (deleted)`. If the earlier versions cannot all be read (out of time or of the size limit, or the reader fails on them), the current one is still reported and the file gets `invoice.pdf!/(old versions)` skipped as `old_versions`. A dark box drawn over text hides it on screen but leaves it in the file. Words that such a box, drawn after them, covers completely are reported apart, as `invoice.pdf!/page-1 (hidden)`. Light and see-through boxes (shading, highlights) do not count, and a word only partly covered stays in the visible text. To really remove text, use a redaction tool that deletes it (for example *Redact* in Acrobat) and save the file as a new one, not as an update. To leave such text out of the report, add `"**/*(deleted)"` or `"**/*(hidden)"` to `exclude_paths`. Release builds include PDF support; it adds about 3.6 MB. To build without it, use `cargo build --release --no-default-features --features parquet` (PDF files are then skipped as `unsupported`).
 
-**Not opened yet:** old `.doc`/`.xls`/`.ppt`, 7z, RAR, bzip2, xz, zstd, and code packages (`.jar`, `.war`, `.apk`, `.whl`, `.nupkg` and similar). Pictures inside documents are not read.
+**E-mail:** a message is addressed as `order.eml!/body` and `order.eml!/people.csv` for an attachment; in a mailbox as `Inbox!/message-3/body`, and an attached message as `order.eml!/reply.eml/body`. From, To, Cc and the other header fields, and the recipients of an Outlook message, are not scanned: each message has them, so a sender's name and address would be a finding in every one. A mailbox is found by its name (`.mbox`) or by its first lines (a `From ` line, then a header field), as Thunderbird names its mailboxes `Inbox` or `Sent`. Messages are read with [`mail-parser`](https://crates.io/crates/mail-parser): UTF-8, UTF-7, UTF-16 and the single-byte character sets (ISO-8859, Windows, KOI8) are decoded; in multi-byte Asian sets (Shift_JIS, Big5, GB18030 and others) only the ASCII text, such as card numbers and addresses, comes through. Outlook `.pst` files are not opened.
+
+**Not opened yet:** old `.doc`/`.xls`/`.ppt`, 7z, RAR, Outlook `.pst`, and code packages (`.jar`, `.war`, `.apk`, `.whl`, `.nupkg` and similar). Pictures inside documents are not read.
 
 ## Container Images
 

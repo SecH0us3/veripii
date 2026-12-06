@@ -618,13 +618,13 @@ impl<R: Read> Read for Peeked<R> {
 /// Every frame of a zstd stream, one after another. `StreamingDecoder`
 /// reads one frame, and layers such as `zstd:chunked` hold many, with
 /// skippable frames for their own metadata.
-struct ZstdFrames<R: Read> {
+pub(crate) struct ZstdFrames<R: Read> {
     source: Option<R>,
     decoder: Option<ruzstd::decoding::StreamingDecoder<Peeked<R>, ruzstd::decoding::FrameDecoder>>,
 }
 
 impl<R: Read> ZstdFrames<R> {
-    fn new(source: R) -> Self {
+    pub(crate) fn new(source: R) -> Self {
         Self {
             source: Some(source),
             decoder: None,

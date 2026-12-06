@@ -4,6 +4,7 @@
 //! (`report.zip!/data.xlsx!/Sheet1`). Every limit counts bytes actually read,
 //! archive headers are not trusted. Whatever cannot be read becomes `Skipped`.
 
+mod mail;
 mod office;
 mod ole;
 #[cfg(feature = "parquet")]
@@ -35,6 +36,8 @@ const MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_RATIO: u64 = 100;
 /// Small files may compress better than `MAX_RATIO` without being a bomb.
 const RATIO_FLOOR_BYTES: u64 = 10 * 1024 * 1024;
+/// Memory for the xz dictionary: `xz -9` needs 64 MB, larger ones are refused.
+const XZ_MEMORY_KB: u32 = 256 * 1024;
 /// Table rows are handed to the scanner in pieces of about this size.
 const CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
@@ -47,6 +50,10 @@ const CODE_PACKAGES: &[&str] = &[
 enum Format {
     Zip,
     Gzip,
+    /// zstd, xz and bzip2: one compressed file, often a TAR.
+    Zstd,
+    Xz,
+    Bzip2,
     Tar,
     Sqlite,
     /// A SQLite write-ahead log (`-wal`): recent page versions.
@@ -59,6 +66,12 @@ enum Format {
     Ole,
     /// Named like a SQLite database but without its header: encrypted or other.
     OtherDatabase,
+    /// An e-mail message (`.eml`).
+    Email,
+    /// Messages one after another, each after a `From ` line (`.mbox`).
+    Mailbox,
+    /// An Outlook message: an OLE compound file named `.msg`.
+    OutlookMessage,
 }
 
 fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
@@ -73,6 +86,14 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
         Some(Format::Zip)
     } else if head.starts_with(&[0x1f, 0x8b]) {
         Some(Format::Gzip)
+    } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        Some(Format::Zstd)
+    } else if head.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0]) {
+        Some(Format::Xz)
+    } else if is_bzip2(head) {
+        Some(Format::Bzip2)
+    } else if extension == "msg" && head.starts_with(ole::MAGIC) {
+        Some(Format::OutlookMessage)
     } else if is_tar(head) {
         Some(Format::Tar)
     } else if head.starts_with(b"PAR1") {
@@ -87,6 +108,10 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
         Some(Format::SqliteJournal)
     } else if matches!(extension.as_str(), "db" | "sqlite" | "sqlite3") && head.contains(&0) {
         Some(Format::OtherDatabase)
+    } else if mail::is_mbox(head) || (extension == "mbox" && head.starts_with(b"From ")) {
+        Some(Format::Mailbox)
+    } else if extension == "eml" && !head.contains(&0) {
+        Some(Format::Email)
     } else {
         None
     }
@@ -109,6 +134,17 @@ fn is_journal(path: &Path, head: &[u8]) -> bool {
     named
         && (head.starts_with(sqlite::JOURNAL_MAGIC)
             || (head.len() >= 512 && head[..28].iter().all(|&b| b == 0)))
+}
+
+/// `BZh1`..`BZh9`, then a block or the end of an empty stream.
+fn is_bzip2(head: &[u8]) -> bool {
+    head.len() >= 10
+        && head.starts_with(b"BZh")
+        && (b'1'..=b'9').contains(&head[3])
+        && matches!(
+            &head[4..10],
+            [0x31, 0x41, 0x59, 0x26, 0x53, 0x59] | [0x17, 0x72, 0x45, 0x38, 0x50, 0x90]
+        )
 }
 
 fn is_tar(head: &[u8]) -> bool {
@@ -284,7 +320,9 @@ impl Walker {
         // A parser bug in one file must not stop the whole scan.
         let parsed = catch_unwind(AssertUnwindSafe(|| match format {
             Format::Zip => self.zip(path, bytes, depth),
-            Format::Gzip => self.gzip(path, bytes, depth),
+            Format::Gzip | Format::Zstd | Format::Xz | Format::Bzip2 => {
+                self.compressed(format, path, bytes, depth)
+            }
             Format::Tar => self.tar(path, bytes, bytes.len() as u64, depth),
             Format::Sqlite => self.sqlite(path, bytes, depth),
             Format::SqliteWal => self.sqlite_wal(path, bytes),
@@ -299,6 +337,9 @@ impl Walker {
             Format::Pdf => Err("unsupported"),
             Format::Ole => self.ole(path, bytes, depth),
             Format::OtherDatabase => Err("unsupported"),
+            Format::Email => self.eml(path, bytes, depth),
+            Format::Mailbox => self.mbox(path, bytes, depth),
+            Format::OutlookMessage => self.msg(path, bytes, depth),
         }));
         match parsed {
             Ok(Ok(())) => {}
@@ -307,17 +348,50 @@ impl Walker {
         }
     }
 
-    fn gzip(&mut self, path: &Path, bytes: &[u8], depth: usize) -> Result<(), Reason> {
-        let data = self.read(flate2::read::MultiGzDecoder::new(bytes), bytes.len() as u64)?;
+    /// One compressed file: a TAR is opened, anything else is scanned as
+    /// the file without the extension (`dump.sql.xz!/dump.sql`).
+    fn compressed(
+        &mut self,
+        format: Format,
+        path: &Path,
+        bytes: &[u8],
+        depth: usize,
+    ) -> Result<(), Reason> {
+        let packed = bytes.len() as u64;
+        let (data, extensions): (_, &[&str]) = match format {
+            Format::Gzip => (
+                self.read(flate2::read::MultiGzDecoder::new(bytes), packed)?,
+                &["gz"],
+            ),
+            Format::Zstd => (
+                self.read(crate::image::ZstdFrames::new(bytes), packed)?,
+                &["zst", "zstd"],
+            ),
+            Format::Xz => (
+                self.read(
+                    lzma_rust2::XzReader::new_mem_limit(bytes, true, XZ_MEMORY_KB),
+                    packed,
+                )?,
+                &["xz"],
+            ),
+            _ => (
+                self.read(bzip2::read::MultiBzDecoder::new(bytes), packed)?,
+                &["bz2", "bz"],
+            ),
+        };
         if is_tar(&data) {
-            return self.tar(path, &data, bytes.len() as u64, depth);
+            return self.tar(path, &data, packed, depth);
         }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let inner = match name.rsplit_once('.') {
-            Some((stem, extension)) if extension.eq_ignore_ascii_case("gz") => stem,
+            Some((stem, extension))
+                if extensions.iter().any(|e| extension.eq_ignore_ascii_case(e)) =>
+            {
+                stem
+            }
             _ => "content",
         };
         if self.take_entry(path) {
