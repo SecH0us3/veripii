@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -57,13 +57,13 @@ hayro-interpret = "0.9"
 rlimit = "0.12"
 ruzstd = "0.9"
 
-veripii-core = { version = "0.5.0", path = "crates/veripii-core" }
-veripii-validators = { version = "0.5.0", path = "crates/veripii-validators" }
-veripii-rules = { version = "0.5.0", path = "crates/veripii-rules" }
-veripii-sources = { version = "0.5.0", path = "crates/veripii-sources", default-features = false }
-veripii-ai = { version = "0.5.0", path = "crates/veripii-ai" }
-veripii-reporters = { version = "0.5.0", path = "crates/veripii-reporters" }
-veripii-net = { version = "0.5.0", path = "crates/veripii-net" }
+veripii-core = { version = "0.6.0", path = "crates/veripii-core" }
+veripii-validators = { version = "0.6.0", path = "crates/veripii-validators" }
+veripii-rules = { version = "0.6.0", path = "crates/veripii-rules" }
+veripii-sources = { version = "0.6.0", path = "crates/veripii-sources", default-features = false }
+veripii-ai = { version = "0.6.0", path = "crates/veripii-ai" }
+veripii-reporters = { version = "0.6.0", path = "crates/veripii-reporters" }
+veripii-net = { version = "0.6.0", path = "crates/veripii-net" }
 
 [profile.dev.package."*"]
 opt-level = 2

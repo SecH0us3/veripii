@@ -30,7 +30,7 @@ Download the archive for your OS and architecture from [GitHub Releases](https:/
 Verify the Cosign keyless OIDC signature on `SHA256SUMS.txt` first (pinning the exact workflow and release tag), then verify the archive's SHA-256 checksum:
 
 ```bash
-VERSION="v0.5.0"
+VERSION="v0.6.0"
 ARCHIVE="veripii-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
 
 cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json \
@@ -73,7 +73,7 @@ The composite GitHub Action downloads the release for the runner's OS/architectu
 
 | Input | Default | Description |
 | :--- | :--- | :--- |
-| `version` | `v0.5.0` | Release tag to download and verify |
+| `version` | `v0.6.0` | Release tag to download and verify |
 | `ai` | `false` | Enable built-in offline heuristic verifier (`--ai`) |
 | `format` | `human` | Output format (`human`, `jsonl`, `json`, `sarif`, `markdown`, `html`, `github`, `gitlab-codequality`; `github` and `gitlab-codequality` require a supporting release) |
 | `warn-exit-code` | `false` | Return exit code `3` when `WARN` findings are present |
@@ -140,7 +140,7 @@ jobs:
           fetch-depth: 0
       - uses: SecH0us3/veripii@<40-char-sha>
         with:
-          version: v0.5.0
+          version: v0.6.0
           format: sarif
           upload-sarif: "true"
           sarif-file: veripii.sarif
@@ -403,7 +403,7 @@ cp templates/hooks/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push
 ```yaml
 repos:
   - repo: https://github.com/SecH0us3/veripii
-    rev: v0.5.0
+    rev: v0.6.0
     hooks:
       - id: veripii-pre-push
 ```
