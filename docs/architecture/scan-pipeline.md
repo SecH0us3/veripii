@@ -21,9 +21,12 @@ flowchart TD
     LINES --> CERTAIN["HARD_BLOCK, BLOCK, IGNORED"]
     LINES --> UNCERTAIN["UNCERTAIN<br/>kept with its context"]
     BIN --> CERTAIN
-    CERTAIN --> WRITE["Reporter.write_finding<br/>at once, while scanning goes on"]
+    CERTAIN --> CAP["Per file: 100 findings of a rule<br/>and verdict listed (--max-findings-per-file),<br/>the rest only counted"]
+    UNCERTAIN --> CAP
+    CAP -->|"certain"| WRITE["Reporter.write_finding<br/>at once, while scanning goes on"]
+    CAP -.->|"over the limit"| FINISH
 
-    UNCERTAIN --> PASS2{"Second pass<br/>--ai on?"}
+    CAP -->|"uncertain"| PASS2{"Second pass<br/>--ai on?"}
     PASS2 -->|"no"| W1["WARN"]
     PASS2 -->|"yes"| GUARD["guard: cache by context hash,<br/>budget --max-ai-calls"]
     GUARD -->|"over budget"| W1
@@ -47,6 +50,8 @@ flowchart TD
     class W1,UNCERTAIN warn
     class SKIP,DROP,S2 quiet
 ```
+
+A file with personal data on every line would list millions of findings, so at most 100 findings of one rule and verdict are listed per file (`max_findings_per_file`, counted across all units of the file). The rest are counted in the summary and the exit code and listed as `omitted` (file, rule, verdict, count); uncertain ones past the limit count as `WARN` without the second pass. The hook and the MCP server set no limit, because they hide every line with a finding.
 
 Before the report is written, the source may add what it knows about the whole scan to the summary (`Source::summarize`, a no-op by default). `scan image` adds `base_image`: how many layers the image has and how many were left out because a `--base-image` has them. Those layers are left out on purpose, so they are not `Skipped` units and do not count for `--fail-on-skipped`.
 

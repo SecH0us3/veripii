@@ -114,6 +114,10 @@ pub(crate) struct GlobalOpts {
     /// Verdict for name + email on the same line when no other PII is present (block, warn, or off)
     #[arg(long, value_enum, global = true)]
     pub(crate) name_email_line: Option<CliNameEmailLine>,
+
+    /// Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
+    #[arg(long, global = true, value_name = "N")]
+    pub(crate) max_findings_per_file: Option<usize>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]

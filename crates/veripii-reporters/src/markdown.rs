@@ -93,6 +93,17 @@ impl<W: Write> Reporter for MarkdownReporter<W> {
         if let Some(line) = crate::base_image_line(summary) {
             writeln!(self.writer, "- **Base image:** {line}")?;
         }
+        let omitted = crate::omitted_lines(summary);
+        if !omitted.is_empty() {
+            writeln!(
+                self.writer,
+                "- **Not listed:** {} findings over the per-file limit, counted above:",
+                summary.omitted_findings
+            )?;
+            for line in omitted {
+                writeln!(self.writer, "  - {line}")?;
+            }
+        }
         if summary.skipped > 0 {
             let reasons: Vec<String> = summary
                 .skipped_by_reason

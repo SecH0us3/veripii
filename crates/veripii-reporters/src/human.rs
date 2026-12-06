@@ -186,6 +186,16 @@ impl<W: Write> Reporter for HumanReporter<W> {
             String::new()
         };
 
+        let omitted = crate::omitted_lines(summary);
+        if !omitted.is_empty() {
+            writeln!(
+                self.writer,
+                "Not listed (over --max-findings-per-file, counted below):"
+            )?;
+            for line in omitted {
+                writeln!(self.writer, "  {line}")?;
+            }
+        }
         if let Some(line) = crate::base_image_line(summary) {
             writeln!(self.writer, "base_image: {line}")?;
         }

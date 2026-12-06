@@ -2836,6 +2836,9 @@ fn stage3_gitlab_codequality_format_schema_fingerprints_and_paths() {
                 "--format",
                 "gitlab-codequality",
                 "--unsafe-unredacted",
+                // Every finding, to check fingerprints of repeated lines.
+                "--max-findings-per-file",
+                "0",
                 "scan",
                 "fs",
                 &format!("./{file_name}"),
@@ -2844,7 +2847,15 @@ fn stage3_gitlab_codequality_format_schema_fingerprints_and_paths() {
             .unwrap();
         let o2 = veripii_cmd()
             .current_dir(dir.path())
-            .args(["--format", "gitlab-codequality", "scan", "fs", file_name])
+            .args([
+                "--format",
+                "gitlab-codequality",
+                "--max-findings-per-file",
+                "0",
+                "scan",
+                "fs",
+                file_name,
+            ])
             .output()
             .unwrap();
         assert_eq!(o1.status.code(), Some(1));
@@ -4179,6 +4190,27 @@ mod agent_hooks {
         }
         let clean = pre("Bash", json!({"command": "ls -la"}));
         assert_eq!(hook(dir.path(), clean), (0, Value::Null));
+    }
+
+    #[test]
+    fn every_line_is_hidden_past_the_report_limit() {
+        // The report lists 100 findings of a rule per file; hidden lines
+        // come from the findings, so the hook must not stop at 100.
+        let dir = tempdir().unwrap();
+        let stdout: String = (0..150).map(|i| format!("row {i} card={PAN}\n")).collect();
+        let event = json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "cat x"},
+            "tool_response": {"stdout": stdout, "stderr": "", "interrupted": false, "isImage": false}
+        });
+        let (code, out) = hook(dir.path(), event);
+        assert_eq!(code, 0);
+        let new = out["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+            .as_str()
+            .unwrap();
+        assert_eq!(new.lines().count(), 150);
+        assert!(new.lines().all(|l| l.contains("pci.pan")), "{new}");
     }
 
     #[test]
@@ -6285,6 +6317,99 @@ mod container_images {
             stderr.contains("docker save") && stderr.contains("--input"),
             "{stderr}"
         );
+    }
+}
+
+/// `--max-findings-per-file`: past the limit findings are counted, not listed.
+mod finding_limit {
+    use std::path::Path;
+    use std::process::Output;
+
+    use serde_json::Value;
+    use tempfile::tempdir;
+
+    use super::veripii_cmd;
+
+    // Split so the self-scan does not report the test card.
+    const PAN: &str = concat!("45320151", "12830366");
+
+    /// A file with `rows` lines, each with the same card.
+    fn dump(dir: &Path, rows: usize) {
+        let text: String = (0..rows).map(|i| format!("row {i} card={PAN}\n")).collect();
+        std::fs::write(dir.join("dump.txt"), text).unwrap();
+    }
+
+    fn scan(dir: &Path, args: &[&str]) -> Output {
+        veripii_cmd()
+            .current_dir(dir)
+            .args(args)
+            .args(["scan", "fs", "dump.txt"])
+            .output()
+            .unwrap()
+    }
+
+    fn json(dir: &Path, extra: &[&str]) -> Value {
+        let mut args = vec!["--format", "json"];
+        args.extend_from_slice(extra);
+        let out = scan(dir, &args);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    #[test]
+    fn a_hundred_findings_of_a_rule_are_listed_and_all_are_counted() {
+        let dir = tempdir().unwrap();
+        dump(dir.path(), 150);
+        let report = json(dir.path(), &[]);
+        let listed = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["rule_id"] == "pci.pan")
+            .count();
+        assert_eq!(listed, 100);
+        let summary = &report["summary"];
+        let counted =
+            summary["hard_blocks"].as_u64().unwrap() + summary["blocks"].as_u64().unwrap();
+        assert!(counted >= 150, "{summary}");
+        assert_eq!(summary["omitted_findings"], 50);
+        assert_eq!(summary["omitted"][0]["rule_id"], "pci.pan");
+        assert_eq!(summary["omitted"][0]["count"], 50);
+
+        let human = scan(dir.path(), &["--color", "never"]);
+        let text = String::from_utf8_lossy(&human.stdout);
+        assert!(
+            text.contains("Not listed (over --max-findings-per-file"),
+            "{text}"
+        );
+        assert!(text.contains("50 more pci.pan ("), "{text}");
+        assert!(!text.contains(PAN), "{text}");
+
+        let sarif = scan(dir.path(), &["--format", "sarif"]);
+        let sarif: Value = serde_json::from_slice(&sarif.stdout).unwrap();
+        assert_eq!(sarif["runs"][0]["properties"]["omittedFindings"], 50);
+        assert_eq!(sarif["runs"][0]["results"].as_array().unwrap().len(), 100);
+    }
+
+    #[test]
+    fn the_limit_comes_from_the_flag_or_the_config() {
+        let dir = tempdir().unwrap();
+        dump(dir.path(), 30);
+        let all = json(dir.path(), &["--max-findings-per-file", "0"]);
+        assert_eq!(all["findings"].as_array().unwrap().len(), 30);
+        assert!(all["summary"].get("omitted_findings").is_none());
+
+        std::fs::write(
+            dir.path().join("veripii.toml"),
+            "[scan]\nmax_findings_per_file = 10\n",
+        )
+        .unwrap();
+        let from_config = json(dir.path(), &[]);
+        assert_eq!(from_config["findings"].as_array().unwrap().len(), 10);
+        assert_eq!(from_config["summary"]["omitted_findings"], 20);
+        // The flag wins over the file.
+        let flag = json(dir.path(), &["--max-findings-per-file", "5"]);
+        assert_eq!(flag["findings"].as_array().unwrap().len(), 5);
     }
 }
 

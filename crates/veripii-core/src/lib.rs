@@ -8,11 +8,13 @@ pub mod traits;
 
 pub use category::{CategoryId, CategoryMeta, CategoryRegistry, DefaultCategoryRegistry};
 pub use model::{
-    BaseImageSummary, BaseVerdict, BinaryKind, Finding, GitDiffMode, Location, ReasonCode, Rule,
-    RuleTestCases, ScanSummary, ScanUnit, ValidationContext, ValidationStatus, Verdict,
-    VerificationDecision, VerificationRequest,
+    BaseImageSummary, BaseVerdict, BinaryKind, Finding, GitDiffMode, Location, OmittedFindings,
+    ReasonCode, Rule, RuleTestCases, ScanSummary, ScanUnit, ValidationContext, ValidationStatus,
+    Verdict, VerificationDecision, VerificationRequest,
 };
-pub use pipeline::{NameEmailLineMode, PathIgnoreRule, ScanConfig, ScanEngine};
+pub use pipeline::{
+    DEFAULT_MAX_FINDINGS_PER_FILE, NameEmailLineMode, PathIgnoreRule, ScanConfig, ScanEngine,
+};
 pub use sensitive::{RedactedMatch, SensitiveText, hash_redacted_line, stable_sarif_fingerprint};
 pub use traits::{
     NoopVerifier, ProgressEvent, ProgressSink, ReportError, Reporter, ReporterFactory,

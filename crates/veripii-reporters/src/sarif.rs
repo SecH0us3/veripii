@@ -49,6 +49,14 @@ struct SarifRunProperties<'a> {
     path_ignored_by_reason: &'a BTreeMap<String, usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     base_image: Option<SarifBaseImage>,
+    /// Findings counted but not listed: over `--max-findings-per-file`,
+    /// and over the result limit of code scanning.
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    omitted_findings: usize,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    omitted: &'a [veripii_core::OmittedFindings],
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    omitted_results: usize,
 }
 
 #[derive(Serialize)]
@@ -214,6 +222,40 @@ fn base_verdict_to_security_severity(bv: BaseVerdict) -> &'static str {
     }
 }
 
+/// GitHub code scanning reads at most 25,000 results of a run.
+const MAX_SARIF_RESULTS: usize = 25_000;
+
+fn severity_rank(verdict: Verdict) -> u8 {
+    match verdict {
+        Verdict::HardBlock => 0,
+        Verdict::Block => 1,
+        Verdict::Warn => 2,
+        Verdict::SuppressedByAi => 3,
+        Verdict::Ignored => 4,
+    }
+}
+
+/// Keeps the `MAX_SARIF_RESULTS` most severe findings, in their order;
+/// returns how many were dropped.
+fn keep_most_severe(findings: &mut Vec<Finding>) -> usize {
+    let total = findings.len();
+    if total <= MAX_SARIF_RESULTS {
+        return 0;
+    }
+    let mut order: Vec<usize> = (0..total).collect();
+    order.sort_by_key(|&i| severity_rank(findings[i].verdict));
+    let mut keep = vec![false; total];
+    for &i in &order[..MAX_SARIF_RESULTS] {
+        keep[i] = true;
+    }
+    let mut index = 0;
+    findings.retain(|_| {
+        index += 1;
+        keep[index - 1]
+    });
+    total - MAX_SARIF_RESULTS
+}
+
 impl<W: Write> Reporter for SarifReporter<W> {
     fn write_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
         self.findings.push(finding.clone());
@@ -221,6 +263,7 @@ impl<W: Write> Reporter for SarifReporter<W> {
     }
 
     fn finish(&mut self, summary: &ScanSummary) -> Result<(), ReportError> {
+        let omitted_results = keep_most_severe(&mut self.findings);
         struct SarifRuleMeta {
             best_verdict: Verdict,
             base_verdict: Option<BaseVerdict>,
@@ -368,6 +411,8 @@ impl<W: Write> Reporter for SarifReporter<W> {
         let run_properties = if summary.commit_trailers_skipped > 0
             || summary.path_ignored > 0
             || summary.base_image.is_some()
+            || summary.omitted_findings > 0
+            || omitted_results > 0
         {
             Some(SarifRunProperties {
                 commit_trailers_skipped: summary.commit_trailers_skipped,
@@ -377,6 +422,9 @@ impl<W: Write> Reporter for SarifReporter<W> {
                     layers: b.layers,
                     skipped_layers: b.skipped_layers,
                 }),
+                omitted_findings: summary.omitted_findings,
+                omitted: &summary.omitted,
+                omitted_results,
             })
         } else {
             None
@@ -437,6 +485,36 @@ mod tests {
             ),
             rule_base_verdict: Some(BaseVerdict::HardBlockIfValid),
         }
+    }
+
+    #[test]
+    fn sarif_keeps_the_most_severe_results_up_to_the_code_scanning_limit() {
+        let mut findings = Vec::new();
+        for i in 0..MAX_SARIF_RESULTS + 10 {
+            let mut f = sample_finding("value");
+            f.verdict = Verdict::Warn;
+            f.location.line = Some(i as u32 + 1);
+            findings.push(f);
+        }
+        // The most severe come last; they must all stay, in their order.
+        for f in findings.iter_mut().rev().take(10) {
+            f.verdict = Verdict::HardBlock;
+        }
+        let dropped = keep_most_severe(&mut findings);
+        assert_eq!(dropped, 10);
+        assert_eq!(findings.len(), MAX_SARIF_RESULTS);
+        let hard: Vec<_> = findings
+            .iter()
+            .filter(|f| f.verdict == Verdict::HardBlock)
+            .collect();
+        assert_eq!(hard.len(), 10);
+        assert!(
+            findings
+                .windows(2)
+                .all(|w| w[0].location.line < w[1].location.line)
+        );
+        let mut few = vec![sample_finding("value")];
+        assert_eq!(keep_most_severe(&mut few), 0);
     }
 
     #[test]
