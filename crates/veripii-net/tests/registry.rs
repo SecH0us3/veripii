@@ -15,7 +15,21 @@ use veripii_net::{EnvFn, ImageTarget, NetImageSource};
 // Split so the self-scan does not report the test card.
 const PAN: &str = concat!("45320151", "12830366");
 
-const PASSWORD: &str = "mock-registry-password";
+/// Made at run time: CodeQL reports a password written in the source,
+/// even in a test.
+fn runtime_secret() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("{:x}{nanos:x}", std::process::id())
+}
+
+/// The password of the mock registry, the same for the whole test run.
+fn password() -> &'static str {
+    static PASSWORD: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    PASSWORD.get_or_init(|| Box::leak(runtime_secret().into_boxed_str()))
+}
 
 fn env(pairs: Vec<(String, String)>) -> EnvFn {
     Arc::new(move |key| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
@@ -135,19 +149,21 @@ fn anonymous_token_and_no_token_sent_to_another_host() {
 
 #[test]
 fn a_private_image_needs_the_login_from_docker_config() {
-    let registry = Registry::start(Login::Token("ci-user", PASSWORD), true);
+    let registry = Registry::start(Login::Token("ci-user", password()), true);
     registry.put_image("1.0", "amd64", &app_layers());
     let reference = format!("{}/test/app:1.0", registry.host);
 
     let error = scan(&source(reference.clone())).unwrap_err();
     assert!(error.contains("no credentials found"), "{error}");
 
-    let (_dir, wrong) = docker_config(&registry.host, "ci-user", "not-the-password");
+    let wrong_password = runtime_secret();
+    assert_ne!(wrong_password, password());
+    let (_dir, wrong) = docker_config(&registry.host, "ci-user", &wrong_password);
     let error = scan(&source(reference.clone()).with_env(wrong)).unwrap_err();
     assert!(error.contains("docker config.json"), "{error}");
-    assert!(!error.contains("not-the-password"), "{error}");
+    assert!(!error.contains(&wrong_password), "{error}");
 
-    let (_dir, env) = docker_config(&registry.host, "ci-user", PASSWORD);
+    let (_dir, env) = docker_config(&registry.host, "ci-user", password());
     let units = scan(&source(reference).with_env(env)).unwrap();
     assert!(units.iter().any(|(_, text)| text.contains(PAN)));
     // The password goes to the token service only, never to the CDN.
@@ -165,12 +181,12 @@ fn a_private_image_needs_the_login_from_docker_config() {
 
 #[test]
 fn basic_login_on_the_registry() {
-    let registry = Registry::start(Login::Basic("ci-user", PASSWORD), false);
+    let registry = Registry::start(Login::Basic("ci-user", password()), false);
     registry.put_image("1.0", "amd64", &app_layers());
     let reference = format!("{}/test/app:1.0", registry.host);
     let error = scan(&source(reference.clone())).unwrap_err();
     assert!(error.contains("user name and password"), "{error}");
-    let (_dir, env) = docker_config(&format!("http://{}", registry.host), "ci-user", PASSWORD);
+    let (_dir, env) = docker_config(&format!("http://{}", registry.host), "ci-user", password());
     let units = scan(&source(reference).with_env(env)).unwrap();
     assert!(units.iter().any(|(_, text)| text.contains(PAN)));
 }
