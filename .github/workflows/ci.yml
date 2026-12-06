@@ -85,26 +85,35 @@ jobs:
           cargo clippy --locked -p veripii-cli --features net --all-targets -- -D warnings
           cargo test --locked -p veripii-cli --features net --test cli_e2e
 
-      - name: Install cargo-audit and cargo-deny (SHA-256 verified)
+      - name: Install cargo-audit, cargo-deny and cargo-about (SHA-256 verified)
         run: |
           set -euo pipefail
           cd "${RUNNER_TEMP}"
           AUDIT="cargo-audit-x86_64-unknown-linux-musl-v0.23.0"
           DENY="cargo-deny-0.22.2-x86_64-unknown-linux-musl"
+          ABOUT="cargo-about-0.9.3-x86_64-unknown-linux-musl"
           curl -sSfL -o audit.tgz "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.23.0/${AUDIT}.tgz"
           curl -sSfL -o deny.tgz "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.2/${DENY}.tar.gz"
+          curl -sSfL -o about.tgz "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/${ABOUT}.tar.gz"
           echo "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  audit.tgz" | sha256sum -c -
           echo "9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf  deny.tgz" | sha256sum -c -
+          echo "3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4  about.tgz" | sha256sum -c -
           tar -xzf audit.tgz "${AUDIT}/cargo-audit"
           tar -xzf deny.tgz "${DENY}/cargo-deny"
-          sudo install -m 0755 "${AUDIT}/cargo-audit" "${DENY}/cargo-deny" /usr/local/bin/
-          command -v cargo-audit cargo-deny
+          tar -xzf about.tgz "${ABOUT}/cargo-about"
+          sudo install -m 0755 "${AUDIT}/cargo-audit" "${DENY}/cargo-deny" "${ABOUT}/cargo-about" /usr/local/bin/
+          command -v cargo-audit cargo-deny cargo-about
 
       - name: Run cargo-audit
         run: cargo audit
 
       - name: Run cargo-deny
         run: cargo deny check
+
+      # The release puts this file in every archive; a licence cargo-about
+      # cannot read should fail here, not in the release.
+      - name: Generate THIRD-PARTY-LICENSES.txt
+        run: bash scripts/third-party-licenses.sh "${RUNNER_TEMP}/THIRD-PARTY-LICENSES.txt"
 
       - name: Run veripii self-scan
         run: cargo run --locked --bin veripii -- --config .github/veripii-self.toml scan fs .
@@ -218,10 +227,15 @@ jobs:
           VERSION_TAG: ci
         run: |
           set -euo pipefail
+          # A stand-in: the real file is made for releases (and checked in the job above).
+          printf 'Made for releases by scripts/third-party-licenses.sh.\n' > THIRD-PARTY-LICENSES.txt
           bash scripts/build-release-archive.sh --package-only
           bash scripts/prepare-docker-context.sh
           docker buildx build --load -f Dockerfile.release -t veripii:release-ci docker-context
           docker run --rm veripii:release-ci --version
+          cid="$(docker create veripii:release-ci)"
+          docker cp "${cid}:/usr/share/doc/veripii/THIRD-PARTY-LICENSES.txt" - | tar -tf - | grep -qx THIRD-PARTY-LICENSES.txt
+          docker rm "${cid}" >/dev/null
           [ "$(docker inspect -f '{{.Architecture}}' veripii:release-ci)" = "${ARCHES}" ]
           [ "$(docker inspect -f '{{.Config.User}}' veripii:release-ci)" = "65532:65532" ]
 
@@ -477,7 +491,11 @@ jobs:
           TARGET: ${{ matrix.target }}
           VERSION_TAG: ci
           ARCHIVE_FORMAT: zip
-        run: bash scripts/build-release-archive.sh
+        run: |
+          set -euo pipefail
+          # A stand-in: the real file is made for releases.
+          printf 'Made for releases by scripts/third-party-licenses.sh.\n' > THIRD-PARTY-LICENSES.txt
+          bash scripts/build-release-archive.sh
 
       - name: Build and package the veripii-net archive
         shell: bash

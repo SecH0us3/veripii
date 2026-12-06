@@ -1,0 +1,18 @@
+# Licences of the crates in the veripii binaries, for THIRD-PARTY-LICENSES.txt
+# (scripts/third-party-licenses.sh). Same list as deny.toml.
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "bzip2-1.0.6",
+]
+# Only what is built into the binaries.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+workarounds = ["ring"]

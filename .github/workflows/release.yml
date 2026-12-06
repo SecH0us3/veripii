@@ -58,6 +58,25 @@ jobs:
       - name: Run veripii self-scan
         run: cargo run --locked --bin veripii -- --config .github/veripii-self.toml scan fs .
 
+      - name: Install cargo-about (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          ABOUT="cargo-about-0.9.3-x86_64-unknown-linux-musl"
+          curl -sSfL -o about.tgz "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/${ABOUT}.tar.gz"
+          echo "3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4  about.tgz" | sha256sum -c -
+          tar -xzf about.tgz "${ABOUT}/cargo-about"
+          sudo install -m 0755 "${ABOUT}/cargo-about" /usr/local/bin/
+
+      - name: Generate THIRD-PARTY-LICENSES.txt
+        run: bash scripts/third-party-licenses.sh
+
+      - name: Upload THIRD-PARTY-LICENSES.txt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: third-party-licenses
+          path: THIRD-PARTY-LICENSES.txt
+
   build-binaries:
     name: Build ${{ matrix.target }}
     needs: test
@@ -101,6 +120,13 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Packed into every archive by scripts/build-release-archive.sh.
+      - name: Download THIRD-PARTY-LICENSES.txt
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses
+          path: .
 
       - name: Install Rust toolchain
         if: matrix.container_build == false
@@ -187,6 +213,8 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
+          # The release archives only: THIRD-PARTY-LICENSES.txt is inside them.
+          pattern: veripii-*
           merge-multiple: true
 
       - name: Build Claude Desktop extension (.mcpb)

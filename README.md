@@ -27,6 +27,8 @@ Download the archive for your OS and architecture from [GitHub Releases](https:/
 * **Windows:** `x86_64-pc-windows-msvc` (`.zip`). Windows on ARM is not supported.
 * **`veripii-net`** (from `v0.5.0`): `veripii-net-<version>-<target>` archives for the same targets hold the `veripii-net` binary, which can also download container images from a registry ([Container Images](#from-a-registry-veripii-net-build)). The `veripii` binary has no network code.
 
+Each archive holds the binary, `LICENSE`, `README.md` and, from the first release after `v0.7.0`, `THIRD-PARTY-LICENSES.txt`: the licence texts of the Rust crates built into `veripii` and `veripii-net` (Apache-2.0, MIT, BSD, ISC and other permissive licences, no copyleft). The Docker image keeps both licence files in `/usr/share/doc/veripii/`, the Claude Desktop extension (`.mcpb`) next to `LICENSE`. The file is made for each release by `scripts/third-party-licenses.sh` with [`cargo-about`](https://github.com/EmbarkStudios/cargo-about).
+
 Verify the Cosign keyless OIDC signature on `SHA256SUMS.txt` first (pinning the exact workflow and release tag), then verify the archive's SHA-256 checksum:
 
 ```bash

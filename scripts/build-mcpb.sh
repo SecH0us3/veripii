@@ -41,6 +41,7 @@ cp "$(find_one "${WORK}/mac" veripii)" "${WORK}/bundle/server/veripii"
 cp "$(find_one "${WORK}/win" veripii.exe)" "${WORK}/bundle/server/veripii.exe"
 chmod 755 "${WORK}/bundle/server/veripii" "${WORK}/bundle/server/veripii.exe"
 cp "${ROOT}/LICENSE" "${WORK}/bundle/LICENSE"
+cp "$(find_one "${WORK}/mac" THIRD-PARTY-LICENSES.txt)" "${WORK}/bundle/THIRD-PARTY-LICENSES.txt"
 
 python3 -I - "${ROOT}/packaging/mcpb/manifest.json" "${WORK}/bundle/manifest.json" "${VERSION}" <<'PY'
 import json, sys
@@ -55,7 +56,7 @@ PY
 mkdir -p "$(dirname "${OUT}")"
 OUT_ABS="$(cd "$(dirname "${OUT}")" && pwd)/$(basename "${OUT}")"
 rm -f "${OUT_ABS}"
-(cd "${WORK}/bundle" && zip -q -X -r "${OUT_ABS}" manifest.json LICENSE server)
+(cd "${WORK}/bundle" && zip -q -X -r "${OUT_ABS}" manifest.json LICENSE THIRD-PARTY-LICENSES.txt server)
 
 # The macOS binary must stay executable after the app unpacks it.
 if ! zipinfo "${OUT_ABS}" server/veripii | grep -q '^-rwx'; then
