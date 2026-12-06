@@ -65,7 +65,8 @@ rm -rf "${STAGE_DIR}"
 mkdir -p "${STAGE_DIR}" dist
 
 cp "${BIN_PATH}" "${STAGE_DIR}/"
-cp LICENSE README.md "${STAGE_DIR}/"
+# THIRD-PARTY-LICENSES.txt comes from scripts/third-party-licenses.sh.
+cp LICENSE README.md THIRD-PARTY-LICENSES.txt "${STAGE_DIR}/"
 
 ARCHIVE_NAME="${PKG_DIR}.${ARCHIVE_FORMAT}"
 ARCHIVE_PATH="dist/${ARCHIVE_NAME}"

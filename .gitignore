@@ -2,3 +2,6 @@
 **/*.rs.bk
 .DS_Store
 /docs/PLAN.md
+
+# Made by scripts/third-party-licenses.sh for each release.
+/THIRD-PARTY-LICENSES.txt

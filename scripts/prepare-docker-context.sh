@@ -47,8 +47,8 @@ for arch in ${ARCHES}; do
   fi
 
   mkdir "${TMP_DIR}/${arch}"
-  tar -xzf - -C "${TMP_DIR}/${arch}" "${pkg}/veripii" < "${archive}" || {
-    echo "Failed to extract ${pkg}/veripii" >&2
+  tar -xzf - -C "${TMP_DIR}/${arch}" "${pkg}/veripii" "${pkg}/LICENSE" "${pkg}/THIRD-PARTY-LICENSES.txt" < "${archive}" || {
+    echo "Failed to extract ${pkg}/veripii and its licences" >&2
     exit 2
   }
   bin="${TMP_DIR}/${arch}/${pkg}/veripii"
@@ -71,3 +71,8 @@ for arch in ${ARCHES}; do
   cp "${TMP_DIR}/${arch}"/veripii-*/veripii "${OUT_DIR}/${arch}/veripii"
   chmod 0755 "${OUT_DIR}/${arch}/veripii"
 done
+# The licences are the same in every archive; the image keeps them in
+# /usr/share/doc/veripii.
+mkdir -p "${OUT_DIR}/doc"
+first="${ARCHES%% *}"
+cp "${TMP_DIR}/${first}"/veripii-*/LICENSE "${TMP_DIR}/${first}"/veripii-*/THIRD-PARTY-LICENSES.txt "${OUT_DIR}/doc/"

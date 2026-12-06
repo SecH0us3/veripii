@@ -414,6 +414,8 @@ make_ctx_archive() { # <target> <e_machine octal low byte>
   local pkg="veripii-v9.9.9-$1"
   mkdir -p "${WORK}/ctx_stage/${pkg}"
   printf "\\177ELF\\002\\001\\001\\0\\0\\0\\0\\0\\0\\0\\0\\0\\003\\0\\$2\\0payload-$1" > "${WORK}/ctx_stage/${pkg}/veripii"
+  printf 'license\n' > "${WORK}/ctx_stage/${pkg}/LICENSE"
+  printf 'third parties\n' > "${WORK}/ctx_stage/${pkg}/THIRD-PARTY-LICENSES.txt"
   (cd "${WORK}/ctx_stage" && tar -czf - "${pkg}") > "${CTX_DIST}/${pkg}.tar.gz"
   local sum
   if command -v sha256sum >/dev/null 2>&1; then
@@ -442,6 +444,10 @@ for pair in amd64:x86_64 arm64:aarch64; do
   cmp "${WORK}/ctx_ok/${pair%%:*}/veripii" "${WORK}/ctx_stage/veripii-v9.9.9-${pair#*:}-unknown-linux-musl/veripii" \
     || fail "prepare-docker-context: wrong ${pair%%:*} binary"
 done
+grep -qx 'third parties' "${WORK}/ctx_ok/doc/THIRD-PARTY-LICENSES.txt" \
+  || fail "prepare-docker-context: THIRD-PARTY-LICENSES.txt missing from the image context"
+grep -q 'doc/THIRD-PARTY-LICENSES.txt /usr/share/doc/veripii/' "${ROOT_DIR}/Dockerfile.release" \
+  || fail "Dockerfile.release: must copy the licences into /usr/share/doc/veripii"
 printf 'x' >> "${CTX_DIST}/veripii-v9.9.9-aarch64-unknown-linux-musl.tar.gz"
 expect_ctx_fail "corrupted archive"
 pass "prepare-docker-context: verifies checksum and architecture, lays out per-arch binaries"
@@ -661,6 +667,7 @@ PKG_WORK="${WORK}/pkg_test"
 mkdir -p "${PKG_WORK}/target/x86_64-unknown-linux-gnu/release" "${PKG_WORK}/target/x86_64-pc-windows-msvc/release"
 printf 'license\n' > "${PKG_WORK}/LICENSE"
 printf 'readme\n' > "${PKG_WORK}/README.md"
+printf 'third parties\n' > "${PKG_WORK}/THIRD-PARTY-LICENSES.txt"
 printf '#!/usr/bin/env bash\necho "veripii test"\n' > "${PKG_WORK}/target/x86_64-unknown-linux-gnu/release/veripii"
 printf 'fake-exe\n' > "${PKG_WORK}/target/x86_64-pc-windows-msvc/release/veripii.exe"
 chmod +x "${PKG_WORK}/target/x86_64-unknown-linux-gnu/release/veripii"
@@ -672,6 +679,8 @@ chmod +x "${PKG_WORK}/target/x86_64-unknown-linux-gnu/release/veripii"
 )
 TGZ_NAME="veripii-v0.2.0-rc.2-x86_64-unknown-linux-gnu.tar.gz"
 [ -s "${PKG_WORK}/dist/${TGZ_NAME}" ] || fail "build-release-archive: missing tar.gz"
+tar -tzf "${PKG_WORK}/dist/${TGZ_NAME}" | grep -qx "veripii-v0.2.0-rc.2-x86_64-unknown-linux-gnu/THIRD-PARTY-LICENSES.txt" \
+  || fail "build-release-archive: the archive must hold THIRD-PARTY-LICENSES.txt"
 grep -Eq "^[0-9a-f]{64}  veripii-v0\\.2\\.0-rc\\.2-x86_64-unknown-linux-gnu\\.tar\\.gz$" "${PKG_WORK}/dist/${TGZ_NAME}.sha256" \
   || fail "build-release-archive: invalid tar.gz sha256 line: $(cat "${PKG_WORK}/dist/${TGZ_NAME}.sha256")"
 if command -v sha256sum >/dev/null 2>&1; then
