@@ -15,11 +15,12 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::mpsc::{SyncSender, sync_channel};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use veripii_core::{Location, ScanUnit, Source, SourceError};
+use veripii_core::{BaseImageSummary, Location, ScanSummary, ScanUnit, Source, SourceError};
 use zeroize::Zeroizing;
 
 use crate::binary::{classify_plain_blob, detect_utf16, is_probably_binary};
@@ -39,6 +40,8 @@ pub struct ImageSource {
     base_images: Vec<PathBuf>,
     platform: Option<String>,
     extract_containers: bool,
+    /// Set by `stream` when base images are given.
+    base_summary: Mutex<Option<BaseImageSummary>>,
 }
 
 impl ImageSource {
@@ -48,6 +51,7 @@ impl ImageSource {
             base_images: Vec::new(),
             platform: None,
             extract_containers: true,
+            base_summary: Mutex::new(None),
         }
     }
 
@@ -88,6 +92,24 @@ impl Source for ImageSource {
                 base.extend(image.layers.into_iter().filter_map(|l| l.diff_id));
             }
         }
+        if !self.base_images.is_empty() {
+            let layers = wanted.iter().flat_map(|image| &image.layers);
+            let summary = BaseImageSummary {
+                layers: layers.clone().count(),
+                skipped_layers: layers.filter(|layer| from_base(layer, &base)).count(),
+            };
+            if summary.layers > 0 && summary.skipped_layers == 0 {
+                eprintln!(
+                    "WARNING: no layer of the image is in --base-image; all {} layer(s) are scanned \
+                     (is it the image this one is built on?)",
+                    summary.layers
+                );
+            }
+            *self
+                .base_summary
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(summary);
+        }
         let reader = Reader {
             store,
             top: self.input.clone(),
@@ -117,6 +139,18 @@ impl Source for ImageSource {
             .map_err(SourceError::Io)?;
         Ok(Box::new(receiver.into_iter()))
     }
+
+    fn summarize(&self, summary: &mut ScanSummary) {
+        summary.base_image = *self
+            .base_summary
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+}
+
+/// The layer is one of a base image's, so it is not scanned.
+fn from_base(layer: &Layer, base: &HashSet<String>) -> bool {
+    layer.diff_id.as_ref().is_some_and(|d| base.contains(d))
 }
 
 /// Where the blobs of an image are: entries of a tar file, or files of a
@@ -786,11 +820,7 @@ impl Reader {
         }
         let fates = fates(&changes);
         for (i, layer) in image.layers.iter().enumerate() {
-            let from_base = layer
-                .diff_id
-                .as_ref()
-                .is_some_and(|d| self.base.contains(d));
-            if broken[i] || from_base {
+            if broken[i] || from_base(layer, &self.base) {
                 continue;
             }
             if !self.layer(layer, &prefix, &fates[i], out) {

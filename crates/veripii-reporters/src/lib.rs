@@ -79,6 +79,17 @@ pub(crate) fn should_display_finding(
     }
 }
 
+/// `5 of 7 layers skipped`, for `scan image --base-image`; says so when the
+/// base matched no layer, which usually means the wrong base was given.
+pub(crate) fn base_image_line(summary: &veripii_core::ScanSummary) -> Option<String> {
+    let base = summary.base_image?;
+    let mut line = format!("{} of {} layers skipped", base.skipped_layers, base.layers);
+    if base.skipped_layers == 0 && base.layers > 0 {
+        line.push_str(" (no layer matched --base-image; all were scanned)");
+    }
+    Some(line)
+}
+
 fn strip_cwd_prefix(path: &Path) -> std::borrow::Cow<'_, str> {
     if path.is_absolute()
         && let Ok(cwd) = std::env::current_dir()

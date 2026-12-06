@@ -8,9 +8,9 @@ pub mod traits;
 
 pub use category::{CategoryId, CategoryMeta, CategoryRegistry, DefaultCategoryRegistry};
 pub use model::{
-    BaseVerdict, BinaryKind, Finding, GitDiffMode, Location, ReasonCode, Rule, RuleTestCases,
-    ScanSummary, ScanUnit, ValidationContext, ValidationStatus, Verdict, VerificationDecision,
-    VerificationRequest,
+    BaseImageSummary, BaseVerdict, BinaryKind, Finding, GitDiffMode, Location, ReasonCode, Rule,
+    RuleTestCases, ScanSummary, ScanUnit, ValidationContext, ValidationStatus, Verdict,
+    VerificationDecision, VerificationRequest,
 };
 pub use pipeline::{NameEmailLineMode, PathIgnoreRule, ScanConfig, ScanEngine};
 pub use sensitive::{RedactedMatch, SensitiveText, hash_redacted_line, stable_sarif_fingerprint};

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use veripii_core::{ScanUnit, Source};
+use veripii_core::{BaseImageSummary, ScanSummary, ScanUnit, Source};
 use veripii_sources::ImageSource;
 
 /// A synthetic card: 4, fourteen digits of `n`, Luhn check digit.
@@ -485,6 +485,91 @@ fn layers_of_the_base_image_are_left_out() {
     assert_eq!(holding(&found, &card(14)).len(), 1);
     // Without it, the base file is found as deleted.
     assert_eq!(holding(&units(&path), &card(13)).len(), 1);
+}
+
+/// What the source adds to the summary after a scan.
+fn base_summary(source: &ImageSource) -> Option<BaseImageSummary> {
+    let mut summary = ScanSummary::default();
+    source.summarize(&mut summary);
+    summary.base_image
+}
+
+#[test]
+fn the_summary_counts_the_layers_left_out_for_the_base_image() {
+    let base = [
+        tar_of(&[file("etc/os.txt", "base one\n")]),
+        tar_of(&[file("etc/tools.txt", "base two\n")]),
+    ];
+    let ours = tar_of(&[file("app/main.txt", "ours\n")]);
+    let dir = tempfile::tempdir().unwrap();
+    let base_path = image(dir.path(), "base.tar", Form::OciTar, &base, gzip, json!({}));
+    let path = image(
+        dir.path(),
+        "app.tar",
+        Form::Legacy,
+        &[base[0].clone(), base[1].clone(), ours],
+        |l| l.to_vec(),
+        json!({}),
+    );
+    let source = ImageSource::new(path).with_base_images(vec![base_path]);
+    scan(&source);
+    assert_eq!(
+        base_summary(&source),
+        Some(BaseImageSummary {
+            layers: 3,
+            skipped_layers: 2
+        })
+    );
+}
+
+#[test]
+fn a_base_image_that_matches_no_layer_is_reported_as_zero() {
+    let other = tar_of(&[file("etc/other.txt", "another base\n")]);
+    let ours = tar_of(&[file("app/main.txt", "ours\n")]);
+    let dir = tempfile::tempdir().unwrap();
+    let base_path = image(
+        dir.path(),
+        "base.tar",
+        Form::OciTar,
+        &[other],
+        gzip,
+        json!({}),
+    );
+    let path = image(
+        dir.path(),
+        "app.tar",
+        Form::OciTar,
+        &[ours],
+        gzip,
+        json!({}),
+    );
+    let source = ImageSource::new(path).with_base_images(vec![base_path]);
+    scan(&source);
+    assert_eq!(
+        base_summary(&source),
+        Some(BaseImageSummary {
+            layers: 1,
+            skipped_layers: 0
+        })
+    );
+}
+
+#[test]
+fn without_a_base_image_the_summary_says_nothing_about_it() {
+    let ours = tar_of(&[file("app/main.txt", "ours\n")]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = image(
+        dir.path(),
+        "app.tar",
+        Form::OciTar,
+        &[ours],
+        gzip,
+        json!({}),
+    );
+    let source = ImageSource::new(path);
+    assert_eq!(base_summary(&source), None, "before the scan");
+    scan(&source);
+    assert_eq!(base_summary(&source), None);
 }
 
 #[test]

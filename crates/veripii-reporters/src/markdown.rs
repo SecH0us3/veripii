@@ -90,6 +90,9 @@ impl<W: Write> Reporter for MarkdownReporter<W> {
                 reasons.join(", ")
             )?;
         }
+        if let Some(line) = crate::base_image_line(summary) {
+            writeln!(self.writer, "- **Base image:** {line}")?;
+        }
         if summary.skipped > 0 {
             let reasons: Vec<String> = summary
                 .skipped_by_reason
