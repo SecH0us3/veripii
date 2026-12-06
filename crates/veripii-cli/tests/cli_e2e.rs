@@ -5529,8 +5529,11 @@ mod codex_and_cursor_hooks {
     fn cursor_mcp_output_is_redacted() {
         let dir = tempdir().unwrap();
         let d = dir.path();
-        let output = json!({"rows": [format!("Ann {PAN}"), "Bob none"]}).to_string();
-        // The documentation does not show how MCP tools are named, so the name is not relied on.
+        // Cursor sends the result as JSON in a string and documents the
+        // replacement as a JSON object.
+        let output = json!({"content": [{"type": "text", "text": format!("Ann {PAN}\nBob none")}]})
+            .to_string();
+        // Only cloud agents are documented to name MCP tools `MCP:<tool>`.
         for tool in ["MCP:db", "query_rows"] {
             let event = cursor(
                 d,
@@ -5540,9 +5543,31 @@ mod codex_and_cursor_hooks {
             );
             let out = hook("cursor", d, event);
             assert_eq!(out.0, 0);
-            let replaced = out.1["updated_mcp_tool_output"].as_str().unwrap();
-            assert!(replaced.contains("Bob none"), "{tool}: {replaced}");
-            assert!(replaced.contains("pci.pan"), "{tool}: {replaced}");
+            only_keys(&out.1, &["updated_mcp_tool_output"]);
+            let replaced = &out.1["updated_mcp_tool_output"];
+            assert_eq!(replaced["content"][0]["type"], "text", "{tool}: {replaced}");
+            let text = replaced["content"][0]["text"].as_str().unwrap();
+            assert_eq!(text, "[veripii: line hidden, pci.pan]\nBob none", "{tool}");
+            assert!(!replaced.to_string().contains(PAN), "{tool}");
+        }
+        // Text goes back as text, also when it reads as a JSON number.
+        for text in [format!("Ann {PAN}"), PAN.to_string()] {
+            let plain = cursor(
+                d,
+                "postToolUse",
+                json!({"tool_name": "MCP:db", "tool_input": {},
+                       "tool_output": text, "duration": 5, "cwd": d}),
+            );
+            let out = hook("cursor", d, plain);
+            assert_eq!(
+                out,
+                (
+                    0,
+                    json!({"updated_mcp_tool_output": "[veripii: line hidden, pci.pan]"})
+                ),
+                "{}",
+                text.len()
+            );
         }
 
         let shell = cursor(
