@@ -453,6 +453,7 @@ impl ScanEngine {
             }
         }
 
+        source.summarize(&mut summary);
         summary.duration_ms = start.elapsed().as_millis() as u64;
         progress.emit(ProgressEvent::Finished);
         reporter.finish(&summary)?;

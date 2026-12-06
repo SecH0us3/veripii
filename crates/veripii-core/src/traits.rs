@@ -47,6 +47,9 @@ pub trait Source: Send + Sync {
     fn stream(
         &self,
     ) -> Result<Box<dyn Iterator<Item = Result<ScanUnit, SourceError>> + Send>, SourceError>;
+    /// Adds what the source knows about the whole scan to the summary,
+    /// after the stream has ended and before the report is written.
+    fn summarize(&self, _summary: &mut ScanSummary) {}
 }
 
 #[derive(Debug, Clone, Default)]
