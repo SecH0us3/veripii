@@ -12,8 +12,8 @@ use regex::bytes::{Regex, RegexSet};
 
 use crate::category::CategoryId;
 use crate::model::{
-    BaseVerdict, Finding, Location, Rule, ScanSummary, ScanUnit, ValidationContext,
-    ValidationStatus, Verdict, VerificationRequest,
+    BaseVerdict, Finding, Location, OmittedFindings, Rule, ScanSummary, ScanUnit,
+    ValidationContext, ValidationStatus, Verdict, VerificationRequest,
 };
 use crate::sensitive::{RedactedMatch, SensitiveText, hash_redacted_line};
 use crate::traits::{ProgressEvent, ProgressSink, Reporter, Source, Validator, Verifier};
@@ -52,6 +52,9 @@ pub struct ScanConfig {
     pub path_ignores: Vec<PathIgnoreRule>,
     pub name_email_line: NameEmailLineMode,
     pub effective_flags_summary: Option<String>,
+    /// Findings of one rule and verdict listed per file; the rest are only
+    /// counted (`ScanSummary::omitted`). `0` lists them all.
+    pub max_findings_per_file: usize,
 }
 
 impl Default for ScanConfig {
@@ -74,6 +77,7 @@ impl Default for ScanConfig {
             path_ignores: Vec::new(),
             name_email_line: NameEmailLineMode::Block,
             effective_flags_summary: None,
+            max_findings_per_file: DEFAULT_MAX_FINDINGS_PER_FILE,
         }
     }
 }
@@ -103,10 +107,92 @@ struct CompiledPathIgnore {
     reason: String,
 }
 
+/// A database export with a card or an email on every line would otherwise
+/// list millions of findings: a report nobody reads and a SARIF file that
+/// code scanning refuses.
+pub const DEFAULT_MAX_FINDINGS_PER_FILE: usize = 100;
+
 struct BufferedUncertain {
     finding: Finding,
     context_window: SensitiveText,
     context_hash: [u8; 32],
+}
+
+/// `max_findings_per_file` across the parts of one file: a large file is
+/// read as several units.
+#[derive(Default)]
+struct FileCaps {
+    cap: usize,
+    kept: HashMap<(String, String, Option<Verdict>), usize>,
+    omitted: BTreeMap<(String, String, Verdict), (CategoryId, usize)>,
+}
+
+impl FileCaps {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            ..Self::default()
+        }
+    }
+
+    fn take(&mut self, path: &str, finding: &Finding, verdict: Option<Verdict>) -> bool {
+        if self.cap == 0 || finding.inline_allowed == Some(true) {
+            return true;
+        }
+        let kept = self
+            .kept
+            .entry((path.to_string(), finding.rule_id.clone(), verdict))
+            .or_insert(0);
+        if *kept < self.cap {
+            *kept += 1;
+            return true;
+        }
+        let verdict = verdict.unwrap_or(Verdict::Warn);
+        self.add(
+            path,
+            finding.rule_id.clone(),
+            verdict,
+            finding.category.clone(),
+            1,
+        );
+        false
+    }
+
+    fn admit(&mut self, path: &str, finding: &Finding) -> bool {
+        self.take(path, finding, Some(finding.verdict))
+    }
+
+    /// An uncertain finding, before WARN or AI decides; past the cap it
+    /// counts as WARN.
+    fn admit_undecided(&mut self, path: &str, finding: &Finding) -> bool {
+        self.take(path, finding, None)
+    }
+
+    fn add(
+        &mut self,
+        path: &str,
+        rule_id: String,
+        verdict: Verdict,
+        category: CategoryId,
+        count: usize,
+    ) {
+        self.omitted
+            .entry((path.to_string(), rule_id, verdict))
+            .or_insert_with(|| (category, 0))
+            .1 += count;
+    }
+
+    fn record(self, summary: &mut ScanSummary) {
+        for ((path, rule_id, verdict), (category, count)) in self.omitted {
+            let omitted = OmittedFindings {
+                path,
+                rule_id,
+                verdict,
+                count,
+            };
+            summary.record_omitted(omitted, &category);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -117,6 +203,69 @@ struct UnitScanOutput {
     uncertain: Vec<BufferedUncertain>,
     commit_trailers_skipped: usize,
     path_ignored_by_reason: BTreeMap<String, usize>,
+    /// `ScanConfig::max_findings_per_file`; `0` keeps every finding.
+    cap: usize,
+    /// Findings kept so far, by rule and verdict (`None`: not yet decided).
+    kept: HashMap<(String, Option<Verdict>), usize>,
+    /// Findings past the cap: rule, final verdict, category and count.
+    omitted: BTreeMap<(String, Verdict), (CategoryId, usize)>,
+}
+
+impl UnitScanOutput {
+    fn with_cap(cap: usize) -> Self {
+        Self {
+            cap,
+            ..Self::default()
+        }
+    }
+
+    /// Whether a finding is listed. Past the cap it is only counted, under
+    /// the verdict it gets (an undecided one counts as WARN, unverified).
+    fn admit(
+        &mut self,
+        rule_id: &str,
+        verdict: Option<Verdict>,
+        category: &CategoryId,
+        inline_allowed: bool,
+    ) -> bool {
+        // `veripii:allow` findings are few and counted on their own.
+        if self.cap == 0 || inline_allowed {
+            return true;
+        }
+        let kept = self.kept.entry((rule_id.to_string(), verdict)).or_insert(0);
+        if *kept < self.cap {
+            *kept += 1;
+            return true;
+        }
+        let verdict = verdict.unwrap_or(Verdict::Warn);
+        self.omitted
+            .entry((rule_id.to_string(), verdict))
+            .or_insert_with(|| (category.clone(), 0))
+            .1 += 1;
+        false
+    }
+
+    fn push_finding(&mut self, finding: Finding) {
+        if self.admit(
+            &finding.rule_id,
+            Some(finding.verdict),
+            &finding.category,
+            finding.inline_allowed == Some(true),
+        ) {
+            self.findings.push(finding);
+        }
+    }
+
+    fn push_uncertain(&mut self, item: BufferedUncertain) {
+        if self.admit(
+            &item.finding.rule_id,
+            None,
+            &item.finding.category,
+            item.finding.inline_allowed == Some(true),
+        ) {
+            self.uncertain.push(item);
+        }
+    }
 }
 
 pub struct ScanEngine {
@@ -260,6 +409,7 @@ impl ScanEngine {
         let start = Instant::now();
         let mut summary = ScanSummary::default();
         let mut uncertain_buffer: Vec<BufferedUncertain> = Vec::new();
+        let mut file_caps = FileCaps::new(config.max_findings_per_file);
         let exclude_set = build_exclude_globset(&config.exclude_paths)?;
         let compiled_path_ignores = build_compiled_path_ignores(&config.path_ignores)?;
         let allowlist = PreparedAllowlist::new(&config.custom_synthetic_values);
@@ -372,11 +522,15 @@ impl ScanEngine {
                 for (reason, count) in out.path_ignored_by_reason {
                     summary.record_path_ignored(&reason, count);
                 }
+                let path = out.unit_path.display().to_string();
                 progress.emit(ProgressEvent::UnitScanned {
                     current_path: out.unit_path,
                     bytes_delta: out.bytes_scanned,
                 });
                 for finding in out.findings {
+                    if !file_caps.admit(&path, &finding) {
+                        continue;
+                    }
                     if finding.verdict == Verdict::HardBlock {
                         progress.emit(ProgressEvent::FindingDetected {
                             category: finding.category.clone(),
@@ -386,7 +540,14 @@ impl ScanEngine {
                     summary.record_finding(&finding);
                     reporter.write_finding(&finding)?;
                 }
-                uncertain_buffer.extend(out.uncertain);
+                for ((rule_id, verdict), (category, count)) in out.omitted {
+                    file_caps.add(&path, rule_id, verdict, category, count);
+                }
+                for item in out.uncertain {
+                    if file_caps.admit_undecided(&path, &item.finding) {
+                        uncertain_buffer.push(item);
+                    }
+                }
             }
         }
 
@@ -453,6 +614,7 @@ impl ScanEngine {
             }
         }
 
+        file_caps.record(&mut summary);
         source.summarize(&mut summary);
         summary.duration_ms = start.elapsed().as_millis() as u64;
         progress.emit(ProgressEvent::Finished);
@@ -468,7 +630,7 @@ impl ScanEngine {
         path_ignores: &[CompiledPathIgnore],
         candidate_mask: &mut [bool],
     ) -> Result<UnitScanOutput, String> {
-        let mut out = UnitScanOutput::default();
+        let mut out = UnitScanOutput::with_cap(config.max_findings_per_file);
         match unit {
             ScanUnit::BinaryArtifact {
                 location,
@@ -481,7 +643,7 @@ impl ScanEngine {
                 if config.is_binary_rule_enabled(&rule_id) {
                     let raw = SensitiveText::new(format!("binary:{}", detected_kind.as_str()));
                     let kind_str = detected_kind.as_str();
-                    out.findings.push(Finding {
+                    out.push_finding(Finding {
                         rule_id,
                         category: CategoryId::BINARY_DUMP,
                         verdict: Verdict::HardBlock,
@@ -621,7 +783,7 @@ impl ScanEngine {
             {
                 let meta = SensitiveText::new(format!("pii_cols={pii_cols};rows={data_rows}"));
                 let hdr_hash = hash_redacted_line(&self.redact_line_for_fingerprint(hdr, None));
-                out.findings.push(Finding {
+                out.push_finding(Finding {
                     rule_id: "composite.pii_table_dump".to_string(),
                     category: CategoryId::CONTACT,
                     verdict: Verdict::Block,
@@ -926,7 +1088,7 @@ impl ScanEngine {
                                 .as_deref()
                                 .map(|r| self.sanitize_suppression_reason(r))
                                 .or_else(|| Some("inline veripii:allow".to_string()));
-                            out.findings.push(make_finding(
+                            out.push_finding(make_finding(
                                 rule,
                                 Verdict::Ignored,
                                 loc,
@@ -939,7 +1101,7 @@ impl ScanEngine {
                         }
 
                         if allowlist.contains(raw_secret.as_str()) {
-                            out.findings.push(make_finding(
+                            out.push_finding(make_finding(
                                 rule,
                                 Verdict::Ignored,
                                 loc,
@@ -952,7 +1114,7 @@ impl ScanEngine {
                         }
 
                         if val_status == ValidationStatus::SyntheticTest {
-                            out.findings.push(make_finding(
+                            out.push_finding(make_finding(
                                 rule,
                                 Verdict::Ignored,
                                 loc,
@@ -980,7 +1142,7 @@ impl ScanEngine {
                         }
 
                         has_other_hard_pii_on_line = true;
-                        out.findings.push(make_finding(
+                        out.push_finding(make_finding(
                             rule,
                             Verdict::HardBlock,
                             loc,
@@ -1018,7 +1180,7 @@ impl ScanEngine {
                         .as_deref()
                         .map(|r| self.sanitize_suppression_reason(r))
                         .or_else(|| Some("inline veripii:allow".to_string()));
-                    out.findings.push(make_finding(
+                    out.push_finding(make_finding(
                         rule,
                         Verdict::Ignored,
                         loc,
@@ -1032,7 +1194,7 @@ impl ScanEngine {
 
                 if allowlist.contains(raw_secret.as_str()) {
                     search_pos = next_pos_default;
-                    out.findings.push(make_finding(
+                    out.push_finding(make_finding(
                         rule,
                         Verdict::Ignored,
                         loc,
@@ -1065,7 +1227,7 @@ impl ScanEngine {
                 search_pos = next_pos_default;
 
                 if val_status == ValidationStatus::SyntheticTest {
-                    out.findings.push(make_finding(
+                    out.push_finding(make_finding(
                         rule,
                         Verdict::Ignored,
                         loc,
@@ -1108,7 +1270,7 @@ impl ScanEngine {
                     if !is_name_or_email_rule(&rule.id) {
                         has_other_hard_pii_on_line = true;
                     }
-                    out.findings.push(make_finding(
+                    out.push_finding(make_finding(
                         rule,
                         Verdict::HardBlock,
                         loc,
@@ -1136,7 +1298,7 @@ impl ScanEngine {
                         Some(ensure_line_hash(&mut cached_line_hash)),
                     );
                     uncertain_hits.push((rule.id.as_str(), m.start(), m.end()));
-                    out.uncertain.push(BufferedUncertain {
+                    out.push_uncertain(BufferedUncertain {
                         finding,
                         context_window: ctx_window,
                         context_hash: ctx_hash,
@@ -1164,7 +1326,7 @@ impl ScanEngine {
             };
             if let Some(verdict) = verdict_opt {
                 let meta = SensitiveText::new(format!("rules={}", all_rules.len()));
-                out.findings.push(Finding {
+                out.push_finding(Finding {
                     rule_id: "composite.multi_pii_line".to_string(),
                     category: CategoryId::CONTACT,
                     verdict,
@@ -2112,7 +2274,7 @@ fn emit_bulk_emails_if_needed(
         return;
     }
     let meta = SensitiveText::new(format!("emails={}", ignored_email_hashes.len()));
-    out.findings.push(Finding {
+    out.push_finding(Finding {
         rule_id: "composite.bulk_emails".to_string(),
         category: CategoryId::CONTACT,
         verdict: Verdict::Warn,

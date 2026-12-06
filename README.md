@@ -676,6 +676,7 @@ ai_enabled = false
 ai_threshold = 0.85          # 0.0..=1.0
 decode_base64 = false
 extract_containers = true    # open archives and office files
+max_findings_per_file = 100  # findings of one rule listed per file; 0 lists all
 warn_exit_code = false
 fail_on_inline_allow = false
 exclude_paths = ["tests/fixtures/**", "docs/*.md"]
@@ -749,6 +750,8 @@ Select the primary output format written to `stdout` via `--format <FORMAT>` (li
 | **GitHub** | `github` | GitHub Actions workflow annotations (`::error` / `::warning`, capped at 10 each sorted by severity, always redacted) |
 | **GitLab Code Quality** | `gitlab-codequality` | GitLab Code Quality JSON array (`blocker` / `critical` / `minor`, deterministic `veripii/v1`-derived fingerprints, relative `/` paths, always redacted) |
 
+**Large exports:** a file with personal data on every line (a database export, a log) would list millions of findings. At most 100 findings of one rule and verdict are listed per file (`--max-findings-per-file`, `max_findings_per_file` in `veripii.toml`, `0` lists all). The rest are still counted in the summary and the exit code, and the report says how many were left out: a `Not listed` block in `human`, Markdown and HTML, `omitted_findings` and `omitted` (file, rule, verdict, count) in the JSON and JSON Lines summary, `omittedFindings` and `omitted` in the SARIF run properties. SARIF also keeps at most 25,000 results, the most severe first (`omittedResults`), the limit of GitHub code scanning. The Claude Code, Codex and Cursor hooks and the MCP server are not limited: they hide every line with a finding.
+
 > **Notes on `--report` and filenames:**
 > - `--report` rejects symlink targets (neither the symlink nor its target is replaced or deleted) and rejects duplicate destinations resolved by file identity (including case-insensitive aliases and hardlinks or symlinks).
 > - After CLI argument parsing, any error exiting with code `2` removes stale pre-existing files at valid, non-duplicate `--report` destinations while leaving invalid destinations (directories, symlinks, duplicates, or unwritable paths) untouched.
@@ -814,6 +817,8 @@ Options:
           Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
       --name-email-line <NAME_EMAIL_LINE>
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+      --max-findings-per-file <N>
+          Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
   -h, --help
           Print help
   -V, --version
@@ -895,6 +900,8 @@ Options:
           Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
       --name-email-line <NAME_EMAIL_LINE>
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+      --max-findings-per-file <N>
+          Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
   -h, --help
           Print help
 ```
@@ -960,6 +967,8 @@ Options:
           Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
       --name-email-line <NAME_EMAIL_LINE>
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+      --max-findings-per-file <N>
+          Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
   -h, --help
           Print help
 ```
@@ -1024,6 +1033,8 @@ Options:
           Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
       --name-email-line <NAME_EMAIL_LINE>
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+      --max-findings-per-file <N>
+          Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
   -h, --help
           Print help
 ```
@@ -1088,6 +1099,8 @@ Options:
           Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
       --name-email-line <NAME_EMAIL_LINE>
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+      --max-findings-per-file <N>
+          Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
   -h, --help
           Print help
 ```
@@ -1153,6 +1166,8 @@ Options:
           Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
       --name-email-line <NAME_EMAIL_LINE>
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+      --max-findings-per-file <N>
+          Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
   -h, --help
           Print help
 ```
@@ -1214,6 +1229,8 @@ Options:
           Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
       --name-email-line <NAME_EMAIL_LINE>
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+      --max-findings-per-file <N>
+          Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
   -h, --help
           Print help
 ```
@@ -1276,6 +1293,8 @@ Options:
           Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
       --name-email-line <NAME_EMAIL_LINE>
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+      --max-findings-per-file <N>
+          Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
   -h, --help
           Print help
 ```
@@ -1339,6 +1358,8 @@ Options:
           Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
       --name-email-line <NAME_EMAIL_LINE>
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+      --max-findings-per-file <N>
+          Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
   -h, --help
           Print help
 ```
@@ -1400,6 +1421,8 @@ Options:
           Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
       --name-email-line <NAME_EMAIL_LINE>
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+      --max-findings-per-file <N>
+          Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
   -h, --help
           Print help
 ```
@@ -1461,6 +1484,8 @@ Options:
           Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
       --name-email-line <NAME_EMAIL_LINE>
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+      --max-findings-per-file <N>
+          Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
   -h, --help
           Print help
 ```
@@ -1524,6 +1549,8 @@ Options:
           Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
       --name-email-line <NAME_EMAIL_LINE>
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+      --max-findings-per-file <N>
+          Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
   -h, --help
           Print help
 ```

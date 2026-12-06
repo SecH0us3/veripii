@@ -231,6 +231,23 @@ pub struct ScanSummary {
     /// `scan image --base-image` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_image: Option<BaseImageSummary>,
+    /// Findings counted but not listed, past `max_findings_per_file`
+    /// findings of one rule and verdict in one file.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub omitted_findings: usize,
+    /// The same, by file, rule and verdict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted: Vec<OmittedFindings>,
+}
+
+/// Findings of one rule and verdict in one file that are counted in the
+/// summary and the exit code but not listed in the report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OmittedFindings {
+    pub path: String,
+    pub rule_id: String,
+    pub verdict: Verdict,
+    pub count: usize,
 }
 
 /// Layers of a scanned container image left out because a base image has
@@ -266,6 +283,26 @@ impl ScanSummary {
             .path_ignored_by_reason
             .entry(reason.to_string())
             .or_insert(0) += count;
+    }
+
+    /// Counts findings that are not listed, as `record_finding` would.
+    pub fn record_omitted(&mut self, omitted: OmittedFindings, category: &CategoryId) {
+        let count = omitted.count;
+        match omitted.verdict {
+            Verdict::HardBlock => self.hard_blocks += count,
+            Verdict::Block => self.blocks += count,
+            Verdict::Warn => self.warns += count,
+            Verdict::SuppressedByAi => self.suppressed_by_ai += count,
+            Verdict::Ignored => self.ignored += count,
+        }
+        if !matches!(omitted.verdict, Verdict::Ignored | Verdict::SuppressedByAi) {
+            *self
+                .by_category
+                .entry(category.as_str().to_string())
+                .or_insert(0) += count;
+        }
+        self.omitted_findings += count;
+        self.omitted.push(omitted);
     }
 
     pub fn record_finding(&mut self, finding: &Finding) {

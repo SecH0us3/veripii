@@ -93,6 +93,17 @@ impl<W: Write> Reporter for MarkdownReporter<W> {
         if let Some(line) = crate::base_image_line(summary) {
             writeln!(self.writer, "- **Base image:** {line}")?;
         }
+        let omitted = crate::omitted_lines(summary);
+        if !omitted.is_empty() {
+            writeln!(
+                self.writer,
+                "- **Not listed:** {} findings over the per-file limit, counted above:",
+                summary.omitted_findings
+            )?;
+            for line in omitted {
+                writeln!(self.writer, "  - {}", escape_md_cell(&line))?;
+            }
+        }
         if summary.skipped > 0 {
             let reasons: Vec<String> = summary
                 .skipped_by_reason
@@ -149,5 +160,36 @@ impl<W: Write> Reporter for MarkdownReporter<W> {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use veripii_core::{OmittedFindings, ScanSummary, Verdict};
+
+    use super::*;
+
+    #[test]
+    fn omitted_findings_are_listed_with_the_path_escaped() {
+        let mut summary = ScanSummary::default();
+        summary.record_omitted(
+            OmittedFindings {
+                path: "a\nb|c.csv".to_string(),
+                rule_id: "contact.email".to_string(),
+                verdict: Verdict::Warn,
+                count: 7,
+            },
+            &veripii_core::CategoryId::CONTACT,
+        );
+        let mut buf = Vec::new();
+        MarkdownReporter::new(&mut buf, false, false, false, false)
+            .finish(&summary)
+            .unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("- **Not listed:** 7 findings"), "{text}");
+        assert!(
+            text.contains("  - 7 more contact.email (WARN) in a b\\|c.csv\n"),
+            "{text}"
+        );
     }
 }

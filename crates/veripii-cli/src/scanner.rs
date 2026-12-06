@@ -182,6 +182,8 @@ impl Scanner {
                 })
                 .collect(),
             name_email_line,
+            // Hidden lines are taken from the findings: every one is needed.
+            max_findings_per_file: 0,
             ..ScanConfig::default()
         };
         let engine = ScanEngine::new(rules.clone(), veripii_validators::default_validators())

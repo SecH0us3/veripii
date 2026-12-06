@@ -70,6 +70,8 @@ pub struct ScanSection {
     pub name_email_line: Option<String>,
     /// Open archives and office files and scan what is inside (default: true).
     pub extract_containers: Option<bool>,
+    /// Findings of one rule and verdict listed per file (default: 100; 0: all).
+    pub max_findings_per_file: Option<usize>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]

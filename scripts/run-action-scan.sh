@@ -37,6 +37,9 @@ NEEDS_CQ_FMT=0
 NEEDS_REPORT_FLAG=0
 [ "${INPUT_FORMAT}" = "github" ] && NEEDS_GITHUB_FMT=1 && NEEDS_REPORT_FLAG=1
 [ "${INPUT_FORMAT}" = "gitlab-codequality" ] && NEEDS_CQ_FMT=1
+# SARIF and Code Quality list at most --max-findings-per-file findings of a
+# rule per file; the `findings` output is counted from the JSON summary.
+case "${INPUT_FORMAT}" in sarif|gitlab-codequality) NEEDS_REPORT_FLAG=1 ;; esac
 [ "${INPUT_COMMENT_PR}" = "true" ] && NEEDS_REPORT_FLAG=1
 
 write_outputs() {

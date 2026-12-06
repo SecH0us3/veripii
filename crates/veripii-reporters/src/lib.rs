@@ -90,6 +90,48 @@ pub(crate) fn base_image_line(summary: &veripii_core::ScanSummary) -> Option<Str
     Some(line)
 }
 
+/// Groups of findings listed in the text reports before the rest are
+/// summed up in one line.
+const OMITTED_GROUPS_SHOWN: usize = 20;
+
+/// `199900 more contact.email (WARN) in big.csv`, one line per file, rule
+/// and verdict whose findings were counted but not listed
+/// (`--max-findings-per-file`). Ignored and AI-suppressed ones are left out,
+/// as their findings are.
+pub(crate) fn omitted_lines(summary: &veripii_core::ScanSummary) -> Vec<String> {
+    use veripii_core::Verdict;
+    let shown: Vec<_> = summary
+        .omitted
+        .iter()
+        .filter(|o| {
+            matches!(
+                o.verdict,
+                Verdict::HardBlock | Verdict::Block | Verdict::Warn
+            )
+        })
+        .collect();
+    let mut lines: Vec<String> = shown
+        .iter()
+        .take(OMITTED_GROUPS_SHOWN)
+        .map(|o| {
+            let verdict = match o.verdict {
+                Verdict::HardBlock => "HARD_BLOCK",
+                Verdict::Block => "BLOCK",
+                _ => "WARN",
+            };
+            format!("{} more {} ({verdict}) in {}", o.count, o.rule_id, o.path)
+        })
+        .collect();
+    if shown.len() > OMITTED_GROUPS_SHOWN {
+        let rest: usize = shown[OMITTED_GROUPS_SHOWN..].iter().map(|o| o.count).sum();
+        lines.push(format!(
+            "{rest} more in {} other file and rule pairs",
+            shown.len() - OMITTED_GROUPS_SHOWN
+        ));
+    }
+    lines
+}
+
 fn strip_cwd_prefix(path: &Path) -> std::borrow::Cow<'_, str> {
     if path.is_absolute()
         && let Ok(cwd) = std::env::current_dir()

@@ -328,6 +328,11 @@ fn run_scan_with_reports(
         path_ignores,
         name_email_line,
         effective_flags_summary: Some(effective_flags_summary),
+        max_findings_per_file: cli
+            .global
+            .max_findings_per_file
+            .or(file_cfg.scan.max_findings_per_file)
+            .unwrap_or(veripii_core::DEFAULT_MAX_FINDINGS_PER_FILE),
         ..ScanConfig::default()
     };
 
