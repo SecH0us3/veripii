@@ -8,7 +8,7 @@ inputs:
   version:
     description: "Release tag to download and verify"
     required: false
-    default: "v0.6.0"
+    default: "v0.7.0"
   ai:
     description: "Enable built-in offline heuristic verifier (--ai)"
     required: false
