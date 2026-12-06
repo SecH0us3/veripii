@@ -315,6 +315,76 @@ jobs:
           [ "${SARIF_FINDINGS}" = "${DEFAULT_FINDINGS}" ] || { echo "findings differ: ${SARIF_FINDINGS} vs ${DEFAULT_FINDINGS}" >&2; exit 1; }
           [ "${SARIF_REPORT}" = "action-self-test.sarif" ] && [ -s action-self-test.sarif ] || { echo "missing SARIF report" >&2; exit 1; }
 
+      # A `docker save` archive built without Docker: layer 1 holds a synthetic
+      # card in a file that layer 2 deletes; the base image is layer 1 alone.
+      - name: Save a synthetic container image
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="${RUNNER_TEMP}/self-test-image"
+          mkdir -p "${work}/src1/srv" "${work}/src2/srv" self-test-image
+          printf 'card=%s%s\n' "45320151" "12830366" > "${work}/src1/srv/customers.txt"
+          : > "${work}/src2/srv/.wh.customers.txt"
+          make_image() {
+            local out="$1" pack n=0 src sum layers="" diff_ids=""
+            shift
+            pack="$(mktemp -d "${work}/pack.XXXXXX")"
+            local -a parts=(manifest.json config.json)
+            for src in "$@"; do
+              n=$((n + 1))
+              mkdir -p "${pack}/${n}"
+              tar -C "${src}" -cf "${pack}/${n}/layer.tar" .
+              sum="$(sha256sum "${pack}/${n}/layer.tar" | cut -d' ' -f1)"
+              layers="${layers:+${layers},}\"${n}/layer.tar\""
+              diff_ids="${diff_ids:+${diff_ids},}\"sha256:${sum}\""
+              parts+=("${n}")
+            done
+            printf '{"architecture":"amd64","os":"linux","config":{},"rootfs":{"type":"layers","diff_ids":[%s]},"history":[]}' \
+              "${diff_ids}" > "${pack}/config.json"
+            printf '[{"Config":"config.json","RepoTags":["app:ci"],"Layers":[%s]}]' "${layers}" > "${pack}/manifest.json"
+            tar -C "${pack}" -cf "${out}" "${parts[@]}"
+          }
+          make_image self-test-image/app.tar "${work}/src1" "${work}/src2"
+          make_image self-test-image/base.tar "${work}/src1"
+
+      - name: Run the Action on the image
+        id: image_run
+        continue-on-error: true
+        uses: ./
+        with:
+          version: ${{ steps.release.outputs.version }}
+          image: self-test-image/app.tar
+          format: sarif
+          sarif-file: action-image.sarif
+
+      - name: Run the Action on the image with its base
+        id: image_base_run
+        uses: ./
+        with:
+          version: ${{ steps.release.outputs.version }}
+          image: self-test-image/app.tar
+          base-image: self-test-image/base.tar
+          format: json
+
+      - name: Check the image runs
+        shell: bash
+        env:
+          IMAGE_EXIT: ${{ steps.image_run.outputs.exit-code }}
+          IMAGE_FINDINGS: ${{ steps.image_run.outputs.findings }}
+          IMAGE_REPORT: ${{ steps.image_run.outputs.report-path }}
+          BASE_EXIT: ${{ steps.image_base_run.outputs.exit-code }}
+          BASE_FINDINGS: ${{ steps.image_base_run.outputs.findings }}
+        run: |
+          set -euo pipefail
+          # The card in a deleted file is still in the image: BLOCK or HARD_BLOCK.
+          [ "${IMAGE_EXIT}" = "1" ] || { echo "image run: exit-code '${IMAGE_EXIT}'" >&2; exit 1; }
+          [[ "${IMAGE_FINDINGS}" =~ ^[1-9][0-9]*$ ]] || { echo "image run: findings '${IMAGE_FINDINGS}'" >&2; exit 1; }
+          [ "${IMAGE_REPORT}" = "action-image.sarif" ] && [ -s action-image.sarif ] || { echo "missing image SARIF report" >&2; exit 1; }
+          grep -q 'srv/customers.txt (deleted)' action-image.sarif || { echo "SARIF does not name the deleted file" >&2; exit 1; }
+          # The base image owns that layer, so nothing is left to report.
+          [ "${BASE_EXIT}" = "0" ] || { echo "base run: exit-code '${BASE_EXIT}'" >&2; exit 1; }
+          [ "${BASE_FINDINGS}" = "0" ] || { echo "base run: findings '${BASE_FINDINGS}'" >&2; exit 1; }
+
   package-install:
     name: Package Install (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
