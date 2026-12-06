@@ -47,6 +47,15 @@ struct SarifRunProperties<'a> {
     path_ignored: usize,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     path_ignored_by_reason: &'a BTreeMap<String, usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_image: Option<SarifBaseImage>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifBaseImage {
+    layers: usize,
+    skipped_layers: usize,
 }
 
 fn is_zero_usize(v: &usize) -> bool {
@@ -356,11 +365,18 @@ impl<W: Write> Reporter for SarifReporter<W> {
             })
             .collect();
 
-        let run_properties = if summary.commit_trailers_skipped > 0 || summary.path_ignored > 0 {
+        let run_properties = if summary.commit_trailers_skipped > 0
+            || summary.path_ignored > 0
+            || summary.base_image.is_some()
+        {
             Some(SarifRunProperties {
                 commit_trailers_skipped: summary.commit_trailers_skipped,
                 path_ignored: summary.path_ignored,
                 path_ignored_by_reason: &summary.path_ignored_by_reason,
+                base_image: summary.base_image.map(|b| SarifBaseImage {
+                    layers: b.layers,
+                    skipped_layers: b.skipped_layers,
+                }),
             })
         } else {
             None
@@ -559,5 +575,91 @@ mod tests {
             html_str.contains("Commit trailers skipped: <strong>2</strong>"),
             "html must show commit_trailers_skipped: {html_str}"
         );
+    }
+
+    /// Every report with a summary says how many layers `--base-image` left out.
+    #[test]
+    fn reports_show_the_layers_left_out_for_the_base_image() {
+        let mut summary = ScanSummary {
+            base_image: Some(veripii_core::BaseImageSummary {
+                layers: 7,
+                skipped_layers: 5,
+            }),
+            ..ScanSummary::default()
+        };
+        let human = finish_to_string(&summary, |w| Box::new(crate::HumanReporter::new(w, false)));
+        assert!(
+            human.contains("base_image: 5 of 7 layers skipped\n"),
+            "{human}"
+        );
+        let markdown = finish_to_string(&summary, |w| {
+            Box::new(crate::MarkdownReporter::new(w, false, false, false, false))
+        });
+        assert!(
+            markdown.contains("- **Base image:** 5 of 7 layers skipped\n"),
+            "{markdown}"
+        );
+        let html = finish_to_string(&summary, |w| {
+            Box::new(crate::HtmlReporter::new(w, false, false, false, false))
+        });
+        assert!(
+            html.contains(" | Base image: <strong>5 of 7 layers skipped</strong>"),
+            "{html}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&finish_to_string(&summary, |w| {
+            Box::new(crate::JsonReporter::new(w))
+        }))
+        .unwrap();
+        assert_eq!(
+            json["summary"]["base_image"],
+            serde_json::json!({"layers": 7, "skipped_layers": 5})
+        );
+        let jsonl = finish_to_string(&summary, |w| Box::new(crate::JsonlReporter::new(w)));
+        assert!(
+            jsonl.contains(r#""base_image":{"layers":7,"skipped_layers":5}"#),
+            "{jsonl}"
+        );
+        let sarif: serde_json::Value = serde_json::from_str(&finish_to_string(&summary, |w| {
+            Box::new(SarifReporter::new(w))
+        }))
+        .unwrap();
+        assert_eq!(
+            sarif["runs"][0]["properties"]["baseImage"],
+            serde_json::json!({"layers": 7, "skippedLayers": 5})
+        );
+
+        // Nothing matched: the line says so.
+        summary.base_image = Some(veripii_core::BaseImageSummary {
+            layers: 3,
+            skipped_layers: 0,
+        });
+        let human = finish_to_string(&summary, |w| Box::new(crate::HumanReporter::new(w, false)));
+        assert!(
+            human.contains(
+                "base_image: 0 of 3 layers skipped (no layer matched --base-image; all were scanned)\n"
+            ),
+            "{human}"
+        );
+
+        // Without --base-image the reports stay as they were.
+        summary.base_image = None;
+        let human = finish_to_string(&summary, |w| Box::new(crate::HumanReporter::new(w, false)));
+        assert!(!human.contains("base_image"), "{human}");
+        let json = finish_to_string(&summary, |w| Box::new(crate::JsonReporter::new(w)));
+        assert!(!json.contains("base_image"), "{json}");
+        let sarif = finish_to_string(&summary, |w| Box::new(SarifReporter::new(w)));
+        assert!(!sarif.contains("properties"), "{sarif}");
+    }
+
+    fn finish_to_string(
+        summary: &ScanSummary,
+        make: impl FnOnce(&mut Vec<u8>) -> Box<dyn Reporter + '_>,
+    ) -> String {
+        let mut buffer = Vec::new();
+        {
+            let mut reporter = make(&mut buffer);
+            reporter.finish(summary).unwrap();
+        }
+        String::from_utf8(buffer).unwrap()
     }
 }

@@ -75,7 +75,7 @@ flowchart TD
     DIGEST --> HEADERS["3 Read the layers' file lists<br/>whiteouts .wh.name and .wh..wh..opq"]
     HEADERS --> FATE["Mark each file: kept,<br/>(deleted) or (replaced) by a later layer"]
     FATE --> BASE{"Layer in --base-image?"}
-    BASE -- yes --> SKIPBASE["Not read"]
+    BASE -- yes --> SKIPBASE["Not read<br/>counted in summary base_image"]
     BASE -- no --> FILES["4 Read the files one at a time<br/>text, or opened as a container"]
     SETTINGS --> ENGINE["ScanEngine"]
     FILES --> ENGINE
@@ -83,6 +83,7 @@ flowchart TD
 
 - The archive is never loaded whole: each blob is read from its offset, the layers are read three times (digest, file list, files) and a thread hands units to the engine through a queue of 32.
 - Layers are gzip, zstd (`ruzstd`, pure Rust) or plain tar, told apart by their first bytes.
+- A layer is from the base when its `diff_id` is the `diff_id` of a layer of any `--base-image`, for any of its platforms. With `--base-image`, the summary gets `base_image` (layers of the image, layers left out) through `Source::summarize`; when no layer matched, a warning goes to stderr before the scan.
 - Addresses: `app.tar!/<12 characters of the layer digest>/etc/app.conf`, with ` (deleted)` or ` (replaced)` when a later layer removes or overwrites the file. Files inside a document or archive go on as usual: `…/report.docx!/word/document.xml`.
 - A file over 10 MB is `limit_size`; a binary file is `binary` after reading its first 8 KB. Symbolic links, devices and whiteout markers are not read. At most 1,000,000 files per image (`limit_entries`).
 - Archives and databases inside an image are opened, but the `binary.*` rules, which flag such files in a repository, do not apply.
