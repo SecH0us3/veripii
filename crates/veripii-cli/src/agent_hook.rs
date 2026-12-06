@@ -54,9 +54,57 @@ impl Agent {
         }
     }
 
-    fn command(self) -> String {
-        format!("veripii hook --agent {}", self.name())
+    /// The hook command with `program` as the first word.
+    fn command(self, program: &str) -> String {
+        format!("{program} hook --agent {}", self.name())
     }
+
+    /// Whether `command` is our hook for this agent, whatever the program
+    /// is called: `veripii` or a path to it, quoted or not.
+    fn is_our_command(self, command: &str) -> bool {
+        let Some(program) = command.strip_suffix(&format!(" hook --agent {}", self.name())) else {
+            return false;
+        };
+        let program = program.trim().trim_matches('"').trim_matches('\'');
+        let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+        name.eq_ignore_ascii_case("veripii") || name.eq_ignore_ascii_case("veripii.exe")
+    }
+}
+
+/// A program path as one shell word. On Unix agents run hook commands
+/// with `sh` or `bash`, where double quotes keep a path with spaces whole.
+/// On Windows the shell may be PowerShell, which does not run a quoted
+/// program followed by arguments, so such paths are refused there.
+fn shell_word(path: &str, windows: bool) -> Result<String, String> {
+    let separator = if windows { '\\' } else { '/' };
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == separator || "._-+:,@".contains(c);
+    if path.chars().all(plain) {
+        return Ok(path.to_string());
+    }
+    let refused = |what: &str| {
+        Err(format!(
+            "the path '{path}' cannot be written as one shell word ({what}); \
+             put veripii in a folder on PATH and install without --absolute-path, \
+             or move it to a folder whose name has none"
+        ))
+    };
+    if windows {
+        return refused("spaces or other special characters");
+    }
+    if path.chars().any(|c| "\"$`\\!\n\r".contains(c)) {
+        return refused("quotes, $, `, \\ or !");
+    }
+    Ok(format!("\"{path}\""))
+}
+
+/// Whether a program called `name` is in a folder of PATH.
+fn on_path(name: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        dir.join(name).is_file() || (cfg!(windows) && dir.join(format!("{name}.exe")).is_file())
+    })
 }
 
 pub(crate) enum FileCheck {
@@ -498,8 +546,7 @@ fn events(agent: Agent) -> &'static [(&'static str, bool)] {
 
 /// One entry for an event, with only the fields the agent documents:
 /// Codex ignores a hook whose fields it does not know.
-fn our_hook(agent: Agent, blocking: bool) -> Value {
-    let command = agent.command();
+fn our_hook(agent: Agent, blocking: bool, command: &str) -> Value {
     match agent {
         Agent::Claude => {
             let mut hook = json!({
@@ -529,19 +576,35 @@ fn our_hook(agent: Agent, blocking: bool) -> Value {
     }
 }
 
-/// Whether an entry of an event list runs our command.
-fn is_ours(agent: Agent, entry: &Value) -> bool {
-    let command = agent.command();
+/// The hooks inside an entry of an event list that run our command.
+fn our_hooks(agent: Agent, entry: &mut Value) -> Vec<&mut Value> {
+    let ours = |hook: &Value| {
+        hook["command"]
+            .as_str()
+            .is_some_and(|c| agent.is_our_command(c))
+    };
     match agent {
-        Agent::Cursor => entry["command"] == command.as_str(),
-        Agent::Claude | Agent::Codex => entry["hooks"]
-            .as_array()
-            .is_some_and(|hs| hs.iter().any(|h| h["command"] == command.as_str())),
+        Agent::Cursor => {
+            if ours(entry) {
+                vec![entry]
+            } else {
+                Vec::new()
+            }
+        }
+        Agent::Claude | Agent::Codex => match entry["hooks"].as_array_mut() {
+            Some(hooks) => hooks.iter_mut().filter(|h| ours(h)).collect(),
+            None => Vec::new(),
+        },
     }
 }
 
-/// Adds the missing hook entries and returns what was added.
-fn add_hooks(agent: Agent, settings: &mut Value) -> Result<Map<String, Value>, String> {
+/// Adds the missing hook entries, points existing ones at `command`, and
+/// returns what was added or changed.
+fn add_hooks(
+    agent: Agent,
+    settings: &mut Value,
+    command: &str,
+) -> Result<Map<String, Value>, String> {
     let root = settings
         .as_object_mut()
         .ok_or("settings must be a JSON object")?;
@@ -560,10 +623,28 @@ fn add_hooks(agent: Agent, settings: &mut Value) -> Result<Map<String, Value>, S
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .ok_or_else(|| format!("\"hooks.{event}\" must be a JSON array"))?;
-        if !list.iter().any(|entry| is_ours(agent, entry)) {
-            let entry = our_hook(agent, blocking);
+        let mut found = false;
+        let mut changed = Vec::new();
+        for entry in list.iter_mut() {
+            let mut touched = false;
+            for hook in our_hooks(agent, entry) {
+                found = true;
+                if hook["command"] != command {
+                    hook["command"] = json!(command);
+                    touched = true;
+                }
+            }
+            if touched {
+                changed.push(entry.clone());
+            }
+        }
+        if !found {
+            let entry = our_hook(agent, blocking, command);
             list.push(entry.clone());
-            added.insert(event.to_string(), json!([entry]));
+            changed.push(entry);
+        }
+        if !changed.is_empty() {
+            added.insert(event.to_string(), Value::Array(changed));
         }
     }
     Ok(added)
@@ -636,8 +717,15 @@ pub(crate) fn write_file(path: &Path, text: &str) -> Result<(), String> {
     })
 }
 
-fn try_install(agent: Agent, user_scope: bool, yes: bool) -> Result<(), String> {
+fn try_install(agent: Agent, user_scope: bool, absolute: bool, yes: bool) -> Result<(), String> {
     let path = settings_path(agent, user_scope)?;
+    let program = if absolute {
+        let exe = crate::mcp_install::absolute_command()?;
+        shell_word(&exe.to_string_lossy(), cfg!(windows))?
+    } else {
+        "veripii".to_string()
+    };
+    let command = agent.command(&program);
     let mut settings = match std::fs::read_to_string(&path) {
         Ok(raw) => serde_json::from_str(&raw).map_err(|e| {
             format!(
@@ -648,7 +736,14 @@ fn try_install(agent: Agent, user_scope: bool, yes: bool) -> Result<(), String> 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
         Err(e) => return Err(format!("cannot read '{}': {e}", path.display())),
     };
-    let added = add_hooks(agent, &mut settings)?;
+    let added = add_hooks(agent, &mut settings, &command)?;
+    if !absolute && !on_path("veripii") {
+        eprintln!(
+            "WARNING: `veripii` is not on PATH here. Claude Code lets every action \
+             through when it cannot find the hook command. Run this again with \
+             --absolute-path to write the full path of this binary."
+        );
+    }
     if agent == Agent::Claude
         && let Some(warning) = claude_version_warning()
     {
@@ -661,7 +756,7 @@ fn try_install(agent: Agent, user_scope: bool, yes: bool) -> Result<(), String> 
     let preview =
         serde_json::to_string_pretty(&json!({"hooks": added})).map_err(|e| e.to_string())?;
     println!(
-        "These entries will be added to '{}':\n{preview}",
+        "These entries will be added to or changed in '{}':\n{preview}",
         path.display()
     );
     confirm(yes)?;
@@ -693,12 +788,60 @@ pub(crate) fn confirm(yes: bool) -> Result<(), String> {
     }
 }
 
-pub fn install(agent: Agent, user_scope: bool, yes: bool) -> i32 {
-    match try_install(agent, user_scope, yes) {
+pub fn install(agent: Agent, user_scope: bool, absolute: bool, yes: bool) -> i32 {
+    match try_install(agent, user_scope, absolute, yes) {
         Ok(()) => 0,
         Err(message) => {
             eprintln!("veripii: {message}");
             2
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Agent, shell_word};
+
+    #[test]
+    fn our_command_is_found_in_every_form() {
+        let ours = |c: &str| Agent::Claude.is_our_command(c);
+        assert!(ours("veripii hook --agent claude"));
+        assert!(ours("/opt/homebrew/bin/veripii hook --agent claude"));
+        assert!(ours("\"/Users/a b/bin/veripii\" hook --agent claude"));
+        assert!(ours(r"C:\Tools\veripii.exe hook --agent claude"));
+        assert!(!ours("veripii hook --agent codex"));
+        assert!(!ours("./my-veripii-wrapper hook --agent claude"));
+        assert!(!ours("veripii hook --agent claude --extra"));
+        assert!(Agent::Cursor.is_our_command("veripii hook --agent cursor"));
+    }
+
+    #[test]
+    fn paths_become_one_shell_word() {
+        let unix = |p: &str| shell_word(p, false);
+        assert_eq!(
+            unix("/opt/homebrew/bin/veripii").unwrap(),
+            "/opt/homebrew/bin/veripii"
+        );
+        assert_eq!(
+            unix("/Users/a b/bin/veripii").unwrap(),
+            "\"/Users/a b/bin/veripii\""
+        );
+        assert_eq!(unix("/opt/x&y/veripii").unwrap(), "\"/opt/x&y/veripii\"");
+        for bad in [
+            "/a\"b/veripii",
+            "/$HOME/veripii",
+            "/a`b`/veripii",
+            r"/a\b/veripii",
+        ] {
+            assert!(unix(bad).is_err(), "{bad}");
+        }
+
+        let windows = |p: &str| shell_word(p, true);
+        assert_eq!(
+            windows(r"C:\Users\a\scoop\shims\veripii.exe").unwrap(),
+            r"C:\Users\a\scoop\shims\veripii.exe"
+        );
+        assert!(windows(r"C:\Program Files\veripii\veripii.exe").is_err());
+        assert!(windows("/opt/veripii").is_err());
     }
 }

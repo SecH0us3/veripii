@@ -4356,6 +4356,132 @@ mod agent_hooks {
         assert_eq!(run(dir.path(), &install, "").status.code(), Some(2));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
     }
+
+    /// The commands veripii wrote for each event, in order.
+    fn our_commands(dir: &Path) -> Vec<String> {
+        let json = settings(dir);
+        let mut commands = Vec::new();
+        for event in ["UserPromptSubmit", "PreToolUse", "PostToolUse"] {
+            for entry in json["hooks"][event].as_array().unwrap() {
+                for hook in entry["hooks"].as_array().unwrap() {
+                    let command = hook["command"].as_str().unwrap();
+                    if command.contains("hook --agent claude") {
+                        commands.push(command.to_string());
+                    }
+                }
+            }
+        }
+        commands
+    }
+
+    fn install_with(dir: &Path, extra: &[&str], path_env: Option<&Path>) -> Output {
+        let mut cmd = veripii_cmd();
+        cmd.current_dir(dir)
+            .args(["hook", "install", "--agent", "claude", "--yes"])
+            .args(extra)
+            .stdin(Stdio::null());
+        if let Some(path) = path_env {
+            cmd.env("PATH", path);
+        }
+        cmd.output().unwrap()
+    }
+
+    #[test]
+    fn install_can_name_the_binary_by_its_path_and_switch_back() {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        let out = install_with(d, &["--absolute-path"], None);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let commands = our_commands(d);
+        assert_eq!(commands.len(), 3, "{commands:?}");
+        let program = commands[0]
+            .strip_suffix(" hook --agent claude")
+            .unwrap()
+            .trim_matches('"');
+        assert!(Path::new(program).is_absolute(), "{program}");
+        assert!(Path::new(program).is_file(), "{program}");
+        assert!(commands.iter().all(|c| *c == commands[0]));
+
+        // Back to the plain name: the entries are changed, not added.
+        let out = install_with(d, &[], None);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(our_commands(d), vec!["veripii hook --agent claude"; 3]);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("veripii hook --agent claude"));
+        let blocking = &settings(d)["hooks"]["PreToolUse"][0]["hooks"][0];
+        assert_eq!(blocking["onFailure"], "block");
+    }
+
+    #[test]
+    fn install_warns_when_veripii_is_not_on_path() {
+        let dir = tempdir().unwrap();
+        let empty = tempdir().unwrap();
+        let out = install_with(dir.path(), &[], Some(empty.path()));
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("--absolute-path"), "{stderr}");
+
+        let dir = tempdir().unwrap();
+        let out = install_with(dir.path(), &["--absolute-path"], Some(empty.path()));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("--absolute-path"), "{stderr}");
+
+        let dir = tempdir().unwrap();
+        let bin = Path::new(super::veripii_bin()).parent().unwrap();
+        let out = install_with(dir.path(), &[], Some(bin));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("--absolute-path"), "{stderr}");
+    }
+
+    /// The command is written so that a shell runs it, also from a folder
+    /// whose name has a space.
+    #[cfg(unix)]
+    #[test]
+    fn an_absolute_command_with_a_space_runs_in_a_shell() {
+        let tools = tempdir().unwrap();
+        let folder = tools.path().join("my tools");
+        std::fs::create_dir_all(&folder).unwrap();
+        let copy = folder.join("veripii");
+        std::fs::copy(super::veripii_bin(), &copy).unwrap();
+        let dir = tempdir().unwrap();
+        let out = std::process::Command::new(&copy)
+            .current_dir(dir.path())
+            .args([
+                "hook",
+                "install",
+                "--agent",
+                "claude",
+                "--yes",
+                "--absolute-path",
+            ])
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let command = our_commands(dir.path()).remove(0);
+        assert!(command.starts_with('"'), "{command}");
+
+        let event = json!({"hook_event_name": "UserPromptSubmit",
+            "prompt": format!("card {PAN}"), "cwd": dir.path()});
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", &command])
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(event.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(PAN));
+        let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(answer["decision"], "block", "{answer}");
+    }
 }
 
 mod containers {

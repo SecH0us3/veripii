@@ -306,11 +306,15 @@ Then run `pre-commit install --hook-type pre-push`. The framework does not pass 
 ```bash
 veripii hook install --agent claude               # this project (.claude/settings.json)
 veripii hook install --agent claude --scope user  # all your projects
+veripii hook install --agent claude --scope user --absolute-path  # full path of this binary
 ```
 
-The command shows the entries it will add and asks before writing. Other settings are kept.
+The command shows the entries it will add or change and asks before writing. Other settings are kept. Running it again with or without `--absolute-path` changes the existing entries instead of adding new ones.
 
-The project scope writes `.claude/settings.json`, which is usually committed. Everyone who opens the project then needs `veripii` on their `PATH`: if the command is missing, every prompt and tool call is blocked. The same applies to apps started outside a shell, which may not see your shell `PATH`.
+> [!WARNING]
+> **The command must be found.** If the shell that runs the hook cannot find `veripii` (exit code `127`), Claude Code shows nothing and lets the prompt or tool call through: `onFailure` does not cover a command that does not start. `hook install` warns when `veripii` is not on `PATH`.
+
+The project scope writes `.claude/settings.json`, which is usually committed: everyone who opens the project then needs `veripii` on their `PATH`, so it names the command, not a path on your machine. For the user scope, and for agents started outside a shell (from the Dock, the Start menu or an IDE), which may not see your shell `PATH`, use `--absolute-path`: the entries then run this binary by its full path, such as `/opt/homebrew/bin/veripii hook --agent claude` (a link on `PATH` is preferred to the file it points to, so the path survives upgrades). On macOS and Linux a path with spaces is quoted. On Windows such a path is refused, because the agent may run the hook in PowerShell, which does not start a quoted program with arguments: put `veripii` on `PATH` or in a folder without spaces.
 
 | Moment | What is checked | On a `BLOCK` or `HARD_BLOCK` finding |
 | :--- | :--- | :--- |
@@ -346,6 +350,8 @@ Tested with Claude Code `2.1.331`. The [MCP server](#mcp-server) works with any 
 veripii hook install --agent codex                # .codex/hooks.json; --scope user: $CODEX_HOME or ~/.codex/hooks.json
 veripii hook install --agent cursor               # .cursor/hooks.json; --scope user: ~/.cursor/hooks.json
 ```
+
+`--absolute-path` works for both, as for Claude Code. Cursor is usually started from the Dock or the Start menu, so its user hooks may not see your shell `PATH`.
 
 The checks are those of the Claude Code hook. What each agent lets a hook do differs:
 
@@ -1116,12 +1122,14 @@ Options:
           Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
       --scope <SCOPE>
           Where to add the hooks: this project or your user settings [default: project] [possible values: project, user]
+      --absolute-path
+          Write the full path of this binary instead of `veripii`, for agents that do not see your shell's PATH (Claude Code lets every action through when it cannot find the command)
       --quiet
           Suppress live progress output on stderr
-      --yes
-          Apply without asking
       --ai
           Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+      --yes
+          Apply without asking
       --no-ai
           Force-disable heuristic verification even if enabled in veripii.toml
       --warn-exit-code
