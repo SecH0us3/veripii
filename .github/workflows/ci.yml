@@ -321,7 +321,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          work="${RUNNER_TEMP}/self-test-image"
+          # GNU tar on Windows reads "D:\..." as a remote host; use /d/... there.
+          temp="${RUNNER_TEMP}"
+          if command -v cygpath >/dev/null 2>&1; then temp="$(cygpath -u "${temp}")"; fi
+          work="${temp}/self-test-image"
           mkdir -p "${work}/src1/srv" "${work}/src2/srv" self-test-image
           printf 'card=%s%s\n' "45320151" "12830366" > "${work}/src1/srv/customers.txt"
           : > "${work}/src2/srv/.wh.customers.txt"
