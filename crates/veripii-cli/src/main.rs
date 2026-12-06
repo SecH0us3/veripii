@@ -291,6 +291,11 @@ enum HookAction {
         /// Where to add the hooks: this project or your user settings
         #[arg(long, value_enum, default_value_t = CliHookScope::Project)]
         scope: CliHookScope,
+        /// Write the full path of this binary instead of `veripii`, for agents
+        /// that do not see your shell's PATH (Claude Code lets every action
+        /// through when it cannot find the command)
+        #[arg(long)]
+        absolute_path: bool,
         /// Apply without asking
         #[arg(long)]
         yes: bool,
@@ -535,9 +540,17 @@ fn run(cli: Cli) -> i32 {
                 Some(agent) => agent_hook::run((*agent).into(), cli.global.config.as_deref()),
                 None => 2,
             },
-            Some(HookAction::Install { agent, scope, yes }) => {
-                agent_hook::install((*agent).into(), *scope == CliHookScope::User, *yes)
-            }
+            Some(HookAction::Install {
+                agent,
+                scope,
+                absolute_path,
+                yes,
+            }) => agent_hook::install(
+                (*agent).into(),
+                *scope == CliHookScope::User,
+                *absolute_path,
+                *yes,
+            ),
         };
     }
 

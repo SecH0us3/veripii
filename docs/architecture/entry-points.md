@@ -81,7 +81,7 @@ sequenceDiagram
     A->>M: only what passed
 ```
 
-If the hook fails or times out, the installed entries ask Claude Code to block (`"onFailure": "block"`). Limits of this approach are listed in the README section "AI Agents".
+If the hook fails or times out, the installed entries ask Claude Code to block (`"onFailure": "block"`). A command that cannot start is not such a failure: Claude Code lets the action through, so `veripii hook install --absolute-path` writes the full path of the binary for agents that do not see your shell's `PATH`. Limits of this approach are listed in the README section "AI Agents".
 
 Codex and Cursor use the same checks (`crates/veripii-cli/src/codex_cursor_hook.rs`) with their own events and answers:
 
