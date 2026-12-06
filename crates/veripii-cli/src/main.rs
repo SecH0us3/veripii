@@ -52,6 +52,10 @@ Examples:
   veripii scan git --base origin/main --head HEAD
   veripii --ai --warn-exit-code scan ci"
 )]
+#[cfg_attr(
+    feature = "net",
+    command(version = concat!(env!("CARGO_PKG_VERSION"), " (veripii-net)"))
+)]
 struct Cli {
     #[command(flatten)]
     global: GlobalOpts,
@@ -366,9 +370,15 @@ enum ScanTarget {
         #[arg(long, conflicts_with_all = ["base", "head", "mode"])]
         all_history: bool,
     },
-    /// Scan a container image saved to a file: every layer, files deleted or replaced by later layers, and the image settings
+    /// Scan a container image: every layer, files deleted or replaced by later layers, and the image settings
     Image {
         /// Image in a registry (needs the veripii-net build; save it with `docker save` and use --input instead)
+        #[cfg_attr(
+            feature = "net",
+            arg(
+                help = "Image in a registry, e.g. ghcr.io/org/app:1.2 or alpine@sha256:... (credentials: docker login, GITHUB_TOKEN for ghcr.io, CI_REGISTRY_USER/CI_REGISTRY_PASSWORD for GitLab)"
+            )
+        )]
         #[arg(value_name = "REFERENCE", conflicts_with = "input")]
         reference: Option<String>,
         /// Image file from `docker save`/`podman save`, or an OCI image layout (tar or folder)
@@ -376,6 +386,13 @@ enum ScanTarget {
         input: Option<PathBuf>,
         /// Image this one is built on: its layers are not scanned (repeatable)
         #[arg(long = "base-image", value_name = "PATH")]
+        #[cfg_attr(
+            feature = "net",
+            arg(
+                value_name = "PATH|REFERENCE",
+                help = "Image this one is built on, saved to a file or in a registry: its layers are neither downloaded nor scanned (repeatable)"
+            )
+        )]
         base_image: Vec<PathBuf>,
         /// Platform to read from a multi-platform image, as os/arch[/variant] (default: the first)
         #[arg(long, value_name = "PLATFORM")]
@@ -1361,6 +1378,33 @@ fn resolve_source(
                 base_image,
                 platform,
             }) => {
+                #[cfg(feature = "net")]
+                {
+                    use veripii_net::{ImageTarget, NetImageSource};
+                    // A reference, or a base image that is not a file: the
+                    // network build downloads what it needs.
+                    if reference.is_some() || base_image.iter().any(|p| !p.exists()) {
+                        let target = match (reference, input) {
+                            (Some(reference), _) => ImageTarget::Registry(reference.clone()),
+                            (None, Some(input)) => ImageTarget::File(input.clone()),
+                            (None, None) => {
+                                return Err(veripii_core::SourceError::Config(
+                                    "give an image reference or --input".to_string(),
+                                ));
+                            }
+                        };
+                        let base = base_image
+                            .iter()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect();
+                        return Ok(Box::new(
+                            NetImageSource::new(target)
+                                .with_base_images(base)
+                                .with_platform(platform.clone())
+                                .with_extract_containers(extract_containers),
+                        ));
+                    }
+                }
                 let Some(input) = input else {
                     return Err(veripii_core::SourceError::Config(format!(
                         "this build does not download images; save '{}' to a file with \

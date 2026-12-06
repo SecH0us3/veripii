@@ -5529,8 +5529,11 @@ mod codex_and_cursor_hooks {
     fn cursor_mcp_output_is_redacted() {
         let dir = tempdir().unwrap();
         let d = dir.path();
-        let output = json!({"rows": [format!("Ann {PAN}"), "Bob none"]}).to_string();
-        // The documentation does not show how MCP tools are named, so the name is not relied on.
+        // Cursor sends the result as JSON in a string and documents the
+        // replacement as a JSON object.
+        let output = json!({"content": [{"type": "text", "text": format!("Ann {PAN}\nBob none")}]})
+            .to_string();
+        // Only cloud agents are documented to name MCP tools `MCP:<tool>`.
         for tool in ["MCP:db", "query_rows"] {
             let event = cursor(
                 d,
@@ -5540,9 +5543,31 @@ mod codex_and_cursor_hooks {
             );
             let out = hook("cursor", d, event);
             assert_eq!(out.0, 0);
-            let replaced = out.1["updated_mcp_tool_output"].as_str().unwrap();
-            assert!(replaced.contains("Bob none"), "{tool}: {replaced}");
-            assert!(replaced.contains("pci.pan"), "{tool}: {replaced}");
+            only_keys(&out.1, &["updated_mcp_tool_output"]);
+            let replaced = &out.1["updated_mcp_tool_output"];
+            assert_eq!(replaced["content"][0]["type"], "text", "{tool}: {replaced}");
+            let text = replaced["content"][0]["text"].as_str().unwrap();
+            assert_eq!(text, "[veripii: line hidden, pci.pan]\nBob none", "{tool}");
+            assert!(!replaced.to_string().contains(PAN), "{tool}");
+        }
+        // Text goes back as text, also when it reads as a JSON number.
+        for text in [format!("Ann {PAN}"), PAN.to_string()] {
+            let plain = cursor(
+                d,
+                "postToolUse",
+                json!({"tool_name": "MCP:db", "tool_input": {},
+                       "tool_output": text, "duration": 5, "cwd": d}),
+            );
+            let out = hook("cursor", d, plain);
+            assert_eq!(
+                out,
+                (
+                    0,
+                    json!({"updated_mcp_tool_output": "[veripii: line hidden, pci.pan]"})
+                ),
+                "{}",
+                text.len()
+            );
         }
 
         let shell = cursor(
@@ -6104,6 +6129,150 @@ mod container_images {
         );
     }
 
+    /// A base image of two layers and an image built on it with one more.
+    fn built_on_a_base(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let base = [
+            tar_of(&[("etc/os-release", b"NAME=synthetic\n")]),
+            tar_of(&[("etc/tools.txt", b"tools\n")]),
+        ];
+        let ours = tar_of(&[("app/main.txt", b"hello\n")]);
+        let base_dir = root.join("base");
+        let app_dir = root.join("app");
+        image(&base_dir, &base);
+        image(&app_dir, &[base[0].clone(), base[1].clone(), ours]);
+        (base_dir, app_dir)
+    }
+
+    #[test]
+    fn the_report_counts_the_layers_left_out_for_the_base_image() {
+        let dir = tempdir().unwrap();
+        let (base, app) = built_on_a_base(dir.path());
+        let out = veripii_cmd()
+            .args(["--format", "json", "scan", "image", "--input"])
+            .arg(&app)
+            .arg("--base-image")
+            .arg(&base)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            report["summary"]["base_image"],
+            json!({"layers": 3, "skipped_layers": 2})
+        );
+        // Base layers are left out on purpose: not "not scanned".
+        assert_eq!(report["summary"]["skipped"], 0);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("base-image"), "{stderr}");
+
+        let human = veripii_cmd()
+            .args(["--color", "never", "scan", "image", "--input"])
+            .arg(&app)
+            .arg("--base-image")
+            .arg(&base)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&human.stdout);
+        assert!(
+            stdout.contains("base_image: 2 of 3 layers skipped\n"),
+            "{stdout}"
+        );
+
+        let sarif = veripii_cmd()
+            .args(["--format", "sarif", "scan", "image", "--input"])
+            .arg(&app)
+            .arg("--base-image")
+            .arg(&base)
+            .output()
+            .unwrap();
+        let sarif: Value = serde_json::from_slice(&sarif.stdout).unwrap();
+        assert_eq!(
+            sarif["runs"][0]["properties"]["baseImage"],
+            json!({"layers": 3, "skippedLayers": 2})
+        );
+
+        let markdown = veripii_cmd()
+            .args(["--format", "markdown", "scan", "image", "--input"])
+            .arg(&app)
+            .arg("--base-image")
+            .arg(&base)
+            .output()
+            .unwrap();
+        let markdown = String::from_utf8_lossy(&markdown.stdout);
+        assert!(
+            markdown.contains("- **Base image:** 2 of 3 layers skipped\n"),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn a_base_image_that_matches_no_layer_is_warned_about() {
+        let dir = tempdir().unwrap();
+        let (_, app) = built_on_a_base(dir.path());
+        let unrelated = dir.path().join("unrelated");
+        image(&unrelated, &[tar_of(&[("etc/other.txt", b"other\n")])]);
+        let out = veripii_cmd()
+            .args(["--format", "json", "scan", "image", "--input"])
+            .arg(&app)
+            .arg("--base-image")
+            .arg(&unrelated)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            report["summary"]["base_image"],
+            json!({"layers": 3, "skipped_layers": 0})
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("WARNING: no layer of the image is in --base-image"),
+            "{stderr}"
+        );
+
+        let human = veripii_cmd()
+            .args(["--color", "never", "scan", "image", "--input"])
+            .arg(&app)
+            .arg("--base-image")
+            .arg(&unrelated)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&human.stdout);
+        assert!(
+            stdout.contains(
+                "base_image: 0 of 3 layers skipped (no layer matched --base-image; all were scanned)"
+            ),
+            "{stdout}"
+        );
+    }
+
+    #[test]
+    fn without_a_base_image_the_report_has_no_base_image_line() {
+        let dir = tempdir().unwrap();
+        let (_, app) = built_on_a_base(dir.path());
+        let out = veripii_cmd()
+            .args(["--format", "json", "scan", "image", "--input"])
+            .arg(&app)
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            report["summary"].get("base_image").is_none(),
+            "{}",
+            report["summary"]
+        );
+        let human = veripii_cmd()
+            .args(["--color", "never", "scan", "image", "--input"])
+            .arg(&app)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&human.stdout);
+        assert!(!stdout.contains("base_image"), "{stdout}");
+        let stderr = String::from_utf8_lossy(&human.stderr);
+        assert!(!stderr.contains("base-image"), "{stderr}");
+    }
+
+    #[cfg(not(feature = "net"))]
     #[test]
     fn a_registry_reference_needs_a_saved_file() {
         let out = veripii_cmd()
@@ -6116,5 +6285,121 @@ mod container_images {
             stderr.contains("docker save") && stderr.contains("--input"),
             "{stderr}"
         );
+    }
+}
+
+#[cfg(feature = "net")]
+#[path = "../../veripii-net/tests/support/mock.rs"]
+mod registry_mock;
+
+/// `scan image <reference>` in the veripii-net build, against a registry in
+/// this process (`cargo test -p veripii-cli --features net`).
+#[cfg(feature = "net")]
+mod registry_images {
+    use std::process::{Command, Output};
+
+    use serde_json::Value;
+    use tempfile::tempdir;
+
+    use super::containers::PAN;
+    use super::registry_mock::{Login, Registry, digest_of, tar_of};
+    use super::veripii_cmd;
+
+    const PASSWORD: &str = "mock-registry-password";
+
+    /// No credentials from this machine: an empty docker config, no CI.
+    fn run(args: &[&str], env: &[(&str, &str)]) -> Output {
+        let config = tempdir().unwrap();
+        let mut cmd: Command = veripii_cmd();
+        cmd.env("DOCKER_CONFIG", config.path())
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("CI_REGISTRY")
+            .env_remove("CI_REGISTRY_USER")
+            .env_remove("CI_REGISTRY_PASSWORD")
+            .env_remove("CI_JOB_TOKEN");
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        cmd.args(args).output().unwrap()
+    }
+
+    fn image(registry: &Registry) -> String {
+        let card = format!("card {PAN}\n");
+        let one = tar_of(&[("app/secret.txt", card.as_bytes())]);
+        let two = tar_of(&[("app/.wh.secret.txt", b"")]);
+        let image = registry.put_image("1.0", "amd64", &[one, two]);
+        digest_of(&image.layers[0])[7..19].to_string()
+    }
+
+    #[test]
+    fn a_card_deleted_in_a_registry_image_is_found() {
+        let registry = Registry::start(Login::AnonymousToken, true);
+        let layer = image(&registry);
+        let reference = format!("{}/test/app:1.0", registry.host);
+        let out = run(&["--format", "json", "scan", "image", &reference], &[]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains(PAN), "card leaked");
+        assert_eq!(out.status.code(), Some(1), "{stdout}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let finding = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["rule_id"] == "pci.pan")
+            .expect("a card finding");
+        let path = finding["location"]["path"].as_str().unwrap();
+        let prefix = format!("{}/test/app@sha256:", registry.host);
+        assert!(path.starts_with(&prefix), "{path}");
+        assert!(
+            path.ends_with(&format!("!/{layer}/app/secret.txt (deleted)")),
+            "{path}"
+        );
+    }
+
+    #[test]
+    fn gitlab_ci_credentials_are_used_and_never_printed() {
+        let registry = Registry::start(Login::Token("gitlab-ci-token", PASSWORD), true);
+        image(&registry);
+        let reference = format!("{}/test/app:1.0", registry.host);
+        let args = ["scan", "image", reference.as_str()];
+
+        let wrong = run(
+            &args,
+            &[
+                ("CI_REGISTRY", &registry.host),
+                ("CI_REGISTRY_USER", "gitlab-ci-token"),
+                ("CI_REGISTRY_PASSWORD", "wrong-password-value"),
+            ],
+        );
+        assert_eq!(wrong.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&wrong.stderr);
+        assert!(stderr.contains("CI_REGISTRY_USER"), "{stderr}");
+        assert!(!stderr.contains("wrong-password-value"), "{stderr}");
+        assert!(!String::from_utf8_lossy(&wrong.stdout).contains("wrong-password-value"));
+
+        let right = run(
+            &args,
+            &[("CI_REGISTRY", &registry.host), ("CI_JOB_TOKEN", PASSWORD)],
+        );
+        assert_eq!(right.status.code(), Some(1), "{right:?}");
+        for stream in [&right.stdout, &right.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            assert!(!text.contains(PASSWORD) && !text.contains(PAN), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_unreachable_registry_is_an_error() {
+        // Port 9 (discard) on this machine: nothing listens there.
+        let out = run(&["scan", "image", "127.0.0.1:9/test/app:1"], &[]);
+        assert_eq!(out.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("cannot reach 127.0.0.1:9"), "{stderr}");
+    }
+
+    #[test]
+    fn the_version_names_the_build() {
+        let out = run(&["--version"], &[]);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("(veripii-net)"));
     }
 }

@@ -48,7 +48,10 @@ flowchart TD
 | The panic hook prints only the place in the code, not the message, which could hold data | `crates/veripii-cli/src/main.rs` |
 | The agent hook never repeats a matched value in its answer: the answer goes back to the model | `crates/veripii-cli/src/agent_hook.rs` |
 | `--unsafe-unredacted` adds the value as `preview` to human, JSON, JSONL, Markdown and HTML reports; SARIF, GitHub and GitLab formats ignore it | `crates/veripii-reporters/` |
-| No network access in any mode; the `--ai` model is built into the binary | `crates/veripii-ai/` |
+| No network access in the `veripii` binary; the `--ai` model is built into the binary | `crates/veripii-ai/` |
+| The `veripii-net` build connects only for `scan image <reference>`: to that registry, its token service and the hosts it redirects blobs to; the token goes to the registry only | `crates/veripii-net/src/client.rs` |
+| Registry passwords and tokens come from docker `config.json` or CI variables, never from arguments; they are kept in `Zeroizing` buffers and never printed | `crates/veripii-net/src/auth.rs` |
+| A downloaded image sits in a temporary folder only the user can read, removed when the scan ends | `crates/veripii-net/src/pull.rs` |
 
 ## What is not covered
 

@@ -37,6 +37,8 @@ flowchart TD
 
     WRITE --> FINISH["Reporter.finish: summary<br/>exit code"]
     SKIP --> FINISH
+    SOURCE -.->|"stream ended"| SUMMARIZE["Source.summarize()<br/>image: layers left out<br/>for --base-image"]
+    SUMMARIZE --> FINISH
 
     classDef block stroke:#cf222e,stroke-width:2px
     classDef warn stroke:#bf8700,stroke-width:2px
@@ -45,6 +47,8 @@ flowchart TD
     class W1,UNCERTAIN warn
     class SKIP,DROP,S2 quiet
 ```
+
+Before the report is written, the source may add what it knows about the whole scan to the summary (`Source::summarize`, a no-op by default). `scan image` adds `base_image`: how many layers the image has and how many were left out because a `--base-image` has them. Those layers are left out on purpose, so they are not `Skipped` units and do not count for `--fail-on-skipped`.
 
 Progress (`ProgressEvent`) goes to stderr all along: units scanned, findings by category, the `M/N` count of the second pass. The report goes to stdout, extra `--report FORMAT=PATH` files to disk.
 

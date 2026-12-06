@@ -228,25 +228,20 @@ fn command_files(root: &Path, dir: &Path, command: &str) -> Vec<PathBuf> {
 }
 
 /// Only the output of MCP tools can be replaced in Cursor. The answer is
-/// given for every tool: the documentation does not show how MCP tools
-/// are named, and Cursor ignores the field for its own tools.
+/// given for every tool: Cursor names MCP tools `MCP:<tool>` in its cloud
+/// agents but does not say so for local ones, and it ignores the field
+/// for its own tools.
 fn cursor_post_tool(scanner: &Scanner, event: &Value) -> Option<Value> {
     let output = event.get("tool_output")?;
-    // The output comes as JSON in a string; it goes back the same way.
+    // The output comes as JSON in a string, but the documented answer is
+    // a JSON object, so the parsed output goes back. Plain text that reads
+    // as a JSON number stays text, so that only the matched lines change.
     let parsed = output
         .as_str()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v.is_object() || v.is_array());
+    let original = parsed.as_ref().unwrap_or(output);
     let name = Path::new("<tool-output>");
-    let mut change = |text: &str| redact(scanner, text, name);
-    let replaced = match &parsed {
-        Some(value) => {
-            let new = map_values(value, &mut change);
-            (new != *value).then(|| json!(new.to_string()))
-        }
-        None => {
-            let new = map_values(output, &mut change);
-            (new != *output).then_some(new)
-        }
-    };
-    replaced.map(|new| json!({"updated_mcp_tool_output": new}))
+    let new = map_values(original, &mut |text| redact(scanner, text, name));
+    (new != *original).then(|| json!({"updated_mcp_tool_output": new}))
 }

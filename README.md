@@ -9,7 +9,7 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, 
 * **Zero-Leak by Construction (with Explicit Scope):** raw PII/PCI values are wrapped in `SensitiveText` (zeroized on drop, never serialized or logged). `ScanUnit::Text` file/diff buffers and Base64-decoded buffers are also zeroized on drop. Output only contains file, line, rule ID, length, and a **keyed BLAKE3** fingerprint (using an ephemeral random key per run by default; set `VERIPII_FINGERPRINT_KEY` for stable cross-run fingerprints; `--unsafe-unredacted` is strictly opt-in). In `sarif`, `github`, `gitlab-codequality`, step summaries, and PR comments, raw values, lengths, and short fingerprints are never emitted even when `--unsafe-unredacted` is set.
   * **Limitations:** OS pipe/subprocess (`git`) buffers, regex/formatter temporaries, and buffers inside the decompression libraries cannot be guaranteed to be erased. As in all existing formats, PII embedded inside filenames themselves is not redacted, though control characters and format markup (workflow commands, Markdown, HTML) are escaped.
 * **Multi-Stage Funnel:**
-  1. **Sources (`SourceRegistry`):** auto-detection order is `ci` (GitHub Actions / GitLab CI) → `stdin` pipe → `fs` (inside CI, pass explicit `veripii scan -` or `veripii scan stdin` when piping); Unix `stdin` pipe (`cat file | veripii`), filesystem (`.gitignore`-aware + dangerous binary magic-bytes detection for `.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`), Git diff (`--mode commits` per-commit by default like Gitleaks/Betterleaks, plus `net-diff` and `staged`), Git full history (`--all-history` with blob OID deduplication), auto-detected CI PR/MR (`scan ci` for GitHub Actions / GitLab CI), and container images saved to a file (`scan image --input`: every layer, deleted files, image settings).
+  1. **Sources (`SourceRegistry`):** auto-detection order is `ci` (GitHub Actions / GitLab CI) → `stdin` pipe → `fs` (inside CI, pass explicit `veripii scan -` or `veripii scan stdin` when piping); Unix `stdin` pipe (`cat file | veripii`), filesystem (`.gitignore`-aware + dangerous binary magic-bytes detection for `.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`), Git diff (`--mode commits` per-commit by default like Gitleaks/Betterleaks, plus `net-diff` and `staged`), Git full history (`--all-history` with blob OID deduplication), auto-detected CI PR/MR (`scan ci` for GitHub Actions / GitLab CI), and container images saved to a file (`scan image --input`: every layer, deleted files, image settings) or, in the separate `veripii-net` build, pulled from a registry (`scan image ghcr.io/org/app:1.2`).
   2. **Fast Pre-filter:** SIMD `aho-corasick` + linear-time `regex` (no ReDoS).
   3. **Native Checksums & Synthetic Allowlists:** Visa/MC/Amex/Discover/UnionPay/Mir/JCB/Diners (Luhn), CVV (context-required), IBAN (ISO 7064 mod 97), US ABA routing (3-7-1), US SSN/ITIN, DE Steuer-IdNr & RVNR, FR NIR (incl. `2A`/`2B`), UK NINO, ES DNI/NIE, IT Codice Fiscale, PL PESEL, NL BSN, SE Personnummer, Email, E.164 phones, and inline `veripii:allow [rule_id]`.
   4. **Optional Built-in Heuristic Verifier (`--ai` / `--no-ai`):** deterministic rule/feature-based weighted scorer (no neural network) running as a dedicated Pass 2 over `UNCERTAIN` findings, outputting a heuristic `p_real_pii` score + `reason_code`, with prompt-injection sanitization, path+context-hash cache, call budget, and safe fallback to `WARN`. `HARD_BLOCK` findings can never be downgraded. `veripii models pack` is experimental and appends a verified trailer without changing the runtime heuristic scorer.
@@ -25,6 +25,7 @@ Download the archive for your OS and architecture from [GitHub Releases](https:/
 * **Linux (static musl / Alpine, available in `v0.2.0+`):** `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` (`.tar.gz`)
 * **macOS:** `aarch64-apple-darwin` (Apple Silicon) (`.tar.gz`)
 * **Windows:** `x86_64-pc-windows-msvc` (`.zip`). Windows on ARM is not supported.
+* **`veripii-net`** (from the first release after `v0.4.0`): `veripii-net-<version>-<target>` archives for the same targets hold the `veripii-net` binary, which can also download container images from a registry ([Container Images](#from-a-registry-veripii-net-build)). The `veripii` binary has no network code.
 
 Verify the Cosign keyless OIDC signature on `SHA256SUMS.txt` first (pinning the exact workflow and release tag), then verify the archive's SHA-256 checksum:
 
@@ -202,6 +203,8 @@ veripii scan git --all-history
 # 3a. Container image saved to a file: every layer and the image settings
 docker save -o app.tar ghcr.io/org/app:1.2
 veripii scan image --input app.tar
+# ... or downloaded from the registry by the veripii-net build
+veripii-net scan image ghcr.io/org/app:1.2
 
 # 4. Auto-detect GitHub Actions / GitLab CI PR/MR range with AI verification
 veripii --ai scan ci --format sarif > veripii.sarif
@@ -287,7 +290,7 @@ veripii scan image --input app --base-image base.tar --format sarif > image.sari
 
 **Formats:** `docker save` (Docker 25 and later write an OCI layout inside it; older archives with `manifest.json` work too), `podman save`, `skopeo copy … docker-archive:` and OCI image layouts as a tar or a folder. Layers can be gzip, zstd or plain tar. The digest of every layer is checked; a layer that does not match is skipped as `corrupt` and the others are read. For an image built for several platforms, the first one is read; choose another with `--platform linux/arm64`.
 
-**Base image:** `--base-image base.tar` (repeatable) leaves out the layers the image shares with its base, so only what your build added is reported. Base files that your layers delete or replace are not reported either: their content came from the base. Save the base with `docker save -o base.tar alpine:3`.
+**Base image:** `--base-image base.tar` (repeatable) leaves out the layers the image shares with its base, so only what your build added is reported. Base files that your layers delete or replace are not reported either: their content came from the base. Save the base with `docker save -o base.tar alpine:3`. The base's layers are neither checked nor read, so an image saved without them still works. The report says how many layers were left out: `base_image: 1 of 3 layers skipped` in the terminal, a **Base image** line in Markdown and HTML, `"base_image": {"layers": 3, "skipped_layers": 1}` in the JSON and JSON Lines summary, `baseImage` in the SARIF run properties. These layers do not count as not scanned (`--fail-on-skipped`). If no layer matched, the base is probably the wrong one: veripii prints a warning to stderr and scans every layer.
 
 **Noise from installed software:** names and email addresses in the documentation, licences, headers and package databases of installed software (`usr/share/doc`, `usr/share/licenses`, `usr/share/man`, `usr/include`, `usr/lib/gcc`, `lib/apk/db`, `var/lib/dpkg`, `var/lib/rpm`, Python `.dist-info` and similar) are not reported, inside images and other archives. Cards, IBANs, national IDs and other data are still found there. `--no-path-ignores` turns this off. On `alpine:3` the scan reports one WARN; on `rust:1.100.1-alpine` (1 GB) it takes about a second and 75 MB of memory.
 
@@ -322,7 +325,53 @@ veripii_image_scan:
 
 The job writes `veripii-image.sarif` as an artifact, fails on `HARD_BLOCK` and `BLOCK` findings (exit code `1`) and is allowed to fail on `WARN` only (exit code `3`), like the merge request template. It needs a release newer than `v0.4.0`.
 
-**Registries:** `veripii scan image ghcr.io/org/app:1.2` is refused with exit code `2` and a hint to save the image first. Downloading from a registry will be part of a separate `veripii-net` build, so the default binary keeps no network code.
+### From a registry (`veripii-net` build)
+
+The `veripii` binary has no network code: `veripii scan image ghcr.io/org/app:1.2` is refused with exit code `2` and a hint to save the image first. The `veripii-net` build downloads the image itself, without Docker. Get it from the `veripii-net-<version>-<target>` release archives, or build it with `cargo build --release --locked --bin veripii --features net`.
+
+```bash
+veripii-net scan image ghcr.io/org/app:1.2
+veripii-net scan image registry.gitlab.com/group/app@sha256:<digest> --platform linux/arm64
+veripii-net scan image ghcr.io/org/app:1.2 --base-image alpine:3.22 --format sarif > image.sarif
+veripii-net scan image --input app.tar --base-image alpine:3.22   # a saved image, a base from the registry
+```
+
+- **What is downloaded:** the manifest; for an image built for several platforms, one platform (the first one, or `--platform`); the image settings and the layers. Each blob is checked against its sha256 digest and its size while it arrives, and an image named by `@sha256:` must match that digest. Anything that does not match stops the scan with exit code `2`.
+- **Where it goes:** a temporary folder that only you can read (in `$TMPDIR`), removed when the scan ends. At most 16 GB of layers per image. The scan itself is the same as for `--input`; addresses name the manifest digest: `ghcr.io/org/app@sha256:…!/3d971ddbca23/app/customers.csv (deleted)`.
+- **Base image by reference:** `--base-image alpine:3.22` reads only the base's manifests and settings. The layers your image shares with it are neither downloaded nor scanned. An existing file path is still read as a saved image.
+- **Network:** HTTPS only, with rustls and the Mozilla root certificates built into the binary (plain HTTP only for a registry on `localhost` or `127.0.0.1`). `HTTPS_PROXY` and `NO_PROXY` are respected. Redirects are followed by `veripii-net` itself: blobs that a registry serves from another host (a CDN or object storage) are fetched without the token, and a redirect from HTTPS to HTTP is refused.
+
+**Credentials** are never taken as arguments, where other users could see them in the process list. Public images need none: `veripii-net` asks for an anonymous token, as `docker pull` does. For private images, in this order:
+
+| Where | What is used |
+| :--- | :--- |
+| Your computer | `~/.docker/config.json` (or `$DOCKER_CONFIG/config.json`) after `docker login`: an `auths` entry for the registry, or the credential helper named in `credHelpers` or `credsStore` (`docker-credential-desktop`, `-osxkeychain`, `-wincred`, `-pass`) |
+| GitHub Actions | `GITHUB_TOKEN`, for `ghcr.io` only. The job needs `permissions: packages: read`; a private package must also give the repository access |
+| GitLab CI | `CI_REGISTRY_USER` and `CI_REGISTRY_PASSWORD`, or else `CI_JOB_TOKEN`, for the registry named by `CI_REGISTRY` only |
+
+Tokens and passwords stay in memory that is wiped after use and never appear in messages. Errors name where the credentials came from (`docker config.json`, `GITHUB_TOKEN`, `CI_REGISTRY_USER and CI_REGISTRY_PASSWORD`), never their values.
+
+GitHub Actions, after the image is pushed (install `veripii-net` from the release archive first):
+
+```yaml
+permissions:
+  contents: read
+  packages: read
+steps:
+  - name: Scan the pushed image
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    run: veripii-net scan image "ghcr.io/org/app:${{ github.sha }}" --format sarif > image.sarif
+```
+
+GitLab CI, on a runner without Docker:
+
+```yaml
+scan-image:
+  stage: test
+  script:
+    - veripii-net scan image "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHA"
+```
 
 ## Git Hooks (`pre-push` and `pre-receive`)
 
@@ -406,7 +455,7 @@ Tested with Claude Code `2.1.331`. The [MCP server](#mcp-server) works with any 
 ### Codex and Cursor
 
 > [!WARNING]
-> These hooks follow the [Codex](https://learn.chatgpt.com/docs/hooks) and [Cursor](https://cursor.com/docs/hooks) documentation as of December 2026. They have not been tested with a running Codex or Cursor yet.
+> These hooks follow the [Codex](https://learn.chatgpt.com/docs/hooks) and [Cursor](https://cursor.com/docs/hooks) documentation as of December 2026. The installed entries were run with the events these pages describe, but not yet with a running Codex or Cursor.
 
 ```bash
 veripii hook install --agent codex                # .codex/hooks.json; --scope user: $CODEX_HOME or ~/.codex/hooks.json
@@ -424,8 +473,9 @@ The checks are those of the Claude Code hook. What each agent lets a hook do dif
 | A command, a file edit (`apply_patch` in Codex) or an MCP call | the arguments; the call is denied | the arguments, and project files the command names (`cat users.csv`); the call is denied |
 | A tool returns output | **the whole output** is replaced with the reason, because Codex cannot replace single lines | only MCP output: lines are hidden. Command output cannot be changed, so it is checked only through the files the command names |
 
-* **Codex** runs a new or changed hook only after you trust it: open Codex and review it with `/hooks`. Until then nothing is checked. A Codex hook that answers in a way Codex does not support is ignored and the action goes ahead, so `veripii` writes only documented fields. Files that are allowed but not checked (pictures, binary files) pass without a warning, because Codex has no place to show one.
+* **Codex** runs a new or changed hook only after you trust it: open Codex and review it with `/hooks`. Until then nothing is checked. Project hooks (`.codex/hooks.json`) are read only in a project you trust. Codex documents no setting that blocks when the hook crashes, times out or cannot be started. A Codex hook that answers in a way Codex does not support is ignored and the action goes ahead, so `veripii` writes only documented fields. Files that are allowed but not checked (pictures, binary files) pass without a warning, because Codex has no place to show one.
 * **Cursor** entries use `"failClosed": true`, so a crash or timeout of the hook blocks the prompt, read or call. In early 2026 Cursor users [reported](https://forum.cursor.com/) that a denied file read was still carried out; add sensitive files to `.cursorignore` as well. A command that reads a file without naming it (`cat $(ls *.csv)`, a script) is not caught.
+* **Cursor CLI** (`cursor-agent`): according to Cursor staff on the [forum](https://forum.cursor.com/t/cursor-cli-2026-11-05-macos-user-level-cursor-hooks-json-is-never-loaded-project-level-cursor-hooks-json-works/177989) (November 2026), the non-interactive mode (`-p`) does not run `beforeSubmitPrompt`, so prompts are not checked there; file reads and tool calls still go through `preToolUse`. Users also reported that the CLI does not load `~/.cursor/hooks.json`: install with the project scope for the CLI.
 
 ## MCP Server
 
@@ -706,7 +756,7 @@ Select the primary output format written to `stdout` via `--format <FORMAT>` (li
 
 ## CLI Reference (`--help`)
 
-> Keep this section synchronized with the output of `veripii --help`, `veripii scan --help`, `veripii scan git --help`, `veripii scan image --help`, `veripii scan pre-push --help`, `veripii scan pre-receive --help`, `veripii hook --help`, `veripii hook install --help`, `veripii mcp --help`, `veripii mcp install --help`, and `veripii models --help` (see [AGENTS.md](AGENTS.md)).
+> Keep this section synchronized with the output of `veripii --help`, `veripii scan --help`, `veripii scan git --help`, `veripii scan image --help`, `veripii scan pre-push --help`, `veripii scan pre-receive --help`, `veripii hook --help`, `veripii hook install --help`, `veripii mcp --help`, `veripii mcp install --help`, and `veripii models --help`, plus `veripii scan image --help` of the `veripii-net` build (`--features net`) (see [AGENTS.md](AGENTS.md)).
 
 ```text
 Autonomous offline PII/PCI scanner for Git & CI/CD
@@ -794,7 +844,7 @@ Usage: veripii scan [OPTIONS] [TARGET] [COMMAND]
 Commands:
   fs           Scan local filesystem directory or file (.gitignore aware)
   git          Scan Git diff / commit range or full history
-  image        Scan a container image saved to a file: every layer, files deleted or replaced by later layers, and the image settings
+  image        Scan a container image: every layer, files deleted or replaced by later layers, and the image settings
   stdin        Scan data piped via stdin
   pre-push     Git pre-push hook: scan the commits and tags that are about to be pushed
   pre-receive  Git pre-receive hook: scan incoming commits and tags on a Git server
@@ -920,7 +970,7 @@ Options:
 <summary><code>veripii scan image --help</code></summary>
 
 ```text
-Scan a container image saved to a file: every layer, files deleted or replaced by later layers, and the image settings
+Scan a container image: every layer, files deleted or replaced by later layers, and the image settings
 
 Usage: veripii scan image [OPTIONS] [REFERENCE]
 
@@ -934,6 +984,70 @@ Options:
           Image file from `docker save`/`podman save`, or an OCI image layout (tar or folder)
       --base-image <PATH>
           Image this one is built on: its layers are not scanned (repeatable)
+      --color <COLOR>
+          Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --platform <PLATFORM>
+          Platform to read from a multi-platform image, as os/arch[/variant] (default: the first)
+      --quiet
+          Suppress live progress output on stderr
+      --ai
+          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+      --no-ai
+          Force-disable heuristic verification even if enabled in veripii.toml
+      --warn-exit-code
+          Exit with code 3 instead of 0 when WARN findings remain
+      --fail-on-inline-allow
+          Exit with code 1 if any inline `veripii:allow` suppression is used
+      --unsafe-unredacted
+          LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF, github, and gitlab-codequality always stay redacted
+      --report <FORMAT=PATH>
+          Write an additional report to a file (FORMAT=PATH; repeatable, does not affect stdout --format)
+      --decode-base64
+          Decode Base64 tokens (recursion depth = 1) and scan decoded text
+      --config <PATH>
+          Path to TOML config file (auto-loads ./veripii.toml if present)
+      --max-ai-calls <N>
+          Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>
+          Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --only <LIST>
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+      --exclude <LIST>
+          Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
+      --show-ai-unconfirmed
+          Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
+      --fail-on-skipped
+          Exit with code 2 if any files were skipped (e.g. non-text binary files)
+      --scan-commit-trailers
+          Scan names and emails in Git commit/tag trailers (Signed-off-by, Co-authored-by, etc.)
+      --no-path-ignores
+          Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
+      --name-email-line <NAME_EMAIL_LINE>
+          Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+  -h, --help
+          Print help
+```
+
+</details>
+
+<details>
+<summary><code>veripii scan image --help</code> (veripii-net build)</summary>
+
+```text
+Scan a container image: every layer, files deleted or replaced by later layers, and the image settings
+
+Usage: veripii scan image [OPTIONS] [REFERENCE]
+
+Arguments:
+  [REFERENCE]  Image in a registry, e.g. ghcr.io/org/app:1.2 or alpine@sha256:... (credentials: docker login, GITHUB_TOKEN for ghcr.io, CI_REGISTRY_USER/CI_REGISTRY_PASSWORD for GitLab)
+
+Options:
+      --format <FORMAT>
+          Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
+      --input <PATH>
+          Image file from `docker save`/`podman save`, or an OCI image layout (tar or folder)
+      --base-image <PATH|REFERENCE>
+          Image this one is built on, saved to a file or in a registry: its layers are neither downloaded nor scanned (repeatable)
       --color <COLOR>
           Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
       --platform <PLATFORM>

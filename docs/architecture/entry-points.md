@@ -8,6 +8,7 @@ Every way of running `veripii` ends in the same scan engine; they differ in the 
 flowchart LR
     CLI["Developer: veripii scan fs,<br/>scan stdin or a pipe"]
     IMAGE["Developer or CI: saved image<br/>scan image --input"]
+    PULL["Developer or CI: image in a registry<br/>veripii-net scan image REFERENCE"]
     PRECOMMIT["Developer: pre-commit framework<br/>scan git --mode staged"]
     PREPUSH["Developer: pre-push hook<br/>scan pre-push"]
     AGENT["Developer: Claude Code,<br/>Codex or Cursor hook<br/>veripii hook"]
@@ -21,6 +22,8 @@ flowchart LR
     IMAGE --> IMG["ImageSource<br/>every layer and the settings"]
     ACTION --> IMG
     GITLAB --> IMG
+    PULL --> NETIMG["NetImageSource<br/>downloads to a temporary folder"]
+    NETIMG --> IMG
     PRECOMMIT --> GIT["GitDiffSource"]
     ACTION --> CIAUTO["CiAutoSource<br/>range from the CI event"]
     GITLAB --> CIAUTO
@@ -41,7 +44,7 @@ flowchart LR
 
     classDef input stroke:#1f6feb,stroke-width:2px
     classDef hub stroke:#1f6feb,stroke-width:3px
-    class CLI,IMAGE,PRECOMMIT,PREPUSH,AGENT,MCP,PRERECEIVE,ACTION,GITLAB,GITCMD input
+    class CLI,IMAGE,PULL,PRECOMMIT,PREPUSH,AGENT,MCP,PRERECEIVE,ACTION,GITLAB,GITCMD input
     class ENGINE hub
 ```
 
@@ -52,6 +55,7 @@ flowchart LR
 | `veripii scan fs <path>` | `FsSource`: walks a directory, respects `.gitignore` | Local checks, any CI |
 | `veripii scan stdin`, `veripii scan -`, a pipe | `StdinSource` | Shell pipelines |
 | `veripii scan image --input <file or folder>` | `ImageSource`: a container image saved by `docker save`, `podman save` or `skopeo copy`, every layer and the image settings; see [Containers](containers.md#container-images) | Local checks, GitHub Action (`image` input), `templates/gitlab/veripii-image.gitlab-ci.yml` |
+| `veripii-net scan image <reference>` | `NetImageSource` (`veripii-net` build only): downloads one platform of the image into a temporary OCI layout, then `ImageSource`; `--base-image` may be a reference too; see [Containers](containers.md#images-from-a-registry) | CI after the image is pushed, without Docker |
 | `veripii scan git --base A --head B` | `GitDiffSource`: every commit in `A..B` (`--mode commits`), the net diff (`--mode net-diff`) or the index (`--mode staged`) | CI, pre-commit |
 | `veripii scan git --all-history` | `GitHistorySource`: every reachable blob once, commit and tag messages | Audits |
 | `veripii scan ci` | `CiAutoSource`: reads the PR or MR range from GitHub Actions or GitLab CI, stops with exit code `2` on a shallow clone | GitHub Action, GitLab template |
@@ -109,7 +113,7 @@ Codex and Cursor use the same checks (`crates/veripii-cli/src/codex_cursor_hook.
 
 | Step | Claude Code | Codex | Cursor |
 | :--- | :--- | :--- | :--- |
-| Prompt | `UserPromptSubmit` | `UserPromptSubmit` | `beforeSubmitPrompt` (also attached files) |
+| Prompt | `UserPromptSubmit` | `UserPromptSubmit` | `beforeSubmitPrompt` (also attached files; not sent by `cursor-agent -p`) |
 | File read | `PreToolUse` `Read` | none: files are read with commands | `beforeReadFile`, `preToolUse` `Read` |
 | Command, edit, MCP call | `PreToolUse` | `PreToolUse` (`Bash`, `apply_patch`, `mcp__*`) | `preToolUse`; for `Shell` also the project files the command names |
 | Tool output | `PostToolUse`: lines hidden | `PostToolUse`: whole output replaced | `postToolUse`: lines hidden in MCP output only |

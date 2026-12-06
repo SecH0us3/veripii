@@ -186,6 +186,9 @@ impl<W: Write> Reporter for HumanReporter<W> {
             String::new()
         };
 
+        if let Some(line) = crate::base_image_line(summary) {
+            writeln!(self.writer, "base_image: {line}")?;
+        }
         writeln!(
             self.writer,
             "Summary: units={} bytes={} hard_block={} block={} warn={} ai_checked={} ai_confirmed={} suppressed_ai={} ignored={} inline_allow={}{}{}{}{}{} duration={}ms",
