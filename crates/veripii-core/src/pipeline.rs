@@ -118,6 +118,44 @@ struct BufferedUncertain {
     context_hash: [u8; 32],
 }
 
+/// Texts from this size on are checked in parallel by ranges of lines.
+const PARALLEL_TEXT_BYTES: usize = 1024 * 1024;
+/// About this many bytes of lines per range.
+const PARALLEL_PART_BYTES: usize = 256 * 1024;
+
+/// Findings of one range of lines and the emails it saw.
+type TextPart = (UnitScanOutput, HashSet<[u8; 32]>);
+
+/// A text unit split into lines, shared by the ranges checked in parallel.
+#[derive(Clone, Copy)]
+struct TextLines<'a> {
+    location: &'a Location,
+    lines: &'a [&'a [u8]],
+    base_line: u32,
+    added_set: Option<&'a HashSet<u32>>,
+    header_line: Option<&'a [u8]>,
+    skippable_trailers: &'a HashSet<usize>,
+}
+
+/// Ranges of line indexes of about `part_bytes` bytes each.
+fn line_ranges(lines: &[&[u8]], part_bytes: usize) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    let mut bytes = 0;
+    for (i, line) in lines.iter().enumerate() {
+        bytes += line.len() + 1;
+        if bytes >= part_bytes {
+            ranges.push(start..i + 1);
+            start = i + 1;
+            bytes = 0;
+        }
+    }
+    if start < lines.len() {
+        ranges.push(start..lines.len());
+    }
+    ranges
+}
+
 /// `max_findings_per_file` across the parts of one file: a large file is
 /// read as several units.
 #[derive(Default)]
@@ -243,6 +281,19 @@ impl UnitScanOutput {
             .or_insert_with(|| (category.clone(), 0))
             .1 += 1;
         false
+    }
+
+    /// Adds a part of the same unit checked separately, in order.
+    fn absorb(&mut self, part: UnitScanOutput) {
+        self.findings.extend(part.findings);
+        self.uncertain.extend(part.uncertain);
+        self.commit_trailers_skipped += part.commit_trailers_skipped;
+        for (reason, count) in part.path_ignored_by_reason {
+            *self.path_ignored_by_reason.entry(reason).or_insert(0) += count;
+        }
+        for (key, (category, count)) in part.omitted {
+            self.omitted.entry(key).or_insert_with(|| (category, 0)).1 += count;
+        }
     }
 
     fn push_finding(&mut self, finding: Finding) {
@@ -805,9 +856,85 @@ impl ScanEngine {
             }
         }
 
-        for (zero_idx, &line_bytes) in lines.iter().enumerate() {
+        let text = TextLines {
+            location,
+            lines: &lines,
+            base_line,
+            added_set: added_set.as_ref(),
+            header_line,
+            skippable_trailers: &skippable_trailers,
+        };
+        // A large text is checked in parallel by ranges of lines: each line
+        // is checked on its own, with its neighbours as context. The parts
+        // are joined in order, and the emails of every part are counted
+        // together for `composite.bulk_emails`.
+        if content.len() >= PARALLEL_TEXT_BYTES && lines.len() > 1 {
+            let ranges = line_ranges(&lines, PARALLEL_PART_BYTES);
+            let parts: Vec<Result<TextPart, String>> = ranges
+                .into_par_iter()
+                .map(|range| {
+                    let mut part = UnitScanOutput::with_cap(out.cap);
+                    let mut hashes = HashSet::new();
+                    let mut mask = vec![false; self.rules.len()];
+                    self.scan_text_lines(
+                        &text,
+                        range,
+                        config,
+                        allowlist,
+                        path_ignores,
+                        &mut hashes,
+                        &mut mask,
+                        &mut part,
+                    )?;
+                    Ok((part, hashes))
+                })
+                .collect();
+            for part in parts {
+                let (part, hashes) = part?;
+                ignored_email_hashes.extend(hashes);
+                out.absorb(part);
+            }
+        } else {
+            self.scan_text_lines(
+                &text,
+                0..lines.len(),
+                config,
+                allowlist,
+                path_ignores,
+                &mut ignored_email_hashes,
+                candidate_mask,
+                out,
+            )?;
+        }
+        emit_bulk_emails_if_needed(location, &ignored_email_hashes, config, out);
+        Ok(())
+    }
+
+    /// Checks the lines `range` of a text (see `scan_text_unit`).
+    #[allow(clippy::too_many_arguments)]
+    fn scan_text_lines(
+        &self,
+        text: &TextLines<'_>,
+        range: std::ops::Range<usize>,
+        config: &ScanConfig,
+        allowlist: &PreparedAllowlist,
+        path_ignores: &[CompiledPathIgnore],
+        ignored_email_hashes: &mut HashSet<[u8; 32]>,
+        candidate_mask: &mut [bool],
+        out: &mut UnitScanOutput,
+    ) -> Result<(), String> {
+        let TextLines {
+            location,
+            lines,
+            base_line,
+            added_set,
+            header_line,
+            skippable_trailers,
+        } = *text;
+        for zero_idx in range {
+            let line_bytes = lines[zero_idx];
             let line_no = base_line + (zero_idx as u32) + 1;
-            if let Some(ref set) = added_set
+            if let Some(set) = added_set
                 && !set.contains(&line_no)
             {
                 continue;
@@ -838,7 +965,7 @@ impl ScanEngine {
                 line_bytes,
                 prev_line,
                 header_line,
-                &lines,
+                lines,
                 zero_idx,
                 inline_allow.as_ref(),
                 skip_trailer_name_email,
@@ -846,7 +973,7 @@ impl ScanEngine {
                 config,
                 allowlist,
                 path_ignores,
-                &mut ignored_email_hashes,
+                ignored_email_hashes,
                 candidate_mask,
                 out,
             )?;
@@ -864,7 +991,7 @@ impl ScanEngine {
                             &decoded,
                             prev_line,
                             header_line,
-                            &lines,
+                            lines,
                             zero_idx,
                             inline_allow.as_ref(),
                             skip_trailer_name_email,
@@ -872,7 +999,7 @@ impl ScanEngine {
                             config,
                             allowlist,
                             path_ignores,
-                            &mut ignored_email_hashes,
+                            ignored_email_hashes,
                             candidate_mask,
                             out,
                         )?;
@@ -880,7 +1007,6 @@ impl ScanEngine {
                 }
             }
         }
-        emit_bulk_emails_if_needed(location, &ignored_email_hashes, config, out);
         Ok(())
     }
 
@@ -2488,6 +2614,93 @@ mod tests {
         assert_eq!(reporter.0[0].verdict, Verdict::HardBlock);
         assert_eq!(reporter.0[1].verdict, Verdict::Ignored);
         assert_eq!(reporter.0[2].verdict, Verdict::Warn);
+    }
+
+    #[test]
+    fn a_large_text_checked_in_parts_keeps_context_across_part_borders() {
+        let mut validators: HashMap<String, Arc<dyn Validator>> = HashMap::new();
+        validators.insert("always_valid".to_string(), Arc::new(AlwaysValidValidator));
+        let rules = vec![Rule {
+            id: "test.ctx_id".to_string(),
+            category: CategoryId::NATIONAL_ID,
+            description: "test".to_string(),
+            prefilter_literals: vec![],
+            pattern: Regex::new(r"ID-[0-9]{4}").unwrap(),
+            validator_id: Some("always_valid".to_string()),
+            context_keywords: vec!["pesel".to_string()],
+            base_verdict: BaseVerdict::ContextRequired,
+            test_cases: RuleTestCases {
+                positive: vec![],
+                negative: vec![],
+            },
+        }];
+        let engine = ScanEngine::new(rules, validators);
+
+        // Lines of 100 bytes, so replacing one keeps the part borders.
+        let pad = |s: &str| format!("{s:<99}");
+        let mut lines: Vec<String> = (0..(PARALLEL_TEXT_BYTES * 3 / 2) / 100)
+            .map(|_| pad("filler"))
+            .collect();
+        let as_bytes: Vec<&[u8]> = lines.iter().map(|l| l.as_bytes()).collect();
+        let borders: Vec<usize> = line_ranges(&as_bytes, PARALLEL_PART_BYTES)
+            .iter()
+            .skip(1)
+            .map(|r| r.start)
+            .collect();
+        assert!(borders.len() >= 4, "{borders:?}");
+        // The CSV header on line 1 is the context of every part; the line
+        // before a border can hide the first line after it.
+        lines[0] = pad("id,pesel");
+        let mut expected = Vec::new();
+        for (i, &b) in borders.iter().enumerate() {
+            if i % 2 == 0 {
+                expected.push((b as u32 + 1, Verdict::HardBlock));
+            } else {
+                lines[b - 1] = pad("// veripii:allow test.ctx_id reason=\"fixture\"");
+                expected.push((b as u32 + 1, Verdict::Ignored));
+            }
+            lines[b] = pad("ID-1234");
+        }
+        let as_bytes: Vec<&[u8]> = lines.iter().map(|l| l.as_bytes()).collect();
+        let after: Vec<usize> = line_ranges(&as_bytes, PARALLEL_PART_BYTES)
+            .iter()
+            .skip(1)
+            .map(|r| r.start)
+            .collect();
+        assert_eq!(after, borders);
+        let content = lines.join("\n").into_bytes();
+        assert!(content.len() >= PARALLEL_TEXT_BYTES);
+
+        let source = VecSource(vec![ScanUnit::Text {
+            location: Location {
+                path: PathBuf::from("big.csv"),
+                line: None,
+                column: None,
+                commit_oid: None,
+                is_binary: false,
+                container: None,
+            },
+            content,
+            added_lines: None,
+            csv_header: None,
+        }]);
+        let mut reporter = VecReporter::default();
+        engine
+            .run(
+                &source,
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut reporter,
+                &ScanConfig::default(),
+            )
+            .unwrap();
+        let mut got: Vec<(u32, Verdict)> = reporter
+            .0
+            .iter()
+            .map(|f| (f.location.line.unwrap(), f.verdict))
+            .collect();
+        got.sort_by_key(|(line, _)| *line);
+        assert_eq!(got, expected);
     }
 
     #[test]
