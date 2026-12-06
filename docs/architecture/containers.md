@@ -2,7 +2,7 @@
 
 [← Architecture](../ARCHITECTURE.md)
 
-Archives, office files, databases and PDF files are opened in memory by `crates/veripii-sources/src/container/`. Nothing is written to disk; names from inside a file are used only as addresses, such as `report.zip!/data.xlsx!/Sheet1:12`. Every limit counts bytes actually read, so headers that lie do not help. Whatever cannot be read becomes a `Skipped` unit with a reason.
+Archives, compressed files, office files, databases, PDF files and e-mail are opened in memory by `crates/veripii-sources/src/container/`. Nothing is written to disk; names from inside a file are used only as addresses, such as `report.zip!/data.xlsx!/Sheet1:12`. Every limit counts bytes actually read, so headers that lie do not help. Whatever cannot be read becomes a `Skipped` unit with a reason.
 
 ## Opening a file
 
@@ -15,7 +15,8 @@ flowchart TD
     BIG -->|"yes"| ART["binary.* finding for the file itself,<br/>when the format is a risky one"]
     ART --> FORMAT{"Format"}
 
-    FORMAT -->|"Zip, Gzip, Tar"| ARCH["Archive entries<br/>ZIP, GZ, TAR,<br/>hidden ZIP data too"]
+    FORMAT -->|"Zip, Gzip, Zstd, Xz, Bzip2, Tar"| ARCH["Archive entries<br/>ZIP, TAR, one compressed file,<br/>hidden ZIP data too"]
+    FORMAT -->|"Email, Mailbox, OutlookMessage"| MAIL["E-mail<br/>subject and body,<br/>attachments as entries"]
     FORMAT -->|"Zip holding OOXML<br/>or OpenDocument"| DOC["Office documents<br/>text, comments, properties,<br/>deleted and hidden text"]
     FORMAT -->|"Sqlite, Parquet"| TAB["Tables<br/>rows under column names,<br/>deleted SQLite rows too"]
     FORMAT -->|"SqliteWal, SqliteJournal"| OLD["Old SQLite pages<br/>rows, each once"]
@@ -23,6 +24,8 @@ flowchart TD
     FORMAT -->|"OtherDatabase"| UNS["Skipped: unsupported"]
 
     ARCH --> ENTRY["Each entry"]
+    MAIL --> ENTRY
+    MAIL --> TEXT
     TAB -->|"blobs and values<br/>that are files"| ENTRY
     ENTRY -.->|"another container,<br/>nesting 3 at most"| FORMAT
     ENTRY -->|"anything else"| PLAIN
@@ -39,6 +42,10 @@ flowchart TD
 ```
 
 Office text that a reader does not see (deleted revisions, hidden runs, hidden sheets) is kept in separate units with `(deleted)` or `(hidden)` in the address (`container/office.rs`). An OLE compound file found inside a container (`Ole`, never a top-level `.doc` or `.xls`) is opened with the `cfb` crate (`container/ole.rs`): an inserted file (`\x01Ole10Native`) or a whole document (`Package`, `CONTENTS`) goes back to the entry step; other streams are skipped as `binary`.
+
+A zstd, xz or bzip2 file is unpacked like a gzip one (`container/mod.rs`): a TAR inside is opened, anything else is one entry named without the extension (`dump.sql.xz!/dump.sql`). All four are found by their first bytes. The xz reader is given at most 256 MB for its dictionary.
+
+E-mail is read in `container/mail.rs`: `.eml` (by its name) and mailboxes (`.mbox`, or any file that starts with a `From ` line and a header field) with the `mail-parser` crate, Outlook `.msg` files with `cfb`. The subject and the text of the body, HTML turned into text, become one unit (`order.eml!/body`, `Inbox!/message-3/body`); attachments go back to the entry step, and attached messages are read the same way, 3 deep at most. Addresses in the header and Outlook recipients are not read, so a sender's name and address are not a finding in every message.
 
 In a ZIP file, the bytes that no listed entry or directory record covers are searched for local entry headers (older copies with the same name, unlisted entries); what is left, when it is text or another container, is read as a piece outside the entries (`container/zip_hidden.rs`). Archive and entry comments become one text unit.
 

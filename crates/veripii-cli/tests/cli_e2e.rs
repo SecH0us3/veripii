@@ -4080,6 +4080,28 @@ mod agent_hooks {
             assert!(reason(&out).contains("cannot open"), "{name}: {out:?}");
         }
 
+        // Compressed files and e-mail are opened and checked by what is
+        // inside them.
+        let card = format!("name,card\nAnna,{PAN}\n");
+        let packed = ruzstd::encoding::compress_to_vec(
+            card.as_bytes(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        let out = read("people.csv.zst", &packed);
+        assert!(denied(&out), "{out:?}");
+        assert!(
+            reason(&out).contains("people.csv.zst!/people.csv"),
+            "{out:?}"
+        );
+        let clean = ruzstd::encoding::compress_to_vec(
+            &b"nothing here\n"[..],
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        assert_eq!(read("notes.txt.zst", &clean), (0, Value::Null));
+        let mail = format!("From: a@example.org\nSubject: order\n\nPlease charge {PAN}.\n");
+        let out = read("order.eml", mail.as_bytes());
+        assert!(reason(&out).contains("order.eml!/body"), "{out:?}");
+
         // A database dump stays denied for what it is.
         let out = read("prod.bin", b"PGDMP\x01\x0e\x00");
         assert!(denied(&out), "{out:?}");

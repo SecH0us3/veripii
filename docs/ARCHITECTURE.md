@@ -17,7 +17,7 @@ flowchart TD
     SERVER --> READ
     CI --> READ
     AGENT --> READ
-    READ --> OPEN["2 Open containers<br/>ZIP, TAR, GZ, Office, SQLite, Parquet, PDF"]
+    READ --> OPEN["2 Open containers<br/>ZIP, TAR, GZ, zstd, xz, bzip2,<br/>Office, SQLite, Parquet, PDF, e-mail"]
     OPEN --> FIND["3 Find candidates<br/>keyword prefilter, then regular expressions"]
     FIND --> CHECK["4 Check each candidate<br/>checksums, context words, allowlists"]
     CHECK -->|"certain"| BLOCK["HARD_BLOCK or BLOCK"]
