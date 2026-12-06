@@ -344,7 +344,7 @@ Tested with Claude Code `2.1.331`. The [MCP server](#mcp-server) works with any 
 ### Codex and Cursor
 
 > [!WARNING]
-> These hooks follow the [Codex](https://learn.chatgpt.com/docs/hooks) and [Cursor](https://cursor.com/docs/hooks) documentation as of December 2026. They have not been tested with a running Codex or Cursor yet.
+> These hooks follow the [Codex](https://learn.chatgpt.com/docs/hooks) and [Cursor](https://cursor.com/docs/hooks) documentation as of December 2026. The installed entries were run with the events these pages describe, but not yet with a running Codex or Cursor.
 
 ```bash
 veripii hook install --agent codex                # .codex/hooks.json; --scope user: $CODEX_HOME or ~/.codex/hooks.json
@@ -362,8 +362,9 @@ The checks are those of the Claude Code hook. What each agent lets a hook do dif
 | A command, a file edit (`apply_patch` in Codex) or an MCP call | the arguments; the call is denied | the arguments, and project files the command names (`cat users.csv`); the call is denied |
 | A tool returns output | **the whole output** is replaced with the reason, because Codex cannot replace single lines | only MCP output: lines are hidden. Command output cannot be changed, so it is checked only through the files the command names |
 
-* **Codex** runs a new or changed hook only after you trust it: open Codex and review it with `/hooks`. Until then nothing is checked. A Codex hook that answers in a way Codex does not support is ignored and the action goes ahead, so `veripii` writes only documented fields. Files that are allowed but not checked (pictures, binary files) pass without a warning, because Codex has no place to show one.
+* **Codex** runs a new or changed hook only after you trust it: open Codex and review it with `/hooks`. Until then nothing is checked. Project hooks (`.codex/hooks.json`) are read only in a project you trust. Codex documents no setting that blocks when the hook crashes, times out or cannot be started. A Codex hook that answers in a way Codex does not support is ignored and the action goes ahead, so `veripii` writes only documented fields. Files that are allowed but not checked (pictures, binary files) pass without a warning, because Codex has no place to show one.
 * **Cursor** entries use `"failClosed": true`, so a crash or timeout of the hook blocks the prompt, read or call. In early 2026 Cursor users [reported](https://forum.cursor.com/) that a denied file read was still carried out; add sensitive files to `.cursorignore` as well. A command that reads a file without naming it (`cat $(ls *.csv)`, a script) is not caught.
+* **Cursor CLI** (`cursor-agent`): according to Cursor staff on the [forum](https://forum.cursor.com/t/cursor-cli-2026-11-05-macos-user-level-cursor-hooks-json-is-never-loaded-project-level-cursor-hooks-json-works/177989) (November 2026), the non-interactive mode (`-p`) does not run `beforeSubmitPrompt`, so prompts are not checked there; file reads and tool calls still go through `preToolUse`. Users also reported that the CLI does not load `~/.cursor/hooks.json`: install with the project scope for the CLI.
 
 ## MCP Server
 
