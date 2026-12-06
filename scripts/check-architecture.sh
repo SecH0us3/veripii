@@ -53,11 +53,11 @@ check containers.md "container format" "$formats"
 units="$(variants "$root/crates/veripii-core/src/model.rs" ScanUnit)"
 check scan-pipeline.md "scan unit kind" "$units"
 
-main="$root/crates/veripii-cli/src/main.rs"
-commands="$(variants "$main" Commands | kebab)"
+cli="$root/crates/veripii-cli/src/cli.rs"
+commands="$(variants "$cli" Commands | kebab)"
 check entry-points.md "command" "$commands"
 
-targets="$(variants "$main" ScanTarget | kebab)"
+targets="$(variants "$cli" ScanTarget | kebab)"
 check entry-points.md "scan subcommand" "$targets"
 
 if [ "$missing" -ne 0 ]; then
