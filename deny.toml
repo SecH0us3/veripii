@@ -18,6 +18,8 @@ confidence-threshold = 0.8
 # (pulled in by `parquet` through `ahash`); none of it is in the binary.
 exceptions = [
     { crate = "tiny-keccak", allow = ["CC0-1.0"] },
+    # Mozilla's root certificates as data, in the veripii-net build only.
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
 ]
 
 [bans]

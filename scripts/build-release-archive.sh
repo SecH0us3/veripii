@@ -12,6 +12,19 @@ if [ "$#" -gt 0 ]; then
   exit 2
 fi
 
+# VARIANT=net packages the veripii-net build (`--features net`) as
+# veripii-net-<version>-<target> with the binary veripii-net. With
+# --package-only it expects target/<target>/release/veripii-net.
+VARIANT="${VARIANT:-}"
+case "${VARIANT}" in
+  "") NAME="veripii"; FEATURES="" ;;
+  net) NAME="veripii-net"; FEATURES="--features net" ;;
+  *)
+    echo "Unsupported VARIANT: ${VARIANT} (expected empty or net)" >&2
+    exit 2
+    ;;
+esac
+
 : "${TARGET:?TARGET is required}"
 : "${VERSION_TAG:?VERSION_TAG is required}"
 
@@ -23,25 +36,30 @@ if [ -z "${ARCHIVE_FORMAT:-}" ]; then
 fi
 
 case "${ARCHIVE_FORMAT}" in
-  tar.gz) BIN_NAME="veripii" ;;
-  zip) BIN_NAME="veripii.exe" ;;
+  tar.gz) EXE="" ;;
+  zip) EXE=".exe" ;;
   *)
     echo "Unsupported ARCHIVE_FORMAT: ${ARCHIVE_FORMAT} (expected tar.gz or zip)" >&2
     exit 2
     ;;
 esac
 
-if [ "${PACKAGE_ONLY}" -eq 0 ]; then
-  cargo build --release --locked --target "${TARGET}" --bin veripii
-fi
-
+BIN_NAME="${NAME}${EXE}"
 BIN_PATH="target/${TARGET}/release/${BIN_NAME}"
+
+if [ "${PACKAGE_ONLY}" -eq 0 ]; then
+  # shellcheck disable=SC2086 # FEATURES is empty or one flag and its value
+  cargo build --release --locked --target "${TARGET}" --bin veripii ${FEATURES}
+  if [ "${NAME}" != "veripii" ]; then
+    cp "target/${TARGET}/release/veripii${EXE}" "${BIN_PATH}"
+  fi
+fi
 if [ ! -f "${BIN_PATH}" ]; then
   echo "Expected built binary not found: ${BIN_PATH}" >&2
   exit 2
 fi
 
-PKG_DIR="veripii-${VERSION_TAG}-${TARGET}"
+PKG_DIR="${NAME}-${VERSION_TAG}-${TARGET}"
 STAGE_DIR="stage/${PKG_DIR}"
 rm -rf "${STAGE_DIR}"
 mkdir -p "${STAGE_DIR}" dist

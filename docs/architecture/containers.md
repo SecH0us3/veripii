@@ -64,7 +64,7 @@ Other reasons: `encrypted`, `corrupt`, `unsupported`, `parser_panic`, `binary` (
 
 ## Container images
 
-`veripii scan image --input` reads an image saved to a file (`ImageSource`, `crates/veripii-sources/src/image.rs`): a `docker save` or `podman save` archive, or an OCI image layout as a tar or a folder. A registry reference is refused with exit code `2`: downloading belongs to a separate `veripii-net` build, so the default binary has no network code.
+`veripii scan image --input` reads an image saved to a file (`ImageSource`, `crates/veripii-sources/src/image.rs`): a `docker save` or `podman save` archive, or an OCI image layout as a tar or a folder. In the default binary a registry reference is refused with exit code `2`; the `veripii-net` build downloads it first (see [Images from a registry](#images-from-a-registry)).
 
 ```mermaid
 flowchart TD
@@ -86,8 +86,52 @@ flowchart TD
 - A layer is from the base when its `diff_id` is the `diff_id` of a layer of any `--base-image`, for any of its platforms. With `--base-image`, the summary gets `base_image` (layers of the image, layers left out) through `Source::summarize`; when no layer matched, a warning goes to stderr before the scan.
 - Addresses: `app.tar!/<12 characters of the layer digest>/etc/app.conf`, with ` (deleted)` or ` (replaced)` when a later layer removes or overwrites the file. Files inside a document or archive go on as usual: `…/report.docx!/word/document.xml`.
 - A file over 10 MB is `limit_size`; a binary file is `binary` after reading its first 8 KB. Symbolic links, devices and whiteout markers are not read. At most 1,000,000 files per image (`limit_entries`).
+- Layers of `--base-image` are neither checked nor read, so they may be missing from the image folder.
 - Archives and databases inside an image are opened, but the `binary.*` rules, which flag such files in a repository, do not apply.
 - Names and email addresses in the folders of installed software (`share/doc`, `share/licenses`, `share/man`, `usr/include`, `lib/gcc`, package databases of apk, dpkg, rpm and pacman, Python `.dist-info`) are not reported. The rule applies to any path inside an archive or image (`builtin_system_file`); cards, documents and secrets are still found there.
+
+## Images from a registry
+
+`veripii-net scan image <reference>` (`crates/veripii-net/`, the `veripii-net` build only) downloads the image, then hands the folder to `ImageSource` with the reference as the name in addresses: `ghcr.io/org/app@sha256:…!/<layer>/<path>`. This is the only network boundary in `veripii`.
+
+```mermaid
+sequenceDiagram
+    participant N as NetImageSource
+    participant R as Registry
+    participant T as Token service
+    participant C as Blob host (CDN)
+    participant I as ImageSource
+
+    N->>R: GET /v2/repo/manifests/tag
+    R-->>N: 401 WWW-Authenticate Bearer realm, service
+    N->>T: GET realm with scope repository:repo:pull<br/>Basic login if one is configured, HTTPS only
+    T-->>N: token, kept in wiped memory
+    N->>R: manifests with the token: index, then one platform
+    N->>R: settings and layers with the token
+    R-->>N: 307 to another host
+    N->>C: GET without the token
+    C-->>N: blob, size and sha256 checked while written
+    Note over N: temporary OCI layout,<br/>layers of --base-image not downloaded
+    N->>I: the folder, named reference@sha256
+    I-->>N: scan units as for --input
+    Note over N: folder removed when the scan ends
+```
+
+- References follow Docker's rules: `alpine` is `docker.io/library/alpine:latest`, reached at `registry-1.docker.io`. Only `sha256` digests are read; a reference with a digest must match the manifest.
+- HTTPS with rustls (`ring`) and built-in Mozilla roots; plain HTTP only for a registry on `localhost` or `127.0.0.0/8`, which also skips the proxy. `HTTPS_PROXY` and `NO_PROXY` apply otherwise.
+- Redirects are followed by `veripii-net` (at most 5): the `Authorization` header goes only to the registry's own origin and never again once a redirect left it; HTTPS to HTTP is refused. The token service must be HTTPS too.
+- Credentials (`crates/veripii-net/src/auth.rs`): docker `config.json` (`auths`, then `credHelpers` or `credsStore`, run as `docker-credential-<name> get`), `GITHUB_TOKEN` for `ghcr.io`, `CI_REGISTRY_USER` and `CI_REGISTRY_PASSWORD` or `CI_JOB_TOKEN` for `CI_REGISTRY`. Never from arguments. Messages name the source, never the value.
+- A token that runs out during a long download is asked for again, once per request.
+
+| Limit | Value |
+| :--- | :--- |
+| Manifest or index | 4 MB |
+| Image settings | 16 MB |
+| Token answer, `config.json`, credential helper answer | 1 MB |
+| Layers per image | 1,000 |
+| Platforms read from an index | 256 |
+| Layers downloaded per image, all together | 16 GB |
+| Connect, first byte, each read | 30 s, 120 s, 120 s |
 
 ## The PDF child process
 

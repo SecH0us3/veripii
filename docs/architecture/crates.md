@@ -2,7 +2,7 @@
 
 [← Architecture](../ARCHITECTURE.md)
 
-The workspace has seven crates. `veripii-core` defines the shared types and the scan engine; everything else plugs into it through traits. Only `veripii-cli` knows all of them.
+The workspace has eight crates. `veripii-core` defines the shared types and the scan engine; everything else plugs into it through traits. Only `veripii-cli` knows all of them. `veripii-net` is linked only into the `veripii-net` build (Cargo feature `net` of `veripii-cli`); the default binary does not depend on it.
 
 ```mermaid
 flowchart TD
@@ -13,8 +13,11 @@ flowchart TD
     REPORTERS["veripii-reporters<br/>report formats, progress"]
     VALIDATORS["veripii-validators<br/>checksums and test values"]
     CORE["veripii-core<br/>ScanUnit, ScanEngine, SensitiveText, traits"]
+    NET["veripii-net<br/>registry downloads,<br/>veripii-net build only"]
 
     CLI --> SOURCES
+    CLI -. "feature net" .-> NET
+    NET --> SOURCES
     CLI --> RULES
     CLI --> AI
     CLI --> REPORTERS
@@ -25,10 +28,12 @@ flowchart TD
     VALIDATORS --> CORE
 
     classDef hub stroke:#1f6feb,stroke-width:3px
+    classDef optional stroke:#8c959f,stroke-dasharray:4 3
     class CORE hub
+    class NET optional
 ```
 
-Not drawn, to keep the picture readable: `veripii-cli` also uses `veripii-core` and `veripii-validators` directly, `veripii-rules` uses `veripii-core`, and `veripii-core` uses `veripii-rules` and `veripii-validators` in its tests and benchmarks only.
+Not drawn, to keep the picture readable: `veripii-cli` also uses `veripii-core` and `veripii-validators` directly, `veripii-net` uses `veripii-core`, `veripii-rules` uses `veripii-core`, and `veripii-core` uses `veripii-rules` and `veripii-validators` in its tests and benchmarks only.
 
 | Crate | Holds | Main parts |
 | :--- | :--- | :--- |
@@ -38,6 +43,7 @@ Not drawn, to keep the picture readable: `veripii-cli` also uses `veripii-core` 
 | `veripii-validators` | Checks that regular expressions cannot do | Luhn, IBAN, national ID checksums by country, contacts, device identifiers, person names, known test values |
 | `veripii-ai` | The `--ai` second pass | `decision_model.rs` (weighted features, no neural network), `guard.rs` (cache, call budget, timeout), `sanitize.rs` (cleans the context it scores), `bundle.rs` (`veripii models verify` and `pack`) |
 | `veripii-reporters` | Output | `human`, `json`, `jsonl`, `sarif`, `markdown`, `html`, `github`, `gitlab-codequality`, extra `--report` files, progress on stderr |
+| `veripii-net` | `scan image <reference>` in the `veripii-net` build | `reference.rs` (Docker reference rules), `auth.rs` (docker `config.json` and credential helpers, `GITHUB_TOKEN`, GitLab CI variables, the `WWW-Authenticate` challenge), `client.rs` (token flow, redirects without the token), `pull.rs` (manifest, platform, digest-checked blobs into a temporary OCI layout), `NetImageSource` |
 | `veripii-cli` | The `veripii` binary | Argument parsing, configuration, exit codes, `hook` for AI agents, the PDF reader entry (`__pdf-worker`) |
 
 ## Notable dependencies
@@ -48,5 +54,8 @@ Not drawn, to keep the picture readable: `veripii-cli` also uses `veripii-core` 
 | Containers | `zip`, `tar`, `flate2`, `quick-xml`, `parquet` (feature `parquet`), `hayro-interpret` (feature `pdf`); SQLite is read by our own parser |
 | Hashing and wiping | `blake3` (fingerprints), `zeroize` |
 | Git | none: the `git` command is run as a child process |
+| Network (`veripii-net` only) | `ureq` (blocking HTTP, redirects off), `rustls` with `ring` (no OpenSSL), `webpki-roots` (Mozilla root certificates in the binary) |
 
 `parquet` and `pdf` are Cargo features, on by default. Without them those files are skipped as `unsupported`.
+
+`net` is a Cargo feature of `veripii-cli`, off by default. `cargo build --features net` gives the `veripii-net` build, released as `veripii-net-<version>-<target>` archives. CI checks with `cargo tree` that the default build has none of the network crates.

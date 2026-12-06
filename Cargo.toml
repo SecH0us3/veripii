@@ -8,6 +8,7 @@ members = [
     "crates/veripii-ai",
     "crates/veripii-reporters",
     "crates/veripii-cli",
+    "crates/veripii-net",
 ]
 
 [workspace.package]
@@ -62,6 +63,7 @@ veripii-rules = { version = "0.4.0", path = "crates/veripii-rules" }
 veripii-sources = { version = "0.4.0", path = "crates/veripii-sources", default-features = false }
 veripii-ai = { version = "0.4.0", path = "crates/veripii-ai" }
 veripii-reporters = { version = "0.4.0", path = "crates/veripii-reporters" }
+veripii-net = { version = "0.4.0", path = "crates/veripii-net" }
 
 [profile.dev.package."*"]
 opt-level = 2

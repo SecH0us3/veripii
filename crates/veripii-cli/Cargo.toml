@@ -17,6 +17,9 @@ default = ["parquet", "pdf"]
 parquet = ["veripii-sources/parquet"]
 # Reads text from PDF files. Off: they are skipped as `unsupported`.
 pdf = ["veripii-sources/pdf"]
+# The veripii-net build: `scan image <reference>` downloads images from a
+# registry. Off by default, so the default binary has no network code.
+net = ["dep:veripii-net"]
 
 [dependencies]
 clap.workspace = true
@@ -27,6 +30,7 @@ veripii-reporters.workspace = true
 veripii-rules.workspace = true
 veripii-sources.workspace = true
 veripii-validators.workspace = true
+veripii-net = { workspace = true, optional = true }
 serde_json.workspace = true
 toml.workspace = true
 

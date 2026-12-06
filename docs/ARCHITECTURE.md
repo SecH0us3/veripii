@@ -13,7 +13,7 @@ flowchart TD
     CI["CI<br/>GitHub Action, GitLab job"]
     AGENT["AI coding agent<br/>Claude Code, Codex, Cursor hooks,<br/>MCP server"]
 
-    DEV --> READ["1 Read<br/>files, Git commits and history, stdin"]
+    DEV --> READ["1 Read<br/>files, Git commits and history, stdin,<br/>container images"]
     SERVER --> READ
     CI --> READ
     AGENT --> READ
@@ -39,7 +39,7 @@ flowchart TD
     class IGNORED quiet
 ```
 
-1. **Read.** A source turns its input into scan units: lines of a file, lines added by a commit, a commit message. Nothing is sent over the network.
+1. **Read.** A source turns its input into scan units: lines of a file, lines added by a commit, a commit message, a file in an image layer. The `veripii` binary has no network code; only the separate `veripii-net` build downloads an image from a registry, and only for `scan image <reference>`. Nothing else is ever sent over the network.
 2. **Open containers.** Archives, office files, databases and PDF files are opened in memory, under limits. What cannot be read is reported as *skipped*, never as clean.
 3. **Find candidates.** A fast keyword search picks the rules worth running on a line; only those regular expressions run.
 4. **Check.** Checksums (Luhn, IBAN, national IDs), words around the value, the CSV header, inline `veripii:allow`, allowlists and known test values decide the verdict.
@@ -50,9 +50,9 @@ flowchart TD
 
 | Page | What it shows |
 | :--- | :--- |
-| [Crates](architecture/crates.md) | The seven crates, what each holds, how they depend on each other |
+| [Crates](architecture/crates.md) | The eight crates, what each holds, how they depend on each other, the `veripii-net` build |
 | [Scan pipeline](architecture/scan-pipeline.md) | From a source to a verdict: scan units, the per-line checks, the second pass, reports and exit codes |
-| [Containers](architecture/containers.md) | How archives, office files, databases and PDF files are opened; limits and skip reasons; the PDF child process |
+| [Containers](architecture/containers.md) | How archives, office files, databases, PDF files and container images are opened; image downloads in `veripii-net`; limits and skip reasons; the PDF child process |
 | [Entry points](architecture/entry-points.md) | Commands, Git hooks, CI templates, the agent hook, the MCP server, and which source each one uses |
 | [Data safety](architecture/data-safety.md) | Where raw values live, how they are wiped, what reaches reports, logs and the agent |
 

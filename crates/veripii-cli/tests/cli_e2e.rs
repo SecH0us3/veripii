@@ -6272,6 +6272,7 @@ mod container_images {
         assert!(!stderr.contains("base-image"), "{stderr}");
     }
 
+    #[cfg(not(feature = "net"))]
     #[test]
     fn a_registry_reference_needs_a_saved_file() {
         let out = veripii_cmd()
@@ -6284,5 +6285,121 @@ mod container_images {
             stderr.contains("docker save") && stderr.contains("--input"),
             "{stderr}"
         );
+    }
+}
+
+#[cfg(feature = "net")]
+#[path = "../../veripii-net/tests/support/mock.rs"]
+mod registry_mock;
+
+/// `scan image <reference>` in the veripii-net build, against a registry in
+/// this process (`cargo test -p veripii-cli --features net`).
+#[cfg(feature = "net")]
+mod registry_images {
+    use std::process::{Command, Output};
+
+    use serde_json::Value;
+    use tempfile::tempdir;
+
+    use super::containers::PAN;
+    use super::registry_mock::{Login, Registry, digest_of, tar_of};
+    use super::veripii_cmd;
+
+    const PASSWORD: &str = "mock-registry-password";
+
+    /// No credentials from this machine: an empty docker config, no CI.
+    fn run(args: &[&str], env: &[(&str, &str)]) -> Output {
+        let config = tempdir().unwrap();
+        let mut cmd: Command = veripii_cmd();
+        cmd.env("DOCKER_CONFIG", config.path())
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("CI_REGISTRY")
+            .env_remove("CI_REGISTRY_USER")
+            .env_remove("CI_REGISTRY_PASSWORD")
+            .env_remove("CI_JOB_TOKEN");
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        cmd.args(args).output().unwrap()
+    }
+
+    fn image(registry: &Registry) -> String {
+        let card = format!("card {PAN}\n");
+        let one = tar_of(&[("app/secret.txt", card.as_bytes())]);
+        let two = tar_of(&[("app/.wh.secret.txt", b"")]);
+        let image = registry.put_image("1.0", "amd64", &[one, two]);
+        digest_of(&image.layers[0])[7..19].to_string()
+    }
+
+    #[test]
+    fn a_card_deleted_in_a_registry_image_is_found() {
+        let registry = Registry::start(Login::AnonymousToken, true);
+        let layer = image(&registry);
+        let reference = format!("{}/test/app:1.0", registry.host);
+        let out = run(&["--format", "json", "scan", "image", &reference], &[]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains(PAN), "card leaked");
+        assert_eq!(out.status.code(), Some(1), "{stdout}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let finding = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["rule_id"] == "pci.pan")
+            .expect("a card finding");
+        let path = finding["location"]["path"].as_str().unwrap();
+        let prefix = format!("{}/test/app@sha256:", registry.host);
+        assert!(path.starts_with(&prefix), "{path}");
+        assert!(
+            path.ends_with(&format!("!/{layer}/app/secret.txt (deleted)")),
+            "{path}"
+        );
+    }
+
+    #[test]
+    fn gitlab_ci_credentials_are_used_and_never_printed() {
+        let registry = Registry::start(Login::Token("gitlab-ci-token", PASSWORD), true);
+        image(&registry);
+        let reference = format!("{}/test/app:1.0", registry.host);
+        let args = ["scan", "image", reference.as_str()];
+
+        let wrong = run(
+            &args,
+            &[
+                ("CI_REGISTRY", &registry.host),
+                ("CI_REGISTRY_USER", "gitlab-ci-token"),
+                ("CI_REGISTRY_PASSWORD", "wrong-password-value"),
+            ],
+        );
+        assert_eq!(wrong.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&wrong.stderr);
+        assert!(stderr.contains("CI_REGISTRY_USER"), "{stderr}");
+        assert!(!stderr.contains("wrong-password-value"), "{stderr}");
+        assert!(!String::from_utf8_lossy(&wrong.stdout).contains("wrong-password-value"));
+
+        let right = run(
+            &args,
+            &[("CI_REGISTRY", &registry.host), ("CI_JOB_TOKEN", PASSWORD)],
+        );
+        assert_eq!(right.status.code(), Some(1), "{right:?}");
+        for stream in [&right.stdout, &right.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            assert!(!text.contains(PASSWORD) && !text.contains(PAN), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_unreachable_registry_is_an_error() {
+        // Port 9 (discard) on this machine: nothing listens there.
+        let out = run(&["scan", "image", "127.0.0.1:9/test/app:1"], &[]);
+        assert_eq!(out.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("cannot reach 127.0.0.1:9"), "{stderr}");
+    }
+
+    #[test]
+    fn the_version_names_the_build() {
+        let out = run(&["--version"], &[]);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("(veripii-net)"));
     }
 }

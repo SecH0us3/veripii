@@ -696,6 +696,21 @@ if command -v pwsh >/dev/null 2>&1 || command -v powershell.exe >/dev/null 2>&1 
     (cd "${PKG_WORK}/dist" && shasum -a 256 -c "${ZIP_NAME}.sha256" >/dev/null) || fail "build-release-archive: zip shasum check failed"
   fi
 fi
+printf '#!/usr/bin/env bash\necho "veripii test (veripii-net)"\n' > "${PKG_WORK}/target/x86_64-unknown-linux-gnu/release/veripii-net"
+(
+  cd "${PKG_WORK}"
+  TARGET="x86_64-unknown-linux-gnu" VERSION_TAG="v0.2.0-rc.2" ARCHIVE_FORMAT="tar.gz" VARIANT="net" \
+    bash "${BUILD_PKG_SCRIPT}" --package-only
+)
+NET_NAME="veripii-net-v0.2.0-rc.2-x86_64-unknown-linux-gnu"
+tar -tzf "${PKG_WORK}/dist/${NET_NAME}.tar.gz" | grep -qx "${NET_NAME}/veripii-net" \
+  || fail "build-release-archive: the net archive must hold veripii-net"
+grep -Eq "^[0-9a-f]{64}  ${NET_NAME//./\\.}\\.tar\\.gz$" "${PKG_WORK}/dist/${NET_NAME}.tar.gz.sha256" \
+  || fail "build-release-archive: invalid net sha256 line"
+if (cd "${PKG_WORK}" && TARGET="x86_64-unknown-linux-gnu" VERSION_TAG="v1" VARIANT="bogus" \
+  bash "${BUILD_PKG_SCRIPT}" --package-only >/dev/null 2>&1); then
+  fail "build-release-archive: an unknown VARIANT must be refused"
+fi
 pass "build-release-archive: packages tar.gz/zip with verified SHA-256 format"
 
 # --- Stage 3 Action, Summary, GitLab Template, and PR Comment Tests ---
