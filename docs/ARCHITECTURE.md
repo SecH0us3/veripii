@@ -13,7 +13,7 @@ flowchart TD
     CI["CI<br/>GitHub Action, GitLab job"]
     AGENT["AI coding agent<br/>Claude Code, Codex, Cursor hooks,<br/>MCP server"]
 
-    DEV --> READ["1 Read<br/>files, Git commits and history, stdin"]
+    DEV --> READ["1 Read<br/>files, Git commits and history,<br/>saved container images, stdin"]
     SERVER --> READ
     CI --> READ
     AGENT --> READ

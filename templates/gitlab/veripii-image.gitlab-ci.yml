@@ -1,0 +1,92 @@
+# Scans a container image that an earlier job saved to a file and kept as an
+# artifact. The scan reads the file only: no Docker daemon, no registry access.
+#
+#   build_image:
+#     stage: build
+#     script:
+#       - docker build -t app:ci .
+#       - docker save -o image.tar app:ci   # or: podman save, skopeo copy ... docker-archive:image.tar
+#     artifacts:
+#       paths: [image.tar]
+#       expire_in: 1 day
+#
+# Jobs in later stages receive the artifacts of earlier stages, so this job finds
+# image.tar in its working directory. Give it the same `rules` as the build job,
+# and `needs: [build_image]` to start right after it.
+veripii_image_scan:
+  stage: test
+  # Needs a release with `scan image` (newer than v0.4.0).
+  # Same image and verified install as veripii.gitlab-ci.yml.
+  image:
+    name: alpine/git:v2.47.2@sha256:062a01ad7a0eb17cff382bc5e26086b4d710e56dfdfdf001109a49b6d9bd378c
+    entrypoint: [""]
+  variables:
+    GIT_DEPTH: "1"
+    VERIPII_VERSION: "v0.4.0"
+    COSIGN_VERSION: "v2.5.0"
+    COSIGN_SHA256: "1f6c194dd0891eb345b436bb71ff9f996768355f5e0ce02dde88567029ac2188"
+    # Saved image (docker save, podman save) or OCI image layout (tar or folder).
+    VERIPII_IMAGE_INPUT: "image.tar"
+    # Saved base images whose layers are not scanned, separated by spaces.
+    VERIPII_BASE_IMAGES: ""
+    # Platform of a multi-platform image, as os/arch[/variant]; empty reads the first.
+    VERIPII_PLATFORM: ""
+  before_script:
+    - apk add --no-cache curl tar
+    - |
+      set -eu
+      curl -sSfL -o /tmp/cosign "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
+      echo "${COSIGN_SHA256}  /tmp/cosign" | sha256sum -c -
+      install -m 0755 /tmp/cosign /usr/local/bin/cosign
+      rm -f /tmp/cosign
+
+      PKG="veripii-${VERIPII_VERSION}-x86_64-unknown-linux-musl"
+      ARCHIVE="${PKG}.tar.gz"
+      BASE_URL="https://github.com/SecH0us3/veripii/releases/download/${VERIPII_VERSION}"
+      curl -sSfL -o SHA256SUMS.txt "${BASE_URL}/SHA256SUMS.txt"
+      curl -sSfL -o SHA256SUMS.txt.sigstore.json "${BASE_URL}/SHA256SUMS.txt.sigstore.json"
+      cosign verify-blob \
+        --bundle SHA256SUMS.txt.sigstore.json \
+        --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+        --certificate-identity "https://github.com/SecH0us3/veripii/.github/workflows/release.yml@refs/tags/${VERIPII_VERSION}" \
+        SHA256SUMS.txt
+
+      EXPECTED_SHA="$(awk -v f="${ARCHIVE}" 'NF >= 2 && $2 == f { print $1; exit }' SHA256SUMS.txt)"
+      if [ -z "${EXPECTED_SHA}" ]; then
+        echo "Missing checksum for ${ARCHIVE} in SHA256SUMS.txt" >&2
+        exit 2
+      fi
+      curl -sSfL -o "${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
+      echo "${EXPECTED_SHA}  ${ARCHIVE}" | sha256sum -c -
+      tar -xzf "${ARCHIVE}"
+      install -m 0755 "${PKG}/veripii" /usr/local/bin/veripii
+  script:
+    # Keep veripii-image.sarif as a regular job artifact (reports:sarif requires GitLab Ultimate 18.11+).
+    - |
+      set -eu
+      if ! veripii scan --help | grep -Eq '^[[:space:]]+image[[:space:]]'; then
+        echo "veripii ${VERIPII_VERSION} cannot scan images; set VERIPII_VERSION to a newer release" >&2
+        exit 2
+      fi
+      if [ ! -e "${VERIPII_IMAGE_INPUT}" ]; then
+        echo "Image '${VERIPII_IMAGE_INPUT}' not found; save it in an earlier job and keep it as an artifact" >&2
+        exit 2
+      fi
+      # --flag=value keeps a path that starts with '-' from being read as a flag.
+      set -- "--input=${VERIPII_IMAGE_INPUT}"
+      set -f
+      for base in ${VERIPII_BASE_IMAGES}; do
+        set -- "$@" "--base-image=${base}"
+      done
+      set +f
+      if [ -n "${VERIPII_PLATFORM}" ]; then
+        set -- "$@" "--platform=${VERIPII_PLATFORM}"
+      fi
+      veripii --ai --warn-exit-code --format sarif scan image "$@" > veripii-image.sarif
+  allow_failure:
+    exit_codes:
+      - 3
+  artifacts:
+    when: always
+    paths:
+      - veripii-image.sarif

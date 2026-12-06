@@ -28,11 +28,9 @@ INPUT_WARN_EXIT_CODE="${INPUT_WARN_EXIT_CODE:-false}"
 INPUT_SARIF_FILE="${INPUT_SARIF_FILE:-veripii.sarif}"
 INPUT_COMMENT_PR="${INPUT_COMMENT_PR:-false}"
 
-if [ "$#" -gt 0 ]; then
-  SCAN_ARGS=("$@")
-else
-  SCAN_ARGS=("scan" "ci")
-fi
+INPUT_IMAGE="${INPUT_IMAGE:-}"
+INPUT_BASE_IMAGE="${INPUT_BASE_IMAGE:-}"
+INPUT_PLATFORM="${INPUT_PLATFORM:-}"
 
 NEEDS_GITHUB_FMT=0
 NEEDS_CQ_FMT=0
@@ -55,6 +53,86 @@ write_outputs() {
     } >> "${GITHUB_OUTPUT}"
   fi
 }
+
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "${s}"
+}
+
+# An absolute path goes to a Windows binary in Windows form (/d/a/x -> D:\a\x);
+# relative paths work as given everywhere.
+native_path() {
+  case "$1" in
+    /*)
+      if command -v cygpath >/dev/null 2>&1; then
+        cygpath -w "$1"
+        return
+      fi
+      ;;
+  esac
+  printf '%s' "$1"
+}
+
+# Fails the step with exit code 2 (written to the outputs) and the given message.
+config_error() {
+  echo "Error: $*" >&2
+  write_outputs 2 "" "" ""
+  exit 0
+}
+
+# Arguments after the script name replace the scan command (used by tests and
+# verify-release.yml). Otherwise the Action scans the image named by the `image`
+# input, or the pull request range with `scan ci`.
+if [ "$#" -gt 0 ]; then
+  SCAN_ARGS=("$@")
+else
+  INPUT_IMAGE="$(trim "${INPUT_IMAGE}")"
+  INPUT_PLATFORM="$(trim "${INPUT_PLATFORM}")"
+  BASE_IMAGES=()
+  if [ -n "${INPUT_BASE_IMAGE}" ]; then
+    while IFS= read -r line || [ -n "${line}" ]; do
+      line="$(trim "${line%$'\r'}")"
+      [ -n "${line}" ] && BASE_IMAGES+=("${line}")
+    done <<< "${INPUT_BASE_IMAGE}"
+  fi
+
+  if [ -z "${INPUT_IMAGE}" ]; then
+    if [ "${#BASE_IMAGES[@]}" -gt 0 ] || [ -n "${INPUT_PLATFORM}" ]; then
+      config_error "'base-image' and 'platform' apply only with the 'image' input."
+    fi
+    SCAN_ARGS=("scan" "ci")
+  else
+    case "${INPUT_IMAGE}${INPUT_PLATFORM}" in
+      *$'\n'*|*$'\r'*) config_error "'image' and 'platform' must be a single line." ;;
+    esac
+    [ -e "${INPUT_IMAGE}" ] \
+      || config_error "image '${INPUT_IMAGE}' not found. Save it first, for example: docker save -o image.tar <name>"
+    for base in "${BASE_IMAGES[@]+"${BASE_IMAGES[@]}"}"; do
+      case "${base}" in
+        *$'\r'*) config_error "'base-image' lines must not contain a carriage return." ;;
+      esac
+      [ -e "${base}" ] || config_error "base image '${base}' not found."
+    done
+
+    # Releases up to v0.4.0 have no `scan image`; stop with a clear message
+    # instead of letting `scan` read "image" as a path.
+    SCAN_HELP="$("${VERIPII_BIN}" scan --help 2>&1 | tr -d '\r' || true)"
+    if ! printf '%s\n' "${SCAN_HELP}" | grep -Eq '^[[:space:]]+image[[:space:]]'; then
+      config_error "selected veripii binary does not support 'scan image'. Set the Action 'version' to a release with it."
+    fi
+
+    # `--flag=value` keeps a value that starts with '-' from being read as a flag.
+    SCAN_ARGS=("scan" "image" "--input=$(native_path "${INPUT_IMAGE}")")
+    for base in "${BASE_IMAGES[@]+"${BASE_IMAGES[@]}"}"; do
+      SCAN_ARGS+=("--base-image=$(native_path "${base}")")
+    done
+    if [ -n "${INPUT_PLATFORM}" ]; then
+      SCAN_ARGS+=("--platform=${INPUT_PLATFORM}")
+    fi
+  fi
+fi
 
 # Only probe capabilities when Stage 3 features are requested so legacy binaries
 # (e.g. v0.1.0) with default or legacy formats continue behaving identically.
