@@ -36,7 +36,9 @@ const QUEUE: usize = 32;
 
 pub struct ImageSource {
     input: PathBuf,
+    name: Option<PathBuf>,
     base_images: Vec<PathBuf>,
+    base_layers: HashSet<String>,
     platform: Option<String>,
     extract_containers: bool,
 }
@@ -45,15 +47,31 @@ impl ImageSource {
     pub fn new(input: PathBuf) -> Self {
         Self {
             input,
+            name: None,
             base_images: Vec::new(),
+            base_layers: HashSet::new(),
             platform: None,
             extract_containers: true,
         }
     }
 
+    /// How addresses name the image instead of the input path, such as
+    /// `ghcr.io/org/app@sha256:…` for an image downloaded to a folder.
+    pub fn with_name(mut self, name: PathBuf) -> Self {
+        self.name = Some(name);
+        self
+    }
+
     /// Images whose layers are left out: the image was built on them.
     pub fn with_base_images(mut self, base_images: Vec<PathBuf>) -> Self {
         self.base_images = base_images;
+        self
+    }
+
+    /// Layers left out, by the digest of the unpacked layer (`diff_id`).
+    /// They are neither checked nor read, so they may be missing.
+    pub fn with_base_layers(mut self, base_layers: HashSet<String>) -> Self {
+        self.base_layers = base_layers;
         self
     }
 
@@ -80,17 +98,13 @@ impl Source for ImageSource {
         let fail = |e: String| SourceError::Config(e);
         let store = Store::open(&self.input).map_err(fail)?;
         let wanted = images(&store, self.platform.as_deref()).map_err(fail)?;
-        let mut base = HashSet::new();
+        let mut base = self.base_layers.clone();
         for path in &self.base_images {
-            let store = Store::open(path).map_err(fail)?;
-            // Every platform of the base: its layers are shared by digest.
-            for image in all_images(&store).map_err(fail)? {
-                base.extend(image.layers.into_iter().filter_map(|l| l.diff_id));
-            }
+            base.extend(base_layers(path).map_err(fail)?);
         }
         let reader = Reader {
             store,
-            top: self.input.clone(),
+            top: self.name.clone().unwrap_or_else(|| self.input.clone()),
             several: wanted.len() > 1,
             base,
             extract_containers: self.extract_containers,
@@ -117,6 +131,17 @@ impl Source for ImageSource {
             .map_err(SourceError::Io)?;
         Ok(Box::new(receiver.into_iter()))
     }
+}
+
+/// The layers (`diff_id`s) of every platform of an image saved to a file:
+/// an image built on it shares them by digest.
+pub fn base_layers(path: &Path) -> Result<HashSet<String>, String> {
+    let store = Store::open(path)?;
+    let mut base = HashSet::new();
+    for image in all_images(&store)? {
+        base.extend(image.layers.into_iter().filter_map(|l| l.diff_id));
+    }
+    Ok(base)
 }
 
 /// Where the blobs of an image are: entries of a tar file, or files of a
@@ -747,9 +772,19 @@ impl Reader {
                 return false;
             }
         }
+        // Layers of the base image are not read at all: they are not
+        // scanned, and what they delete only concerns earlier base layers.
+        let from_base: Vec<bool> = image
+            .layers
+            .iter()
+            .map(|l| l.diff_id.as_ref().is_some_and(|d| self.base.contains(d)))
+            .collect();
         // Layers that cannot be read are reported once and left out.
         let mut broken = vec![false; image.layers.len()];
         for (i, layer) in image.layers.iter().enumerate() {
+            if from_base[i] {
+                continue;
+            }
             let ok = match (&layer.digest, self.store.reader(&layer.name)) {
                 (_, Err(_)) => false,
                 (Some(digest), Ok(raw)) => hash(raw).as_deref() == digest.get(7..),
@@ -765,7 +800,9 @@ impl Reader {
         }
         let mut changes = Vec::with_capacity(image.layers.len());
         for (i, layer) in image.layers.iter().enumerate() {
-            let listed = if broken[i] {
+            let listed = if from_base[i] {
+                Ok(Vec::new())
+            } else if broken[i] {
                 Err("corrupt")
             } else {
                 self.changes(layer)
@@ -786,11 +823,7 @@ impl Reader {
         }
         let fates = fates(&changes);
         for (i, layer) in image.layers.iter().enumerate() {
-            let from_base = layer
-                .diff_id
-                .as_ref()
-                .is_some_and(|d| self.base.contains(d));
-            if broken[i] || from_base {
+            if broken[i] || from_base[i] {
                 continue;
             }
             if !self.layer(layer, &prefix, &fates[i], out) {

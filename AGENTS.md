@@ -12,6 +12,7 @@ Whenever you add, remove, rename, or modify any CLI flags, subcommands, exit cod
    - `veripii scan --help`
    - `veripii scan git --help`
    - `veripii models --help`
+   - `veripii scan image --help` of the `veripii-net` build (`cargo run --bin veripii --features net -- scan image --help`)
    - `veripii rules list`
 3. Keep both the **Detected Data Types & Rules** table, **Output Formats** table, and **CLI Reference (`--help`)** blocks in `README.md` strictly in sync with the binary output. Never leave `README.md` stale after a CLI or rule change.
 
@@ -40,4 +41,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 cargo run --locked --bin veripii -- --config .github/veripii-self.toml scan fs .
 bash scripts/check-architecture.sh
+# The veripii-net build (registry downloads) and the offline default build:
+cargo clippy --locked -p veripii-cli --features net --all-targets -- -D warnings
+cargo test --locked -p veripii-cli --features net --test cli_e2e
+bash scripts/check-no-network.sh
 ```

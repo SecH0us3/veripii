@@ -77,6 +77,14 @@ jobs:
           cargo clippy --locked -p veripii-cli -p veripii-sources --no-default-features --all-targets -- -D warnings
           cargo test --locked -p veripii-sources --no-default-features --test parquet --test pdf
 
+      - name: Keep network code out of the default build
+        run: bash scripts/check-no-network.sh
+
+      - name: Lint and test the veripii-net build (registry mock, no real network)
+        run: |
+          cargo clippy --locked -p veripii-cli --features net --all-targets -- -D warnings
+          cargo test --locked -p veripii-cli --features net --test cli_e2e
+
       - name: Install cargo-audit and cargo-deny (SHA-256 verified)
         run: |
           set -euo pipefail
@@ -200,7 +208,7 @@ jobs:
             -e RUSTFLAGS="-C target-feature=+crt-static" \
             -e TARGET="${TARGET}" \
             rust:1.100.1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 \
-            sh -c 'cargo build --release --locked --target "${TARGET}" --bin veripii && "./target/${TARGET}/release/veripii" --version'
+            sh -c 'set -e; out="./target/${TARGET}/release"; cargo build --release --locked --target "${TARGET}" --bin veripii --features net && cp "${out}/veripii" "${out}/veripii-net" && cargo build --release --locked --target "${TARGET}" --bin veripii && "${out}/veripii" --version && "${out}/veripii-net" --version | grep -q "(veripii-net)"'
 
       - name: Build and smoke-test release image from packaged binary
         shell: bash
@@ -397,6 +405,18 @@ jobs:
           VERSION_TAG: ci
           ARCHIVE_FORMAT: zip
         run: bash scripts/build-release-archive.sh
+
+      - name: Build and package the veripii-net archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION_TAG: ci
+          ARCHIVE_FORMAT: zip
+          VARIANT: net
+        run: |
+          set -euo pipefail
+          bash scripts/build-release-archive.sh
+          "./target/${TARGET}/release/veripii-net.exe" --version | grep -q '(veripii-net)'
 
       - name: Unpack Windows archive and smoke-test veripii.exe
         shell: bash
