@@ -166,7 +166,11 @@ impl Walker {
             None => return,
         }
 
-        if !comments.is_empty() && self.charge(comments.len()).is_ok() {
+        if !comments.is_empty() {
+            if let Err(reason) = self.charge(comments.len()) {
+                self.skip(path, reason);
+                return;
+            }
             let location = self.location(&join(path, "(comments)"), false);
             self.units.push(veripii_core::ScanUnit::Text {
                 location,
@@ -309,7 +313,15 @@ impl Walker {
             let mut decoder = flate2::read::DeflateDecoder::new(input);
             match self.read(&mut decoder, input.len() as u64) {
                 Ok(data) => {
-                    let end = header.data + decoder.total_in() as usize;
+                    let consumed = decoder.total_in();
+                    let by_ratio = consumed
+                        .saturating_mul(super::MAX_RATIO)
+                        .max(super::RATIO_FLOOR_BYTES);
+                    if data.len() as u64 > by_ratio {
+                        self.skip(&address, "limit_ratio");
+                        return Some(known_end.unwrap_or(limit));
+                    }
+                    let end = header.data + consumed as usize;
                     (data, end)
                 }
                 Err("corrupt") => return None,
@@ -325,20 +337,53 @@ impl Walker {
             end
         };
 
-        if !streamed {
-            let mut crc = flate2::Crc::new();
-            crc.update(&data);
-            if crc.sum() != header.crc || data.len() != header.size {
-                // Overwritten in part: the bytes are read as they are.
-                return None;
-            }
-        }
         let mut crc = flate2::Crc::new();
         crc.update(&data);
-        let same_as_live = live.contains(&(header.name.to_vec(), crc.sum(), data.len() as u64));
+        let crc_sum = crc.sum();
+        if !streamed && (crc_sum != header.crc || data.len() != header.size) {
+            // Overwritten in part: the bytes are read as they are.
+            return None;
+        }
+        let same_as_live = live.contains(&(header.name.to_vec(), crc_sum, data.len() as u64));
         if !same_as_live && !is_ignored_entry(&name) {
             self.entry(address, data, depth);
         }
         Some(end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::path::PathBuf;
+
+    #[test]
+    fn comment_over_remaining_budget_emits_limit_size_skip() {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut buf);
+            z.set_comment("this zip archive comment is longer than 4 bytes")
+                .unwrap();
+            z.start_file("a.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(b"ok").unwrap();
+            z.finish().unwrap();
+        }
+        let bytes = buf.into_inner();
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let mut walker = Walker {
+            top: PathBuf::from("c.zip"),
+            commit_oid: None,
+            bytes_left: 4,
+            entries_left: 10,
+            exhausted: false,
+            units: Vec::new(),
+        };
+        walker.zip_hidden(&mut archive, Path::new("c.zip"), &bytes, 0);
+        assert!(walker.units.iter().any(|u| matches!(
+            u,
+            veripii_core::ScanUnit::Skipped { reason, .. } if reason == "limit_size"
+        )));
     }
 }

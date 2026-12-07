@@ -257,14 +257,38 @@ impl Server {
     }
 
     fn scan_file(&self, path: &str) -> Result<Value, String> {
+        let outside_err = || {
+            format!(
+                "'{path}' is outside the folders this server checks ({}); only files inside \
+                 them are checked",
+                folder_list(&self.roots)
+            )
+        };
         let given = Path::new(path);
+        let has_parent_dir = given
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        // An absolute path whose nearest existing ancestor resolves inside one of
+        // our roots is genuinely inside the allowed folders (so NotFound means "does not exist").
+        let inside_root_ancestor = given.is_absolute()
+            && !has_parent_dir
+            && given
+                .ancestors()
+                .skip(1)
+                .find_map(|p| p.canonicalize().ok())
+                .is_some_and(|p| self.roots.iter().any(|r| p.starts_with(r)));
+        let may_escape = has_parent_dir || (given.is_absolute() && !inside_root_ancestor);
         // A relative path is looked up in each folder in turn.
         let candidates: Vec<PathBuf> = if given.is_absolute() {
             vec![given.to_path_buf()]
         } else {
             self.roots.iter().map(|r| r.join(given)).collect()
         };
-        let mut opened = Err(format!("'{path}' does not exist"));
+        let mut opened = Err(if may_escape {
+            outside_err()
+        } else {
+            format!("'{path}' does not exist")
+        });
         for candidate in candidates {
             match candidate.canonicalize() {
                 Ok(real) => {
@@ -272,17 +296,19 @@ impl Server {
                     break;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => opened = Err(format!("'{path}' cannot be opened: {}", e.kind())),
+                Err(e) => {
+                    opened = Err(if may_escape {
+                        outside_err()
+                    } else {
+                        format!("'{path}' cannot be opened: {}", e.kind())
+                    });
+                }
             }
         }
         let real = opened?;
         // Links are followed first, so none leads out of the folders.
         let Some(root) = self.roots.iter().find(|r| real.starts_with(r)) else {
-            return Err(format!(
-                "'{path}' is outside the folders this server checks ({}); only files inside \
-                 them are checked",
-                folder_list(&self.roots)
-            ));
+            return Err(outside_err());
         };
         let shown = if self.roots.len() == 1 {
             real.strip_prefix(root).unwrap_or(&real).to_path_buf()
@@ -309,10 +335,12 @@ impl Server {
         if metadata.len() > MAX_FILE_BYTES {
             return Err(format!("'{path}' is too large to check (over 10 MB)"));
         }
-        let mut content = Vec::new();
-        std::fs::File::open(&real)
-            .and_then(|f| f.take(MAX_FILE_BYTES + 1).read_to_end(&mut content))
-            .map_err(|e| format!("'{path}' cannot be read: {}", e.kind()))?;
+        let Some(content) = std::fs::File::open(&real)
+            .and_then(|f| crate::agent_hook::read_bounded(f, MAX_FILE_BYTES))
+            .map_err(|e| format!("'{path}' cannot be read: {}", e.kind()))?
+        else {
+            return Err(format!("'{path}' is too large to check (over 10 MB)"));
+        };
         if off && OPENED_MAGIC.iter().any(|m| content.starts_with(m)) {
             return unread("containers_off");
         }
@@ -726,5 +754,48 @@ mod tests {
             replace_spans("é1234", vec![(2, 6, "a")]).as_deref(),
             Some("é[veripii:a]")
         );
+    }
+
+    #[test]
+    fn scan_file_hides_existence_outside_roots_and_redact_handles_non_ascii() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("allowed");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = dir.path().join("secret.txt");
+        std::fs::write(&outside, "hello\n").unwrap();
+        let missing = dir.path().join("does_not_exist.txt");
+
+        let server = super::Server {
+            roots: vec![root.canonicalize().unwrap()],
+            scanner: crate::scanner::Scanner::new(&root, None).unwrap(),
+        };
+        let err_existing = server.scan_file(outside.to_str().unwrap()).unwrap_err();
+        let err_missing = server.scan_file(missing.to_str().unwrap()).unwrap_err();
+        let err_parent = server.scan_file("../does_not_exist.txt").unwrap_err();
+        let err_missing_inside = server
+            .scan_file(root.join("missing_inside.txt").to_str().unwrap())
+            .unwrap_err();
+        let err_missing_nested_inside = server
+            .scan_file(root.join("missing_dir/missing_file.txt").to_str().unwrap())
+            .unwrap_err();
+        assert!(err_existing.contains("is outside the folders"));
+        assert!(err_missing.contains("is outside the folders"));
+        assert!(err_parent.contains("is outside the folders"));
+        assert!(
+            err_missing_inside.contains("does not exist"),
+            "{err_missing_inside}"
+        );
+        assert!(
+            err_missing_nested_inside.contains("does not exist"),
+            "{err_missing_nested_inside}"
+        );
+
+        // Non-ASCII prefix before an email must redact the full address with zero leakage.
+        let redacted = server
+            .redact_text("почта: alice.smith@acme-corp.io", "<text>")
+            .unwrap();
+        let out = redacted["redacted_text"].as_str().unwrap();
+        assert_eq!(out, "почта: [veripii:contact.email]");
+        assert!(!out.contains("acme-corp.io"));
     }
 }

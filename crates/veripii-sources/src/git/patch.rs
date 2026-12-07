@@ -3,6 +3,8 @@
 use super::*;
 
 pub(super) fn unescape_git_path(raw: &[u8]) -> Result<String, SourceError> {
+    let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
     let trimmed = trim_ascii_whitespace(raw);
     if trimmed.len() >= 2 && trimmed.starts_with(b"\"") && trimmed.ends_with(b"\"") {
         let inner = &trimmed[1..trimmed.len() - 1];
@@ -43,7 +45,9 @@ pub(super) fn unescape_git_path(raw: &[u8]) -> Result<String, SourceError> {
         String::from_utf8(out)
             .map_err(|e| SourceError::Git(format!("non-UTF8 quoted git path: {e}")))
     } else {
-        Ok(String::from_utf8_lossy(trimmed).into_owned())
+        // Unquoted `+++ ` headers terminate filenames with `\t` (for trailing spaces or `diff -u` timestamps).
+        let unquoted = raw.split(|&b| b == b'\t').next().unwrap_or(raw);
+        Ok(String::from_utf8_lossy(unquoted).into_owned())
     }
 }
 

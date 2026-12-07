@@ -193,7 +193,9 @@ enum Store {
 impl Store {
     fn open(path: &Path) -> Result<Self, String> {
         if path.is_dir() {
-            return Ok(Store::Dir(path.to_path_buf()));
+            let root = std::fs::canonicalize(path)
+                .map_err(|e| format!("cannot open '{}': {e}", path.display()))?;
+            return Ok(Store::Dir(root));
         }
         let file =
             File::open(path).map_err(|e| format!("cannot open '{}': {e}", path.display()))?;
@@ -244,10 +246,18 @@ impl Store {
         })
     }
 
+    fn dir_file(root: &Path, name: &str) -> Option<PathBuf> {
+        if !safe_name(name) {
+            return None;
+        }
+        let resolved = std::fs::canonicalize(root.join(name)).ok()?;
+        (resolved.starts_with(root) && resolved.is_file()).then_some(resolved)
+    }
+
     fn has(&self, name: &str) -> bool {
         match self {
             Store::Tar { entries, .. } => entries.contains_key(name),
-            Store::Dir(root) => safe_name(name) && root.join(name).is_file(),
+            Store::Dir(root) => Self::dir_file(root, name).is_some(),
         }
     }
 
@@ -263,10 +273,8 @@ impl Store {
                 Ok(Box::new(handle.take(size)))
             }
             Store::Dir(root) => {
-                if !safe_name(name) {
-                    return Err(missing());
-                }
-                let handle = File::open(root.join(name)).map_err(|_| missing())?;
+                let target = Self::dir_file(root, name).ok_or_else(missing)?;
+                let handle = File::open(target).map_err(|_| missing())?;
                 Ok(Box::new(handle))
             }
         }
@@ -284,13 +292,22 @@ impl Store {
         serde_json::from_slice(&text).map_err(|_| format!("'{name}' is not valid JSON"))
     }
 
-    /// A blob named by its digest, after checking the digest.
+    /// A blob named by its digest, after checking size and digest.
     fn blob_json(&self, digest: &str) -> Result<Value, String> {
         let name = blob_name(digest)?;
-        if hash(self.reader(&name)?).as_deref() != Some(&digest[7..]) {
+        let mut text = Vec::new();
+        self.reader(&name)?
+            .take(MAX_JSON_BYTES + 1)
+            .read_to_end(&mut text)
+            .map_err(|e| e.to_string())?;
+        if text.len() as u64 > MAX_JSON_BYTES {
+            return Err(format!("'{name}' is too large"));
+        }
+        let actual = hex::encode(Sha256::digest(&text));
+        if actual != digest[7..] {
             return Err(format!("'{name}' does not match its digest"));
         }
-        self.json(&name)
+        serde_json::from_slice(&text).map_err(|_| format!("'{name}' is not valid JSON"))
     }
 }
 
@@ -348,17 +365,20 @@ fn hash(mut reader: impl Read) -> Option<String> {
     }
 }
 
-/// A path inside a tar without `./`, a leading or trailing `/`.
+/// A normalized relative path inside a tar without `.`, `..`, empty segments,
+/// or leading/trailing `/`.
 fn clean(name: &str) -> String {
-    let mut name = name;
-    loop {
-        let trimmed = name.trim_start_matches("./").trim_start_matches('/');
-        if trimmed == name {
-            break;
+    let mut parts = Vec::new();
+    for part in name.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
         }
-        name = trimmed;
     }
-    name.trim_end_matches('/').to_string()
+    parts.join("/")
 }
 
 struct Layer {
@@ -368,6 +388,8 @@ struct Layer {
     digest: Option<String>,
     /// The digest of the unpacked layer, from the settings.
     diff_id: Option<String>,
+    /// Foreign / nondistributable layer (may be absent after a registry pull).
+    foreign: bool,
     /// How the address names the layer.
     short: String,
 }
@@ -470,12 +492,15 @@ fn oci_images(store: &Store) -> Result<Vec<Image>, String> {
             .enumerate()
         {
             let digest = layer["digest"].as_str().unwrap_or_default().to_string();
+            let media = layer["mediaType"].as_str().unwrap_or_default();
+            let foreign = media.contains("foreign") || media.contains("nondistributable");
             let name = blob_name(&digest)?;
             layers.push(Layer {
                 short: digest[7..19].to_string(),
                 name,
                 digest: Some(digest),
                 diff_id: diff_ids.get(i).cloned(),
+                foreign,
             });
         }
         let annotations = &descriptor["annotations"];
@@ -554,6 +579,7 @@ fn legacy_images(store: &Store) -> Result<Vec<Image>, String> {
                 name,
                 digest,
                 diff_id,
+                foreign: false,
                 short,
             });
         }
@@ -820,15 +846,18 @@ impl Reader {
             if from_base[i] {
                 continue;
             }
-            let ok = match (&layer.digest, self.store.reader(&layer.name)) {
-                (_, Err(_)) => false,
-                (Some(digest), Ok(raw)) => hash(raw).as_deref() == digest.get(7..),
-                (None, Ok(_)) => true,
+            let skip_reason = match (&layer.digest, self.store.reader(&layer.name)) {
+                (_, Err(_)) if layer.foreign => Some("nondistributable"),
+                (_, Err(_)) => Some("corrupt"),
+                (Some(digest), Ok(raw)) => {
+                    (hash(raw).as_deref() != digest.get(7..)).then_some("corrupt")
+                }
+                (None, Ok(_)) => None,
             };
-            if !ok {
+            if let Some(reason) = skip_reason {
                 broken[i] = true;
                 let address = join(&self.top, &format!("{prefix}{}", layer.short));
-                if out.send(Ok(self.skip(address, "corrupt"))).is_err() {
+                if out.send(Ok(self.skip(address, reason))).is_err() {
                     return false;
                 }
             }
@@ -982,12 +1011,17 @@ impl Reader {
                 return false;
             }
             let suffix = fates.get(&path).map_or("", |f| f.suffix());
-            let address = join(
-                &self.top,
-                &format!("{prefix}{}/{path}{suffix}", layer.short),
-            );
+            let base_address = join(&self.top, &format!("{prefix}{}/{path}", layer.short));
+            let display_address = if suffix.is_empty() {
+                base_address.clone()
+            } else {
+                join(
+                    &self.top,
+                    &format!("{prefix}{}/{path}{suffix}", layer.short),
+                )
+            };
             let size = entry.size();
-            let units = self.file(address, size, &mut entry);
+            let units = self.file(base_address, display_address, size, &mut entry);
             for unit in units {
                 if out.send(Ok(unit)).is_err() {
                     return false;
@@ -999,20 +1033,26 @@ impl Reader {
 
     /// Units for one file of `size` bytes. Only the first bytes of large
     /// or binary files are read: programs make up most of an image.
-    fn file(&self, address: PathBuf, size: u64, entry: &mut impl Read) -> Vec<ScanUnit> {
+    fn file(
+        &self,
+        classify_address: PathBuf,
+        display_address: PathBuf,
+        size: u64,
+        entry: &mut impl Read,
+    ) -> Vec<ScanUnit> {
         let mut head = [0u8; 8192];
         let head_len = (size as usize).min(head.len());
         if entry.read_exact(&mut head[..head_len]).is_err() {
-            return vec![self.skip(address, "corrupt")];
+            return vec![self.skip(display_address, "corrupt")];
         }
         let head = &head[..head_len];
-        let container = is_container(&address, head);
+        let container = is_container(&classify_address, head);
         let text = container || !is_probably_binary(head) || detect_utf16(head).is_some();
         if !text {
-            return vec![self.skip(address, "binary")];
+            return vec![self.skip(display_address, "binary")];
         }
         if size > MAX_FILE_BYTES {
-            return vec![self.skip(address, "limit_size")];
+            return vec![self.skip(display_address, "limit_size")];
         }
         // The whole file, in a buffer of its exact size.
         let mut data = Zeroizing::new(Vec::with_capacity(size as usize));
@@ -1023,27 +1063,63 @@ impl Reader {
             .is_err()
             || data.len() as u64 != size
         {
-            return vec![self.skip(address, "corrupt")];
+            return vec![self.skip(display_address, "corrupt")];
         }
         if container {
             if !self.extract_containers {
-                return vec![self.skip(address, "containers_off")];
+                return vec![self.skip(display_address, "containers_off")];
             }
+            let base_prefix = classify_address.to_string_lossy().into_owned();
+            let display_prefix = display_address.to_string_lossy().into_owned();
             // Archives and databases are normal in an image: what is inside
             // is checked, but the binary.* rules for data files kept in a
             // repository do not apply.
-            return expand(&address, None, &data)
+            return expand(&classify_address, None, &data)
                 .into_iter()
                 .filter(|u| !matches!(u, ScanUnit::BinaryArtifact { .. }))
                 .map(|mut unit| {
+                    if base_prefix != display_prefix {
+                        rewrite_prefix(&mut unit, &base_prefix, &display_prefix);
+                    }
                     set_container(&mut unit, &self.top);
                     unit
                 })
                 .collect();
         }
-        let mut unit = classify_plain_blob(address, None, std::mem::take(&mut *data), None);
+        let mut unit =
+            classify_plain_blob(classify_address, None, std::mem::take(&mut *data), None);
+        if display_address != *unit_path(&unit) {
+            set_path(&mut unit, display_address);
+        }
         set_container(&mut unit, &self.top);
         vec![unit]
+    }
+}
+
+fn unit_path(unit: &ScanUnit) -> &Path {
+    match unit {
+        ScanUnit::Text { location, .. }
+        | ScanUnit::GitMessage { location, .. }
+        | ScanUnit::DiffLines { location, .. }
+        | ScanUnit::BinaryArtifact { location, .. }
+        | ScanUnit::Skipped { location, .. } => &location.path,
+    }
+}
+
+fn set_path(unit: &mut ScanUnit, path: PathBuf) {
+    match unit {
+        ScanUnit::Text { location, .. }
+        | ScanUnit::GitMessage { location, .. }
+        | ScanUnit::DiffLines { location, .. }
+        | ScanUnit::BinaryArtifact { location, .. }
+        | ScanUnit::Skipped { location, .. } => location.path = path,
+    }
+}
+
+fn rewrite_prefix(unit: &mut ScanUnit, from: &str, to: &str) {
+    let current = unit_path(unit).to_string_lossy().into_owned();
+    if let Some(rest) = current.strip_prefix(from) {
+        set_path(unit, PathBuf::from(format!("{to}{rest}")));
     }
 }
 
@@ -1081,6 +1157,20 @@ fn fates(layers: &[Vec<(Change, bool)>]) -> Vec<HashMap<String, Fate>> {
                 out[i].insert(path.clone(), *fate);
             }
         }
+        // Apply whiteouts before creations so same-layer files take precedence
+        // over same-layer whiteouts regardless of tar entry order (OCI spec).
+        for (change, _) in changes {
+            match change {
+                Change::Whiteout(path) => {
+                    exact.insert(path, (i, Fate::Deleted));
+                    below.insert(path, (i, Fate::Deleted));
+                }
+                Change::Opaque(path) => {
+                    below.insert(path, (i, Fate::Deleted));
+                }
+                Change::Dir(_) | Change::Other(_) => {}
+            }
+        }
         for (change, _) in changes {
             match change {
                 Change::Dir(path) => {
@@ -1090,13 +1180,7 @@ fn fates(layers: &[Vec<(Change, bool)>]) -> Vec<HashMap<String, Fate>> {
                     exact.insert(path, (i, Fate::Replaced));
                     below.insert(path, (i, Fate::Deleted));
                 }
-                Change::Whiteout(path) => {
-                    exact.insert(path, (i, Fate::Deleted));
-                    below.insert(path, (i, Fate::Deleted));
-                }
-                Change::Opaque(path) => {
-                    below.insert(path, (i, Fate::Deleted));
-                }
+                Change::Whiteout(_) | Change::Opaque(_) => {}
             }
         }
     }
@@ -1111,12 +1195,116 @@ mod tests {
     fn paths_are_cleaned() {
         assert_eq!(clean("./etc/app.conf"), "etc/app.conf");
         assert_eq!(clean("/./etc/"), "etc");
-        assert_eq!(clean("."), ".");
+        assert_eq!(clean("etc/./a/../app.conf"), "etc/app.conf");
+        assert_eq!(clean("."), "");
+    }
+
+    #[test]
+    fn same_layer_file_takes_precedence_over_same_layer_whiteout() {
+        use super::{Change, Fate, fates};
+        let layer0 = vec![(Change::Other("etc/app.conf".to_string()), true)];
+        // File appears before whiteout in tar order in layer 1.
+        let layer1 = vec![
+            (Change::Other("etc/app.conf".to_string()), true),
+            (Change::Whiteout("etc/app.conf".to_string()), false),
+        ];
+        let result = fates(&[layer0, layer1]);
+        assert!(matches!(
+            result[0].get("etc/app.conf"),
+            Some(Fate::Replaced)
+        ));
     }
 
     #[test]
     fn ancestors_start_at_the_root() {
         assert_eq!(ancestors("a/b/c").collect::<Vec<_>>(), ["", "a", "a/b"]);
         assert_eq!(ancestors("a").collect::<Vec<_>>(), [""]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_dir_rejects_symlink_outside_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside.json");
+        std::fs::write(&outside, "{}").unwrap();
+        let layout = dir.path().join("oci");
+        std::fs::create_dir_all(&layout).unwrap();
+        std::os::unix::fs::symlink(&outside, layout.join("index.json")).unwrap();
+
+        let store = super::Store::open(&layout).unwrap();
+        assert!(!store.has("index.json"));
+        assert!(store.reader("index.json").is_err());
+    }
+
+    #[test]
+    fn deleted_eml_is_still_opened_as_email_container() {
+        use std::collections::HashSet;
+        use std::path::{Path, PathBuf};
+        use veripii_core::ScanUnit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let reader = super::Reader {
+            store: super::Store::Dir(dir.path().to_path_buf()),
+            top: PathBuf::from("img.tar"),
+            base: HashSet::new(),
+            extract_containers: true,
+            several: false,
+            files: 0,
+        };
+        let eml = b"From: a@example.com\r\nSubject: Hi\r\n\r\nBody text\r\n";
+        let units = reader.file(
+            PathBuf::from("img.tar!/layer/mail.eml"),
+            PathBuf::from("img.tar!/layer/mail.eml (deleted)"),
+            eml.len() as u64,
+            &mut std::io::Cursor::new(eml),
+        );
+        assert!(
+            units.iter().any(|u| matches!(
+                u,
+                ScanUnit::Text { location, .. }
+                    if location.path == Path::new("img.tar!/layer/mail.eml (deleted)!/body")
+            )),
+            "deleted .eml must be expanded as an email container and keep the (deleted) suffix"
+        );
+    }
+
+    #[test]
+    fn missing_foreign_layer_is_reported_as_nondistributable() {
+        use std::collections::HashSet;
+        use std::path::PathBuf;
+        use veripii_core::ScanUnit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut reader = super::Reader {
+            store: super::Store::Dir(dir.path().to_path_buf()),
+            top: PathBuf::from("img.tar"),
+            base: HashSet::new(),
+            extract_containers: true,
+            several: false,
+            files: 0,
+        };
+        let image = super::Image {
+            label: "win".to_string(),
+            config: serde_json::json!({}),
+            layers: vec![super::Layer {
+                name:
+                    "blobs/sha256/0000000000000000000000000000000000000000000000000000000000000000"
+                        .to_string(),
+                digest: Some(
+                    "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                        .to_string(),
+                ),
+                diff_id: None,
+                foreign: true,
+                short: "000000000000".to_string(),
+            }],
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        assert!(reader.image(&image, &tx));
+        drop(tx);
+        let units: Vec<_> = rx.into_iter().map(|r| r.unwrap()).collect();
+        assert!(units.iter().any(
+            |u| matches!(u, ScanUnit::Skipped { reason, .. } if reason == "nondistributable")
+        ));
     }
 }

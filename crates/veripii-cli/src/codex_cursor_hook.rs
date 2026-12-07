@@ -22,17 +22,23 @@ use crate::scanner::Scanner;
 const MAX_COMMAND_FILES: usize = 20;
 
 /// Handles one event and returns the exit code.
-pub(crate) fn run(agent: Agent, scanner: &Scanner, cwd: &Path, kind: &str, event: &Value) -> i32 {
-    let answer = match (agent, kind) {
-        (Agent::Codex, "UserPromptSubmit") => codex_prompt(scanner, cwd, event),
-        (Agent::Codex, "PreToolUse") => codex_pre_tool(scanner, event),
-        (Agent::Codex, "PostToolUse") => codex_post_tool(scanner, cwd, event),
-        (Agent::Cursor, "beforeSubmitPrompt") => cursor_prompt(scanner, cwd, event).map(Some),
-        (Agent::Cursor, "beforeReadFile") => cursor_read(scanner, cwd, event).map(Some),
-        (Agent::Cursor, "preToolUse") => cursor_pre_tool(scanner, cwd, event).map(Some),
-        (Agent::Cursor, "postToolUse") => Ok(cursor_post_tool(scanner, event)),
+pub(crate) fn run(
+    agent: Agent,
+    scanner: Result<Scanner, String>,
+    cwd: &Path,
+    kind: &str,
+    event: &Value,
+) -> i32 {
+    let answer = scanner.and_then(|scanner| match (agent, kind) {
+        (Agent::Codex, "UserPromptSubmit") => codex_prompt(&scanner, cwd, event),
+        (Agent::Codex, "PreToolUse") => codex_pre_tool(&scanner, event),
+        (Agent::Codex, "PostToolUse") => codex_post_tool(&scanner, cwd, event),
+        (Agent::Cursor, "beforeSubmitPrompt") => cursor_prompt(&scanner, cwd, event).map(Some),
+        (Agent::Cursor, "beforeReadFile") => cursor_read(&scanner, cwd, event).map(Some),
+        (Agent::Cursor, "preToolUse") => cursor_pre_tool(&scanner, cwd, event).map(Some),
+        (Agent::Cursor, "postToolUse") => Ok(cursor_post_tool(&scanner, event)),
         _ => Err("unsupported hook event".to_string()),
-    };
+    });
     match answer {
         Ok(Some(answer)) => emit(&answer),
         Ok(None) => 0,
@@ -79,27 +85,43 @@ fn codex_post_tool(scanner: &Scanner, cwd: &Path, event: &Value) -> Result<Optio
         return Ok(None);
     };
     let name = output_name(cwd, event);
-    let mut changed = false;
-    map_values(response, &mut |text| {
-        let replaced = redact(scanner, text, &name);
-        changed |= replaced.is_some();
-        replaced
-    });
-    if !changed {
-        return Ok(None);
-    }
     let mut strings = Vec::new();
     collect_text(response, &mut strings);
-    let scan = scanner.scan(strings.join("\n").as_bytes(), &name)?;
-    let why = if scan.found.is_empty() {
-        "it could not be checked".to_string()
-    } else {
-        format!("it contains personal or card data: {}", scan.describe())
+    if strings.is_empty() {
+        return Ok(None);
+    }
+    let block_for = |scan: &crate::scanner::Scan| -> Option<Value> {
+        if scan.found.is_empty() && scan.skipped.is_empty() {
+            return None;
+        }
+        let why = if scan.found.is_empty() {
+            "it could not be checked".to_string()
+        } else {
+            format!("it contains personal or card data: {}", scan.describe())
+        };
+        Some(json!({
+            "decision": "block",
+            "reason": format!("veripii: the output was hidden because {why}"),
+        }))
     };
-    Ok(Some(json!({
-        "decision": "block",
-        "reason": format!("veripii: the output was hidden because {why}"),
-    })))
+    // Scan each string on its own so CSV header and file magic detection apply per field.
+    for text in &strings {
+        if text.is_empty() {
+            continue;
+        }
+        let scan = scanner.scan(text.as_bytes(), &name)?;
+        if let Some(answer) = block_for(&scan) {
+            return Ok(Some(answer));
+        }
+    }
+    if strings.len() > 1 {
+        let joined = strings.join("\n");
+        let scan = scanner.scan(joined.as_bytes(), &name)?;
+        if let Some(answer) = block_for(&scan) {
+            return Ok(Some(answer));
+        }
+    }
+    Ok(None)
 }
 
 /// A file name for output read from a file, so table rules apply.
@@ -173,7 +195,10 @@ fn cursor_pre_tool(scanner: &Scanner, cwd: &Path, event: &Value) -> Result<Value
                 .as_str()
                 .map(|d| resolve(cwd, d))
                 .unwrap_or_else(|| cwd.to_path_buf());
-            command_files(cwd, &dir, input["command"].as_str().unwrap_or_default())
+            match command_files(cwd, &dir, input["command"].as_str().unwrap_or_default()) {
+                Ok(files) => files,
+                Err(why) => return Ok(cursor_deny(&why, true)),
+            }
         }
         _ => Vec::new(),
     };
@@ -193,38 +218,112 @@ fn cursor_deny(why: &str, to_agent: bool) -> Value {
     answer
 }
 
+/// Splits a shell command line into words while preserving single- and
+/// double-quoted segments and backslash escapes outside single quotes.
+fn split_quoted_words(command: &str) -> Vec<(String, bool)> {
+    let mut words = Vec::new();
+    for line in command.lines() {
+        let mut current = String::new();
+        let mut was_quoted = false;
+        let mut quote: Option<char> = None;
+        let mut chars = line.chars();
+        while let Some(ch) = chars.next() {
+            if let Some(q) = quote {
+                if ch == '\\' && q == '"' {
+                    match chars.next() {
+                        // POSIX double-quote escapes: only `"`, `\`, `$`, `` ` ``, or newline.
+                        // Keep `\` before other chars (e.g. Windows paths `"data\my file.csv"`
+                        // and nested `bash -c "cat my\ customers.txt"`).
+                        Some(escaped @ ('"' | '\\' | '$' | '`' | '\n')) => current.push(escaped),
+                        Some(other) => {
+                            current.push('\\');
+                            current.push(other);
+                        }
+                        None => current.push('\\'),
+                    }
+                } else if ch == q {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+                continue;
+            }
+            match ch {
+                '\\' => {
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                    }
+                }
+                '"' | '\'' => {
+                    quote = Some(ch);
+                    was_quoted = true;
+                }
+                c if c.is_whitespace()
+                    || matches!(c, '|' | ';' | '&' | '<' | '>' | '(' | ')' | '`' | '=') =>
+                {
+                    if !current.is_empty() {
+                        words.push((std::mem::take(&mut current), was_quoted));
+                        was_quoted = false;
+                    }
+                }
+                c => current.push(c),
+            }
+        }
+        if !current.is_empty() {
+            words.push((current, was_quoted));
+        }
+    }
+    words
+}
+
 /// Words of a shell command that name readable files of the project.
 /// Commands name files for many reasons (`rm`, `gzip`), so files that
 /// could not be read anyway are left out instead of blocking the command.
-fn command_files(root: &Path, dir: &Path, command: &str) -> Vec<PathBuf> {
+/// Returns `Err` if more than `MAX_COMMAND_FILES` readable project files are named.
+fn command_files(root: &Path, dir: &Path, command: &str) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
-    let words = command.split(|c: char| {
-        c.is_whitespace() || matches!(c, '|' | ';' | '&' | '<' | '>' | '(' | ')' | '`' | '=')
-    });
-    for word in words {
-        let word = word.trim_matches(|c| c == '"' || c == '\'');
+    let canonical_root = std::fs::canonicalize(root).ok();
+    // Union of delimiter-based and quote/escape-aware splits (including one
+    // level of re-splitting inside quoted strings such as `bash -c "cat 'a b'"`).
+    let mut candidates: Vec<String> = command
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '|' | ';' | '&' | '<' | '>' | '(' | ')' | '`' | '=')
+        })
+        .map(|w| w.trim_matches(|c| c == '"' || c == '\'').to_string())
+        .collect();
+    for (word, was_quoted) in split_quoted_words(command) {
+        if was_quoted {
+            for (inner, _) in split_quoted_words(&word) {
+                candidates.push(inner);
+            }
+        }
+        candidates.push(word);
+    }
+    for word in candidates {
         if word.is_empty() || word.starts_with('-') {
             continue;
         }
-        let path = resolve(dir, word);
+        let path = resolve(dir, &word);
         let readable =
             std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE_BYTES);
         let unopened = path
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .is_some_and(|e| UNOPENED_EXTENSIONS.contains(&e.as_str()));
-        let inside = std::fs::canonicalize(&path)
-            .ok()
-            .zip(std::fs::canonicalize(root).ok())
-            .is_some_and(|(p, r)| p.starts_with(r));
+        let inside = canonical_root
+            .as_ref()
+            .zip(std::fs::canonicalize(&path).ok())
+            .is_some_and(|(r, p)| p.starts_with(r));
         if readable && !unopened && inside && !files.contains(&path) {
-            files.push(path);
             if files.len() == MAX_COMMAND_FILES {
-                break;
+                return Err(format!(
+                    "veripii: the command names too many files to check (over {MAX_COMMAND_FILES})"
+                ));
             }
+            files.push(path);
         }
     }
-    files
+    Ok(files)
 }
 
 /// Only the output of MCP tools can be replaced in Cursor. The answer is
@@ -244,4 +343,119 @@ fn cursor_post_tool(scanner: &Scanner, event: &Value) -> Option<Value> {
     let name = Path::new("<tool-output>");
     let new = map_values(original, &mut |text| redact(scanner, text, name));
     (new != *original).then(|| json!({"updated_mcp_tool_output": new}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_files_handles_quoted_spaces_nested_shells_and_apostrophes() {
+        let dir = tempfile::tempdir().unwrap();
+        let spaced = dir.path().join("my customers.csv");
+        let plain = dir.path().join("secret.csv");
+        std::fs::write(&spaced, "a\n").unwrap();
+        std::fs::write(&plain, "b\n").unwrap();
+
+        let got_spaced =
+            command_files(dir.path(), dir.path(), r#"cat "my customers.csv""#).unwrap();
+        assert!(got_spaced.contains(&spaced), "{got_spaced:?}");
+
+        let got_escaped = command_files(dir.path(), dir.path(), r"cat my\ customers.csv").unwrap();
+        assert!(got_escaped.contains(&spaced), "{got_escaped:?}");
+
+        let got_nested = command_files(
+            dir.path(),
+            dir.path(),
+            r#"bash -c "cat 'my customers.csv'""#,
+        )
+        .unwrap();
+        assert!(got_nested.contains(&spaced), "{got_nested:?}");
+
+        let got_nested_escaped =
+            command_files(dir.path(), dir.path(), r#"bash -c "cat my\ customers.csv""#).unwrap();
+        assert!(
+            got_nested_escaped.contains(&spaced),
+            "{got_nested_escaped:?}"
+        );
+
+        // Double-quoted Windows path separator must not be eaten by backslash escaping.
+        let win_words = split_quoted_words(r#"type "data\my customers.csv""#);
+        assert!(
+            win_words.iter().any(|(w, _)| w == r"data\my customers.csv"),
+            "{win_words:?}"
+        );
+
+        let got_bash =
+            command_files(dir.path(), dir.path(), r#"bash -c "cat secret.csv""#).unwrap();
+        assert!(got_bash.contains(&plain), "{got_bash:?}");
+
+        let got_comment = command_files(dir.path(), dir.path(), "# don't\ncat secret.csv").unwrap();
+        assert!(got_comment.contains(&plain), "{got_comment:?}");
+
+        // More than MAX_COMMAND_FILES readable files must fail closed rather than allow unchecked.
+        let mut cmd = String::from("cat");
+        for i in 0..=MAX_COMMAND_FILES {
+            let name = format!("f{i}.txt");
+            std::fs::write(dir.path().join(&name), "ok\n").unwrap();
+            cmd.push(' ');
+            cmd.push_str(&name);
+        }
+        assert!(command_files(dir.path(), dir.path(), &cmd).is_err());
+    }
+
+    #[test]
+    fn codex_post_tool_preserves_per_field_csv_header_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = Scanner::new(dir.path(), None).unwrap();
+        // A multi-field response where a metadata string precedes a CSV table field.
+        // Without per-field scanning, "ok\n" becomes line 1 and breaks CSV header detection.
+        let event = json!({
+            "tool_input": {"file_path": "users.csv"},
+            "tool_response": {
+                "a_status": "ok",
+                "b_content": "username,income,marital_status,ethnicity,employer\nu1,90000,married,x,Acme\nu2,80000,single,y,Beta\nu3,70000,single,z,Gamma\n"
+            }
+        });
+        let answer = codex_post_tool(&scanner, dir.path(), &event)
+            .unwrap()
+            .expect("CSV header in second field must trigger block");
+        assert_eq!(answer["decision"], "block");
+    }
+
+    #[test]
+    fn scanner_error_on_post_tool_returns_zero_with_replacement_for_codex_and_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let event = json!({"tool_response": "secret"});
+        assert_eq!(
+            run(
+                Agent::Codex,
+                Err("bad config".to_string()),
+                dir.path(),
+                "PostToolUse",
+                &event
+            ),
+            0
+        );
+        assert_eq!(
+            run(
+                Agent::Cursor,
+                Err("bad config".to_string()),
+                dir.path(),
+                "postToolUse",
+                &event
+            ),
+            0
+        );
+        assert_eq!(
+            run(
+                Agent::Codex,
+                Err("bad config".to_string()),
+                dir.path(),
+                "PreToolUse",
+                &event
+            ),
+            2
+        );
+    }
 }

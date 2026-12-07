@@ -52,6 +52,18 @@ pub(super) struct GitCatFileIterator {
     pub(super) finished: bool,
 }
 
+impl Drop for GitCatFileIterator {
+    fn drop(&mut self) {
+        // Always kill and reap the child even if an earlier error set `self.finished = true`,
+        // so the writer thread gets EPIPE and never hangs on join().
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(handle) = self.writer_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 impl GitCatFileIterator {
     pub(super) fn spawn(
         repo_path: &Path,
@@ -204,7 +216,9 @@ impl Iterator for GitCatFileIterator {
             let open_it = self.extract_containers
                 && (size as u64) <= self.max_file_size_bytes
                 && paths.iter().any(|p| is_container(p, &head));
-            if !open_it && let Some(kind) = detect_dangerous_binary(&paths[0], &head) {
+            if !open_it
+                && let Some(kind) = paths.iter().find_map(|p| detect_dangerous_binary(p, &head))
+            {
                 if let Err(e) = drain_cat_file_rest(&mut self.stdout, size - head_len) {
                     self.finished = true;
                     return Some(Err(SourceError::Io(e)));

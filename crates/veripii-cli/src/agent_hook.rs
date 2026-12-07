@@ -140,6 +140,18 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Reads at most `limit` bytes from `reader`; returns `Ok(None)` if the stream
+/// contains more than `limit` bytes (catching files that grow after `metadata()`
+/// or virtual files reporting length 0).
+pub(crate) fn read_bounded(reader: impl Read, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let mut content = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut content)?;
+    if content.len() as u64 > limit {
+        return Ok(None);
+    }
+    Ok(Some(content))
+}
+
 pub(crate) fn check_file(scanner: &Scanner, cwd: &Path, path: &Path) -> Result<FileCheck, String> {
     let shown = path.strip_prefix(cwd).unwrap_or(path);
     let metadata = match std::fs::metadata(path) {
@@ -175,10 +187,12 @@ pub(crate) fn check_file(scanner: &Scanner, cwd: &Path, path: &Path) -> Result<F
     if metadata.len() > MAX_FILE_BYTES {
         return deny("is too large to check (over 10 MB)");
     }
-    let mut content = Vec::new();
-    File::open(path)
-        .and_then(|f| f.take(MAX_FILE_BYTES + 1).read_to_end(&mut content))
-        .map_err(|e| format!("cannot read '{}': {}", shown.display(), e.kind()))?;
+    let Some(content) = File::open(path)
+        .and_then(|f| read_bounded(f, MAX_FILE_BYTES))
+        .map_err(|e| format!("cannot read '{}': {}", shown.display(), e.kind()))?
+    else {
+        return deny("is too large to check (over 10 MB)");
+    };
     if !scanner.extract_containers && OPENED_MAGIC.iter().any(|m| content.starts_with(m)) {
         return deny(turned_off);
     }
@@ -275,8 +289,13 @@ pub(crate) fn mentioned_files(cwd: &Path, prompt: &str) -> Vec<PathBuf> {
             }
         }
     }
-    files.dedup();
+    dedup_paths(&mut files);
     files
+}
+
+fn dedup_paths(files: &mut Vec<PathBuf>) {
+    let mut seen = std::collections::HashSet::with_capacity(files.len());
+    files.retain(|p| seen.insert(p.clone()));
 }
 
 /// Every string and number: data can arrive unquoted, for example `{"card": 4532...}`.
@@ -413,7 +432,7 @@ pub(crate) fn check_prompt(
     }
     let mut files = mentioned_files(cwd, prompt);
     files.extend(attached.iter().cloned());
-    files.dedup();
+    dedup_paths(&mut files);
     let mut warnings = Vec::new();
     for file in files {
         match check_file(scanner, cwd, &file)? {
@@ -507,13 +526,13 @@ pub fn run(agent: Agent, explicit_config: Option<&Path>) -> i32 {
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
     if agent != Agent::Claude {
-        return match Scanner::new(&cwd, explicit_config) {
-            Ok(scanner) => crate::codex_cursor_hook::run(agent, &scanner, &cwd, kind, &event),
-            Err(message) => {
-                eprintln!("veripii: {message}");
-                2
-            }
-        };
+        return crate::codex_cursor_hook::run(
+            agent,
+            Scanner::new(&cwd, explicit_config),
+            &cwd,
+            kind,
+            &event,
+        );
     }
     let answer = Scanner::new(&cwd, explicit_config).and_then(|scanner| match kind {
         "UserPromptSubmit" => on_prompt(&scanner, &cwd, &event),
@@ -644,6 +663,19 @@ fn add_hooks(
                     hook["command"] = json!(command);
                     touched = true;
                 }
+                if blocking {
+                    match agent {
+                        Agent::Claude if hook["onFailure"] != "block" => {
+                            hook["onFailure"] = json!("block");
+                            touched = true;
+                        }
+                        Agent::Cursor if hook["failClosed"] != true => {
+                            hook["failClosed"] = json!(true);
+                            touched = true;
+                        }
+                        _ => {}
+                    }
+                }
             }
             if touched {
                 changed.push(entry.clone());
@@ -709,23 +741,79 @@ fn write_settings(path: &Path, settings: &Value) -> Result<(), String> {
 
 /// Replaces `path` with `text` in one step, keeping its permissions.
 pub(crate) fn write_file(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write as _;
     let fail = |e: std::io::Error| format!("cannot write '{}': {e}", path.display());
     // Follow a symlinked settings file instead of replacing the link.
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(fail)?;
     }
-    let mut name = target.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".veripii-{}", std::process::id()));
-    let tmp = target.with_file_name(name);
-    std::fs::write(&tmp, text).map_err(fail)?;
-    if let Ok(metadata) = std::fs::metadata(&target) {
-        std::fs::set_permissions(&tmp, metadata.permissions()).map_err(fail)?;
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let base = target.file_name().unwrap_or_default();
+    let mut created = None;
+    for attempt in 0u32..32 {
+        let mut name = base.to_os_string();
+        name.push(format!(".veripii-{pid}-{nanos}-{attempt}"));
+        let candidate = target.with_file_name(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(fail(e)),
+        }
     }
-    std::fs::rename(&tmp, &target).map_err(|e| {
+    let (tmp, mut file) = created.ok_or_else(|| {
+        format!(
+            "cannot write '{}': could not create temporary file",
+            path.display()
+        )
+    })?;
+    if let Err(e) = file.write_all(text.as_bytes()).and_then(|()| file.flush()) {
+        drop(file);
         let _ = std::fs::remove_file(&tmp);
-        fail(e)
-    })
+        return Err(fail(e));
+    }
+    drop(file);
+    if let Ok(metadata) = std::fs::metadata(&target)
+        && let Err(e) = std::fs::set_permissions(&tmp, metadata.permissions())
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(fail(e));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        #[cfg(windows)]
+        if target.exists() {
+            let mut backup_name = base.to_os_string();
+            backup_name.push(format!(".veripii-bak-{pid}-{nanos}"));
+            let backup = target.with_file_name(backup_name);
+            if std::fs::rename(&target, &backup).is_ok() {
+                match std::fs::rename(&tmp, &target) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&backup);
+                        return Ok(());
+                    }
+                    Err(e2) => {
+                        let _ = std::fs::rename(&backup, &target);
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(fail(e2));
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(fail(e));
+    }
+    Ok(())
 }
 
 fn try_install(agent: Agent, user_scope: bool, absolute: bool, yes: bool) -> Result<(), String> {
@@ -749,8 +837,13 @@ fn try_install(agent: Agent, user_scope: bool, absolute: bool, yes: bool) -> Res
     };
     let added = add_hooks(agent, &mut settings, &command)?;
     if !absolute && !on_path("veripii") {
+        let agent_name = match agent {
+            Agent::Claude => "Claude Code",
+            Agent::Codex => "Codex",
+            Agent::Cursor => "Cursor",
+        };
         eprintln!(
-            "WARNING: `veripii` is not on PATH here. Claude Code lets every action \
+            "WARNING: `veripii` is not on PATH here. {agent_name} may let actions \
              through when it cannot find the hook command. Run this again with \
              --absolute-path to write the full path of this binary."
         );
@@ -857,5 +950,61 @@ mod tests {
         );
         assert!(windows(r"C:\Program Files\veripii\veripii.exe").is_err());
         assert!(windows("/opt/veripii").is_err());
+    }
+
+    #[test]
+    fn write_file_replaces_existing_without_leaking_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        std::fs::write(&target, "{\"old\":true}\n").unwrap();
+        super::write_file(&target, "{\"new\":true}\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "{\"new\":true}\n"
+        );
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1, "unexpected leftover files: {entries:?}");
+    }
+
+    #[test]
+    fn read_bounded_rejects_streams_over_limit() {
+        let exact = super::read_bounded(std::io::Cursor::new(b"12345"), 5).unwrap();
+        assert_eq!(exact.as_deref(), Some(b"12345".as_slice()));
+        let over = super::read_bounded(std::io::Cursor::new(b"123456"), 5).unwrap();
+        assert!(over.is_none());
+    }
+
+    #[test]
+    fn add_hooks_upgrades_existing_entries_with_fail_closed_fields() {
+        let cmd = Agent::Claude.command("veripii");
+        let mut settings = serde_json::json!({
+            "hooks": {
+                "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": cmd}]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": cmd}]}],
+                "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": cmd}]}]
+            }
+        });
+        let changed = super::add_hooks(Agent::Claude, &mut settings, &cmd).unwrap();
+        assert!(changed.contains_key("PreToolUse"));
+        assert!(changed.contains_key("UserPromptSubmit"));
+        assert!(!changed.contains_key("PostToolUse"));
+        assert_eq!(
+            settings["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"],
+            "block"
+        );
+    }
+
+    #[test]
+    fn mentioned_files_deduplicates_non_adjacent_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "1").unwrap();
+        std::fs::write(&b, "2").unwrap();
+        let files = super::mentioned_files(dir.path(), "check @a.txt and @b.txt then @a.txt");
+        assert_eq!(files, vec![a, b]);
     }
 }

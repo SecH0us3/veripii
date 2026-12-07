@@ -12,7 +12,7 @@ use veripii_core::{
 };
 use veripii_sources::StdinSource;
 
-use crate::load_effective_rules;
+use crate::commands::load_effective_rules_exact;
 
 /// Containers with these documents, archives and tables are opened and judged
 /// by what is inside, so the `binary.*` rule for the file type itself is off.
@@ -151,7 +151,7 @@ impl Scanner {
         let config_path = explicit_config
             .map(Path::to_path_buf)
             .or_else(|| project_config.exists().then_some(project_config));
-        let (file_cfg, _, rules) = load_effective_rules(config_path.as_deref())?;
+        let (file_cfg, _, rules) = load_effective_rules_exact(config_path.as_deref())?;
         let name_email_line = match file_cfg.scan.name_email_line.as_deref() {
             Some("block") | None => NameEmailLineMode::Block,
             Some("warn") => NameEmailLineMode::Warn,
@@ -238,5 +238,25 @@ impl Scanner {
             hits: collect.0,
             skipped,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scanner_uses_project_config_and_ignores_unrelated_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = Scanner::new(dir.path(), None).unwrap();
+        assert!(scanner.extract_containers);
+
+        std::fs::write(
+            dir.path().join("veripii.toml"),
+            "[scan]\nextract_containers = false\n",
+        )
+        .unwrap();
+        let scanner_off = Scanner::new(dir.path(), None).unwrap();
+        assert!(!scanner_off.extract_containers);
     }
 }

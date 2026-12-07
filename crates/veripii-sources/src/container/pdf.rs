@@ -116,11 +116,12 @@ fn read_frames(output: impl Read, budget: u64) -> Received {
             return received;
         }
         let length = u32::from_le_bytes([head[1], head[2], head[3], head[4]]);
-        if u64::from(length) > left {
+        let cost = u64::from(length).max(head.len() as u64);
+        if cost > left {
             received.over_budget = true;
             return received;
         }
-        left -= u64::from(length);
+        left -= cost;
         let mut payload = Zeroizing::new(vec![0u8; length as usize]);
         if reader.read_exact(&mut payload).is_err() {
             return received;
@@ -270,14 +271,15 @@ pub fn run_pdf_worker() -> i32 {
 
 /// [`run_pdf_worker`] with other streams.
 pub fn run_pdf_worker_with(mut input: impl Read, output: impl Write) -> i32 {
-    let mut data = Vec::new();
-    if input.read_to_end(&mut data).is_err() || data.len() < 8 {
+    let mut budget = [0u8; 8];
+    if input.read_exact(&mut budget).is_err() {
         return 2;
     }
-    let mut budget = [0u8; 8];
-    budget.copy_from_slice(&data[..8]);
     let budget = u64::from_le_bytes(budget);
-    data.drain(..8);
+    let mut data = Vec::new();
+    if input.read_to_end(&mut data).is_err() {
+        return 2;
+    }
     limit_memory(data.len() as u64);
 
     let mut out = BufWriter::new(output);
@@ -433,21 +435,21 @@ fn extract<W: Write>(data: Vec<u8>, writer: &mut Writer<'_, W>) -> Result<(), Re
             writer.frame(tag, &[&number, text.as_bytes()])?;
         }
     }
-    if !any_text && !pages.is_empty() {
-        // Pictures only, such as a scan without a text layer.
-        return Err("no_text");
-    }
+    let no_text = !any_text && !pages.is_empty();
     drop(pdf);
 
     writer.frame(VERSIONS, &[])?;
     // What was read reaches the parent even if earlier versions run out of time.
     writer.out.flush().map_err(|_| "limit_size")?;
     // The current version is in: whatever goes wrong now loses only the
-    // earlier versions.
+    // earlier versions. Always preserve `no_text` when the current version has
+    // no text layer, even if earlier revisions contained text.
     match catch_unwind(AssertUnwindSafe(|| {
         earlier_versions(&data, writer, &mut seen, &state)
     })) {
+        Ok(Ok(())) if no_text => Err("no_text"),
         Ok(Ok(())) => Ok(()),
+        _ if no_text => Err("no_text"),
         _ => Err(OLD_VERSIONS),
     }
 }
@@ -832,5 +834,17 @@ mod tests {
         assert!(received.frames.is_empty());
 
         assert!(read_frames(b"no magic here".as_slice(), 100).end.is_none());
+    }
+
+    #[test]
+    fn zero_length_frames_still_consume_budget() {
+        let mut out = MAGIC.to_vec();
+        for _ in 0..10 {
+            out.push(VERSIONS);
+            out.extend(0u32.to_le_bytes());
+        }
+        let received = read_frames(out.as_slice(), 12);
+        assert!(received.over_budget);
+        assert_eq!(received.frames.len(), 2);
     }
 }

@@ -179,11 +179,19 @@ impl Walker {
         file: &mut Msg<'_>,
         stream: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, Reason> {
-        let Ok(mut reader) = file.open_stream(stream) else {
+        let Ok(reader) = file.open_stream(stream) else {
             return Ok(None);
         };
+        let allowed = self.bytes_left;
         let mut data = Zeroizing::new(Vec::new());
-        reader.read_to_end(&mut data).map_err(|_| "corrupt")?;
+        reader
+            .take(allowed + 1)
+            .read_to_end(&mut data)
+            .map_err(|_| "corrupt")?;
+        if data.len() as u64 > allowed {
+            self.bytes_left = 0;
+            return Err("limit_size");
+        }
         self.charge(data.len())?;
         Ok(Some(data))
     }
@@ -214,7 +222,10 @@ impl Walker {
         depth: usize,
     ) -> Result<(), Reason> {
         let subject = self.msg_text(file, storage, SUBJECT)?;
-        let body = match self.msg_text(file, storage, BODY)? {
+        let body = match self
+            .msg_text(file, storage, BODY)?
+            .filter(|b| !b.trim().is_empty())
+        {
             Some(body) => Some(body),
             None => {
                 let html = match self
@@ -298,5 +309,24 @@ mod tests {
         assert_eq!(ansi(b"caf\xe9\0"), "café");
         assert_eq!(attachment_name(Some(" a/b.csv "), 1), "a_b.csv");
         assert_eq!(attachment_name(None, 2), "attachment-2");
+    }
+
+    #[test]
+    fn msg_falls_back_to_html_when_body_is_blank() {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut comp = cfb::CompoundFile::create(&mut cursor).unwrap();
+            let mut s = comp.create_stream("/__substg1.0_1000001E").unwrap();
+            std::io::Write::write_all(&mut s, b"   \r\n").unwrap();
+            let mut h = comp.create_stream("/__substg1.0_10130102").unwrap();
+            std::io::Write::write_all(&mut h, b"<p>hello from html</p>").unwrap();
+        }
+        let bytes = cursor.into_inner();
+        let units = super::super::expand(Path::new("m.msg"), None, &bytes);
+        assert!(units.iter().any(|u| matches!(
+            u,
+            veripii_core::ScanUnit::Text { content, .. }
+                if String::from_utf8_lossy(content).contains("hello from html")
+        )));
     }
 }

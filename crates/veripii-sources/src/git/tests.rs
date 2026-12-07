@@ -847,3 +847,68 @@ fn stage1_commit1_100_plain_text_commits_spawns_one_git_per_commit() {
         "expected ~1 git spawn per plain-text commit (<= 110 for 100 commits), got {spawns}"
     );
 }
+
+#[test]
+fn git_cat_file_iterator_drop_kills_child_even_when_finished_flag_is_set() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "user.name", "Tester"]);
+    std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "init"]);
+
+    // Pass enough OIDs to keep the writer thread active while we drop early with finished=true.
+    let oids = vec!["0000000000000000000000000000000000000000".to_string(); 50_000];
+    let mut iter =
+        GitCatFileIterator::spawn(repo, vec![], oids, HashMap::new(), 1024, false).unwrap();
+    iter.finished = true;
+    let started = std::time::Instant::now();
+    drop(iter);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "Drop must kill git cat-file even when finished=true"
+    );
+}
+
+#[test]
+fn unescape_git_path_preserves_trailing_space_and_strips_diff_u_timestamp() {
+    assert_eq!(unescape_git_path(b"dir/file \t\n").unwrap(), "dir/file ");
+    assert_eq!(
+        unescape_git_path(b"dir/foo.txt\t2026-01-01 00:00:00 +0000\n").unwrap(),
+        "dir/foo.txt"
+    );
+}
+
+#[test]
+fn net_diff_single_commit_supports_sha256_repository() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    let init = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["init", "--object-format=sha256", "-b", "main"])
+        .output()
+        .unwrap();
+    if !init.status.success() {
+        // Older git without sha256 support.
+        return;
+    }
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "user.name", "Tester"]);
+    std::fs::write(repo.join("a.txt"), "hello world\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+
+    let src = GitDiffSource::new(repo, "", "HEAD", GitDiffMode::NetDiff);
+    let units: Vec<ScanUnit> = src.stream().unwrap().map(|r| r.unwrap()).collect();
+    assert!(
+        units.iter().any(|u| matches!(
+            u,
+            ScanUnit::Text { location, .. } | ScanUnit::DiffLines { location, .. }
+                if location.path == Path::new("a.txt")
+        )),
+        "NetDiff must scan single-commit SHA-256 repository"
+    );
+}

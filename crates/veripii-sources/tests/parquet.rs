@@ -269,6 +269,155 @@ fn wide_files_are_read_a_thousand_columns_at_a_time() {
     assert!(skipped(&found).is_empty());
 }
 
+#[cfg(feature = "parquet")]
+#[test]
+fn encrypted_footer_pare_parquet_is_reported_as_encrypted() {
+    let bytes = b"PARE\x00\x00\x00\x00PARE";
+    let found = units("secret.parquet", bytes);
+    assert_eq!(
+        skipped(&found),
+        [("secret.parquet".to_string(), "encrypted".to_string())]
+    );
+}
+
+#[cfg(feature = "parquet")]
+#[test]
+fn gzip_parquet_v2_compressed_nested_dictionary_pages_are_read_cleanly() {
+    use parquet::basic::{Compression, GzipLevel};
+    use parquet::data_type::ByteArray;
+    use parquet::file::properties::{WriterProperties, WriterVersion};
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+    use std::sync::Arc;
+
+    // Repeated nested group + optional leaf ensures non-zero repetition and definition
+    // levels; dictionary encoding + 400 rows ensures genuine gzip compression.
+    let schema = Arc::new(
+        parse_message_type(
+            "message schema { REPEATED GROUP items { OPTIONAL BINARY note (UTF8); } }",
+        )
+        .unwrap(),
+    );
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_dictionary_enabled(true)
+            .set_compression(Compression::GZIP(GzipLevel::default()))
+            .build(),
+    );
+    let mut buf = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut buf, schema, props).unwrap();
+    let mut rg = writer.next_row_group().unwrap();
+    let mut col = rg.next_column().unwrap().unwrap();
+    let long_a = format!("repeated-payload-alpha-{}", "x".repeat(120));
+    let long_b = format!("repeated-payload-beta-{}", "y".repeat(120));
+    let mut values = Vec::new();
+    let mut def_levels = Vec::new();
+    let mut rep_levels = Vec::new();
+    for i in 0..400 {
+        rep_levels.push(0i16);
+        if i % 10 == 0 {
+            def_levels.push(1i16);
+        } else {
+            def_levels.push(2i16);
+            values.push(ByteArray::from(if i == 399 {
+                PAN
+            } else if i % 2 == 0 {
+                long_a.as_str()
+            } else {
+                long_b.as_str()
+            }));
+        }
+        rep_levels.push(1i16);
+        def_levels.push(2i16);
+        values.push(ByteArray::from(long_a.as_str()));
+    }
+    col.typed::<parquet::data_type::ByteArrayType>()
+        .write_batch(&values, Some(&def_levels), Some(&rep_levels))
+        .unwrap();
+    col.close().unwrap();
+    rg.close().unwrap();
+    writer.close().unwrap();
+
+    assert!(
+        buf.len() < 10_000,
+        "expected compressed V2 page, got {} bytes",
+        buf.len()
+    );
+    let found = units("v2_gzip_nested.parquet", &buf);
+    assert!(skipped(&found).is_empty(), "skipped: {:?}", skipped(&found));
+    assert!(
+        text_at(&found, "v2_gzip_nested.parquet!/rows")
+            .0
+            .contains(PAN)
+    );
+}
+
+#[cfg(feature = "parquet")]
+#[test]
+fn attachment_entry_cap_does_not_stop_scanning_text_columns() {
+    use parquet::data_type::ByteArray;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+    use std::sync::Arc;
+
+    // A tiny valid gzip blob so format_of() classifies it as a container attachment.
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut gz, b"hi").unwrap();
+    let gz_blob = gz.finish().unwrap();
+
+    let schema = Arc::new(
+        parse_message_type("message schema { REQUIRED BINARY blob; REQUIRED BINARY note (UTF8); }")
+            .unwrap(),
+    );
+    let props = Arc::new(WriterProperties::builder().build());
+    let mut buf = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut buf, schema, props).unwrap();
+    let mut rg = writer.next_row_group().unwrap();
+    // 10_005 rows > MAX_ENTRIES (10_000), with the PAN on the very last row's text column.
+    let n = 10_005usize;
+    let blobs = vec![ByteArray::from(gz_blob); n];
+    let mut col0 = rg.next_column().unwrap().unwrap();
+    col0.typed::<parquet::data_type::ByteArrayType>()
+        .write_batch(&blobs, None, None)
+        .unwrap();
+    col0.close().unwrap();
+
+    let mut notes = vec![ByteArray::from("ok"); n];
+    notes[n - 1] = ByteArray::from(PAN);
+    let mut col1 = rg.next_column().unwrap().unwrap();
+    col1.typed::<parquet::data_type::ByteArrayType>()
+        .write_batch(&notes, None, None)
+        .unwrap();
+    col1.close().unwrap();
+    rg.close().unwrap();
+    writer.close().unwrap();
+
+    let found = units("many_blobs.parquet", &buf);
+    let all_text: String = found
+        .iter()
+        .filter_map(|u| match u {
+            ScanUnit::Text {
+                location, content, ..
+            } if location.path == std::path::Path::new("many_blobs.parquet!/rows") => {
+                Some(String::from_utf8_lossy(content).into_owned())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        all_text.contains(PAN),
+        "text column on last row must still be scanned after attachment cap is hit"
+    );
+    assert!(
+        skipped(&found)
+            .iter()
+            .any(|(_, reason)| reason == "limit_entries"),
+        "hitting attachment cap must emit a limit_entries skip notice"
+    );
+}
+
 #[cfg(not(feature = "parquet"))]
 #[test]
 fn without_the_parquet_feature_files_are_skipped() {
