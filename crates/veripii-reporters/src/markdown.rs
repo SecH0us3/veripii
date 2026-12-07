@@ -141,7 +141,18 @@ impl<W: Write> Reporter for MarkdownReporter<W> {
         writeln!(self.writer)?;
 
         if self.findings.is_empty() {
-            if summary.skipped > 0 {
+            if omitted_total > 0 {
+                writeln!(
+                    self.writer,
+                    "_No individual findings listed ({omitted_total} finding(s) omitted over the per-file limit)._"
+                )?;
+            } else if self.ai_enabled && !self.show_ai_unconfirmed && summary.warns > 0 {
+                writeln!(
+                    self.writer,
+                    "_No AI-confirmed blocking findings listed ({} unconfirmed warning(s) hidden; pass `--show-ai-unconfirmed` to list them)._",
+                    summary.warns
+                )?;
+            } else if summary.skipped > 0 {
                 writeln!(
                     self.writer,
                     "_No findings in scanned files, but {} file(s) were not scanned._",
@@ -263,6 +274,10 @@ mod tests {
         assert!(
             ai_text.contains("5 more contact.email (WARN) in a.csv"),
             "{ai_text}"
+        );
+        assert!(
+            !ai_text.contains("No blocking or warning findings detected"),
+            "must not claim no warnings were detected when Not listed has warnings: {ai_text}"
         );
     }
 }

@@ -480,7 +480,7 @@ The checks are those of the Claude Code hook. What each agent lets a hook do dif
 | A tool returns output | **the whole output** is replaced with the reason, because Codex cannot replace single lines | only MCP output: lines are hidden. Command output cannot be changed, so it is checked only through the files the command names |
 
 * **Codex** runs a new or changed hook only after you trust it: open Codex and review it with `/hooks`. Until then nothing is checked. Project hooks (`.codex/hooks.json`) are read only in a project you trust. Codex documents no setting that blocks when the hook crashes, times out or cannot be started. A Codex hook that answers in a way Codex does not support is ignored and the action goes ahead, so `veripii` writes only documented fields. Files that are allowed but not checked (pictures, binary files) pass without a warning, because Codex has no place to show one.
-* **Cursor** entries use `"failClosed": true`, so a crash or timeout of the hook blocks the prompt, read or call. In early 2026 Cursor users [reported](https://forum.cursor.com/) that a denied file read was still carried out; add sensitive files to `.cursorignore` as well. A command that reads a file without naming it (`cat $(ls *.csv)`, a script) is not caught.
+* **Cursor** entries use `"failClosed": true`, so a crash or timeout of the hook blocks the prompt, read or call. In early 2026 Cursor users [reported](https://forum.cursor.com/) that a denied file read was still carried out; add sensitive files to `.cursorignore` as well. Checking shell command arguments is best effort: single, double, and ANSI-C (`$'...'`) quoting are parsed, but shell variables, globs, command substitutions (`cat $(ls *.csv)`), generated names, and scripts cannot be resolved statically.
 * **Cursor CLI** (`cursor-agent`): according to Cursor staff on the [forum](https://forum.cursor.com/t/cursor-cli-2026-11-05-macos-user-level-cursor-hooks-json-is-never-loaded-project-level-cursor-hooks-json-works/177989) (November 2026), the non-interactive mode (`-p`) does not run `beforeSubmitPrompt`, so prompts are not checked there; file reads and tool calls still go through `preToolUse`. Users also reported that the CLI does not load `~/.cursor/hooks.json`: install with the project scope for the CLI.
 
 ## MCP Server
@@ -1601,3 +1601,23 @@ mkdir -p ~/.zfunc && veripii completions zsh > ~/.zfunc/_veripii
 # Bash
 source <(veripii completions bash)
 ```
+
+## Stability
+
+Starting with **1.0.0**, `veripii` follows Semantic Versioning for its user-facing CLI, configuration, and machine-readable outputs. Minor (`1.x`) and patch (`1.x.y`) releases will keep the following interfaces backwards-compatible until `2.0.0`:
+
+- **CLI flags and subcommands:** Existing subcommands (`scan`, `rules`, `config`, `models`, `hook`, `mcp`, `completions`), flag names, short flags, and default behaviors remain compatible. New subcommands and optional flags may be added in minor releases.
+- **Exit codes:**
+  - `0` — clean (or only `WARN` findings without `--warn-exit-code`)
+  - `1` — `HARD_BLOCK` or `BLOCK` findings present (or inline `veripii:allow` with `--fail-on-inline-allow`)
+  - `2` — configuration, git, I/O, or runtime error (or skipped files with `--fail-on-skipped`)
+  - `3` — `WARN` findings present when `--warn-exit-code` is enabled
+- **JSON, JSONL, and SARIF outputs & fingerprints:**
+  - `--format json` (`tool`, `summary`, `findings`) and `--format jsonl` (`"type": "finding"` and `"type": "summary"` records) keep existing field names, types, verdict values, and summary/omitted fields (new optional fields may be added in minor releases).
+  - SARIF 2.1.0 (`--format sarif`) structure, built-in rule IDs, `runs[].properties` (`omittedFindings`, `omitted`, `omittedResults`, `baseImage`, `pathIgnored`, `pathIgnoredByReason`, `commitTrailersSkipped`), and `partialFingerprints` computation remain stable so GitHub and GitLab code scanning alerts do not churn across `1.x` upgrades.
+- **Configuration (`veripii.toml`) and inline suppressions:** Documented `veripii.toml` sections and keys (`[scan]` including `[[scan.path_ignores]]`, `[allowlist]`, `[categories.<id>]`, and `[[rules]]`) and inline `veripii:allow` syntax remain backwards-compatible across `1.x`; newly added keys are optional with backwards-compatible defaults.
+
+**Not covered by the 1.0 compatibility guarantee:**
+- Exact wording, colors, and table/heatmap layout of `--format human`, `--format markdown`, and `--format html`.
+- Internal Rust workspace crate APIs (`veripii-core`, `veripii-sources`, etc.).
+- Exact finding counts as detection rules, validators, and the offline `--ai` heuristic verifier are refined to reduce false positives and false negatives.
