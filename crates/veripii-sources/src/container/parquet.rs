@@ -299,48 +299,91 @@ fn check_footer(bytes: &[u8]) -> Result<(), Reason> {
 
 /// Unpacked size of the pages of a row group, from their headers. Fails when
 /// a page would unpack beyond the compression ratio or the total beyond `allowed`.
-fn unpacked_size(bytes: &[u8], group: &RowGroupMetaData, allowed: u64) -> Result<u64, Reason> {
+/// On error, also returns the work already spent (declared sizes of probed pages)
+/// so repeated failing row groups cannot bypass the unpacked byte budget.
+fn unpacked_size(
+    bytes: &[u8],
+    group: &RowGroupMetaData,
+    allowed: u64,
+) -> Result<u64, (Reason, u64)> {
     let mut total = 0u64;
+    let fail = |reason: Reason, total: u64| (reason, total.max(PAGE_COST));
     for column in group.columns() {
         let (start, length) = column.byte_range();
-        let end = start.checked_add(length).ok_or("corrupt")?;
+        let end = start
+            .checked_add(length)
+            .ok_or_else(|| fail("corrupt", total))?;
         let chunk = usize::try_from(start)
             .ok()
             .zip(usize::try_from(end).ok())
             .and_then(|(start, end)| bytes.get(start..end))
-            .ok_or("corrupt")?;
+            .ok_or_else(|| fail("corrupt", total))?;
         let mut reader = Thrift {
             bytes: chunk,
             at: 0,
         };
         while reader.at < chunk.len() {
-            let info = reader.page_header()?;
+            let info = reader.page_header().map_err(|r| fail(r, total))?;
             if info.unpacked > info.packed.saturating_mul(MAX_RATIO).max(RATIO_FLOOR_BYTES) {
-                return Err("limit_ratio");
+                return Err(fail("limit_ratio", total));
             }
             total = total.saturating_add(info.unpacked.max(PAGE_COST));
             if total > allowed {
-                return Err("limit_size");
+                return Err(("limit_size", total));
             }
             let payload_start = reader.at;
-            reader.advance(info.packed)?;
-            // `parquet`'s GZipCodec ignores `uncompressed_page_size` and calls
-            // unbounded `read_to_end`; verify the real unpacked size first.
-            if matches!(column.compression(), Compression::GZIP(_)) && info.is_compressed {
+            reader.advance(info.packed).map_err(|r| fail(r, total))?;
+            // `parquet`'s GZipCodec, BrotliCodec, and LZ4Codec (fallback for
+            // Compression::LZ4) ignore `uncompressed_page_size` and decompress
+            // unboundedly; verify the real unpacked size first with a bounded
+            // streaming read.
+            if info.is_compressed {
                 let payload = &chunk[payload_start..reader.at];
-                let prefix = usize::try_from(info.uncompressed_prefix).map_err(|_| "corrupt")?;
-                let compressed = payload.get(prefix..).ok_or("corrupt")?;
+                let prefix = usize::try_from(info.uncompressed_prefix)
+                    .map_err(|_| fail("corrupt", total))?;
+                let compressed = payload
+                    .get(prefix..)
+                    .ok_or_else(|| fail("corrupt", total))?;
                 let expected = info
                     .unpacked
                     .checked_sub(info.uncompressed_prefix)
-                    .ok_or("corrupt")?;
+                    .ok_or_else(|| fail("corrupt", total))?;
                 if !compressed.is_empty() {
-                    let mut decoder =
-                        flate2::read::MultiGzDecoder::new(compressed).take(expected + 1);
-                    let actual =
-                        std::io::copy(&mut decoder, &mut std::io::sink()).map_err(|_| "corrupt")?;
-                    if actual > expected {
-                        return Err("limit_ratio");
+                    #[allow(deprecated)]
+                    match column.compression() {
+                        Compression::GZIP(_) => {
+                            let mut decoder =
+                                flate2::read::MultiGzDecoder::new(compressed).take(expected + 1);
+                            let actual = std::io::copy(&mut decoder, &mut std::io::sink())
+                                .map_err(|_| fail("corrupt", total))?;
+                            if actual > expected {
+                                return Err(fail("limit_ratio", total));
+                            }
+                        }
+                        Compression::BROTLI(_) => {
+                            let mut decoder =
+                                brotli::Decompressor::new(compressed, 4096).take(expected + 1);
+                            let actual = std::io::copy(&mut decoder, &mut std::io::sink())
+                                .map_err(|_| fail("corrupt", total))?;
+                            if actual > expected {
+                                return Err(fail("limit_ratio", total));
+                            }
+                        }
+                        Compression::LZ4 => {
+                            // LZ4HadoopCodec tries Hadoop framing first (bounded), then
+                            // falls back to unbounded LZ4 frame decoding (LZ4Codec).
+                            // Probe with a bounded FrameDecoder; non-frame payloads
+                            // (valid Hadoop/LZ4_RAW) fail immediately on the magic bytes
+                            // and are handled by the bounded decoders.
+                            let mut decoder =
+                                lz4_flex::frame::FrameDecoder::new(compressed).take(expected + 1);
+                            if let Ok(actual) = std::io::copy(&mut decoder, &mut std::io::sink())
+                                && actual > expected
+                            {
+                                return Err(fail("limit_ratio", total));
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -514,7 +557,28 @@ impl Walker {
         let mut read = || -> Result<(), Reason> {
             for (index, meta) in reader.metadata().row_groups().iter().enumerate() {
                 // Sizes are checked before the library unpacks anything.
-                unpack_left -= unpacked_size(bytes, meta, unpack_left)?;
+                match unpacked_size(bytes, meta, unpack_left) {
+                    Ok(needed) => unpack_left -= needed,
+                    Err((reason @ ("corrupt" | "limit_ratio"), spent)) => {
+                        // Charge work already spent probing this row group so a
+                        // footer with many row groups pointing at the same bomb
+                        // page ends with `limit_size`, while a single bad row
+                        // group still does not hide later ones.
+                        unpack_left = unpack_left.saturating_sub(spent);
+                        let rows = u32::try_from(meta.num_rows()).unwrap_or(u32::MAX);
+                        for slice in &mut slices {
+                            damaged.push((slice.address.clone(), reason));
+                            self.flush(slice);
+                            slice.line = slice.line.saturating_add(rows);
+                            slice.first_line = slice.line.saturating_add(1);
+                        }
+                        if unpack_left == 0 {
+                            return Err("limit_size");
+                        }
+                        continue;
+                    }
+                    Err((reason, _)) => return Err(reason),
+                }
                 let group = reader.get_row_group(index).map_err(|_| "corrupt")?;
                 for slice in &mut slices {
                     let before = slice.line;
@@ -540,7 +604,7 @@ impl Walker {
                         Err("corrupt") => {
                             // A bad value or page loses the rest of this row group
                             // only; later rows keep their line numbers.
-                            damaged.push(slice.address.clone());
+                            damaged.push((slice.address.clone(), "corrupt"));
                             self.flush(slice);
                             let rows = u32::try_from(meta.num_rows()).unwrap_or(u32::MAX);
                             slice.line = before.saturating_add(rows);
@@ -559,8 +623,8 @@ impl Walker {
             self.flush(slice);
         }
         damaged.dedup();
-        for address in damaged {
-            self.skip(&address, "corrupt");
+        for (address, reason) in damaged {
+            self.skip(&address, reason);
         }
         binary.dedup();
         for address in binary {
@@ -807,5 +871,310 @@ mod tests {
             "note_skipped must not set Walker::exhausted"
         );
         assert!(walker.take_entry(Path::new("bundle.zip")));
+    }
+
+    #[test]
+    fn brotli_and_lz4_page_bombs_are_rejected_before_unbounded_unpack() {
+        use parquet::basic::{BrotliLevel, Compression};
+        use parquet::data_type::ByteArray;
+        use parquet::file::properties::WriterProperties;
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::parser::parse_message_type;
+        use std::io::Write as _;
+        use std::sync::Arc;
+
+        // Deterministic incompressible bytes so the legitimate compressed page
+        // is large enough to hold our compressed 16 MiB zero-bomb in-place.
+        let mut noise = vec![0u8; 96 * 1024];
+        let mut x = 0x1234_5678_9abc_def0u64;
+        for b in &mut noise {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x as u8;
+        }
+
+        let make_bomb_parquet = |compression: Compression, bomb: &[u8]| -> Vec<u8> {
+            let schema =
+                Arc::new(parse_message_type("message schema { REQUIRED BINARY data; }").unwrap());
+            let props = Arc::new(
+                WriterProperties::builder()
+                    .set_compression(compression)
+                    .set_dictionary_enabled(false)
+                    .build(),
+            );
+            let mut pq = Vec::new();
+            {
+                let mut writer = SerializedFileWriter::new(&mut pq, schema, props).unwrap();
+                let mut rg = writer.next_row_group().unwrap();
+                if let Some(mut col) = rg.next_column().unwrap() {
+                    col.typed::<parquet::data_type::ByteArrayType>()
+                        .write_batch(&[ByteArray::from(noise.clone())], None, None)
+                        .unwrap();
+                    col.close().unwrap();
+                }
+                rg.close().unwrap();
+                writer.close().unwrap();
+            }
+            // Locate the data page payload inside the column chunk and overwrite
+            // it in-place with the bomb while keeping compressed_page_size intact.
+            let reader = SerializedFileReader::new(Bytes::copy_from_slice(&pq)).unwrap();
+            let col = reader.metadata().row_group(0).column(0);
+            let (start, length) = col.byte_range();
+            let start = start as usize;
+            let end = (start as u64 + length) as usize;
+            let mut t = Thrift {
+                bytes: &pq[start..end],
+                at: 0,
+            };
+            let info = t.page_header().unwrap();
+            let payload_start = start + t.at;
+            let payload_len = info.packed as usize;
+            assert!(
+                bomb.len() <= payload_len,
+                "bomb ({}) must fit in page payload ({payload_len})",
+                bomb.len()
+            );
+            pq[payload_start..payload_start + bomb.len()].copy_from_slice(bomb);
+            pq
+        };
+
+        // 16 MiB zero-bomb compressed with Brotli (~30 bytes).
+        let zeros = vec![0u8; 16 * 1024 * 1024];
+        let mut brotli_bomb = Vec::new();
+        {
+            let mut enc = brotli::CompressorWriter::new(&mut brotli_bomb, 4096, 6, 22);
+            enc.write_all(&zeros).unwrap();
+        }
+        let brotli_pq =
+            make_bomb_parquet(Compression::BROTLI(BrotliLevel::default()), &brotli_bomb);
+
+        // 16 MiB zero-bomb compressed as an LZ4 frame (~66 KiB).
+        let mut lz4_bomb = Vec::new();
+        {
+            let mut enc = lz4_flex::frame::FrameEncoder::new(&mut lz4_bomb);
+            enc.write_all(&zeros).unwrap();
+            enc.finish().unwrap();
+        }
+        #[allow(deprecated)]
+        let lz4_pq = make_bomb_parquet(Compression::LZ4, &lz4_bomb);
+
+        for (label, pq) in [("brotli", &brotli_pq), ("lz4", &lz4_pq)] {
+            let reader = SerializedFileReader::new(Bytes::copy_from_slice(pq)).unwrap();
+            let res = unpacked_size(
+                pq,
+                reader.metadata().row_group(0),
+                crate::container::MAX_UNPACKED_BYTES,
+            );
+            assert!(
+                matches!(res, Err(("limit_ratio", spent)) if spent > 0),
+                "{label} page bomb claiming ~96 KiB but unpacking to 16 MiB must be rejected, got {res:?}"
+            );
+        }
+
+        // Legitimate Brotli and LZ4 Parquet files still scan normally.
+        #[allow(deprecated)]
+        for compression in [
+            Compression::BROTLI(BrotliLevel::default()),
+            Compression::LZ4,
+            Compression::LZ4_RAW,
+        ] {
+            let schema = Arc::new(
+                parse_message_type("message schema { REQUIRED BYTE_ARRAY email (UTF8); }").unwrap(),
+            );
+            let props = Arc::new(
+                WriterProperties::builder()
+                    .set_compression(compression)
+                    .build(),
+            );
+            let mut pq = Vec::new();
+            {
+                let mut writer = SerializedFileWriter::new(&mut pq, schema, props).unwrap();
+                let mut rg = writer.next_row_group().unwrap();
+                if let Some(mut col) = rg.next_column().unwrap() {
+                    col.typed::<parquet::data_type::ByteArrayType>()
+                        .write_batch(&[ByteArray::from("alice@example.com")], None, None)
+                        .unwrap();
+                    col.close().unwrap();
+                }
+                rg.close().unwrap();
+                writer.close().unwrap();
+            }
+            let units = crate::container::expand(Path::new("ok.parquet"), None, &pq);
+            assert!(
+                units.iter().any(|u| matches!(
+                    u,
+                    veripii_core::ScanUnit::Text { content, .. }
+                        if String::from_utf8_lossy(content).contains("alice@example.com")
+                )),
+                "valid {compression:?} parquet must still scan"
+            );
+        }
+    }
+
+    #[test]
+    fn bad_brotli_row_group_does_not_hide_later_row_groups() {
+        use parquet::basic::{BrotliLevel, Compression};
+        use parquet::data_type::ByteArray;
+        use parquet::file::properties::WriterProperties;
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::parser::parse_message_type;
+        use std::sync::Arc;
+
+        let schema = Arc::new(
+            parse_message_type("message schema { REQUIRED BYTE_ARRAY email (UTF8); }").unwrap(),
+        );
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_compression(Compression::BROTLI(BrotliLevel::default()))
+                .set_dictionary_enabled(false)
+                .build(),
+        );
+        let mut pq = Vec::new();
+        {
+            let mut writer = SerializedFileWriter::new(&mut pq, schema, props).unwrap();
+            // Row group 0: legitimate data whose compressed payload we will corrupt.
+            let mut rg0 = writer.next_row_group().unwrap();
+            if let Some(mut col) = rg0.next_column().unwrap() {
+                col.typed::<parquet::data_type::ByteArrayType>()
+                    .write_batch(&[ByteArray::from("first@example.com")], None, None)
+                    .unwrap();
+                col.close().unwrap();
+            }
+            rg0.close().unwrap();
+            // Row group 1: valid row group with an email that must still be found.
+            let mut rg1 = writer.next_row_group().unwrap();
+            if let Some(mut col) = rg1.next_column().unwrap() {
+                col.typed::<parquet::data_type::ByteArrayType>()
+                    .write_batch(&[ByteArray::from("later-rg@example.com")], None, None)
+                    .unwrap();
+                col.close().unwrap();
+            }
+            rg1.close().unwrap();
+            writer.close().unwrap();
+        }
+
+        // Corrupt the compressed page payload of row group 0 in-place.
+        let reader = SerializedFileReader::new(Bytes::copy_from_slice(&pq)).unwrap();
+        let col0 = reader.metadata().row_group(0).column(0);
+        let (start, length) = col0.byte_range();
+        let start = start as usize;
+        let end = (start as u64 + length) as usize;
+        let mut t = Thrift {
+            bytes: &pq[start..end],
+            at: 0,
+        };
+        let info = t.page_header().unwrap();
+        let payload_start = start + t.at;
+        let payload_end = payload_start + info.packed as usize;
+        // Overwrite with invalid Brotli bytes.
+        pq[payload_start..payload_end].fill(0xff);
+
+        let units = crate::container::expand(Path::new("two_rg.parquet"), None, &pq);
+        assert!(
+            units.iter().any(|u| matches!(
+                u,
+                veripii_core::ScanUnit::Text { content, .. }
+                    if String::from_utf8_lossy(content).contains("later-rg@example.com")
+            )),
+            "row group 1 email must still be scanned when row group 0 has a corrupt Brotli page"
+        );
+        assert!(
+            units.iter().any(|u| matches!(
+                u,
+                veripii_core::ScanUnit::Skipped { reason, .. } if reason == "corrupt"
+            )),
+            "row group 0 corrupt Brotli page must produce a visible corrupt skip"
+        );
+    }
+
+    #[test]
+    fn repeated_bad_row_groups_charge_budget_and_end_with_limit_size() {
+        use parquet::basic::{BrotliLevel, Compression};
+        use parquet::data_type::ByteArray;
+        use parquet::file::properties::WriterProperties;
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::parser::parse_message_type;
+        use std::io::Write as _;
+        use std::sync::Arc;
+
+        // Deterministic incompressible 96 KiB block so each row group's page
+        // payload is large enough to overwrite with a compressed 16 MiB bomb.
+        let mut noise = vec![0u8; 96 * 1024];
+        let mut x = 0x1234_5678_9abc_def0u64;
+        for b in &mut noise {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x as u8;
+        }
+        let zeros = vec![0u8; 16 * 1024 * 1024];
+        let mut bomb = Vec::new();
+        {
+            let mut enc = brotli::CompressorWriter::new(&mut bomb, 4096, 6, 22);
+            enc.write_all(&zeros).unwrap();
+        }
+
+        let schema =
+            Arc::new(parse_message_type("message schema { REQUIRED BINARY data; }").unwrap());
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_compression(Compression::BROTLI(BrotliLevel::default()))
+                .set_dictionary_enabled(false)
+                .build(),
+        );
+        let mut pq = Vec::new();
+        {
+            let mut writer = SerializedFileWriter::new(&mut pq, schema, props).unwrap();
+            for _ in 0..3 {
+                let mut rg = writer.next_row_group().unwrap();
+                if let Some(mut col) = rg.next_column().unwrap() {
+                    col.typed::<parquet::data_type::ByteArrayType>()
+                        .write_batch(&[ByteArray::from(noise.clone())], None, None)
+                        .unwrap();
+                    col.close().unwrap();
+                }
+                rg.close().unwrap();
+            }
+            writer.close().unwrap();
+        }
+
+        // Overwrite every row group's page payload with the Brotli bomb.
+        let reader = SerializedFileReader::new(Bytes::copy_from_slice(&pq)).unwrap();
+        let ranges: Vec<(usize, usize)> = reader
+            .metadata()
+            .row_groups()
+            .iter()
+            .map(|rg| {
+                let (s, l) = rg.column(0).byte_range();
+                (s as usize, (s + l) as usize)
+            })
+            .collect();
+        for (start, end) in ranges {
+            let mut t = Thrift {
+                bytes: &pq[start..end],
+                at: 0,
+            };
+            let _ = t.page_header().unwrap();
+            let payload_start = start + t.at;
+            pq[payload_start..payload_start + bomb.len()].copy_from_slice(&bomb);
+        }
+
+        // Budget enough for one 96 KiB row group probe, but not two: the second
+        // row group must stop with `limit_size` instead of repeating the probe.
+        let mut walker = Walker {
+            top: PathBuf::from("bombs.parquet"),
+            commit_oid: None,
+            bytes_left: 160 * 1024,
+            entries_left: 10,
+            exhausted: false,
+            units: Vec::new(),
+        };
+        let res = walker.parquet(Path::new("bombs.parquet"), &pq, 0);
+        assert_eq!(
+            res,
+            Err("limit_size"),
+            "repeated failing row groups must charge unpack_left and end with limit_size"
+        );
     }
 }
