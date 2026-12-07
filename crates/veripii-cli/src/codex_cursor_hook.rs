@@ -22,17 +22,23 @@ use crate::scanner::Scanner;
 const MAX_COMMAND_FILES: usize = 20;
 
 /// Handles one event and returns the exit code.
-pub(crate) fn run(agent: Agent, scanner: &Scanner, cwd: &Path, kind: &str, event: &Value) -> i32 {
-    let answer = match (agent, kind) {
-        (Agent::Codex, "UserPromptSubmit") => codex_prompt(scanner, cwd, event),
-        (Agent::Codex, "PreToolUse") => codex_pre_tool(scanner, event),
-        (Agent::Codex, "PostToolUse") => codex_post_tool(scanner, cwd, event),
-        (Agent::Cursor, "beforeSubmitPrompt") => cursor_prompt(scanner, cwd, event).map(Some),
-        (Agent::Cursor, "beforeReadFile") => cursor_read(scanner, cwd, event).map(Some),
-        (Agent::Cursor, "preToolUse") => cursor_pre_tool(scanner, cwd, event).map(Some),
-        (Agent::Cursor, "postToolUse") => Ok(cursor_post_tool(scanner, event)),
+pub(crate) fn run(
+    agent: Agent,
+    scanner: Result<Scanner, String>,
+    cwd: &Path,
+    kind: &str,
+    event: &Value,
+) -> i32 {
+    let answer = scanner.and_then(|scanner| match (agent, kind) {
+        (Agent::Codex, "UserPromptSubmit") => codex_prompt(&scanner, cwd, event),
+        (Agent::Codex, "PreToolUse") => codex_pre_tool(&scanner, event),
+        (Agent::Codex, "PostToolUse") => codex_post_tool(&scanner, cwd, event),
+        (Agent::Cursor, "beforeSubmitPrompt") => cursor_prompt(&scanner, cwd, event).map(Some),
+        (Agent::Cursor, "beforeReadFile") => cursor_read(&scanner, cwd, event).map(Some),
+        (Agent::Cursor, "preToolUse") => cursor_pre_tool(&scanner, cwd, event).map(Some),
+        (Agent::Cursor, "postToolUse") => Ok(cursor_post_tool(&scanner, event)),
         _ => Err("unsupported hook event".to_string()),
-    };
+    });
     match answer {
         Ok(Some(answer)) => emit(&answer),
         Ok(None) => 0,
@@ -415,5 +421,41 @@ mod tests {
             .unwrap()
             .expect("CSV header in second field must trigger block");
         assert_eq!(answer["decision"], "block");
+    }
+
+    #[test]
+    fn scanner_error_on_post_tool_returns_zero_with_replacement_for_codex_and_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let event = json!({"tool_response": "secret"});
+        assert_eq!(
+            run(
+                Agent::Codex,
+                Err("bad config".to_string()),
+                dir.path(),
+                "PostToolUse",
+                &event
+            ),
+            0
+        );
+        assert_eq!(
+            run(
+                Agent::Cursor,
+                Err("bad config".to_string()),
+                dir.path(),
+                "postToolUse",
+                &event
+            ),
+            0
+        );
+        assert_eq!(
+            run(
+                Agent::Codex,
+                Err("bad config".to_string()),
+                dir.path(),
+                "PreToolUse",
+                &event
+            ),
+            2
+        );
     }
 }

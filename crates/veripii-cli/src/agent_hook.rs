@@ -507,13 +507,13 @@ pub fn run(agent: Agent, explicit_config: Option<&Path>) -> i32 {
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
     if agent != Agent::Claude {
-        return match Scanner::new(&cwd, explicit_config) {
-            Ok(scanner) => crate::codex_cursor_hook::run(agent, &scanner, &cwd, kind, &event),
-            Err(message) => {
-                eprintln!("veripii: {message}");
-                2
-            }
-        };
+        return crate::codex_cursor_hook::run(
+            agent,
+            Scanner::new(&cwd, explicit_config),
+            &cwd,
+            kind,
+            &event,
+        );
     }
     let answer = Scanner::new(&cwd, explicit_config).and_then(|scanner| match kind {
         "UserPromptSubmit" => on_prompt(&scanner, &cwd, &event),
