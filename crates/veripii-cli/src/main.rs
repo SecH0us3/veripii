@@ -366,6 +366,11 @@ fn run_scan_with_reports(
         fail_on_skipped: cli.global.fail_on_skipped,
         ai_enabled,
         show_ai_unconfirmed: cli.global.show_ai_unconfirmed,
+        chart: match cli.global.chart {
+            CliChart::Always => true,
+            CliChart::Never => false,
+            CliChart::Auto => stdout.is_terminal(),
+        },
     };
 
     if staged_reports.is_empty() {
@@ -403,6 +408,7 @@ fn run_scan_with_reports(
             .map_err(|e| format!("reporter error: {e}"))?;
         let mut sub_opts = reporter_opts.clone();
         sub_opts.use_color = false;
+        sub_opts.chart = cli.global.chart == CliChart::Always;
         let mut reporters: Vec<Box<dyn Reporter + '_>> =
             Vec::with_capacity(1 + staged_reports.len());
         reporters.push(primary);

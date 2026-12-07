@@ -2,6 +2,7 @@
 
 pub mod github;
 pub mod gitlab_codequality;
+mod heatmap;
 pub mod html;
 pub mod human;
 pub mod json;

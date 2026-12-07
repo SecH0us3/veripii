@@ -3,6 +3,8 @@ use std::io::Write;
 use owo_colors::OwoColorize;
 use veripii_core::{Finding, ReportError, Reporter, ScanSummary, Verdict};
 
+use crate::heatmap::{Heatmap, Palette, clean};
+
 pub struct HumanReporter<W: Write> {
     writer: W,
     use_color: bool,
@@ -12,6 +14,7 @@ pub struct HumanReporter<W: Write> {
     ai_enabled: bool,
     show_ai_unconfirmed: bool,
     findings: Vec<Finding>,
+    heatmap: Option<Heatmap>,
 }
 
 impl<W: Write> HumanReporter<W> {
@@ -36,11 +39,18 @@ impl<W: Write> HumanReporter<W> {
             ai_enabled,
             show_ai_unconfirmed,
             findings: Vec::new(),
+            heatmap: None,
         }
     }
 
     pub fn with_fail_on_skipped(mut self, fail_on_skipped: bool) -> Self {
         self.fail_on_skipped = fail_on_skipped;
+        self
+    }
+
+    /// Ends the report with a chart of findings by category and file.
+    pub fn with_chart(mut self, chart: bool) -> Self {
+        self.heatmap = chart.then(Heatmap::default);
         self
     }
 
@@ -64,6 +74,9 @@ impl<W: Write> HumanReporter<W> {
             .map(|c| format!(" @{}", &c[..c.len().min(8)]))
             .unwrap_or_default();
 
+        // A file name must not be able to drive the terminal.
+        let path = clean(&finding.location.path.display().to_string());
+
         if self.use_color {
             let styled_label = match finding.verdict {
                 Verdict::HardBlock | Verdict::Block => label.red().bold().to_string(),
@@ -72,15 +85,10 @@ impl<W: Write> HumanReporter<W> {
             };
             let styled_rule = finding.rule_id.cyan().bold().to_string();
             let styled_cat = format!("({})", finding.category).blue().to_string();
-            let styled_loc = format!(
-                "{}{}{}",
-                finding.location.path.display(),
-                line_part,
-                commit_part
-            )
-            .bright_white()
-            .bold()
-            .to_string();
+            let styled_loc = format!("{path}{line_part}{commit_part}")
+                .bright_white()
+                .bold()
+                .to_string();
             let ai_part = finding
                 .ai_decision
                 .as_ref()
@@ -120,7 +128,6 @@ impl<W: Write> HumanReporter<W> {
                 "[{label}] {rule} ({cat}) {path}{line}{commit} [len={len}, fp={fp}{ai_part}{preview}]",
                 rule = finding.rule_id,
                 cat = finding.category,
-                path = finding.location.path.display(),
                 line = line_part,
                 commit = commit_part,
                 len = finding.redacted.length,
@@ -135,6 +142,9 @@ impl<W: Write> HumanReporter<W> {
 
 impl<W: Write> Reporter for HumanReporter<W> {
     fn write_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
+        if let Some(heatmap) = &mut self.heatmap {
+            heatmap.learn(finding);
+        }
         if crate::should_display_finding(finding.verdict, self.ai_enabled, self.show_ai_unconfirmed)
         {
             self.findings.push(finding.clone());
@@ -193,8 +203,15 @@ impl<W: Write> Reporter for HumanReporter<W> {
                 "Not listed (over --max-findings-per-file, counted below):"
             )?;
             for line in omitted {
-                writeln!(self.writer, "  {line}")?;
+                writeln!(self.writer, "  {}", clean(&line))?;
             }
+        }
+        if let Some(mut heatmap) = self.heatmap.take() {
+            let (ai, unconfirmed) = (self.ai_enabled, self.show_ai_unconfirmed);
+            heatmap.collect(&buffered, summary, |verdict| {
+                crate::should_display_finding(verdict, ai, unconfirmed)
+            });
+            heatmap.render(&mut self.writer, Palette::detect(self.use_color))?;
         }
         if let Some(line) = crate::base_image_line(summary) {
             writeln!(self.writer, "base_image: {line}")?;
@@ -299,5 +316,33 @@ impl<W: Write> Reporter for HumanReporter<W> {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use veripii_core::{CategoryId, OmittedFindings};
+
+    use super::*;
+
+    #[test]
+    fn control_characters_in_omitted_paths_are_replaced() {
+        let mut summary = ScanSummary::default();
+        summary.record_omitted(
+            OmittedFindings {
+                path: "a\x1b[2J.csv".to_string(),
+                rule_id: "contact.email".to_string(),
+                verdict: Verdict::Warn,
+                count: 1,
+            },
+            &CategoryId::CONTACT,
+        );
+        let mut buf = Vec::new();
+        HumanReporter::new(&mut buf, false)
+            .finish(&summary)
+            .unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("in a?[2J.csv"), "{text}");
+        assert!(!text.contains('\x1b'), "{text}");
     }
 }
