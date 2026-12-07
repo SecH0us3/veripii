@@ -871,3 +871,12 @@ fn git_cat_file_iterator_drop_kills_child_even_when_finished_flag_is_set() {
         "Drop must kill git cat-file even when finished=true"
     );
 }
+
+#[test]
+fn unescape_git_path_preserves_trailing_space_and_strips_diff_u_timestamp() {
+    assert_eq!(unescape_git_path(b"dir/file \t\n").unwrap(), "dir/file ");
+    assert_eq!(
+        unescape_git_path(b"dir/foo.txt\t2026-01-01 00:00:00 +0000\n").unwrap(),
+        "dir/foo.txt"
+    );
+}
