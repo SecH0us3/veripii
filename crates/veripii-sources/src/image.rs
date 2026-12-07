@@ -193,7 +193,9 @@ enum Store {
 impl Store {
     fn open(path: &Path) -> Result<Self, String> {
         if path.is_dir() {
-            return Ok(Store::Dir(path.to_path_buf()));
+            let root = std::fs::canonicalize(path)
+                .map_err(|e| format!("cannot open '{}': {e}", path.display()))?;
+            return Ok(Store::Dir(root));
         }
         let file =
             File::open(path).map_err(|e| format!("cannot open '{}': {e}", path.display()))?;
@@ -244,10 +246,18 @@ impl Store {
         })
     }
 
+    fn dir_file(root: &Path, name: &str) -> Option<PathBuf> {
+        if !safe_name(name) {
+            return None;
+        }
+        let resolved = std::fs::canonicalize(root.join(name)).ok()?;
+        (resolved.starts_with(root) && resolved.is_file()).then_some(resolved)
+    }
+
     fn has(&self, name: &str) -> bool {
         match self {
             Store::Tar { entries, .. } => entries.contains_key(name),
-            Store::Dir(root) => safe_name(name) && root.join(name).is_file(),
+            Store::Dir(root) => Self::dir_file(root, name).is_some(),
         }
     }
 
@@ -263,10 +273,8 @@ impl Store {
                 Ok(Box::new(handle.take(size)))
             }
             Store::Dir(root) => {
-                if !safe_name(name) {
-                    return Err(missing());
-                }
-                let handle = File::open(root.join(name)).map_err(|_| missing())?;
+                let target = Self::dir_file(root, name).ok_or_else(missing)?;
+                let handle = File::open(target).map_err(|_| missing())?;
                 Ok(Box::new(handle))
             }
         }
@@ -284,13 +292,22 @@ impl Store {
         serde_json::from_slice(&text).map_err(|_| format!("'{name}' is not valid JSON"))
     }
 
-    /// A blob named by its digest, after checking the digest.
+    /// A blob named by its digest, after checking size and digest.
     fn blob_json(&self, digest: &str) -> Result<Value, String> {
         let name = blob_name(digest)?;
-        if hash(self.reader(&name)?).as_deref() != Some(&digest[7..]) {
+        let mut text = Vec::new();
+        self.reader(&name)?
+            .take(MAX_JSON_BYTES + 1)
+            .read_to_end(&mut text)
+            .map_err(|e| e.to_string())?;
+        if text.len() as u64 > MAX_JSON_BYTES {
+            return Err(format!("'{name}' is too large"));
+        }
+        let actual = hex::encode(Sha256::digest(&text));
+        if actual != digest[7..] {
             return Err(format!("'{name}' does not match its digest"));
         }
-        self.json(&name)
+        serde_json::from_slice(&text).map_err(|_| format!("'{name}' is not valid JSON"))
     }
 }
 
@@ -1118,5 +1135,20 @@ mod tests {
     fn ancestors_start_at_the_root() {
         assert_eq!(ancestors("a/b/c").collect::<Vec<_>>(), ["", "a", "a/b"]);
         assert_eq!(ancestors("a").collect::<Vec<_>>(), [""]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_dir_rejects_symlink_outside_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside.json");
+        std::fs::write(&outside, "{}").unwrap();
+        let layout = dir.path().join("oci");
+        std::fs::create_dir_all(&layout).unwrap();
+        std::os::unix::fs::symlink(&outside, layout.join("index.json")).unwrap();
+
+        let store = super::Store::open(&layout).unwrap();
+        assert!(!store.has("index.json"));
+        assert!(store.reader("index.json").is_err());
     }
 }
