@@ -96,7 +96,7 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
         Some(Format::OutlookMessage)
     } else if is_tar(head) {
         Some(Format::Tar)
-    } else if head.starts_with(b"PAR1") {
+    } else if head.starts_with(b"PAR1") || head.starts_with(b"PARE") {
         Some(Format::Parquet)
     } else if is_pdf(head) {
         Some(Format::Pdf)

@@ -269,6 +269,17 @@ fn wide_files_are_read_a_thousand_columns_at_a_time() {
     assert!(skipped(&found).is_empty());
 }
 
+#[cfg(feature = "parquet")]
+#[test]
+fn encrypted_footer_pare_parquet_is_reported_as_encrypted() {
+    let bytes = b"PARE\x00\x00\x00\x00PARE";
+    let found = units("secret.parquet", bytes);
+    assert_eq!(
+        skipped(&found),
+        [("secret.parquet".to_string(), "encrypted".to_string())]
+    );
+}
+
 #[cfg(not(feature = "parquet"))]
 #[test]
 fn without_the_parquet_feature_files_are_skipped() {
