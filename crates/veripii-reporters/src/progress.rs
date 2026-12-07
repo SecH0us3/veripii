@@ -6,6 +6,18 @@ use indicatif::{ProgressBar, ProgressStyle};
 use owo_colors::OwoColorize;
 use veripii_core::{ProgressEvent, ProgressSink, Verdict};
 
+use crate::heatmap::{clean, clip_start};
+
+/// `head` and as much of the end of `path` as fits next to the spinner.
+fn scanned_line(head: &str, path: &str, columns: usize) -> String {
+    let room = columns.saturating_sub(console::measure_text_width(head) + 2);
+    format!("{head}{}", clip_start(path, room.max(12)))
+}
+
+/// Two lines: what is being scanned, then the counters. The first one is cut
+/// at the terminal width, so a long path never moves the second.
+const TTY_TEMPLATE: &str = "{spinner:.cyan} {wide_msg}\n  {prefix}";
+
 #[derive(Default)]
 struct ProgressState {
     units_scanned: u64,
@@ -39,7 +51,7 @@ impl TtyProgressSink {
     pub fn new(use_color: bool) -> Self {
         let bar = ProgressBar::new_spinner();
         bar.set_style(
-            ProgressStyle::with_template("{spinner:.cyan} {msg}")
+            ProgressStyle::with_template(TTY_TEMPLATE)
                 .unwrap_or_else(|_| ProgressStyle::default_spinner()),
         );
         bar.enable_steady_tick(Duration::from_millis(80));
@@ -73,28 +85,27 @@ impl ProgressSink for TtyProgressSink {
                 st.bytes_scanned += bytes_delta;
                 let mb = st.bytes_scanned as f64 / (1024.0 * 1024.0);
                 let cats = st.format_categories();
-                let status = if self.use_color {
-                    format!(
-                        "{} units={} ({:.2} MB) | {} | {} {} | {}",
-                        "[Pass 1/2]".cyan().bold(),
-                        st.units_scanned,
-                        mb,
-                        current_path.display(),
-                        "BLOCK:".red().bold(),
-                        st.hard_blocks,
-                        cats.yellow()
+                let path = clean(&current_path.display().to_string());
+                let (pass, counters) = if self.use_color {
+                    (
+                        "[Pass 1/2]".cyan().bold().to_string(),
+                        format!(
+                            "{} {} | {}",
+                            "BLOCK:".red().bold(),
+                            st.hard_blocks,
+                            cats.yellow()
+                        ),
                     )
                 } else {
-                    format!(
-                        "[Pass 1/2] units={} ({:.2} MB) | {} | BLOCK:{} | {}",
-                        st.units_scanned,
-                        mb,
-                        current_path.display(),
-                        st.hard_blocks,
-                        cats
+                    (
+                        "[Pass 1/2]".to_string(),
+                        format!("BLOCK: {} | {cats}", st.hard_blocks),
                     )
                 };
-                self.bar.set_message(status);
+                self.bar.set_prefix(counters);
+                let head = format!("{pass} units={} ({mb:.2} MB) | ", st.units_scanned);
+                let columns = usize::from(console::Term::stderr().size().1);
+                self.bar.set_message(scanned_line(&head, &path, columns));
             }
             ProgressEvent::FindingDetected { category, verdict } => {
                 if !matches!(verdict, Verdict::Ignored | Verdict::SuppressedByAi) {
@@ -214,5 +225,38 @@ impl ProgressSink for CiLineProgressSink {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_path_keeps_the_file_name() {
+        let line = scanned_line(
+            "units=1 | ",
+            "very/long/folders/of/a/project/customers.csv",
+            40,
+        );
+        assert!(line.ends_with("/customers.csv"), "{line}");
+        assert!(line.starts_with("units=1 | …"), "{line}");
+        assert_eq!(line.chars().count(), 38);
+        assert_eq!(scanned_line("u | ", "a.csv", 80), "u | a.csv");
+    }
+
+    #[test]
+    fn counters_are_on_their_own_line() {
+        let sink = TtyProgressSink::new(false);
+        sink.emit(ProgressEvent::UnitScanned {
+            current_path: "dir/a\nb.csv".into(),
+            bytes_delta: 0,
+        });
+        assert_eq!(
+            sink.bar.message(),
+            "[Pass 1/2] units=1 (0.00 MB) | dir/a?b.csv"
+        );
+        assert_eq!(sink.bar.prefix(), "BLOCK: 0 | none");
+        assert!(ProgressStyle::with_template(TTY_TEMPLATE).is_ok());
     }
 }

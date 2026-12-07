@@ -1926,6 +1926,7 @@ dependencies = [
 name = "veripii-reporters"
 version = "0.8.1"
 dependencies = [
+ "console",
  "indicatif",
  "owo-colors",
  "serde",
