@@ -115,6 +115,9 @@ impl Heatmap {
     }
 
     fn add(&mut self, path: &str, rule: &str, category: &str, verdict: Verdict, count: usize) {
+        if count == 0 {
+            return;
+        }
         let Some(idx) = severity(verdict) else {
             return;
         };
@@ -531,5 +534,12 @@ mod tests {
     #[test]
     fn nothing_is_drawn_for_a_clean_scan() {
         assert_eq!(render(&Heatmap::default(), Palette::TrueColor), "");
+    }
+
+    #[test]
+    fn zero_count_entries_are_ignored_without_panicking() {
+        let mut map = Heatmap::default();
+        map.add("empty.csv", "contact.email", "contact", Verdict::Warn, 0);
+        assert_eq!(render(&map, Palette::Plain), "");
     }
 }
