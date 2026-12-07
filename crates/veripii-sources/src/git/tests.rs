@@ -686,6 +686,8 @@ fn stage0b_item15_cat_file_missing_returns_error() {
         Vec::new(),
         vec!["0000000000000000000000000000000000000000".to_string()],
         HashMap::new(),
+        HashMap::new(),
+        Arc::new(Mutex::new(None)),
         1024 * 1024,
         true,
     )
@@ -861,8 +863,17 @@ fn git_cat_file_iterator_drop_kills_child_even_when_finished_flag_is_set() {
 
     // Pass enough OIDs to keep the writer thread active while we drop early with finished=true.
     let oids = vec!["0000000000000000000000000000000000000000".to_string(); 50_000];
-    let mut iter =
-        GitCatFileIterator::spawn(repo, vec![], oids, HashMap::new(), 1024, false).unwrap();
+    let mut iter = GitCatFileIterator::spawn(
+        repo,
+        vec![],
+        oids,
+        HashMap::new(),
+        HashMap::new(),
+        Arc::new(Mutex::new(None)),
+        1024,
+        false,
+    )
+    .unwrap();
     iter.finished = true;
     let started = std::time::Instant::now();
     drop(iter);
@@ -911,4 +922,36 @@ fn net_diff_single_commit_supports_sha256_repository() {
         )),
         "NetDiff must scan single-commit SHA-256 repository"
     );
+}
+
+#[test]
+fn git_history_exposes_commit_date_progress_label() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "user.name", "Tester"]);
+    std::fs::write(repo.join("a.txt"), "hello world\n").unwrap();
+    git(repo, &["add", "."]);
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["commit", "-m", "dated commit"])
+        .env("GIT_AUTHOR_DATE", "2021-07-14T12:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2021-07-14T12:00:00Z")
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let src = GitHistorySource::new(repo, None);
+    assert_eq!(src.progress_label(), None);
+
+    let mut iter = src.stream().unwrap();
+    let first = iter.next().unwrap().unwrap();
+    assert!(matches!(first, ScanUnit::GitMessage { .. }));
+    assert_eq!(src.progress_label().as_deref(), Some("2021-07-14"));
+
+    let second = iter.next().unwrap().unwrap();
+    assert!(matches!(second, ScanUnit::Text { .. }));
+    assert_eq!(src.progress_label().as_deref(), Some("2021-07-14"));
 }
