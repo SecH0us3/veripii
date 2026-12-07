@@ -248,11 +248,19 @@ impl Source for GitDiffSource {
                 let single_or_new = self.base_ref.is_empty()
                     || (self.base_ref == "HEAD~1"
                         && self.backend.is_single_commit(&self.repo_path)?);
-                self.backend
+                let head_oid = self
+                    .backend
                     .verify_commit(&self.repo_path, &self.head_ref)?;
                 let (range, old_prefix) = if single_or_new {
-                    const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-                    (format!("{EMPTY_TREE}..{}", self.head_ref), None)
+                    const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+                    const EMPTY_TREE_SHA256: &str =
+                        "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
+                    let empty_tree = if head_oid.len() == 64 {
+                        EMPTY_TREE_SHA256
+                    } else {
+                        EMPTY_TREE_SHA1
+                    };
+                    (format!("{empty_tree}..{}", self.head_ref), None)
                 } else {
                     self.backend
                         .verify_commit(&self.repo_path, &self.base_ref)?;

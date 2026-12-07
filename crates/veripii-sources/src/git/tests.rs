@@ -880,3 +880,35 @@ fn unescape_git_path_preserves_trailing_space_and_strips_diff_u_timestamp() {
         "dir/foo.txt"
     );
 }
+
+#[test]
+fn net_diff_single_commit_supports_sha256_repository() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    let init = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["init", "--object-format=sha256", "-b", "main"])
+        .output()
+        .unwrap();
+    if !init.status.success() {
+        // Older git without sha256 support.
+        return;
+    }
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "user.name", "Tester"]);
+    std::fs::write(repo.join("a.txt"), "hello world\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+
+    let src = GitDiffSource::new(repo, "", "HEAD", GitDiffMode::NetDiff);
+    let units: Vec<ScanUnit> = src.stream().unwrap().map(|r| r.unwrap()).collect();
+    assert!(
+        units.iter().any(|u| matches!(
+            u,
+            ScanUnit::Text { location, .. } | ScanUnit::DiffLines { location, .. }
+                if location.path == Path::new("a.txt")
+        )),
+        "NetDiff must scan single-commit SHA-256 repository"
+    );
+}
