@@ -8,6 +8,7 @@ repo_root="$(cd "$desktop_dir/.." && pwd)"
 if [ "${1:-}" = "--build-cli" ]; then
     echo "Building debug veripii CLI..."
     cargo build --locked --manifest-path "$repo_root/Cargo.toml" --bin veripii
+    export VERIPII_BIN="${CARGO_TARGET_DIR:-$repo_root/target}/debug/veripii"
 fi
 
 export VERIPII_DEFAULT_TARGET="${VERIPII_DEFAULT_TARGET:-$(pwd)}"

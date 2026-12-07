@@ -9,6 +9,9 @@ const TABS = ["overview", "findings", "unique", "logs", "rules", "config"];
 
 const state = {
   running: false,
+  starting: false,
+  // Id, target and mode of the scan whose results are on screen.
+  scan: null,
   mode: "fs",
   gitKind: "git_history",
   selectedCategories: new Set(["pci", "national_id", "contact", "binary_dump"]),
@@ -368,18 +371,13 @@ function renderRecentScans() {
   wrap.classList.remove("hidden");
   list.innerHTML = state.recentScans
     .map((s, idx) => {
-      const badgeCls =
-        s.verdict === "alert"
-          ? "badge-hard"
-          : s.verdict === "warn"
-            ? "badge-warn"
-            : "badge-ai";
-      const label =
-        s.verdict === "alert"
-          ? `${s.blocking} block`
-          : s.verdict === "warn"
-            ? `${s.warn} warn`
-            : "clean";
+      const [badgeCls, label] = {
+        alert: ["badge-hard", s.blocking ? `${s.blocking} block` : "policy"],
+        warn: ["badge-warn", `${s.warn} warn`],
+        failed: ["badge-hard", "failed"],
+        incomplete: ["badge-hard", "incomplete"],
+        clean: ["badge-ai", "clean"],
+      }[s.verdict] || ["badge-ignored", "unknown"];
       return `<div class="recent-chip" title="${escapeHtml(s.target)}">
         <button class="recent-chip-main" data-recent-idx="${idx}">
           <span class="mono">${escapeHtml(s.name)}</span>
@@ -395,6 +393,10 @@ function renderRecentScans() {
     btn.addEventListener("click", async () => {
       const entry = state.recentScans[Number(btn.dataset.recentIdx)];
       if (!entry) return;
+      if (state.running || state.starting) {
+        showToast("A scan is already running. Stop it first.");
+        return;
+      }
       el("target-input").value = entry.target;
       if (entry.mode === "git_diff") {
         setMode("git_history");
@@ -611,6 +613,9 @@ function renderInspector() {
   el("insp-rule").textContent = f.rule_id;
   el("insp-desc").textContent = f.rule_description || "Detected sensitive data pattern.";
   el("insp-full-path").textContent = f.location.path;
+  const virtual = f.location.path.startsWith("<");
+  el("btn-insp-reveal").disabled = virtual;
+  el("btn-insp-ignore").disabled = virtual;
   el("insp-linecol").textContent = f.location.line
     ? `${f.location.line}${f.location.column ? `:${f.location.column}` : ""}`
     : "—";
@@ -786,8 +791,8 @@ async function refreshEngineAndRules() {
 }
 
 function buildMarkdownReport() {
-  const target = el("target-input").value.trim() || ".";
-  const mode = state.mode === "git_history" ? state.gitKind : state.mode;
+  const target = state.scan?.target || ".";
+  const mode = state.scan?.mode || "—";
   const now = new Date().toISOString();
   const lines = [
     `# veripii Security Audit Report`,
@@ -811,7 +816,7 @@ function buildMarkdownReport() {
   ];
   if (state.findings.length > 0) {
     lines.push(
-      `## Redacted Findings (${state.findings.length})`,
+      `## Findings (${state.findings.length})`,
       ``,
       `| Verdict | Rule | Location | Line | Length | Fingerprint |`,
       `| :--- | :--- | :--- | ---: | ---: | :--- |`
@@ -894,31 +899,57 @@ function resetThrottleTimer() {
   }, state.throttleMs);
 }
 
+function showScanNotice(msg) {
+  const noticeEl = el("fallback-notice");
+  noticeEl.textContent = msg;
+  noticeEl.classList.toggle("hidden", !msg);
+  if (msg) showToast(msg);
+}
+
+// Returns false when the Git audit must not start. Never switches to a Files
+// scan on its own: that would skip history and could report "Clean".
+async function prepareGitTarget(targetPath) {
+  const meta = await invoke("inspect_target", { path: targetPath });
+  const { kind, root, error } = meta.git;
+  if (kind === "none") {
+    const reason = meta.exists ? error : "Target path does not exist.";
+    showScanNotice(`Git audit not started: ${reason} Choose Files to scan without history.`);
+    return false;
+  }
+  if (kind === "bare" && state.gitKind === "git_diff" && el("git-diff-mode").value === "staged") {
+    showScanNotice("Git audit not started: a bare repository has no staged changes.");
+    return false;
+  }
+  if (kind === "subdir") {
+    el("target-input").value = root;
+    await loadConfig();
+    showScanNotice(`${targetPath} is inside a repository. Auditing the whole repository: ${root}`);
+  }
+  return true;
+}
+
 async function startScan() {
+  if (state.running || state.starting) return;
+  state.starting = true;
+  try {
+    await runScan();
+  } catch (err) {
+    showScanNotice(String(err));
+  } finally {
+    state.starting = false;
+  }
+}
+
+async function runScan() {
   const targetPath = el("target-input").value.trim();
   if (!targetPath) {
     showToast("Please choose a folder, file, or path to scan.");
     return;
   }
-  const noticeEl = el("fallback-notice");
-  noticeEl.classList.add("hidden");
-  noticeEl.textContent = "";
-  if (state.mode === "git_history") {
-    try {
-      const meta = await invoke("inspect_target", { path: targetPath });
-      if (!meta.exists) {
-        showToast("Target path does not exist.");
-        return;
-      }
-      if (!meta.is_git_repo) {
-        setMode("fs");
-        const msg = "Git repository (.git) was not found in this folder — scanned as Files instead.";
-        noticeEl.textContent = msg;
-        noticeEl.classList.remove("hidden");
-        showToast(msg);
-      }
-    } catch (_) {}
-  }
+  showScanNotice("");
+  if (state.mode === "git_history" && !(await prepareGitTarget(targetPath))) return;
+  const req = { ...buildScanRequest(), scan_id: Date.now() };
+  state.scan = { id: req.scan_id, target: req.target, mode: req.mode };
   state.findings = [];
   state.logs = [];
   state.summary = null;
@@ -941,7 +972,7 @@ async function startScan() {
   el("scan-blocks").classList.remove("hidden");
   el("scan-progress-bar").classList.remove("hidden");
   el("verdict-title").textContent = "Scanning in progress";
-  el("verdict-sub").textContent = "Streaming redacted findings locally with zero network access.";
+  el("verdict-sub").textContent = "Streaming findings locally with zero network access.";
   el("commit-date-pill").classList.add("hidden");
   el("progress-detail").textContent = "Starting veripii...";
   el("status-text").textContent = "Scanning";
@@ -952,7 +983,7 @@ async function startScan() {
   renderAll();
 
   try {
-    await invoke("start_scan", { req: buildScanRequest() });
+    await invoke("start_scan", { req });
   } catch (err) {
     state.running = false;
     el("scan-blocks").classList.add("hidden");
@@ -999,10 +1030,10 @@ async function saveConfig() {
 }
 
 async function validateConfig() {
-  const binary = el("binary-input").value.trim();
-  const target = el("target-input").value.trim();
+  const binary = el("binary-input").value.trim() || "veripii";
+  const content = el("cfg-editor").value;
   try {
-    const res = await invoke("validate_config", { binary, target });
+    const res = await invoke("validate_config", { binary, content });
     el("cfg-status").textContent = res.output;
     el("cfg-status").className = res.ok ? "cfg-status ok" : "cfg-status err";
   } catch (err) {
@@ -1028,6 +1059,77 @@ async function handleDroppedPath(path) {
     if (!state.running) startScan();
   } catch (err) {
     showToast(String(err));
+  }
+}
+
+function setVerdict(banner, dot, title, sub) {
+  el("verdict-banner").className = `verdict-banner ${banner}`.trim();
+  el("status-dot").className = `status-dot ${dot}`.trim();
+  el("verdict-title").textContent = title;
+  el("verdict-sub").textContent = sub;
+}
+
+// `outcome` is decided by the backend (outcome.rs).
+function showFinished({ exit_code, outcome }) {
+  flushPending();
+  state.running = false;
+  el("scan-blocks").classList.add("hidden");
+  el("scan-progress-bar").classList.add("hidden");
+  el("btn-start").classList.remove("hidden");
+  el("btn-stop").classList.add("hidden");
+  el("status-text").textContent =
+    outcome === "stopped" ? "Stopped" : `Done (exit=${exit_code ?? "?"})`;
+
+  const blocking = state.counts.hard + state.counts.block;
+  const lastErr = [...state.logs].reverse().find((l) => l.trim().length > 0);
+  let verdictKind = null;
+  if (outcome === "stopped") {
+    setVerdict("", "", "Scan stopped by user", `${state.findings.length} findings collected before stopping.`);
+  } else if (outcome === "clean") {
+    verdictKind = "clean";
+    const skipped = state.counts.skipped;
+    setVerdict(
+      "clean",
+      "done",
+      "Clean — No blocking or warning PII/PCI detected",
+      skipped > 0
+        ? `${skipped} item(s) were skipped and not checked — see Logs & Skipped.`
+        : "All scanned targets passed local verification."
+    );
+  } else if (outcome === "review_needed") {
+    verdictKind = "warn";
+    setVerdict("warn", "warn", `Review Needed — ${state.counts.warn} warning finding(s)`, "No blocking leaks found, but warnings remain.");
+  } else if (outcome === "action_required") {
+    verdictKind = "alert";
+    setVerdict(
+      "alert",
+      "alert",
+      blocking > 0
+        ? `Action Required — ${blocking} blocking finding(s) detected`
+        : "Action Required — the scan policy failed (inline veripii:allow in use)",
+      "Review Findings to inspect locations or add exclusions."
+    );
+  } else if (outcome === "incomplete") {
+    verdictKind = "incomplete";
+    setVerdict("alert", "alert", "Scan incomplete — errors or skipped items (exit=2)", lastErr || "Check Logs & Skipped for details.");
+  } else {
+    verdictKind = "failed";
+    setVerdict("alert", "alert", "Scan failed — results cannot be trusted", lastErr || "veripii ended without a report.");
+  }
+
+  if (verdictKind && state.scan) {
+    saveRecentScan({
+      target: state.scan.target,
+      name: splitFilePath(state.scan.target).name || state.scan.target,
+      mode: state.scan.mode,
+      verdict: verdictKind,
+      blocking,
+      warn: state.counts.warn,
+    });
+  }
+  if (state.summary) {
+    const mb = (state.summary.bytes_scanned / (1024 * 1024)).toFixed(2);
+    el("progress-detail").textContent = `units=${state.summary.units_scanned} (${mb} MB) · ${state.summary.duration_ms} ms`;
   }
 }
 
@@ -1305,26 +1407,15 @@ async function init() {
     el("inspector").classList.add("hidden");
     renderFindings();
   });
-  el("btn-insp-open").addEventListener("click", async () => {
-    const f = state.findings[state.selectedFindingIdx];
-    if (!f) return;
-    try {
-      await invoke("open_finding_file", {
-        target: el("target-input").value.trim(),
-        findingPath: f.location.path,
-      });
-    } catch (err) {
-      showToast(String(err));
-    }
-  });
   el("btn-insp-reveal").addEventListener("click", async () => {
     const f = state.findings[state.selectedFindingIdx];
     if (!f) return;
     try {
-      await invoke("reveal_finding_file", {
-        target: el("target-input").value.trim(),
+      const note = await invoke("reveal_finding_file", {
+        target: state.scan.target,
         findingPath: f.location.path,
       });
+      if (note) showToast(note);
     } catch (err) {
       showToast(String(err));
     }
@@ -1340,9 +1431,12 @@ async function init() {
     const f = state.findings[state.selectedFindingIdx];
     if (!f) return;
     try {
+      // Written to the currently selected target on purpose, so the same
+      // exclusion can be applied to similar projects.
       const msg = await invoke("append_exclude_path", {
-        target: el("target-input").value.trim(),
-        pathGlob: f.location.path,
+        target: el("target-input").value.trim() || state.scan.target,
+        scannedTarget: state.scan.target,
+        findingPath: f.location.path,
       });
       await loadConfig();
       showToast(msg);
@@ -1419,77 +1513,20 @@ async function init() {
     });
   } catch (_) {}
 
-  await listen("veripii:findings", (ev) => {
-    if (Array.isArray(ev.payload)) state.pendingFindings.push(...ev.payload);
+  // Events of an earlier scan are dropped.
+  const onScanEvent = (name, handler) =>
+    listen(name, (ev) => {
+      if (ev.payload && ev.payload.scan_id === state.scan?.id) handler(ev.payload);
+    });
+  await onScanEvent("veripii:findings", ({ data }) => state.pendingFindings.push(...data));
+  await onScanEvent("veripii:logs", ({ data }) => state.pendingLogs.push(...data));
+  await onScanEvent("veripii:progress", ({ data }) => {
+    state.pendingProgress = data;
   });
-  await listen("veripii:logs", (ev) => {
-    if (Array.isArray(ev.payload)) state.pendingLogs.push(...ev.payload);
+  await onScanEvent("veripii:summary", ({ data }) => {
+    state.pendingSummary = data;
   });
-  await listen("veripii:progress", (ev) => {
-    state.pendingProgress = ev.payload;
-  });
-  await listen("veripii:summary", (ev) => {
-    state.pendingSummary = ev.payload;
-  });
-  await listen("veripii:finished", (ev) => {
-    flushPending();
-    state.running = false;
-    el("scan-blocks").classList.add("hidden");
-    el("scan-progress-bar").classList.add("hidden");
-    el("btn-start").classList.remove("hidden");
-    el("btn-stop").classList.add("hidden");
-    const { exit_code, stopped } = ev.payload || {};
-    const target = el("target-input").value.trim() || ".";
-    const effectiveMode = state.mode === "git_history" ? state.gitKind : state.mode;
-    if (stopped) {
-      el("status-text").textContent = "Stopped";
-      el("status-dot").className = "status-dot";
-      el("verdict-banner").className = "verdict-banner";
-      el("verdict-title").textContent = "Scan stopped by user";
-      el("verdict-sub").textContent = `${state.findings.length} findings collected before stopping.`;
-    } else {
-      el("status-text").textContent = `Done (exit=${exit_code ?? "?"})`;
-      const blocking = state.counts.hard + state.counts.block;
-      let verdictKind = "clean";
-      if (exit_code === 2) {
-        verdictKind = "alert";
-        const lastErr = [...state.logs].reverse().find((l) => l.trim().length > 0);
-        el("status-dot").className = "status-dot alert";
-        el("verdict-banner").className = "verdict-banner alert";
-        el("verdict-title").textContent = "Scan completed with errors (exit=2)";
-        el("verdict-sub").textContent = lastErr || "Check Logs & Skipped for details.";
-      } else if (blocking > 0) {
-        verdictKind = "alert";
-        el("status-dot").className = "status-dot alert";
-        el("verdict-banner").className = "verdict-banner alert";
-        el("verdict-title").textContent = `Action Required — ${blocking} blocking finding(s) detected`;
-        el("verdict-sub").textContent = "Review Findings to inspect locations, open files, or add exclusions.";
-      } else if (state.counts.warn > 0) {
-        verdictKind = "warn";
-        el("status-dot").className = "status-dot warn";
-        el("verdict-banner").className = "verdict-banner warn";
-        el("verdict-title").textContent = `Review Needed — ${state.counts.warn} warning finding(s)`;
-        el("verdict-sub").textContent = "No blocking leaks found, but warnings remain.";
-      } else {
-        el("status-dot").className = "status-dot done";
-        el("verdict-banner").className = "verdict-banner clean";
-        el("verdict-title").textContent = "Clean — No blocking or warning PII/PCI detected";
-        el("verdict-sub").textContent = "All scanned targets passed local verification.";
-      }
-      saveRecentScan({
-        target,
-        name: splitFilePath(target).name || target,
-        mode: effectiveMode,
-        verdict: verdictKind,
-        blocking,
-        warn: state.counts.warn,
-      });
-    }
-    if (state.summary) {
-      const mb = (state.summary.bytes_scanned / (1024 * 1024)).toFixed(2);
-      el("progress-detail").textContent = `units=${state.summary.units_scanned} (${mb} MB) · ${state.summary.duration_ms} ms`;
-    }
-  });
+  await onScanEvent("veripii:finished", showFinished);
 
   resetThrottleTimer();
 }

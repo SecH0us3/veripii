@@ -156,7 +156,7 @@
             <div id="export-menu" class="dropdown-menu hidden">
               <button class="dropdown-item" data-export="md">Markdown Audit Report (.md)</button>
               <button class="dropdown-item" data-export="csv">CSV Spreadsheet (.csv)</button>
-              <button class="dropdown-item" data-export="json">JSON Report (.json)</button>
+              <button class="dropdown-item" data-export="json">JSON Report (.json, includes raw values)</button>
             </div>
           </div>
           <button id="btn-theme" class="btn-icon" title="Toggle Light / Dark theme" aria-label="Toggle Light or Dark theme">
@@ -320,8 +320,7 @@
             <p id="insp-desc" class="muted"></p>
 
             <div class="insp-actions">
-              <button id="btn-insp-open" class="btn-primary-sm">Open File</button>
-              <button id="btn-insp-reveal" class="btn-secondary">Show in Folder</button>
+              <button id="btn-insp-reveal" class="btn-primary-sm">Show in Folder</button>
               <button id="btn-insp-copy" class="btn-secondary">Copy Path</button>
               <button id="btn-insp-ignore" class="btn-secondary">Ignore in veripii.toml</button>
             </div>
@@ -547,7 +546,7 @@
             <label class="toggle"><input type="checkbox" id="opt-fail-skipped" /> <span>--fail-on-skipped</span></label>
             <label class="toggle"><input type="checkbox" id="opt-fail-allow" /> <span>--fail-on-inline-allow</span></label>
             <label class="toggle"><input type="checkbox" id="opt-no-path-ignores" /> <span>--no-path-ignores</span></label>
-            <label class="toggle danger"><input type="checkbox" id="opt-unredacted" checked /> <span>--unsafe-unredacted (local debug)</span></label>
+            <label class="toggle danger"><input type="checkbox" id="opt-unredacted" checked /> <span>--unsafe-unredacted (show raw values)</span></label>
 
             <div class="field-pair">
               <span class="muted">Name + Email line</span>
@@ -614,8 +613,8 @@
           <p>Uncertain matches (such as person names or ambiguous phone numbers) are scored locally by a tiny deterministic model compiled directly into the binary, checking nearby context keywords without any neural network or internet access.</p>
         </div>
         <div class="modal-point">
-          <strong>Zero-Leak by Default</strong>
-          <p>Raw personal data stays redacted as length + fingerprint unless you explicitly enable <code>--unsafe-unredacted</code> for local debugging.</p>
+          <strong>Raw Values Are Shown Locally</strong>
+          <p>The desktop app shows matched values as they are, so you can see what was found. The JSON report, the Unique Values list and CSV, and the copied CLI command carry them too. Turn off <code>--unsafe-unredacted</code> to see only length and fingerprint.</p>
         </div>
         <div class="modal-point">
           <strong>Live Embedded Model Metadata (<code>veripii models info</code>)</strong>

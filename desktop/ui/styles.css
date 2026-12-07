@@ -1376,3 +1376,9 @@ html, body {
   0% { left: -40%; }
   100% { left: 105%; }
 }
+
+.btn-primary-sm:disabled,
+.btn-secondary:disabled {
+  opacity: 0.45;
+  cursor: default;
+}

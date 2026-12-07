@@ -1,10 +1,14 @@
 #![forbid(unsafe_code)]
 
+mod discover;
+mod ignore;
+mod outcome;
+mod repo;
+
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -13,10 +17,14 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
+use discover::discover_binary;
+use outcome::{Outcome, outcome};
+use repo::{GitInfo, GitKind, git_info};
+
 #[derive(Default)]
 struct ScanState {
-    child: Arc<Mutex<Option<Child>>>,
-    running: Arc<AtomicBool>,
+    /// The running scan, tagged with the id the UI gave it.
+    child: Arc<Mutex<Option<(u64, Child)>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,13 +55,15 @@ struct TargetMeta {
     name: String,
     exists: bool,
     is_dir: bool,
-    is_git_repo: bool,
+    git: GitInfo,
     is_tar_image: bool,
     recommended_mode: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct ScanRequest {
+    #[serde(default)]
+    scan_id: u64,
     binary: String,
     target: String,
     mode: String,
@@ -130,107 +140,26 @@ struct SummaryDto {
 
 #[derive(Debug, Clone, Serialize)]
 struct FinishedEvent {
+    scan_id: u64,
     exit_code: Option<i32>,
-    stopped: bool,
+    outcome: Outcome,
+}
+
+/// Event payload tagged with its scan, so the UI can drop stale events.
+#[derive(Debug, Clone, Serialize)]
+struct Scoped<T> {
+    scan_id: u64,
+    data: T,
+}
+
+fn emit_scoped<T: Serialize + Clone>(app: &AppHandle, event: &str, scan_id: u64, data: T) {
+    let _ = app.emit(event, Scoped { scan_id, data });
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct ValidationResult {
     ok: bool,
     output: String,
-}
-
-fn cli_exe_name() -> &'static str {
-    if cfg!(windows) {
-        "veripii.exe"
-    } else {
-        "veripii"
-    }
-}
-
-fn parse_semver(version_output: &str) -> Option<(u64, u64, u64)> {
-    for token in version_output.split_whitespace() {
-        let core = token.trim_start_matches('v').split('-').next()?;
-        let mut parts = core.split('.');
-        if let (Some(maj), Some(min), Some(pat)) = (parts.next(), parts.next(), parts.next())
-            && parts.next().is_none()
-            && let (Ok(maj), Ok(min), Ok(pat)) =
-                (maj.parse::<u64>(), min.parse::<u64>(), pat.parse::<u64>())
-        {
-            return Some((maj, min, pat));
-        }
-    }
-    None
-}
-
-fn probe_binary_version(bin: &str) -> Option<(u64, u64, u64)> {
-    let out = Command::new(bin).arg("--version").output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    parse_semver(&stdout)
-}
-
-fn discover_binary() -> String {
-    if let Ok(env_bin) = std::env::var("VERIPII_BIN") {
-        let trimmed = env_bin.trim();
-        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
-            return trimmed.to_string();
-        }
-    }
-
-    let exe_name = cli_exe_name();
-    let mut candidates: Vec<String> = Vec::new();
-    let mut push_if_file = |p: PathBuf| {
-        if p.is_file() {
-            let s = p.to_string_lossy().into_owned();
-            if !candidates.contains(&s) {
-                candidates.push(s);
-            }
-        }
-    };
-
-    if let Ok(current_exe) = std::env::current_exe()
-        && let Some(dir) = current_exe.parent()
-    {
-        push_if_file(dir.join(exe_name));
-    }
-
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd);
-    }
-    if let Some(manifest_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-    {
-        roots.push(manifest_root.to_path_buf());
-    }
-
-    for root in roots {
-        for profile in ["release", "debug"] {
-            push_if_file(root.join("target").join(profile).join(exe_name));
-        }
-    }
-
-    let path_bin = "veripii".to_string();
-    if !candidates.contains(&path_bin) {
-        candidates.push(path_bin);
-    }
-
-    let mut best: Option<(String, (u64, u64, u64))> = None;
-    for candidate in candidates {
-        if let Some(ver) = probe_binary_version(&candidate) {
-            match &best {
-                Some((_, best_ver)) if ver <= *best_ver => {}
-                _ => best = Some((candidate, ver)),
-            }
-        }
-    }
-
-    best.map(|(bin, _)| bin)
-        .unwrap_or_else(|| "veripii".to_string())
 }
 
 fn config_path_for(target: &str) -> PathBuf {
@@ -243,7 +172,9 @@ fn config_path_for(target: &str) -> PathBuf {
     dir.join("veripii.toml")
 }
 
-fn resolve_finding_on_disk(target: &str, finding_path: &str) -> Result<PathBuf, String> {
+/// The file or folder to show for a finding, and whether it is the exact one.
+/// A file that only exists in Git history resolves to its nearest folder.
+fn resolve_finding_on_disk(target: &str, finding_path: &str) -> Result<(PathBuf, bool), String> {
     let disk_part = finding_path
         .split("!/")
         .next()
@@ -266,13 +197,15 @@ fn resolve_finding_on_disk(target: &str, finding_path: &str) -> Result<PathBuf, 
             base.join(candidate)
         }
     };
-    if !resolved.exists() {
-        return Err(format!(
-            "File not found on current disk (may exist only in Git history): {}",
-            resolved.display()
-        ));
+    if resolved.exists() {
+        return Ok((resolved, true));
     }
-    Ok(resolved)
+    resolved
+        .ancestors()
+        .skip(1)
+        .find(|p| p.is_dir())
+        .map(|p| (p.to_path_buf(), false))
+        .ok_or_else(|| format!("Nothing to show for {}", resolved.display()))
 }
 
 fn build_scan_args(req: &ScanRequest, jsonl: bool) -> Vec<String> {
@@ -451,13 +384,13 @@ fn parse_rules_list(output: &str) -> Vec<RuleInfo> {
     rules
 }
 
-fn inspect_target_pure(path: &str, exists: bool, is_dir: bool, is_git_repo: bool) -> TargetMeta {
+fn inspect_target_pure(path: &str, exists: bool, is_dir: bool, git: GitInfo) -> TargetMeta {
     let lower = path.to_ascii_lowercase();
     let is_tar_image = !is_dir
         && (lower.ends_with(".tar") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz"));
     let recommended_mode = if is_tar_image {
         "image"
-    } else if is_git_repo {
+    } else if matches!(git.kind, GitKind::Root | GitKind::Bare) {
         "git_history"
     } else {
         "fs"
@@ -473,7 +406,7 @@ fn inspect_target_pure(path: &str, exists: bool, is_dir: bool, is_git_repo: bool
         name,
         exists,
         is_dir,
-        is_git_repo,
+        git,
         is_tar_image,
         recommended_mode: recommended_mode.to_string(),
     }
@@ -597,8 +530,7 @@ fn inspect_target(path: String) -> TargetMeta {
     let p = Path::new(&path);
     let exists = p.exists();
     let is_dir = p.is_dir();
-    let is_git_repo = is_dir && p.join(".git").exists();
-    inspect_target_pure(&path, exists, is_dir, is_git_repo)
+    inspect_target_pure(&path, exists, is_dir, git_info(p))
 }
 
 #[tauri::command]
@@ -660,20 +592,22 @@ async fn export_report(
     Ok(Some(path.to_string_lossy().into_owned()))
 }
 
+/// Only ever reveals in the file manager: a scanned folder is untrusted, so
+/// nothing in it is handed to the OS "open" handler.
 #[tauri::command]
-fn open_finding_file(app: AppHandle, target: String, finding_path: String) -> Result<(), String> {
-    let resolved = resolve_finding_on_disk(&target, &finding_path)?;
-    app.opener()
-        .open_path(resolved.to_string_lossy().into_owned(), None::<&str>)
-        .map_err(|e| format!("cannot open file: {e}"))
-}
-
-#[tauri::command]
-fn reveal_finding_file(app: AppHandle, target: String, finding_path: String) -> Result<(), String> {
-    let resolved = resolve_finding_on_disk(&target, &finding_path)?;
+fn reveal_finding_file(
+    app: AppHandle,
+    target: String,
+    finding_path: String,
+) -> Result<Option<String>, String> {
+    let (resolved, exact) = resolve_finding_on_disk(&target, &finding_path)?;
     app.opener()
         .reveal_item_in_dir(&resolved)
-        .map_err(|e| format!("cannot reveal file: {e}"))
+        .map_err(|e| format!("cannot reveal file: {e}"))?;
+    Ok((!exact).then(|| {
+        "File is not on disk (it may exist only in Git history). Showing the nearest folder."
+            .to_string()
+    }))
 }
 
 #[tauri::command]
@@ -684,8 +618,7 @@ fn open_repo_url(app: AppHandle) -> Result<(), String> {
 }
 
 fn kill_existing(state: &ScanState) {
-    state.running.store(false, Ordering::SeqCst);
-    if let Some(mut child) = state.child.lock().unwrap().take() {
+    if let Some((_, mut child)) = state.child.lock().unwrap().take() {
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -705,11 +638,8 @@ fn start_scan(app: AppHandle, state: State<'_, ScanState>, req: ScanRequest) -> 
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    {
-        let mut slot = state.child.lock().unwrap();
-        *slot = Some(child);
-    }
-    state.running.store(true, Ordering::SeqCst);
+    let scan_id = req.scan_id;
+    *state.child.lock().unwrap() = Some((scan_id, child));
 
     let stdout_handle = stdout.map(|out| {
         let app_handle = app.clone();
@@ -717,6 +647,7 @@ fn start_scan(app: AppHandle, state: State<'_, ScanState>, req: ScanRequest) -> 
             let reader = BufReader::new(out);
             let mut batch: Vec<FindingDto> = Vec::with_capacity(50);
             let mut last_flush = Instant::now();
+            let mut received: Option<SummaryDto> = None;
             for line in reader.lines().map_while(Result::ok) {
                 if let Ok(rec) = serde_json::from_str::<JsonlRecord>(&line) {
                     match rec {
@@ -726,23 +657,25 @@ fn start_scan(app: AppHandle, state: State<'_, ScanState>, req: ScanRequest) -> 
                                 || last_flush.elapsed() >= Duration::from_millis(100)
                             {
                                 let payload = std::mem::take(&mut batch);
-                                let _ = app_handle.emit("veripii:findings", payload);
+                                emit_scoped(&app_handle, "veripii:findings", scan_id, payload);
                                 last_flush = Instant::now();
                             }
                         }
                         JsonlRecord::Summary { summary } => {
                             if !batch.is_empty() {
                                 let payload = std::mem::take(&mut batch);
-                                let _ = app_handle.emit("veripii:findings", payload);
+                                emit_scoped(&app_handle, "veripii:findings", scan_id, payload);
                             }
-                            let _ = app_handle.emit("veripii:summary", summary);
+                            received = Some(summary.clone());
+                            emit_scoped(&app_handle, "veripii:summary", scan_id, summary);
                         }
                     }
                 }
             }
             if !batch.is_empty() {
-                let _ = app_handle.emit("veripii:findings", batch);
+                emit_scoped(&app_handle, "veripii:findings", scan_id, batch);
             }
+            received
         })
     });
 
@@ -754,53 +687,56 @@ fn start_scan(app: AppHandle, state: State<'_, ScanState>, req: ScanRequest) -> 
             let mut last_flush = Instant::now();
             for line in reader.lines().map_while(Result::ok) {
                 if line.contains("[Pass ") {
-                    let _ = app_handle.emit("veripii:progress", &line);
+                    emit_scoped(&app_handle, "veripii:progress", scan_id, line.clone());
                 }
                 log_batch.push(line);
                 if log_batch.len() >= 32 || last_flush.elapsed() >= Duration::from_millis(120) {
                     let payload = std::mem::take(&mut log_batch);
-                    let _ = app_handle.emit("veripii:logs", payload);
+                    emit_scoped(&app_handle, "veripii:logs", scan_id, payload);
                     last_flush = Instant::now();
                 }
             }
             if !log_batch.is_empty() {
-                let _ = app_handle.emit("veripii:logs", log_batch);
+                emit_scoped(&app_handle, "veripii:logs", scan_id, log_batch);
             }
         })
     });
 
     let child_arc = Arc::clone(&state.child);
-    let running_flag = Arc::clone(&state.running);
     let app_handle = app;
     std::thread::spawn(move || {
         let (exit_code, stopped) = loop {
             std::thread::sleep(Duration::from_millis(80));
             let mut guard = child_arc.lock().unwrap();
-            let Some(c) = guard.as_mut() else {
-                break (None, !running_flag.swap(false, Ordering::SeqCst));
+            // An empty slot or another scan's child means this one was stopped.
+            let Some((_, c)) = guard.as_mut().filter(|(id, _)| *id == scan_id) else {
+                break (None, true);
             };
             match c.try_wait() {
                 Ok(Some(status)) => {
                     *guard = None;
-                    let was_running = running_flag.swap(false, Ordering::SeqCst);
-                    break (status.code(), !was_running);
+                    break (status.code(), false);
                 }
                 Ok(None) => {}
                 Err(_) => {
                     *guard = None;
-                    running_flag.store(false, Ordering::SeqCst);
                     break (None, false);
                 }
             }
         };
 
-        if let Some(handle) = stdout_handle {
-            let _ = handle.join();
-        }
+        let summary = stdout_handle.and_then(|h| h.join().ok()).flatten();
         if let Some(handle) = stderr_handle {
             let _ = handle.join();
         }
-        let _ = app_handle.emit("veripii:finished", FinishedEvent { exit_code, stopped });
+        let _ = app_handle.emit(
+            "veripii:finished",
+            FinishedEvent {
+                scan_id,
+                exit_code,
+                outcome: outcome(exit_code, stopped, summary.as_ref()),
+            },
+        );
     });
 
     Ok(())
@@ -832,12 +768,19 @@ fn save_config(target: String, content: String) -> Result<String, String> {
     Ok(format!("Saved {}", path.display()))
 }
 
+/// Checks the editor text, so it works before the file is saved.
 #[tauri::command]
-fn validate_config(binary: String, target: String) -> Result<ValidationResult, String> {
-    let path = config_path_for(&target);
+fn validate_config(binary: String, content: String) -> Result<ValidationResult, String> {
+    let mut file = tempfile::Builder::new()
+        .prefix("veripii-check-")
+        .suffix(".toml")
+        .tempfile()
+        .map_err(|e| format!("cannot create a temporary file: {e}"))?;
+    file.write_all(content.as_bytes())
+        .map_err(|e| format!("cannot write a temporary file: {e}"))?;
     let out = Command::new(&binary)
-        .args(["config", "validate", "--config"])
-        .arg(&path)
+        .args(["config", "check", "--config"])
+        .arg(file.path())
         .output()
         .map_err(|e| format!("failed to run '{binary}': {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -846,7 +789,8 @@ fn validate_config(binary: String, target: String) -> Result<ValidationResult, S
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+        .replace(&*file.path().to_string_lossy(), "veripii.toml");
     Ok(ValidationResult {
         ok: out.status.success(),
         output: if combined.is_empty() {
@@ -857,37 +801,26 @@ fn validate_config(binary: String, target: String) -> Result<ValidationResult, S
     })
 }
 
+/// `scanned_target` is what produced the finding, `target` is where to write.
 #[tauri::command]
-fn append_exclude_path(target: String, path_glob: String) -> Result<String, String> {
+fn append_exclude_path(
+    target: String,
+    scanned_target: String,
+    finding_path: String,
+) -> Result<String, String> {
+    let pattern = ignore::exclude_pattern(&scanned_target, &finding_path)?;
     let path = config_path_for(&target);
     let current = if path.is_file() {
         std::fs::read_to_string(&path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?
     } else {
-        "[scan]\nexclude_paths = []\n".to_string()
+        String::new()
     };
-    let escaped = path_glob.replace('\\', "\\\\").replace('"', "\\\"");
-    let entry = format!("\"{escaped}\"");
-    if current.contains(&entry) {
-        return Ok(format!("{path_glob} is already in {}", path.display()));
-    }
-    let updated = if let Some(idx) = current.find("exclude_paths")
-        && let Some(bracket) = current[idx..].find('[')
-    {
-        let insert_at = idx + bracket + 1;
-        let (head, tail) = current.split_at(insert_at);
-        if tail.trim_start().starts_with(']') {
-            format!("{head}\n  {entry},\n{tail}")
-        } else {
-            format!("{head}\n  {entry},{tail}")
-        }
-    } else if current.contains("[scan]") {
-        current.replacen("[scan]", &format!("[scan]\nexclude_paths = [{entry}]"), 1)
-    } else {
-        format!("{current}\n[scan]\nexclude_paths = [{entry}]\n")
+    let Some(updated) = ignore::add_exclude(&current, &pattern)? else {
+        return Ok(format!("{pattern} is already in {}", path.display()));
     };
     std::fs::write(&path, updated).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    Ok(format!("Added {entry} to {}", path.display()))
+    Ok(format!("Added {pattern} to {}", path.display()))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -906,7 +839,6 @@ pub fn run() {
             pick_file,
             pick_binary,
             export_report,
-            open_finding_file,
             reveal_finding_file,
             open_repo_url,
             start_scan,
@@ -931,6 +863,7 @@ mod tests {
 
     fn sample_req(mode: &str) -> ScanRequest {
         ScanRequest {
+            scan_id: 1,
             binary: "veripii".to_string(),
             target: "/tmp/nonexistent-repo".to_string(),
             mode: mode.to_string(),
@@ -980,7 +913,11 @@ mod tests {
     fn resolve_finding_strips_container_and_rejects_virtual() {
         assert!(resolve_finding_on_disk(".", "<stdin>").is_err());
         assert!(resolve_finding_on_disk(".", "").is_err());
-        assert!(resolve_finding_on_disk("/tmp", "missing-in-history.txt").is_err());
+        let dir = std::env::temp_dir();
+        assert_eq!(
+            resolve_finding_on_disk(dir.to_str().unwrap(), "gone/missing-in-history.txt"),
+            Ok((dir.clone(), false))
+        );
 
         let tmp = std::env::temp_dir().join("veripii_desktop_test_archive.zip");
         let _ = std::fs::write(&tmp, b"zip");
@@ -989,7 +926,7 @@ mod tests {
             "veripii_desktop_test_archive.zip!/inner/file.csv",
         );
         let _ = std::fs::remove_file(&tmp);
-        assert_eq!(res.unwrap(), tmp);
+        assert_eq!(res.unwrap(), (tmp, true));
     }
 
     #[test]
@@ -1100,24 +1037,122 @@ Rules:
 
     #[test]
     fn inspect_target_pure_recommends_expected_modes() {
-        let tar = inspect_target_pure("/tmp/app-image.tar", true, false, false);
+        let tar = inspect_target_pure("/tmp/app-image.tar", true, false, GitInfo::default());
         assert!(tar.is_tar_image);
         assert_eq!(tar.recommended_mode, "image");
         assert_eq!(tar.name, "app-image.tar");
 
-        let repo = inspect_target_pure("/tmp/my-repo", true, true, true);
-        assert!(repo.is_git_repo);
+        let git = GitInfo {
+            kind: GitKind::Root,
+            ..GitInfo::default()
+        };
+        let repo = inspect_target_pure("/tmp/my-repo", true, true, git);
         assert_eq!(repo.recommended_mode, "git_history");
 
-        let folder = inspect_target_pure("/tmp/exports", true, true, false);
+        let folder = inspect_target_pure("/tmp/exports", true, true, GitInfo::default());
         assert_eq!(folder.recommended_mode, "fs");
     }
 
+    /// The CLI built from this checkout (`cargo build --bin veripii`).
+    fn real_cli() -> String {
+        let bin = std::env::var("VERIPII_BIN").unwrap_or_else(|_| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/debug")
+                .join(discover::cli_exe_name())
+                .to_string_lossy()
+                .into_owned()
+        });
+        assert!(
+            Path::new(&bin).is_file(),
+            "build the CLI first: cargo build --locked --bin veripii ({bin} is missing)"
+        );
+        bin
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
     #[test]
-    fn parse_semver_handles_standard_and_net_versions() {
-        assert_eq!(parse_semver("veripii 0.9.1"), Some((0, 9, 1)));
-        assert_eq!(parse_semver("veripii 0.9.1 (veripii-net)"), Some((0, 9, 1)));
-        assert_eq!(parse_semver("veripii 1.2.3-rc.1"), Some((1, 2, 3)));
-        assert_eq!(parse_semver("unknown output"), None);
+    fn real_cli_accepts_every_scan_mode_and_reports_a_summary() {
+        let bin = real_cli();
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        git(&work, &["init", "--quiet"]);
+        for n in ["one", "two"] {
+            std::fs::write(work.join(n), "hello\n").unwrap();
+            git(&work, &["add", n]);
+            git(&work, &["commit", "--quiet", "-m", n]);
+        }
+        git(
+            tmp.path(),
+            &["clone", "--quiet", "--mirror", "work", "mirror.git"],
+        );
+
+        for (mode, dir) in [
+            ("fs", "work"),
+            ("git_history", "work"),
+            ("git_history", "mirror.git"),
+            ("git_diff", "work"),
+        ] {
+            let mut req = sample_req(mode);
+            req.target = tmp.path().join(dir).to_string_lossy().into_owned();
+            let out = Command::new(&bin)
+                .args(build_scan_args(&req, true))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let summary = stdout.lines().find_map(|l| match serde_json::from_str(l) {
+                Ok(JsonlRecord::Summary { summary }) => Some(summary),
+                _ => None,
+            });
+            assert_eq!(
+                outcome(out.status.code(), false, summary.as_ref()),
+                Outcome::Clean,
+                "{mode} {dir}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(summary.unwrap().units_scanned > 0, "{mode} {dir}");
+        }
+
+        let mut image = sample_req("image");
+        image.image_base = Some("base.tar".to_string());
+        image.image_platform = Some("linux/amd64".to_string());
+        let out = Command::new(&bin)
+            .args(build_scan_args(&image, true))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("unexpected argument") && !stderr.contains("unrecognized"),
+            "{stderr}"
+        );
+    }
+
+    #[test]
+    fn real_cli_validates_config_text() {
+        let bin = real_cli();
+        let good =
+            validate_config(bin.clone(), "[scan]\nexclude_paths = []\n".to_string()).unwrap();
+        assert!(good.ok, "{}", good.output);
+        let bad = validate_config(bin, "[scan]\nexclude_paths = [\"[a\"]\n".to_string()).unwrap();
+        assert!(!bad.ok);
+        assert!(bad.output.contains("exclude_paths"), "{}", bad.output);
     }
 }
