@@ -847,3 +847,27 @@ fn stage1_commit1_100_plain_text_commits_spawns_one_git_per_commit() {
         "expected ~1 git spawn per plain-text commit (<= 110 for 100 commits), got {spawns}"
     );
 }
+
+#[test]
+fn git_cat_file_iterator_drop_kills_child_even_when_finished_flag_is_set() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "user.name", "Tester"]);
+    std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "init"]);
+
+    // Pass enough OIDs to keep the writer thread active while we drop early with finished=true.
+    let oids = vec!["0000000000000000000000000000000000000000".to_string(); 50_000];
+    let mut iter =
+        GitCatFileIterator::spawn(repo, vec![], oids, HashMap::new(), 1024, false).unwrap();
+    iter.finished = true;
+    let started = std::time::Instant::now();
+    drop(iter);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "Drop must kill git cat-file even when finished=true"
+    );
+}
