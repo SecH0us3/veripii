@@ -58,7 +58,7 @@ A parser panic inside one file is caught (`catch_unwind`) and reported as `parse
 | Limit | Value | Reason when hit |
 | :--- | :--- | :--- |
 | Nesting | 3 containers deep | `limit_depth` |
-| Entries | 10,000 per top-level file | `limit_entries` |
+| Entries | 10,000 per top-level file (plus a separate 10,000-entry budget for SQLite/Parquet cell attachments) | `limit_entries` |
 | Unpacked bytes, text from rows and pages included | 512 MB per top-level file | `limit_size` |
 | Compression ratio | 100:1, always allowed up to 10 MB | `limit_ratio` |
 | File read into memory | 512 MB | `limit_size` |

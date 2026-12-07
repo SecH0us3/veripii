@@ -32,7 +32,7 @@ Each archive holds the binary, `LICENSE`, `README.md` and, from `v0.8.0` on, `TH
 Verify the Cosign keyless OIDC signature on `SHA256SUMS.txt` first (pinning the exact workflow and release tag), then verify the archive's SHA-256 checksum:
 
 ```bash
-VERSION="v0.8.1"
+VERSION="v0.9.0"
 ARCHIVE="veripii-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
 
 cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json \
@@ -75,7 +75,7 @@ The composite GitHub Action downloads the release for the runner's OS/architectu
 
 | Input | Default | Description |
 | :--- | :--- | :--- |
-| `version` | `v0.8.1` | Release tag to download and verify |
+| `version` | `v0.9.0` | Release tag to download and verify |
 | `ai` | `false` | Enable built-in offline heuristic verifier (`--ai`) |
 | `format` | `human` | Output format (`human`, `jsonl`, `json`, `sarif`, `markdown`, `html`, `github`, `gitlab-codequality`; `github` and `gitlab-codequality` require a supporting release) |
 | `warn-exit-code` | `false` | Return exit code `3` when `WARN` findings are present |
@@ -142,7 +142,7 @@ jobs:
           fetch-depth: 0
       - uses: SecH0us3/veripii@<40-char-sha>
         with:
-          version: v0.8.1
+          version: v0.9.0
           format: sarif
           upload-sarif: "true"
           sarif-file: veripii.sarif
@@ -249,7 +249,7 @@ A finding is addressed as `report.zip!/data.xlsx!/Sheet1:12`. The first row of a
 extract_containers = false
 ```
 
-**Limits** per file: nesting 3, 10,000 entries, 512 MB unpacked, compression 100:1 (always allowed up to 10 MB), and archives of up to 512 MB (in Git history mode, the history blob limit). Memory use grows with the unpacked size: plan for a few times that. Nothing is written to disk.
+**Limits** per file: nesting 3, 10,000 entries (plus a separate 10,000-entry budget for SQLite and Parquet cell attachments so attachment floods do not starve later tables or archive entries), 512 MB unpacked, compression 100:1 (always allowed up to 10 MB), and archives of up to 512 MB (in Git history mode, the history blob limit). Memory use grows with the unpacked size: plan for a few times that. Nothing is written to disk.
 
 Whatever cannot be read is counted as skipped, never reported as clean (`--fail-on-skipped` makes it fail the scan): `limit_depth`, `limit_entries`, `limit_size`, `limit_ratio`, `limit_time`, `encrypted`, `corrupt`, `unsupported`, `parser_panic`, `parser_crash`, `binary`, `deleted_rows`, `old_versions`, `no_text`.
 
@@ -409,7 +409,7 @@ cp templates/hooks/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push
 ```yaml
 repos:
   - repo: https://github.com/SecH0us3/veripii
-    rev: v0.8.1
+    rev: v0.9.0
     hooks:
       - id: veripii-pre-push
 ```

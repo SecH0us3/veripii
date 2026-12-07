@@ -1005,7 +1005,8 @@ impl Walker {
 
         let mut attachments_bytes_left = self.bytes_left;
         let mut attachments_capped: Option<Reason> = None;
-        let entries_left = self.entries_left;
+        let attachment_entries_left = self.attachment_entries_left;
+        let attachment_already_exhausted = self.attachment_exhausted;
 
         let walked = db.walk(table.root, &mut |rowid, record| {
             let start = text.len();
@@ -1037,8 +1038,8 @@ impl Walker {
                     Value::Text(raw) => push_line(&mut text, &decode(encoding, raw)),
                     Value::Blob(raw) => {
                         if format_of(Path::new("blob"), raw).is_some() {
-                            if attachments_capped.is_none() {
-                                if attachments.len() >= entries_left {
+                            if !attachment_already_exhausted && attachments_capped.is_none() {
+                                if attachments.len() >= attachment_entries_left {
                                     attachments_capped = Some("limit_entries");
                                 } else if let Some(rem) =
                                     attachments_bytes_left.checked_sub(raw.len() as u64)
@@ -1077,14 +1078,16 @@ impl Walker {
             self.skip(address, "binary");
         }
         for (name, data) in attachments {
-            if !self.take_entry(address) {
+            if !self.open_attachment(address, join(address, &name), data, depth) {
                 break;
             }
-            self.entry(join(address, &name), data, depth);
         }
         if let Some(reason) = attachments_capped
-            && !self.exhausted
+            && !self.attachment_exhausted
         {
+            if matches!(reason, "limit_size" | "limit_entries") {
+                self.attachment_exhausted = true;
+            }
             self.note_skipped(address, reason);
         }
         walked
@@ -1198,6 +1201,9 @@ mod tests {
             bytes_left: 64,
             entries_left: 10,
             exhausted: false,
+            attachment_entries_left: 10,
+            attachment_exhausted: false,
+            in_attachment: false,
             units: Vec::new(),
         };
         let mut live = Live::new();
@@ -1223,5 +1229,164 @@ mod tests {
             u,
             veripii_core::ScanUnit::Skipped { reason, .. } if reason == "limit_size"
         )));
+    }
+
+    fn push_varint(out: &mut Vec<u8>, mut v: u64) {
+        let mut buf = [0u8; 9];
+        let mut n = 0;
+        loop {
+            buf[n] = (v & 0x7f) as u8;
+            v >>= 7;
+            n += 1;
+            if v == 0 {
+                break;
+            }
+        }
+        for i in (0..n).rev() {
+            let mut b = buf[i];
+            if i > 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+        }
+    }
+
+    fn write_leaf_page(page: &mut [u8], header_start: usize, cells: &[Vec<u8>]) {
+        page[header_start] = 13; // table leaf
+        page[header_start + 3..header_start + 5]
+            .copy_from_slice(&(cells.len() as u16).to_be_bytes());
+        let mut cursor = page.len();
+        for (i, cell) in cells.iter().enumerate() {
+            cursor -= cell.len();
+            page[cursor..cursor + cell.len()].copy_from_slice(cell);
+            let ptr_off = header_start + 8 + i * 2;
+            page[ptr_off..ptr_off + 2].copy_from_slice(&(cursor as u16).to_be_bytes());
+        }
+    }
+
+    fn make_record(fields: &[(&[u8], u64)]) -> Vec<u8> {
+        let mut hdr = Vec::new();
+        for &(_, serial) in fields {
+            push_varint(&mut hdr, serial);
+        }
+        let mut rec = Vec::new();
+        // Header length includes its own 1-byte varint (always < 127 here).
+        push_varint(&mut rec, (hdr.len() + 1) as u64);
+        rec.extend_from_slice(&hdr);
+        for &(data, _) in fields {
+            rec.extend_from_slice(data);
+        }
+        rec
+    }
+
+    fn make_leaf_cell(rowid: u64, record: &[u8]) -> Vec<u8> {
+        let mut cell = Vec::new();
+        push_varint(&mut cell, record.len() as u64);
+        push_varint(&mut cell, rowid);
+        cell.extend_from_slice(record);
+        cell
+    }
+
+    #[test]
+    fn twelve_thousand_gzip_blobs_do_not_starve_later_tables() {
+        const PAGE_SIZE: usize = 65_536;
+        const TOTAL_BLOBS: usize = 12_000;
+        const ROWS_PER_LEAF: usize = 2_000;
+        const LEAF_PAGES: usize = TOTAL_BLOBS / ROWS_PER_LEAF; // 6 leaves: pages 3..=8
+        const CONTACTS_PAGE: usize = 3 + LEAF_PAGES; // page 9
+        const TOTAL_PAGES: usize = CONTACTS_PAGE;
+
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, b"ok").unwrap();
+        let gz_blob = gz.finish().unwrap();
+        let blob_serial = (gz_blob.len() as u64) * 2 + 12;
+
+        let mut db = vec![0u8; TOTAL_PAGES * PAGE_SIZE];
+        // SQLite header on page 1 (page_size = 65536 is encoded as 1).
+        db[..16].copy_from_slice(MAGIC);
+        db[16..18].copy_from_slice(&1u16.to_be_bytes());
+        db[56..60].copy_from_slice(&1u32.to_be_bytes()); // UTF-8
+
+        // Page 1: sqlite_schema with two tables: `blobs` (root=2) and `contacts` (root=9).
+        let sql1 = b"CREATE TABLE blobs(data BLOB)";
+        let schema1 = make_record(&[
+            (b"table", 5 * 2 + 13),
+            (b"blobs", 5 * 2 + 13),
+            (b"blobs", 5 * 2 + 13),
+            (&[2u8], 1), // 1-byte int = 2
+            (sql1, (sql1.len() as u64) * 2 + 13),
+        ]);
+        let sql2 = b"CREATE TABLE contacts(email TEXT)";
+        let schema2 = make_record(&[
+            (b"table", 5 * 2 + 13),
+            (b"contacts", 8 * 2 + 13),
+            (b"contacts", 8 * 2 + 13),
+            (&[CONTACTS_PAGE as u8], 1),
+            (sql2, (sql2.len() as u64) * 2 + 13),
+        ]);
+        write_leaf_page(
+            &mut db[0..PAGE_SIZE],
+            100,
+            &[make_leaf_cell(1, &schema1), make_leaf_cell(2, &schema2)],
+        );
+
+        // Page 2: interior B-tree page for `blobs` pointing to leaf pages 3..=8.
+        {
+            let page2 = &mut db[PAGE_SIZE..2 * PAGE_SIZE];
+            page2[0] = 5; // table interior
+            let interior_count = LEAF_PAGES - 1;
+            page2[3..5].copy_from_slice(&(interior_count as u16).to_be_bytes());
+            page2[8..12].copy_from_slice(&((2 + LEAF_PAGES) as u32).to_be_bytes()); // rightmost = 8
+            let mut cursor = PAGE_SIZE;
+            for i in 0..interior_count {
+                let mut cell = Vec::new();
+                cell.extend_from_slice(&((3 + i) as u32).to_be_bytes());
+                push_varint(&mut cell, ((i + 1) * ROWS_PER_LEAF) as u64);
+                cursor -= cell.len();
+                page2[cursor..cursor + cell.len()].copy_from_slice(&cell);
+                let ptr_off = 12 + i * 2;
+                page2[ptr_off..ptr_off + 2].copy_from_slice(&(cursor as u16).to_be_bytes());
+            }
+        }
+
+        // Pages 3..=8: 2,000 gzip blob rows each (12,000 total).
+        let blob_rec = make_record(&[(&gz_blob, blob_serial)]);
+        for leaf_idx in 0..LEAF_PAGES {
+            let page_num = 3 + leaf_idx;
+            let mut cells = Vec::with_capacity(ROWS_PER_LEAF);
+            for r in 0..ROWS_PER_LEAF {
+                let rowid = (leaf_idx * ROWS_PER_LEAF + r + 1) as u64;
+                cells.push(make_leaf_cell(rowid, &blob_rec));
+            }
+            let start = (page_num - 1) * PAGE_SIZE;
+            write_leaf_page(&mut db[start..start + PAGE_SIZE], 0, &cells);
+        }
+
+        // Page 9: `contacts` table with one email row.
+        let email = b"alice.smith@example.com";
+        let contact_rec = make_record(&[(email, (email.len() as u64) * 2 + 13)]);
+        let cstart = (CONTACTS_PAGE - 1) * PAGE_SIZE;
+        write_leaf_page(
+            &mut db[cstart..cstart + PAGE_SIZE],
+            0,
+            &[make_leaf_cell(1, &contact_rec)],
+        );
+
+        let units = crate::container::expand(Path::new("many.sqlite"), None, &db);
+        assert!(
+            units.iter().any(|u| matches!(
+                u,
+                veripii_core::ScanUnit::Text { content, .. }
+                    if String::from_utf8_lossy(content).contains("alice.smith@example.com")
+            )),
+            "second table email must still be scanned after 12,000 gzip blobs"
+        );
+        assert!(
+            units.iter().any(|u| matches!(
+                u,
+                veripii_core::ScanUnit::Skipped { reason, .. } if reason == "limit_entries"
+            )),
+            "attachment entry limit must produce a visible limit_entries skip"
+        );
     }
 }

@@ -27,6 +27,8 @@ mail-parser.workspace = true
 sha2.workspace = true
 hex.workspace = true
 parquet = { workspace = true, optional = true }
+brotli = { workspace = true, optional = true }
+lz4_flex = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 hayro-interpret = { workspace = true, optional = true }
 
@@ -35,7 +37,7 @@ rlimit = { workspace = true, optional = true }
 
 [features]
 default = ["parquet", "pdf"]
-parquet = ["dep:parquet", "dep:bytes"]
+parquet = ["dep:parquet", "dep:brotli", "dep:lz4_flex", "dep:bytes"]
 pdf = ["dep:hayro-interpret", "dep:rlimit"]
 
 [dev-dependencies]
