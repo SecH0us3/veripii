@@ -99,7 +99,7 @@ const OMITTED_GROUPS_SHOWN: usize = 20;
 /// and verdict whose findings were counted but not listed
 /// (`--max-findings-per-file`). Ignored and AI-suppressed ones are left out,
 /// as their findings are.
-pub(crate) fn omitted_lines(summary: &veripii_core::ScanSummary) -> Vec<String> {
+pub(crate) fn omitted_lines(summary: &veripii_core::ScanSummary) -> (usize, Vec<String>) {
     use veripii_core::Verdict;
     let shown: Vec<_> = summary
         .omitted
@@ -111,6 +111,7 @@ pub(crate) fn omitted_lines(summary: &veripii_core::ScanSummary) -> Vec<String> 
             )
         })
         .collect();
+    let total: usize = shown.iter().map(|o| o.count).sum();
     let mut lines: Vec<String> = shown
         .iter()
         .take(OMITTED_GROUPS_SHOWN)
@@ -130,7 +131,7 @@ pub(crate) fn omitted_lines(summary: &veripii_core::ScanSummary) -> Vec<String> 
             shown.len() - OMITTED_GROUPS_SHOWN
         ));
     }
-    lines
+    (total, lines)
 }
 
 fn strip_cwd_prefix(path: &Path) -> std::borrow::Cow<'_, str> {
