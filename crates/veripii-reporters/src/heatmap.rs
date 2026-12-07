@@ -423,7 +423,7 @@ pub(crate) fn clean(text: &str) -> String {
 }
 
 /// Keeps the end of a path, which names the file.
-fn clip_start(text: &str, width: usize) -> String {
+pub(crate) fn clip_start(text: &str, width: usize) -> String {
     let len = text.chars().count();
     if len <= width {
         return text.to_string();
