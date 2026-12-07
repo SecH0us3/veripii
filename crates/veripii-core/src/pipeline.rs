@@ -1283,24 +1283,14 @@ impl ScanEngine {
 
                 let raw_str = String::from_utf8_lossy(m.as_bytes()).into_owned();
                 let raw_secret = SensitiveText::new(raw_str);
-                let has_ctx =
-                    has_context_keyword_tokens(line_bytes, m.start(), m.end(), kw_tokens, false)
-                        || header_line.is_some_and(|hdr| {
-                            has_context_keyword_tokens(hdr, 0, hdr.len(), kw_tokens, true)
-                        })
-                        || prev_line.is_some_and(|prev| {
-                            header_line.is_some()
-                                && has_context_keyword_tokens(prev, 0, prev.len(), kw_tokens, false)
-                        });
-
-                let loc = make_location(location, line_no, m.start() + 1);
-                let redacted =
-                    RedactedMatch::from_raw(&rule.id, &raw_secret, config.unsafe_unredacted);
 
                 if let Some(allow) = inline_allow
                     && allow.matches_rule(&rule.id)
                 {
                     search_pos = next_pos_default;
+                    let loc = make_location(location, line_no, m.start() + 1);
+                    let redacted =
+                        RedactedMatch::from_raw(&rule.id, &raw_secret, config.unsafe_unredacted);
                     let reason = allow
                         .reason
                         .as_deref()
@@ -1320,6 +1310,9 @@ impl ScanEngine {
 
                 if allowlist.contains(raw_secret.as_str()) {
                     search_pos = next_pos_default;
+                    let loc = make_location(location, line_no, m.start() + 1);
+                    let redacted =
+                        RedactedMatch::from_raw(&rule.id, &raw_secret, config.unsafe_unredacted);
                     out.push_finding(make_finding(
                         rule,
                         Verdict::Ignored,
@@ -1331,6 +1324,20 @@ impl ScanEngine {
                     ));
                     continue;
                 }
+
+                let has_ctx = !kw_tokens.is_empty()
+                    && (has_context_keyword_tokens(
+                        line_bytes,
+                        m.start(),
+                        m.end(),
+                        kw_tokens,
+                        false,
+                    ) || header_line.is_some_and(|hdr| {
+                        has_context_keyword_tokens(hdr, 0, hdr.len(), kw_tokens, true)
+                    }) || prev_line.is_some_and(|prev| {
+                        header_line.is_some()
+                            && has_context_keyword_tokens(prev, 0, prev.len(), kw_tokens, false)
+                    }));
 
                 let val_status = if let Some(ref vid) = rule.validator_id {
                     let validator = self.validators.get(vid).ok_or_else(|| {
@@ -1351,6 +1358,10 @@ impl ScanEngine {
                     continue;
                 }
                 search_pos = next_pos_default;
+
+                let loc = make_location(location, line_no, m.start() + 1);
+                let redacted =
+                    RedactedMatch::from_raw(&rule.id, &raw_secret, config.unsafe_unredacted);
 
                 if val_status == ValidationStatus::SyntheticTest {
                     out.push_finding(make_finding(
