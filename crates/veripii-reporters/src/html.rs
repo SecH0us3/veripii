@@ -158,17 +158,30 @@ impl<W: Write> Reporter for HtmlReporter<W> {
             summary.ignored,
         )?;
 
-        if self.findings.is_empty() && summary.skipped > 0 {
-            writeln!(
-                self.writer,
-                "<p>No findings in scanned files, but {} file(s) were not scanned.</p>",
-                summary.skipped
-            )?;
-        } else if self.findings.is_empty() {
-            writeln!(
-                self.writer,
-                "<p>No blocking or warning findings detected.</p>"
-            )?;
+        if self.findings.is_empty() {
+            if omitted_total > 0 {
+                writeln!(
+                    self.writer,
+                    "<p>No individual findings listed ({omitted_total} finding(s) omitted over the per-file limit).</p>"
+                )?;
+            } else if self.ai_enabled && !self.show_ai_unconfirmed && summary.warns > 0 {
+                writeln!(
+                    self.writer,
+                    "<p>No AI-confirmed blocking findings listed ({} unconfirmed warning(s) hidden; pass <code>--show-ai-unconfirmed</code> to list them).</p>",
+                    summary.warns
+                )?;
+            } else if summary.skipped > 0 {
+                writeln!(
+                    self.writer,
+                    "<p>No findings in scanned files, but {} file(s) were not scanned.</p>",
+                    summary.skipped
+                )?;
+            } else {
+                writeln!(
+                    self.writer,
+                    "<p>No blocking or warning findings detected.</p>"
+                )?;
+            }
         } else {
             writeln!(
                 self.writer,
@@ -205,5 +218,39 @@ impl<W: Write> Reporter for HtmlReporter<W> {
 
         writeln!(self.writer, "</body></html>")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use veripii_core::OmittedFindings;
+
+    #[test]
+    fn html_does_not_claim_no_findings_when_omitted_warnings_exist_with_ai() {
+        let mut summary = ScanSummary::default();
+        summary.record_omitted(
+            OmittedFindings {
+                path: "a.csv".to_string(),
+                rule_id: "contact.email".to_string(),
+                verdict: Verdict::Warn,
+                count: 5,
+            },
+            &veripii_core::CategoryId::CONTACT,
+        );
+        let mut buf = Vec::new();
+        HtmlReporter::new(&mut buf, false, false, true, false)
+            .finish(&summary)
+            .unwrap();
+        let html = String::from_utf8(buf).unwrap();
+        assert!(html.contains("Not listed: <strong>5</strong>"), "{html}");
+        assert!(
+            !html.contains("No blocking or warning findings detected"),
+            "must not claim no warnings were detected when Not listed has warnings: {html}"
+        );
+        assert!(
+            html.contains("5 finding(s) omitted over the per-file limit"),
+            "{html}"
+        );
     }
 }
