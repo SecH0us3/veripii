@@ -309,10 +309,12 @@ impl Server {
         if metadata.len() > MAX_FILE_BYTES {
             return Err(format!("'{path}' is too large to check (over 10 MB)"));
         }
-        let mut content = Vec::new();
-        std::fs::File::open(&real)
-            .and_then(|f| f.take(MAX_FILE_BYTES + 1).read_to_end(&mut content))
-            .map_err(|e| format!("'{path}' cannot be read: {}", e.kind()))?;
+        let Some(content) = std::fs::File::open(&real)
+            .and_then(|f| crate::agent_hook::read_bounded(f, MAX_FILE_BYTES))
+            .map_err(|e| format!("'{path}' cannot be read: {}", e.kind()))?
+        else {
+            return Err(format!("'{path}' is too large to check (over 10 MB)"));
+        };
         if off && OPENED_MAGIC.iter().any(|m| content.starts_with(m)) {
             return unread("containers_off");
         }

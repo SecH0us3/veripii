@@ -140,6 +140,18 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Reads at most `limit` bytes from `reader`; returns `Ok(None)` if the stream
+/// contains more than `limit` bytes (catching files that grow after `metadata()`
+/// or virtual files reporting length 0).
+pub(crate) fn read_bounded(reader: impl Read, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let mut content = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut content)?;
+    if content.len() as u64 > limit {
+        return Ok(None);
+    }
+    Ok(Some(content))
+}
+
 pub(crate) fn check_file(scanner: &Scanner, cwd: &Path, path: &Path) -> Result<FileCheck, String> {
     let shown = path.strip_prefix(cwd).unwrap_or(path);
     let metadata = match std::fs::metadata(path) {
@@ -175,10 +187,12 @@ pub(crate) fn check_file(scanner: &Scanner, cwd: &Path, path: &Path) -> Result<F
     if metadata.len() > MAX_FILE_BYTES {
         return deny("is too large to check (over 10 MB)");
     }
-    let mut content = Vec::new();
-    File::open(path)
-        .and_then(|f| f.take(MAX_FILE_BYTES + 1).read_to_end(&mut content))
-        .map_err(|e| format!("cannot read '{}': {}", shown.display(), e.kind()))?;
+    let Some(content) = File::open(path)
+        .and_then(|f| read_bounded(f, MAX_FILE_BYTES))
+        .map_err(|e| format!("cannot read '{}': {}", shown.display(), e.kind()))?
+    else {
+        return deny("is too large to check (over 10 MB)");
+    };
     if !scanner.extract_containers && OPENED_MAGIC.iter().any(|m| content.starts_with(m)) {
         return deny(turned_off);
     }
@@ -930,5 +944,13 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(entries.len(), 1, "unexpected leftover files: {entries:?}");
+    }
+
+    #[test]
+    fn read_bounded_rejects_streams_over_limit() {
+        let exact = super::read_bounded(std::io::Cursor::new(b"12345"), 5).unwrap();
+        assert_eq!(exact.as_deref(), Some(b"12345".as_slice()));
+        let over = super::read_bounded(std::io::Cursor::new(b"123456"), 5).unwrap();
+        assert!(over.is_none());
     }
 }
