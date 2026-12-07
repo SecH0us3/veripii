@@ -358,7 +358,6 @@ fn iban_bban_digits_only(country: &str) -> bool {
             | "MN"
             | "MR"
             | "NO"
-            | "OM"
             | "PL"
             | "PT"
             | "RS"
@@ -372,7 +371,6 @@ fn iban_bban_digits_only(country: &str) -> bool {
             | "TN"
             | "VA"
             | "XK"
-            | "YE"
     )
 }
 
@@ -699,5 +697,16 @@ mod tests {
             PciTrack2Validator.validate(";4532015112830366=28Ж10100000?", &ctx(false)),
             ValidationStatus::Invalid
         );
+    }
+
+    #[test]
+    fn iban_keeps_letters_for_oman_and_yemen() {
+        // ISO 13616: OM is 3n,16c and YE is 4a,4n,18c.
+        for iban in ["YE63CBYE0001ABCD00000000000001", "OM53018ABCD000000000001"] {
+            assert_eq!(
+                IbanMod97Validator.validate(iban, &ctx(false)),
+                ValidationStatus::Valid
+            );
+        }
     }
 }
