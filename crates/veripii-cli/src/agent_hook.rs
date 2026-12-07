@@ -658,6 +658,19 @@ fn add_hooks(
                     hook["command"] = json!(command);
                     touched = true;
                 }
+                if blocking {
+                    match agent {
+                        Agent::Claude if hook["onFailure"] != "block" => {
+                            hook["onFailure"] = json!("block");
+                            touched = true;
+                        }
+                        Agent::Cursor if hook["failClosed"] != true => {
+                            hook["failClosed"] = json!(true);
+                            touched = true;
+                        }
+                        _ => {}
+                    }
+                }
             }
             if touched {
                 changed.push(entry.clone());
@@ -952,5 +965,25 @@ mod tests {
         assert_eq!(exact.as_deref(), Some(b"12345".as_slice()));
         let over = super::read_bounded(std::io::Cursor::new(b"123456"), 5).unwrap();
         assert!(over.is_none());
+    }
+
+    #[test]
+    fn add_hooks_upgrades_existing_entries_with_fail_closed_fields() {
+        let cmd = Agent::Claude.command("veripii");
+        let mut settings = serde_json::json!({
+            "hooks": {
+                "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": cmd}]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": cmd}]}],
+                "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": cmd}]}]
+            }
+        });
+        let changed = super::add_hooks(Agent::Claude, &mut settings, &cmd).unwrap();
+        assert!(changed.contains_key("PreToolUse"));
+        assert!(changed.contains_key("UserPromptSubmit"));
+        assert!(!changed.contains_key("PostToolUse"));
+        assert_eq!(
+            settings["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"],
+            "block"
+        );
     }
 }
