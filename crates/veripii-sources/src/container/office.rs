@@ -98,14 +98,19 @@ impl Walker {
                 };
                 first.push(index);
                 let text = if self.take_entry(path) {
-                    self.zip_entry(archive, index, path)
-                        .and_then(|(_, data)| utf8(data))
+                    match self.zip_entry(archive, index, path) {
+                        Some((_, data)) => {
+                            let decoded = utf8(data);
+                            if decoded.is_none() && !self.exhausted {
+                                self.skip(&join(path, name), "corrupt");
+                            }
+                            decoded
+                        }
+                        None => None,
+                    }
                 } else {
                     None
                 };
-                if text.is_none() && !self.exhausted {
-                    self.skip(&join(path, name), "corrupt");
-                }
                 index_xml.push(text);
             }
             let [workbook, rels, strings] = <[_; 3]>::try_from(index_xml).unwrap_or_default();
@@ -337,11 +342,35 @@ struct Writer {
     out: String,
     /// Where the current line starts.
     line_start: usize,
+    /// Trailing empty lines deferred until a non-empty line follows.
+    pending_empty_lines: usize,
 }
 
 impl Writer {
+    fn flush_pending(&mut self, budget: &mut u64) -> Result<(), Reason> {
+        if self.pending_empty_lines > 0 {
+            let count = std::mem::take(&mut self.pending_empty_lines);
+            charge(budget, count)?;
+            // Insert at `line_start` so tabs from leading empty cells of the
+            // current row remain on the current row after the deferred newlines.
+            let newlines = "\n".repeat(count);
+            self.out.insert_str(self.line_start, &newlines);
+            self.line_start += count;
+        }
+        Ok(())
+    }
+
     fn push(&mut self, text: &str) {
         self.out.push_str(text);
+    }
+
+    fn is_line_blank(&self) -> bool {
+        self.out[self.line_start..].trim().is_empty()
+    }
+
+    fn defer_empty_lines(&mut self, count: usize) {
+        self.out.truncate(self.line_start);
+        self.pending_empty_lines = self.pending_empty_lines.saturating_add(count);
     }
 
     fn end_line(&mut self) {
@@ -445,6 +474,7 @@ fn extract(xml: &str, mode: Mode, budget: &mut u64) -> Result<Vec<(Segment, Stri
             }
             // Pivot caches keep a copy of the source table, one value per element.
             if let Some(value) = attribute(element, "v") {
+                writer.flush_pending(budget)?;
                 charge(budget, value.len())?;
                 writer.push(&flat(&value));
                 writer.end_line();
@@ -488,6 +518,9 @@ fn extract(xml: &str, mode: Mode, budget: &mut u64) -> Result<Vec<(Segment, Stri
                 } else if run_hidden {
                     hidden.push(&text);
                 } else {
+                    if !text.trim().is_empty() {
+                        writer.flush_pending(budget)?;
+                    }
                     writer.push(&text);
                     has_text = true;
                 }
@@ -523,6 +556,7 @@ fn extract(xml: &str, mode: Mode, budget: &mut u64) -> Result<Vec<(Segment, Stri
             "tab" => writer.push("\t"),
             "tc" | "table-cell" => {
                 if let Some(value) = exact.take() {
+                    writer.flush_pending(budget)?;
                     charge(budget, value.len())?;
                     writer.push(&value);
                 }
@@ -531,9 +565,14 @@ fn extract(xml: &str, mode: Mode, budget: &mut u64) -> Result<Vec<(Segment, Stri
             "tr" | "table-row" => {
                 rows = rows.saturating_sub(1);
                 let repeat = std::mem::replace(&mut row_repeat, 1).clamp(1, MAX_ROW);
-                charge(budget, repeat)?;
-                for _ in 0..repeat {
-                    writer.end_line();
+                if writer.is_line_blank() {
+                    writer.defer_empty_lines(repeat);
+                } else {
+                    writer.flush_pending(budget)?;
+                    charge(budget, repeat)?;
+                    for _ in 0..repeat {
+                        writer.end_line();
+                    }
                 }
             }
             "comment" | "si" => writer.end_line(),
@@ -796,5 +835,30 @@ mod tests {
         assert_eq!(column_of("C12"), Some(2));
         assert_eq!(column_of("AA3"), Some(26));
         assert_eq!(column_of("ZZZZZZ1"), None);
+    }
+
+    #[test]
+    fn trailing_empty_repeated_rows_do_not_burn_budget() {
+        let xml = r#"<office:spreadsheet><table:table table:name="Sheet1">
+            <table:table-row><table:table-cell><text:p>hello</text:p></table:table-cell></table:table-row>
+            <table:table-row table:number-rows-repeated="1048570"><table:table-cell/></table:table-row>
+        </table:table></office:spreadsheet>"#;
+        let mut budget = 1024u64;
+        let segments = extract(xml, Mode::Sheets, &mut budget).unwrap();
+        assert!(segments.iter().any(|(_, text)| text.contains("hello")));
+        assert!(budget > 900, "trailing empty rows should not burn budget");
+    }
+
+    #[test]
+    fn deferred_empty_rows_preserve_leading_empty_cell_column_alignment() {
+        let xml = r#"<office:spreadsheet><table:table table:name="Sheet1">
+            <table:table-row><table:table-cell><text:p>h1</text:p></table:table-cell><table:table-cell><text:p>h2</text:p></table:table-cell></table:table-row>
+            <table:table-row table:number-rows-repeated="3"><table:table-cell/></table:table-row>
+            <table:table-row><table:table-cell/><table:table-cell><text:p>col2</text:p></table:table-cell></table:table-row>
+        </table:table></office:spreadsheet>"#;
+        let mut budget = 1024u64;
+        let segments = extract(xml, Mode::Sheets, &mut budget).unwrap();
+        let sheet = &segments[0].1;
+        assert_eq!(sheet, "h1\th2\n\n\n\n\tcol2\n");
     }
 }
