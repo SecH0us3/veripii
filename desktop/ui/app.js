@@ -165,7 +165,7 @@ function buildScanRequest() {
   const maxPerFile = Number(el("opt-max-per-file").value);
   const maxAiCalls = Number(el("opt-max-ai-calls").value);
   return {
-    binary: el("binary-input").value.trim() || "veripii",
+    binary: el("binary-input").value.trim(),
     target: el("target-input").value.trim(),
     mode: effectiveMode,
     git_diff_mode: el("git-diff-mode").value,
@@ -770,8 +770,9 @@ async function refreshEngineAndRules() {
     const dot = el("engine-dot");
     const label = el("engine-label");
     if (info.found) {
-      dot.className = "engine-dot ok";
-      label.textContent = info.version || "veripii ready";
+      const custom = info.trust === "custom";
+      dot.className = custom ? "engine-dot err" : "engine-dot ok";
+      label.textContent = (info.version || "veripii ready") + (custom ? " · custom, not verified" : "");
       el("modal-model-info").textContent = info.model_info || "Built-in weights active.";
       try {
         state.rules = await invoke("list_rules", { binary });
@@ -780,7 +781,8 @@ async function refreshEngineAndRules() {
       } catch (_) {}
     } else {
       dot.className = "engine-dot err";
-      label.textContent = "CLI not found";
+      label.textContent = "Scanner unavailable";
+      if (info.error) showToast(info.error);
       el("modal-model-info").textContent = info.error || "veripii binary not found.";
     }
   } catch (err) {
@@ -1030,7 +1032,7 @@ async function saveConfig() {
 }
 
 async function validateConfig() {
-  const binary = el("binary-input").value.trim() || "veripii";
+  const binary = el("binary-input").value.trim();
   const content = el("cfg-editor").value;
   try {
     const res = await invoke("validate_config", { binary, content });

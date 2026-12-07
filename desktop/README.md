@@ -13,6 +13,30 @@ Optional cross-platform desktop UI for [`veripii`](../README.md), built with **T
 - **Drag & Drop, Rules Catalog & Exports:** Drop a folder/file/tar anywhere to auto-detect the scan mode, browse all built-in rules, copy the equivalent CLI command, or export Markdown/CSV/JSON reports.
 - **Raw Values Shown by Default:** `--unsafe-unredacted` is on, so you can see what was found. This is a deliberate difference from the CLI. The JSON report, the Unique Values list and CSV, and the copied CLI command contain raw values; the Markdown and CSV findings reports do not.
 
+## Downloads
+
+Each GitHub release carries these installers. The links always point to the latest stable release:
+
+| Platform | Download |
+| :--- | :--- |
+| macOS (Apple Silicon) | `https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-macos-arm64.dmg` |
+| Windows (x64) | `https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-windows-x64-setup.exe` |
+| Linux (Debian/Ubuntu, x64) | `https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-linux-x64.deb` |
+
+The installers have no paid publisher certificate, so the OS warns on first start:
+
+- **macOS:** try to open the app once, then **System Settings → Privacy & Security → Open Anyway**.
+- **Windows:** in the SmartScreen dialog choose **More info → Run anyway**.
+
+To check that a download was built by this repository, verify the signed checksum list with [Cosign](https://docs.sigstore.dev/) (replace `vX.Y.Z` with the release tag):
+
+```bash
+cosign verify-blob SHA256SUMS.txt --bundle SHA256SUMS.txt.sigstore.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/SecH0us3/veripii/.github/workflows/release.yml@refs/tags/vX.Y.Z
+shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+```
+
 ## Binary Auto-Discovery Order
 
 On startup, `veripii Desktop` locates the `veripii` CLI binary in this order (and lets you override it in **Advanced Options**):
@@ -23,6 +47,12 @@ On startup, `veripii Desktop` locates the `veripii` CLI binary in this order (an
 4. `veripii` on `PATH`
 
 The first candidate that answers `--version` is used. The current directory is never searched.
+
+### Installed apps
+
+`bundle.sh` records the SHA-256 of the bundled CLI in the app. An installed app starts with that CLI only (`VERIPII_BIN` and `PATH` are ignored), checks the hash before every run, and refuses to run a modified copy. A path you enter yourself is used and labelled "custom, not verified".
+
+This does not prove where the app itself came from (use the Cosign check above for that), and someone who can rewrite the whole app can also replace the recorded hash.
 
 ## Prerequisites
 

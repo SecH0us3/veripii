@@ -8,3 +8,6 @@
 
 # Made by scripts/third-party-licenses.sh for each release.
 /THIRD-PARTY-LICENSES.txt
+
+# Desktop installers made by desktop/scripts/package.sh.
+/dist

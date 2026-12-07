@@ -17,7 +17,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
-use discover::discover_binary;
+use discover::{Trust, discover_binary};
 use outcome::{Outcome, outcome};
 use repo::{GitInfo, GitKind, git_info};
 
@@ -38,6 +38,7 @@ struct EngineInfo {
     found: bool,
     version: String,
     binary: String,
+    trust: Option<Trust>,
     model_info: Option<String>,
     error: Option<String>,
 }
@@ -455,10 +456,18 @@ fn preview_cli_command(req: ScanRequest) -> String {
 
 #[tauri::command]
 fn check_engine(binary: String) -> EngineInfo {
-    let bin = if binary.trim().is_empty() {
-        discover_binary()
-    } else {
-        binary
+    let (bin, trust) = match discover::resolve(&binary) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            return EngineInfo {
+                found: false,
+                version: String::new(),
+                binary,
+                trust: None,
+                model_info: None,
+                error: Some(error),
+            };
+        }
     };
     match Command::new(&bin).arg("--version").output() {
         Ok(out) if out.status.success() => {
@@ -474,6 +483,7 @@ fn check_engine(binary: String) -> EngineInfo {
                 found: true,
                 version,
                 binary: bin,
+                trust: Some(trust),
                 model_info,
                 error: None,
             }
@@ -484,6 +494,7 @@ fn check_engine(binary: String) -> EngineInfo {
                 found: false,
                 version: String::new(),
                 binary: bin,
+                trust: Some(trust),
                 model_info: None,
                 error: Some(if err.is_empty() {
                     format!("exited with status {}", out.status)
@@ -496,6 +507,7 @@ fn check_engine(binary: String) -> EngineInfo {
             found: false,
             version: String::new(),
             binary: bin,
+            trust: Some(trust),
             model_info: None,
             error: Some(e.to_string()),
         },
@@ -504,11 +516,7 @@ fn check_engine(binary: String) -> EngineInfo {
 
 #[tauri::command]
 fn list_rules(binary: String) -> Result<Vec<RuleInfo>, String> {
-    let bin = if binary.trim().is_empty() {
-        discover_binary()
-    } else {
-        binary
-    };
+    let (bin, _) = discover::resolve(&binary)?;
     let out = Command::new(&bin)
         .args(["rules", "list"])
         .output()
@@ -628,13 +636,14 @@ fn kill_existing(state: &ScanState) {
 fn start_scan(app: AppHandle, state: State<'_, ScanState>, req: ScanRequest) -> Result<(), String> {
     kill_existing(&state);
 
-    let mut cmd = Command::new(&req.binary);
+    let (binary, _) = discover::resolve(&req.binary)?;
+    let mut cmd = Command::new(&binary);
     cmd.args(build_scan_args(&req, true));
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("failed to spawn '{}': {e}", req.binary))?;
+        .map_err(|e| format!("failed to spawn '{binary}': {e}"))?;
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -778,6 +787,7 @@ fn validate_config(binary: String, content: String) -> Result<ValidationResult, 
         .map_err(|e| format!("cannot create a temporary file: {e}"))?;
     file.write_all(content.as_bytes())
         .map_err(|e| format!("cannot write a temporary file: {e}"))?;
+    let (binary, _) = discover::resolve(&binary)?;
     let out = Command::new(&binary)
         .args(["config", "check", "--config"])
         .arg(file.path())

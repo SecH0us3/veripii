@@ -148,7 +148,7 @@ sequenceDiagram
 
 ## Desktop UI (`desktop/`)
 
-`veripii Desktop` is an optional Tauri v2 GUI in its own isolated Cargo workspace (`desktop/src-tauri/`). It keeps the core CLI and root `Cargo.lock` free of GUI or WebView dependencies. At runtime it locates the local `veripii` binary, spawns `veripii --format jsonl` as a child process, batches JSONL findings from stdout and progress lines from stderr into the WebView, and exposes file/folder pickers, a heatmap, rule search, `veripii.toml` editing, and report exports. Matched values are shown raw by default (`--unsafe-unredacted`). Installers carry the CLI next to the app.
+`veripii Desktop` is an optional Tauri v2 GUI in its own isolated Cargo workspace (`desktop/src-tauri/`). It keeps the core CLI and root `Cargo.lock` free of GUI or WebView dependencies. At runtime it locates the local `veripii` binary, spawns `veripii --format jsonl` as a child process, batches JSONL findings from stdout and progress lines from stderr into the WebView, and exposes file/folder pickers, a heatmap, rule search, `veripii.toml` editing, and report exports. Matched values are shown raw by default (`--unsafe-unredacted`). Installers carry the CLI next to the app and record its SHA-256. `release.yml` builds them through `desktop-bundle.yml` (`.dmg`, `.exe`, `.deb`) and lists them in the Cosign-signed `SHA256SUMS.txt`.
 
 ```mermaid
 sequenceDiagram

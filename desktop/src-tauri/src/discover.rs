@@ -6,6 +6,81 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+/// SHA-256 of the scanner shipped in this installer, set by `bundle.sh`.
+const PINNED_SHA256: Option<&str> = option_env!("VERIPII_SIDECAR_SHA256");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Trust {
+    /// The bundled scanner, checked against the pinned hash.
+    Bundled,
+    /// A path the person entered in an installed app. Not checked.
+    Custom,
+    /// A build from source, which has nothing to check against.
+    Unpinned,
+}
+
+fn sidecar_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join(cli_exe_name()))
+}
+
+fn sha256_hex(path: &Path) -> std::io::Result<String> {
+    Ok(Sha256::digest(std::fs::read(path)?)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// The program to execute for the path in the UI. Call before every execution.
+pub(crate) fn resolve(binary: &str) -> Result<(String, Trust), String> {
+    resolve_with(binary.trim(), PINNED_SHA256, sidecar_path())
+}
+
+fn resolve_with(
+    binary: &str,
+    pin: Option<&str>,
+    sidecar: Option<PathBuf>,
+) -> Result<(String, Trust), String> {
+    let Some(pin) = pin else {
+        let bin = if binary.is_empty() {
+            discover_binary()
+        } else {
+            binary.to_string()
+        };
+        return Ok((bin, Trust::Unpinned));
+    };
+    let sidecar = sidecar.ok_or("cannot locate the bundled scanner")?;
+    let path = if binary.is_empty() {
+        sidecar.clone()
+    } else {
+        PathBuf::from(binary)
+    };
+    // A bare name would let PATH decide what runs.
+    if !path.is_absolute() {
+        return Err("Enter the full path of the scanner, or clear the field.".to_string());
+    }
+    let shown = path.to_string_lossy().into_owned();
+    let is_sidecar = path == sidecar
+        || matches!(
+            (path.canonicalize(), sidecar.canonicalize()),
+            (Ok(a), Ok(b)) if a == b
+        );
+    if !is_sidecar {
+        return Ok((shown, Trust::Custom));
+    }
+    match sha256_hex(&path) {
+        Ok(hash) if hash.eq_ignore_ascii_case(pin) => Ok((shown, Trust::Bundled)),
+        _ => Err(
+            "The bundled scanner is missing or was modified. It was not run. Reinstall the app."
+                .to_string(),
+        ),
+    }
+}
+
 pub(crate) fn cli_exe_name() -> &'static str {
     if cfg!(windows) {
         "veripii.exe"
@@ -58,6 +133,12 @@ fn answers_as_veripii(bin: &str) -> bool {
 }
 
 pub(crate) fn discover_binary() -> String {
+    // An installed app starts with its own scanner only: no env, no PATH.
+    if PINNED_SHA256.is_some()
+        && let Some(sidecar) = sidecar_path()
+    {
+        return sidecar.to_string_lossy().into_owned();
+    }
     let env_bin = std::env::var("VERIPII_BIN").ok();
     let current_exe = std::env::current_exe().ok();
     let repo_root = cfg!(debug_assertions)
@@ -76,6 +157,28 @@ pub(crate) fn discover_binary() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_build_runs_only_an_unmodified_sidecar_unless_told_otherwise() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sidecar = tmp.path().join(cli_exe_name());
+        let other = tmp.path().join("other");
+        std::fs::write(&sidecar, b"abc").unwrap();
+        std::fs::write(&other, b"abc").unwrap();
+        // SHA-256 of "abc".
+        let pin = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let run = |bin: &str| resolve_with(bin, Some(pin), Some(sidecar.clone()));
+
+        assert_eq!(run("").unwrap().1, Trust::Bundled);
+        assert_eq!(run(sidecar.to_str().unwrap()).unwrap().1, Trust::Bundled);
+        assert_eq!(run(other.to_str().unwrap()).unwrap().1, Trust::Custom);
+        assert!(run("veripii").is_err());
+
+        std::fs::write(&sidecar, b"evil").unwrap();
+        assert!(run("").is_err());
+        std::fs::remove_file(&sidecar).unwrap();
+        assert!(run("").is_err());
+    }
 
     #[test]
     fn order_is_env_sibling_repo_path_and_first_working_wins() {
