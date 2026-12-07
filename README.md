@@ -27,12 +27,12 @@ Download the archive for your OS and architecture from [GitHub Releases](https:/
 * **Windows:** `x86_64-pc-windows-msvc` (`.zip`). Windows on ARM is not supported.
 * **`veripii-net`** (from `v0.5.0`): `veripii-net-<version>-<target>` archives for the same targets hold the `veripii-net` binary, which can also download container images from a registry ([Container Images](#from-a-registry-veripii-net-build)). The `veripii` binary has no network code.
 
-Each archive holds the binary, `LICENSE`, `README.md` and, from the first release after `v0.7.0`, `THIRD-PARTY-LICENSES.txt`: the licence texts of the Rust crates built into `veripii` and `veripii-net` (Apache-2.0, MIT, BSD, ISC and other permissive licences, no copyleft). The Docker image keeps both licence files in `/usr/share/doc/veripii/`, the Claude Desktop extension (`.mcpb`) next to `LICENSE`. The file is made for each release by `scripts/third-party-licenses.sh` with [`cargo-about`](https://github.com/EmbarkStudios/cargo-about).
+Each archive holds the binary, `LICENSE`, `README.md` and, from `v0.8.0` on, `THIRD-PARTY-LICENSES.txt`: the licence texts of the Rust crates built into `veripii` and `veripii-net` (Apache-2.0, MIT, BSD, ISC and other permissive licences, no copyleft). The Docker image keeps both licence files in `/usr/share/doc/veripii/`, the Claude Desktop extension (`.mcpb`) next to `LICENSE`. The file is made for each release by `scripts/third-party-licenses.sh` with [`cargo-about`](https://github.com/EmbarkStudios/cargo-about).
 
 Verify the Cosign keyless OIDC signature on `SHA256SUMS.txt` first (pinning the exact workflow and release tag), then verify the archive's SHA-256 checksum:
 
 ```bash
-VERSION="v0.7.0"
+VERSION="v0.8.0"
 ARCHIVE="veripii-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
 
 cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json \
@@ -75,7 +75,7 @@ The composite GitHub Action downloads the release for the runner's OS/architectu
 
 | Input | Default | Description |
 | :--- | :--- | :--- |
-| `version` | `v0.7.0` | Release tag to download and verify |
+| `version` | `v0.8.0` | Release tag to download and verify |
 | `ai` | `false` | Enable built-in offline heuristic verifier (`--ai`) |
 | `format` | `human` | Output format (`human`, `jsonl`, `json`, `sarif`, `markdown`, `html`, `github`, `gitlab-codequality`; `github` and `gitlab-codequality` require a supporting release) |
 | `warn-exit-code` | `false` | Return exit code `3` when `WARN` findings are present |
@@ -142,7 +142,7 @@ jobs:
           fetch-depth: 0
       - uses: SecH0us3/veripii@<40-char-sha>
         with:
-          version: v0.7.0
+          version: v0.8.0
           format: sarif
           upload-sarif: "true"
           sarif-file: veripii.sarif
@@ -409,7 +409,7 @@ cp templates/hooks/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push
 ```yaml
 repos:
   - repo: https://github.com/SecH0us3/veripii
-    rev: v0.7.0
+    rev: v0.8.0
     hooks:
       - id: veripii-pre-push
 ```

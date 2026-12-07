@@ -22,7 +22,7 @@ veripii_image_scan:
     entrypoint: [""]
   variables:
     GIT_DEPTH: "1"
-    VERIPII_VERSION: "v0.7.0"
+    VERIPII_VERSION: "v0.8.0"
     COSIGN_VERSION: "v2.5.0"
     COSIGN_SHA256: "1f6c194dd0891eb345b436bb71ff9f996768355f5e0ce02dde88567029ac2188"
     # Saved image (docker save, podman save) or OCI image layout (tar or folder).
