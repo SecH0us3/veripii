@@ -89,7 +89,7 @@ impl Validator for PhoneE164Validator {
 
 fn is_iso_date_like(s: &str) -> bool {
     let b = s.as_bytes();
-    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' || !b[..10].is_ascii() {
         return false;
     }
     if b.len() > 10 && b[10].is_ascii_digit() {
@@ -170,5 +170,7 @@ mod tests {
             v.validate("+15550199999", &ctx()),
             ValidationStatus::SyntheticTest
         );
+        // Non-ASCII byte straddling index 10 must not panic in is_iso_date_like.
+        assert_eq!(v.validate("+2024-01-1Ж", &ctx()), ValidationStatus::Invalid);
     }
 }
