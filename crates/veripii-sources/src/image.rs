@@ -1002,12 +1002,17 @@ impl Reader {
                 return false;
             }
             let suffix = fates.get(&path).map_or("", |f| f.suffix());
-            let address = join(
-                &self.top,
-                &format!("{prefix}{}/{path}{suffix}", layer.short),
-            );
+            let base_address = join(&self.top, &format!("{prefix}{}/{path}", layer.short));
+            let display_address = if suffix.is_empty() {
+                base_address.clone()
+            } else {
+                join(
+                    &self.top,
+                    &format!("{prefix}{}/{path}{suffix}", layer.short),
+                )
+            };
             let size = entry.size();
-            let units = self.file(address, size, &mut entry);
+            let units = self.file(base_address, display_address, size, &mut entry);
             for unit in units {
                 if out.send(Ok(unit)).is_err() {
                     return false;
@@ -1019,20 +1024,26 @@ impl Reader {
 
     /// Units for one file of `size` bytes. Only the first bytes of large
     /// or binary files are read: programs make up most of an image.
-    fn file(&self, address: PathBuf, size: u64, entry: &mut impl Read) -> Vec<ScanUnit> {
+    fn file(
+        &self,
+        classify_address: PathBuf,
+        display_address: PathBuf,
+        size: u64,
+        entry: &mut impl Read,
+    ) -> Vec<ScanUnit> {
         let mut head = [0u8; 8192];
         let head_len = (size as usize).min(head.len());
         if entry.read_exact(&mut head[..head_len]).is_err() {
-            return vec![self.skip(address, "corrupt")];
+            return vec![self.skip(display_address, "corrupt")];
         }
         let head = &head[..head_len];
-        let container = is_container(&address, head);
+        let container = is_container(&classify_address, head);
         let text = container || !is_probably_binary(head) || detect_utf16(head).is_some();
         if !text {
-            return vec![self.skip(address, "binary")];
+            return vec![self.skip(display_address, "binary")];
         }
         if size > MAX_FILE_BYTES {
-            return vec![self.skip(address, "limit_size")];
+            return vec![self.skip(display_address, "limit_size")];
         }
         // The whole file, in a buffer of its exact size.
         let mut data = Zeroizing::new(Vec::with_capacity(size as usize));
@@ -1043,27 +1054,63 @@ impl Reader {
             .is_err()
             || data.len() as u64 != size
         {
-            return vec![self.skip(address, "corrupt")];
+            return vec![self.skip(display_address, "corrupt")];
         }
         if container {
             if !self.extract_containers {
-                return vec![self.skip(address, "containers_off")];
+                return vec![self.skip(display_address, "containers_off")];
             }
+            let base_prefix = classify_address.to_string_lossy().into_owned();
+            let display_prefix = display_address.to_string_lossy().into_owned();
             // Archives and databases are normal in an image: what is inside
             // is checked, but the binary.* rules for data files kept in a
             // repository do not apply.
-            return expand(&address, None, &data)
+            return expand(&classify_address, None, &data)
                 .into_iter()
                 .filter(|u| !matches!(u, ScanUnit::BinaryArtifact { .. }))
                 .map(|mut unit| {
+                    if base_prefix != display_prefix {
+                        rewrite_prefix(&mut unit, &base_prefix, &display_prefix);
+                    }
                     set_container(&mut unit, &self.top);
                     unit
                 })
                 .collect();
         }
-        let mut unit = classify_plain_blob(address, None, std::mem::take(&mut *data), None);
+        let mut unit =
+            classify_plain_blob(classify_address, None, std::mem::take(&mut *data), None);
+        if display_address != *unit_path(&unit) {
+            set_path(&mut unit, display_address);
+        }
         set_container(&mut unit, &self.top);
         vec![unit]
+    }
+}
+
+fn unit_path(unit: &ScanUnit) -> &Path {
+    match unit {
+        ScanUnit::Text { location, .. }
+        | ScanUnit::GitMessage { location, .. }
+        | ScanUnit::DiffLines { location, .. }
+        | ScanUnit::BinaryArtifact { location, .. }
+        | ScanUnit::Skipped { location, .. } => &location.path,
+    }
+}
+
+fn set_path(unit: &mut ScanUnit, path: PathBuf) {
+    match unit {
+        ScanUnit::Text { location, .. }
+        | ScanUnit::GitMessage { location, .. }
+        | ScanUnit::DiffLines { location, .. }
+        | ScanUnit::BinaryArtifact { location, .. }
+        | ScanUnit::Skipped { location, .. } => location.path = path,
+    }
+}
+
+fn rewrite_prefix(unit: &mut ScanUnit, from: &str, to: &str) {
+    let current = unit_path(unit).to_string_lossy().into_owned();
+    if let Some(rest) = current.strip_prefix(from) {
+        set_path(unit, PathBuf::from(format!("{to}{rest}")));
     }
 }
 
@@ -1178,5 +1225,37 @@ mod tests {
         let store = super::Store::open(&layout).unwrap();
         assert!(!store.has("index.json"));
         assert!(store.reader("index.json").is_err());
+    }
+
+    #[test]
+    fn deleted_eml_is_still_opened_as_email_container() {
+        use std::collections::HashSet;
+        use std::path::{Path, PathBuf};
+        use veripii_core::ScanUnit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let reader = super::Reader {
+            store: super::Store::Dir(dir.path().to_path_buf()),
+            top: PathBuf::from("img.tar"),
+            base: HashSet::new(),
+            extract_containers: true,
+            several: false,
+            files: 0,
+        };
+        let eml = b"From: a@example.com\r\nSubject: Hi\r\n\r\nBody text\r\n";
+        let units = reader.file(
+            PathBuf::from("img.tar!/layer/mail.eml"),
+            PathBuf::from("img.tar!/layer/mail.eml (deleted)"),
+            eml.len() as u64,
+            &mut std::io::Cursor::new(eml),
+        );
+        assert!(
+            units.iter().any(|u| matches!(
+                u,
+                ScanUnit::Text { location, .. }
+                    if location.path == Path::new("img.tar!/layer/mail.eml (deleted)!/body")
+            )),
+            "deleted .eml must be expanded as an email container and keep the (deleted) suffix"
+        );
     }
 }
