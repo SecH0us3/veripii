@@ -249,7 +249,7 @@ A finding is addressed as `report.zip!/data.xlsx!/Sheet1:12`. The first row of a
 extract_containers = false
 ```
 
-**Limits** per file: nesting 3, 10,000 entries, 512 MB unpacked, compression 100:1 (always allowed up to 10 MB), and archives of up to 512 MB (in Git history mode, the history blob limit). Memory use grows with the unpacked size: plan for a few times that. Nothing is written to disk.
+**Limits** per file: nesting 3, 10,000 entries (plus a separate 10,000-entry budget for SQLite and Parquet cell attachments so attachment floods do not starve later tables or archive entries), 512 MB unpacked, compression 100:1 (always allowed up to 10 MB), and archives of up to 512 MB (in Git history mode, the history blob limit). Memory use grows with the unpacked size: plan for a few times that. Nothing is written to disk.
 
 Whatever cannot be read is counted as skipped, never reported as clean (`--fail-on-skipped` makes it fail the scan): `limit_depth`, `limit_entries`, `limit_size`, `limit_ratio`, `limit_time`, `encrypted`, `corrupt`, `unsupported`, `parser_panic`, `parser_crash`, `binary`, `deleted_rows`, `old_versions`, `no_text`.
 

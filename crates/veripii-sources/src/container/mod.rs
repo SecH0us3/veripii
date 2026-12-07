@@ -166,6 +166,9 @@ pub(crate) fn expand(path: &Path, commit_oid: Option<&str>, bytes: &[u8]) -> Vec
         entries_left: MAX_ENTRIES,
         bytes_left: MAX_UNPACKED_BYTES,
         exhausted: false,
+        attachment_entries_left: MAX_ENTRIES,
+        attachment_exhausted: false,
+        in_attachment: false,
     };
     walker.artifact(path, bytes);
     if let Some(format) = format_of(path, bytes) {
@@ -186,6 +189,11 @@ struct Walker {
     bytes_left: u64,
     /// A per-file limit was hit: nothing else is read.
     exhausted: bool,
+    /// Separate entry budget for table-cell attachments (SQLite/Parquet) so
+    /// attachment floods cannot starve later tables or outer archive entries.
+    attachment_entries_left: usize,
+    attachment_exhausted: bool,
+    in_attachment: bool,
 }
 
 impl Walker {
@@ -201,6 +209,16 @@ impl Walker {
     }
 
     fn skip(&mut self, path: &Path, reason: Reason) {
+        if self.in_attachment {
+            if matches!(reason, "limit_size" | "limit_entries") {
+                if self.attachment_exhausted {
+                    return;
+                }
+                self.attachment_exhausted = true;
+            }
+            self.note_skipped(path, reason);
+            return;
+        }
         if matches!(reason, "limit_size" | "limit_entries") {
             if self.exhausted {
                 return;
@@ -233,6 +251,18 @@ impl Walker {
 
     /// Counts one entry against the limit.
     fn take_entry(&mut self, container: &Path) -> bool {
+        if self.in_attachment {
+            if self.attachment_exhausted {
+                return false;
+            }
+            if self.attachment_entries_left == 0 {
+                self.attachment_exhausted = true;
+                self.note_skipped(container, "limit_entries");
+                return false;
+            }
+            self.attachment_entries_left -= 1;
+            return true;
+        }
         if self.exhausted {
             return false;
         }
@@ -242,6 +272,25 @@ impl Walker {
         }
         self.entries_left -= 1;
         true
+    }
+
+    /// Unpacks a table attachment using its own entry budget so attachment
+    /// floods cannot starve later tables or outer archive entries.
+    fn open_attachment(
+        &mut self,
+        container: &Path,
+        path: PathBuf,
+        data: Zeroizing<Vec<u8>>,
+        depth: usize,
+    ) -> bool {
+        let prev = self.in_attachment;
+        self.in_attachment = true;
+        let ok = self.take_entry(container);
+        if ok {
+            self.entry(path, data, depth);
+        }
+        self.in_attachment = prev;
+        ok
     }
 
     /// Reads at most what the limits allow for `packed` bytes of input.
@@ -565,6 +614,9 @@ mod tests {
             bytes_left: budget,
             entries_left: 10,
             exhausted: false,
+            attachment_entries_left: 10,
+            attachment_exhausted: false,
+            in_attachment: false,
             units: Vec::new(),
         };
         walker
@@ -578,5 +630,54 @@ mod tests {
             "inner file should be scanned without hitting limit_size from double-charging"
         );
         assert_eq!(walker.bytes_left, budget - tar_buf.len() as u64);
+    }
+
+    #[test]
+    fn attachment_limit_size_latches_without_exhausting_outer_walker() {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &[b'a'; 4096]).unwrap();
+        let big_gz = gz.finish().unwrap();
+
+        let mut walker = Walker {
+            top: PathBuf::from("a.sqlite"),
+            commit_oid: None,
+            bytes_left: 512,
+            entries_left: 10,
+            exhausted: false,
+            attachment_entries_left: 10,
+            attachment_exhausted: false,
+            in_attachment: false,
+            units: Vec::new(),
+        };
+        assert!(walker.open_attachment(
+            Path::new("a.sqlite!/t"),
+            PathBuf::from("a.sqlite!/t!/row-1"),
+            Zeroizing::new(big_gz.clone()),
+            0,
+        ));
+        assert!(
+            walker.attachment_exhausted,
+            "limit_size inside an attachment must latch attachment_exhausted"
+        );
+        assert!(
+            !walker.open_attachment(
+                Path::new("a.sqlite!/t"),
+                PathBuf::from("a.sqlite!/t!/row-2"),
+                Zeroizing::new(big_gz),
+                0,
+            ),
+            "subsequent attachments must be skipped immediately once limit_size latches"
+        );
+        let limit_skips = walker
+            .units
+            .iter()
+            .filter(|u| matches!(u, ScanUnit::Skipped { reason, .. } if reason == "limit_size"))
+            .count();
+        assert_eq!(limit_skips, 1);
+        assert!(
+            !walker.exhausted,
+            "attachment limit_size must not exhaust outer container walk"
+        );
+        assert!(walker.take_entry(Path::new("a.sqlite")));
     }
 }

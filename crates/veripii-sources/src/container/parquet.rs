@@ -567,14 +567,16 @@ impl Walker {
             self.skip(&address, "binary");
         }
         for (address, data) in attachments {
-            if !self.take_entry(path) {
+            if !self.open_attachment(path, address, data, depth) {
                 break;
             }
-            self.entry(address, data, depth);
         }
         if let Some(reason) = attachments_capped
-            && !self.exhausted
+            && !self.attachment_exhausted
         {
+            if matches!(reason, "limit_size" | "limit_entries") {
+                self.attachment_exhausted = true;
+            }
             self.note_skipped(path, reason);
         }
         walked
@@ -609,7 +611,8 @@ impl Walker {
         let start = slice.text.len();
         slice.line = slice.line.saturating_add(1);
         let line = slice.line;
-        let max_attachments = self.entries_left.saturating_sub(1);
+        let max_attachments = self.attachment_entries_left;
+        let attachment_already_exhausted = self.attachment_exhausted;
         for (index, (_, value)) in row.get_column_iter().enumerate() {
             if index > 0 {
                 slice.text.push('\t');
@@ -622,7 +625,7 @@ impl Walker {
             }
             let mut blob = |raw: &[u8], text: &mut String| {
                 if format_of(Path::new("value"), raw).is_some() {
-                    if attachments_capped.is_some() {
+                    if attachment_already_exhausted || attachments_capped.is_some() {
                         return;
                     }
                     if attachments.len() >= max_attachments {
@@ -799,6 +802,9 @@ mod tests {
             bytes_left: 1024,
             entries_left: 10,
             exhausted: false,
+            attachment_entries_left: 10,
+            attachment_exhausted: false,
+            in_attachment: false,
             units: Vec::new(),
         };
         walker.note_skipped(Path::new("bundle.zip!/a.parquet"), "limit_size");
@@ -807,5 +813,68 @@ mod tests {
             "note_skipped must not set Walker::exhausted"
         );
         assert!(walker.take_entry(Path::new("bundle.zip")));
+    }
+
+    #[test]
+    fn twelve_thousand_gzip_blobs_in_parquet_do_not_starve_later_archive_entries() {
+        use parquet::data_type::ByteArray;
+        use parquet::file::properties::WriterProperties;
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::parser::parse_message_type;
+        use std::io::Write as _;
+        use std::sync::Arc;
+
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(b"ok").unwrap();
+        let gz_blob = gz.finish().unwrap();
+
+        let schema =
+            Arc::new(parse_message_type("message schema { REQUIRED BINARY data; }").unwrap());
+        let props = Arc::new(WriterProperties::builder().build());
+        let mut parquet_bytes = Vec::new();
+        {
+            let mut writer = SerializedFileWriter::new(&mut parquet_bytes, schema, props).unwrap();
+            let mut rg = writer.next_row_group().unwrap();
+            if let Some(mut col) = rg.next_column().unwrap() {
+                let values: Vec<ByteArray> = (0..12_000)
+                    .map(|_| ByteArray::from(gz_blob.clone()))
+                    .collect();
+                col.typed::<parquet::data_type::ByteArrayType>()
+                    .write_batch(&values, None, None)
+                    .unwrap();
+                col.close().unwrap();
+            }
+            rg.close().unwrap();
+            writer.close().unwrap();
+        }
+
+        // Put the Parquet file before `after.txt` inside a ZIP archive.
+        let mut zip_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut zip_buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("many.parquet", opts).unwrap();
+            zip.write_all(&parquet_bytes).unwrap();
+            zip.start_file("after.txt", opts).unwrap();
+            zip.write_all(b"alice.smith@example.com\n").unwrap();
+            zip.finish().unwrap();
+        }
+
+        let units = crate::container::expand(Path::new("bundle.zip"), None, &zip_buf.into_inner());
+        assert!(
+            units.iter().any(|u| matches!(
+                u,
+                veripii_core::ScanUnit::Text { content, .. }
+                    if String::from_utf8_lossy(content).contains("alice.smith@example.com")
+            )),
+            "archive entry after a Parquet file with 12,000 gzip blobs must still be scanned"
+        );
+        assert!(
+            units.iter().any(|u| matches!(
+                u,
+                veripii_core::ScanUnit::Skipped { reason, .. } if reason == "limit_entries"
+            )),
+            "attachment entry limit must produce a visible limit_entries skip"
+        );
     }
 }
