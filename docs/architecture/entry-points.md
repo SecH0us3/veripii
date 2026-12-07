@@ -65,6 +65,7 @@ flowchart LR
 | `veripii mcp` | Units built from a tool call or a prompt: text (`StdinSource`), a file inside the chosen folders, or a patch (`units_from_patch`) | Any MCP client: Claude Code, Claude Desktop (also as the `veripii.mcpb` extension), Cursor, Codex |
 | `veripii mcp install` | none: adds the server to the configuration of Claude Desktop, Cursor or Codex | People |
 | `veripii rules`, `config`, `models`, `completions` | none: rule lists and self-tests, configuration check, verifier metadata, shell completion | People and CI setup |
+| `veripii Desktop` (`desktop/`) | Any of `scan fs`, `scan git`, `scan image --input` via the local `veripii` binary | People who prefer a desktop GUI over a terminal |
 
 Git is read through the `git` command (`CliGitBackend`), not a library: it handles shallow and partial clones, LFS and every pack format. Blobs are read with one `git cat-file --batch` process and each blob is scanned once.
 
@@ -143,4 +144,21 @@ sequenceDiagram
     C->>S: prompts/get check_text, picked by the person
     S-->>C: a message with the result only, not the text
     C-->>M: the message
+```
+
+## Desktop UI (`desktop/`)
+
+`veripii Desktop` is an optional Tauri v2 GUI in its own isolated Cargo workspace (`desktop/src-tauri/`). It keeps the core CLI and root `Cargo.lock` free of GUI or WebView dependencies. At runtime it locates the local `veripii` binary, spawns `veripii --format jsonl` as a child process, batches JSONL findings from stdout and progress lines from stderr into the WebView, and exposes file/folder pickers, a heatmap, rule search, `veripii.toml` editing, and redacted report exports.
+
+```mermaid
+sequenceDiagram
+    participant U as Person
+    participant G as veripii Desktop<br/>Tauri v2 WebView + Rust
+    participant V as veripii CLI<br/>--format jsonl
+
+    U->>G: Pick or drop folder, repo, or image .tar
+    G->>V: Spawn local child process
+    V-->>G: stdout JSONL findings + summary
+    V-->>G: stderr live progress + logs
+    G-->>U: Throttled heatmap, findings table, inspector
 ```

@@ -1,0 +1,631 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>veripii Desktop</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Sidebar -->
+    <aside id="left-sidebar" class="sidebar">
+      <div class="brand">
+        <div class="brand-meta">
+          <div class="brand-title">PII / PCI Scanner</div>
+        </div>
+        <button id="btn-offline-pill" class="offline-pill" title="Learn how offline scanning &amp; AI work">
+          <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="11" width="18" height="11" rx="2"/>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+          </svg>
+          100% Offline
+        </button>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-btn active" data-tab="overview">
+          <span class="nav-label">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/>
+              <rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>
+            </svg>
+            Overview &amp; Heatmap
+          </span>
+          <span class="pill" id="nav-cat-count">0</span>
+        </button>
+        <button class="nav-btn" data-tab="findings">
+          <span class="nav-label">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+            </svg>
+            Findings
+          </span>
+          <span class="pill" id="nav-findings-count">0</span>
+        </button>
+        <button class="nav-btn" data-tab="unique">
+          <span class="nav-label">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 2 2 7l10 5 10-5-10-5z"/>
+              <path d="m2 17 10 5 10-5"/>
+              <path d="m2 12 10 5 10-5"/>
+            </svg>
+            Unique Values
+          </span>
+          <span class="pill" id="nav-unique-count">0</span>
+        </button>
+        <button class="nav-btn" data-tab="logs">
+          <span class="nav-label">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 6h16M4 12h16M4 18h10"/>
+            </svg>
+            Logs &amp; Skipped
+          </span>
+          <span class="pill" id="nav-logs-count">0</span>
+        </button>
+        <button class="nav-btn" data-tab="rules">
+          <span class="nav-label">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            </svg>
+            Rules
+          </span>
+          <span class="pill" id="nav-rules-count">0</span>
+        </button>
+        <button class="nav-btn" data-tab="config">
+          <span class="nav-label">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>
+              <circle cx="12" cy="12" r="3"/>
+            </svg>
+            Config (veripii.toml)
+          </span>
+        </button>
+      </nav>
+
+      <div class="sidebar-scroll">
+        <div class="sidebar-section">
+          <div class="section-label">Target</div>
+          <input id="target-input" class="input mono" type="text" placeholder="/path/to/folder-or-file" />
+          <div class="picker-row">
+            <button id="btn-pick-folder" class="btn-picker">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+              </svg>
+              Folder
+            </button>
+            <button id="btn-pick-file" class="btn-picker">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/>
+              </svg>
+              File
+            </button>
+          </div>
+        </div>
+
+        <div id="recent-scans-wrap" class="sidebar-section hidden">
+          <div class="recent-summary">
+            <span class="section-label">Recent Scans <span class="pill" id="recent-count">0</span></span>
+            <button id="btn-clear-recent" class="link-btn" type="button">Clear</button>
+          </div>
+          <div id="recent-scans" class="recent-list"></div>
+        </div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button id="btn-start" class="btn-primary" title="Start Scan (Ctrl/Cmd + Enter)">Start Scan</button>
+        <button id="btn-stop" class="btn-danger hidden" title="Stop Scan (Ctrl/Cmd + Enter)">Stop Scan</button>
+        <div class="footer-meta-row">
+          <div id="engine-badge" class="engine-badge" title="Local veripii CLI engine status">
+            <span class="engine-dot" id="engine-dot"></span>
+            <span id="engine-label" class="mono">Checking engine...</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main">
+      <!-- Live Telemetry Bar -->
+      <header class="telemetry">
+        <div class="telemetry-left">
+          <button id="btn-toggle-left" class="btn-icon active" title="Toggle Left Panel (Cmd/Ctrl + [)" aria-label="Toggle Left Panel">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/>
+            </svg>
+          </button>
+          <span class="status-dot" id="status-dot"></span>
+          <span class="status-text" id="status-text">Idle</span>
+          <span class="date-pill hidden" id="commit-date-pill"></span>
+          <span class="progress-detail mono" id="progress-detail">Ready to scan locally — drop a file or folder anywhere</span>
+        </div>
+        <div class="telemetry-right">
+          <button id="btn-ai-top" class="ai-pill active" title="Toggle built-in offline AI verifier (--ai / --no-ai)">AI: ON</button>
+          <label class="refresh-label">
+            UI Refresh
+            <select id="throttle-select" class="select">
+              <option value="150" selected>150 ms</option>
+              <option value="1000">1 s</option>
+              <option value="5000">5 s</option>
+              <option value="10000">10 s</option>
+            </select>
+          </label>
+          <button id="btn-copy-cli" class="btn-secondary" title="Copy equivalent CLI command">Copy CLI</button>
+          <div class="export-wrap">
+            <button id="btn-export-menu" class="btn-secondary" title="Save report to disk">Export &#9662;</button>
+            <div id="export-menu" class="dropdown-menu hidden">
+              <button class="dropdown-item" data-export="md">Markdown Audit Report (.md)</button>
+              <button class="dropdown-item" data-export="csv">CSV Spreadsheet (.csv)</button>
+              <button class="dropdown-item" data-export="json">JSON Report (.json)</button>
+            </div>
+          </div>
+          <button id="btn-theme" class="btn-icon" title="Toggle Light / Dark theme" aria-label="Toggle Light or Dark theme">
+            <svg id="icon-theme-sun" class="hidden" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+            </svg>
+            <svg id="icon-theme-moon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+            </svg>
+          </button>
+          <button id="btn-toggle-right" class="btn-icon active" title="Toggle Scan Options Panel (Cmd/Ctrl + ])" aria-label="Toggle Scan Options Panel">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Overview View -->
+      <section class="view active" id="view-overview">
+        <div id="fallback-notice" class="fallback-notice hidden"></div>
+        <div id="verdict-banner" class="verdict-banner idle">
+          <div class="verdict-title-row">
+            <div class="verdict-title" id="verdict-title">Ready to scan locally</div>
+            <span id="scan-blocks" class="scan-blocks hidden" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
+          </div>
+          <div class="verdict-sub" id="verdict-sub">Choose or drag-and-drop a folder, file, Git repository, or container image tar. Everything runs 100% offline.</div>
+          <div id="scan-progress-bar" class="scan-progress-bar hidden" aria-hidden="true"><div class="scan-progress-fill"></div></div>
+        </div>
+
+        <div id="quick-start" class="quick-grid">
+          <button class="quick-card" id="qs-folder">
+            <div class="quick-icon">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+              </svg>
+            </div>
+            <div class="quick-title">Scan a Folder</div>
+            <div class="quick-desc">Pick a project directory, exports folder, or codebase</div>
+          </button>
+          <button class="quick-card" id="qs-file">
+            <div class="quick-icon">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/>
+              </svg>
+            </div>
+            <div class="quick-title">Scan a File / Archive</div>
+            <div class="quick-desc">Check a CSV, PDF, SQLite, Parquet, ZIP, or Office file</div>
+          </button>
+          <button class="quick-card" id="qs-git">
+            <div class="quick-icon">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/>
+                <path d="M18 9v2a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V9"/><path d="M12 12v3"/>
+              </svg>
+            </div>
+            <div class="quick-title">Audit Git History</div>
+            <div class="quick-desc">Scan every reachable commit, tag, and historical blob</div>
+          </button>
+          <button class="quick-card" id="qs-image">
+            <div class="quick-icon">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
+                <path d="m3.3 7 8.7 5 8.7-5M12 22V12"/>
+              </svg>
+            </div>
+            <div class="quick-title">Inspect Container Image</div>
+            <div class="quick-desc">Scan a docker/podman save .tar across all image layers</div>
+          </button>
+        </div>
+
+        <section class="kpi-grid">
+          <button class="kpi-card kpi-hard kpi-btn" data-kpi-verdict="blocking" title="View blocking findings">
+            <div class="kpi-label">HARD_BLOCK</div>
+            <div class="kpi-value" id="kpi-hard">0</div>
+          </button>
+          <button class="kpi-card kpi-block kpi-btn" data-kpi-verdict="blocking" title="View blocking findings">
+            <div class="kpi-label">BLOCK</div>
+            <div class="kpi-value" id="kpi-block">0</div>
+          </button>
+          <button class="kpi-card kpi-warn kpi-btn" data-kpi-verdict="warn" title="View warning findings">
+            <div class="kpi-label">WARN</div>
+            <div class="kpi-value" id="kpi-warn">0</div>
+          </button>
+          <button class="kpi-card kpi-ai kpi-btn" data-kpi-verdict="ignored" title="View AI suppressed findings">
+            <div class="kpi-label">AI Suppressed</div>
+            <div class="kpi-value" id="kpi-ai">0</div>
+          </button>
+          <button class="kpi-card kpi-ignored kpi-btn" data-kpi-verdict="ignored" title="View ignored findings">
+            <div class="kpi-label">Ignored</div>
+            <div class="kpi-value" id="kpi-ignored">0</div>
+          </button>
+          <button class="kpi-card kpi-skipped kpi-btn" data-kpi-tab="logs" title="View skipped files">
+            <div class="kpi-label">Skipped</div>
+            <div class="kpi-value" id="kpi-skipped">0</div>
+          </button>
+        </section>
+
+        <div id="category-strip" class="category-strip hidden">
+          <span class="section-label">Categories</span>
+          <div id="category-bars" class="category-pills"></div>
+        </div>
+
+        <div class="card heatmap-card">
+          <div class="card-header">
+            <h2>Top Files Heatmap</h2>
+            <span class="muted">Click a file or cell to inspect</span>
+          </div>
+          <div id="heatmap-matrix" class="heatmap-matrix">
+            <div class="empty-state">Run a scan to populate the heatmap.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Findings View + Slide-over Inspector -->
+      <section class="view" id="view-findings">
+        <div class="toolbar">
+          <div class="pill-group">
+            <button class="filter-pill active" data-verdict="all">All</button>
+            <button class="filter-pill" data-verdict="blocking">Blocking</button>
+            <button class="filter-pill" data-verdict="warn">Warn</button>
+            <button class="filter-pill" data-verdict="ignored">Ignored / AI</button>
+          </div>
+          <div id="active-filter-chip" class="active-chip hidden">
+            <span id="active-filter-text"></span>
+            <button id="btn-clear-filter" class="chip-close">&times;</button>
+          </div>
+          <input id="search-input" class="input search-input mono" type="text" placeholder="Filter by filename, path, rule, or commit... (press /)" />
+        </div>
+
+        <div class="findings-split">
+          <div class="card table-card">
+            <div class="table-meta" id="findings-meta">0 findings</div>
+            <div class="table-wrap">
+              <table class="findings-table">
+                <thead>
+                  <tr>
+                    <th>Verdict</th>
+                    <th>Rule</th>
+                    <th>File</th>
+                    <th>Category</th>
+                    <th>Match</th>
+                  </tr>
+                </thead>
+                <tbody id="findings-tbody"></tbody>
+              </table>
+            </div>
+            <div class="table-footer hidden" id="findings-more-wrap">
+              <button id="btn-show-more" class="btn-secondary">Show 200 more</button>
+            </div>
+          </div>
+
+          <aside id="inspector" class="inspector hidden">
+            <div class="inspector-header">
+              <div>
+                <div id="insp-verdict"></div>
+                <h3 id="insp-rule" class="mono"></h3>
+              </div>
+              <button id="btn-insp-close" class="chip-close">&times;</button>
+            </div>
+            <p id="insp-desc" class="muted"></p>
+
+            <div class="insp-actions">
+              <button id="btn-insp-open" class="btn-primary-sm">Open File</button>
+              <button id="btn-insp-reveal" class="btn-secondary">Show in Folder</button>
+              <button id="btn-insp-copy" class="btn-secondary">Copy Path</button>
+              <button id="btn-insp-ignore" class="btn-secondary">Ignore in veripii.toml</button>
+            </div>
+
+            <div class="insp-section">
+              <div class="insp-label">Full Location</div>
+              <div id="insp-full-path" class="insp-box mono"></div>
+            </div>
+
+            <div class="insp-grid">
+              <div class="insp-section">
+                <div class="insp-label">Line / Column</div>
+                <div id="insp-linecol" class="insp-val mono"></div>
+              </div>
+              <div class="insp-section">
+                <div class="insp-label">Category</div>
+                <div id="insp-cat" class="insp-val mono"></div>
+              </div>
+              <div class="insp-section">
+                <div class="insp-label">Match Length</div>
+                <div id="insp-len" class="insp-val mono"></div>
+              </div>
+              <div class="insp-section">
+                <div class="insp-label">Commit OID</div>
+                <div id="insp-oid" class="insp-val mono"></div>
+              </div>
+            </div>
+
+            <div class="insp-section">
+              <div class="insp-label">Fingerprint</div>
+              <div id="insp-fp" class="insp-box mono"></div>
+            </div>
+
+            <div id="insp-preview-wrap" class="insp-section hidden">
+              <div class="insp-label">Local Debug Preview</div>
+              <div id="insp-preview" class="insp-box mono"></div>
+            </div>
+
+            <div id="insp-reason-wrap" class="insp-section hidden">
+              <div class="insp-label">Verification / Suppression</div>
+              <div id="insp-reason" class="insp-box mono"></div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- Unique Values View -->
+      <section class="view" id="view-unique">
+        <div class="toolbar">
+          <div class="pill-group" id="unique-type-pills">
+            <button class="filter-pill active" data-utype="all">All</button>
+            <button class="filter-pill" data-utype="email">Emails</button>
+            <button class="filter-pill" data-utype="phone">Phones</button>
+            <button class="filter-pill" data-utype="pci">Cards &amp; PCI</button>
+            <button class="filter-pill" data-utype="national_id">National IDs</button>
+            <button class="filter-pill" data-utype="other">Other</button>
+          </div>
+          <label class="toggle unique-toggle">
+            <input type="checkbox" id="opt-unique-include-ignored" />
+            <span>Include Ignored / AI</span>
+          </label>
+          <input id="unique-search" class="input search-input mono" type="text" placeholder="Search unique emails, phones, rules, or paths..." />
+          <button id="btn-unique-copy" class="btn-secondary">Copy List</button>
+          <button id="btn-unique-csv" class="btn-secondary">Export CSV</button>
+        </div>
+
+        <div class="card table-card">
+          <div class="table-meta" id="unique-meta">0 unique values</div>
+          <div class="table-wrap">
+            <table class="findings-table">
+              <thead>
+                <tr>
+                  <th>Value</th>
+                  <th>Rule</th>
+                  <th>Top Verdict</th>
+                  <th>Hits</th>
+                  <th>Files</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="unique-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Logs & Skipped View -->
+      <section class="view" id="view-logs">
+        <div class="card">
+          <div class="card-header">
+            <h2>Skipped Files by Reason</h2>
+            <span class="muted" id="skipped-total-label">0 total</span>
+          </div>
+          <div id="skipped-badges" class="skipped-badges">
+            <span class="muted">No skipped files reported.</span>
+          </div>
+        </div>
+
+        <div class="card logs-card">
+          <div class="card-header">
+            <h2>Scanner Output (stderr)</h2>
+            <label class="toggle"><input type="checkbox" id="opt-autoscroll" checked /> <span>Auto-scroll</span></label>
+          </div>
+          <pre id="logs-viewer" class="logs-viewer mono"></pre>
+        </div>
+      </section>
+
+      <!-- Rules Catalog View -->
+      <section class="view" id="view-rules">
+        <div class="toolbar">
+          <div class="pill-group" id="rules-cat-pills">
+            <button class="filter-pill active" data-rule-cat="all">All</button>
+            <button class="filter-pill" data-rule-cat="pci">pci</button>
+            <button class="filter-pill" data-rule-cat="national_id">national_id</button>
+            <button class="filter-pill" data-rule-cat="contact">contact</button>
+            <button class="filter-pill" data-rule-cat="binary_dump">binary_dump</button>
+          </div>
+          <input id="rules-search" class="input search-input mono" type="text" placeholder="Search built-in rules by ID or description..." />
+        </div>
+        <div class="card table-card">
+          <div class="table-meta" id="rules-meta">Loading rules from veripii CLI...</div>
+          <div class="table-wrap">
+            <table class="findings-table">
+              <thead>
+                <tr>
+                  <th>Rule ID</th>
+                  <th>Category</th>
+                  <th>Description</th>
+                </tr>
+              </thead>
+              <tbody id="rules-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Config View -->
+      <section class="view" id="view-config">
+        <div class="toolbar">
+          <button id="btn-cfg-reload" class="btn-secondary">Reload</button>
+          <button id="btn-cfg-save" class="btn-secondary">Save veripii.toml</button>
+          <button id="btn-cfg-validate" class="btn-primary-sm">Validate Config</button>
+          <span id="cfg-status" class="cfg-status"></span>
+        </div>
+        <div class="card config-card">
+          <textarea id="cfg-editor" class="cfg-editor mono" spellcheck="false"></textarea>
+        </div>
+      </section>
+    </main>
+
+    <!-- Right Sidebar (Scan Options) -->
+    <aside id="right-sidebar" class="right-sidebar">
+      <div class="right-sidebar-header">
+        <span class="section-label">Scan Options</span>
+        <button id="btn-close-right" class="chip-close" title="Hide Scan Options">&times;</button>
+      </div>
+      <div class="sidebar-scroll">
+        <div class="sidebar-section">
+          <div class="section-label">Scan Mode</div>
+          <div class="segmented-3">
+            <button class="seg-btn active" data-mode="fs">Files</button>
+            <button class="seg-btn" data-mode="git_history">Git</button>
+            <button class="seg-btn" data-mode="image">Image</button>
+          </div>
+
+          <div id="git-sub-panel" class="sub-panel hidden">
+            <div class="segmented-2">
+              <button class="sub-seg-btn active" data-git-kind="git_history">Full History</button>
+              <button class="sub-seg-btn" data-git-kind="git_diff">Commit Range</button>
+            </div>
+            <div id="git-diff-fields" class="sub-fields hidden">
+              <select id="git-diff-mode" class="select">
+                <option value="commits">commits (per-commit)</option>
+                <option value="net-diff">net-diff</option>
+                <option value="staged">staged</option>
+              </select>
+              <div class="row-2">
+                <input id="git-base" class="input mono" type="text" placeholder="base (HEAD~1)" />
+                <input id="git-head" class="input mono" type="text" placeholder="head (HEAD)" />
+              </div>
+            </div>
+            <label class="toggle"><input type="checkbox" id="opt-trailers" /> <span>--scan-commit-trailers</span></label>
+          </div>
+
+          <div id="image-sub-panel" class="sub-panel hidden">
+            <input id="image-base" class="input mono" type="text" placeholder="--base-image (optional tar)" />
+            <input id="image-platform" class="input mono" type="text" placeholder="--platform (e.g. linux/amd64)" />
+          </div>
+        </div>
+
+        <div class="sidebar-section ai-card">
+          <div class="ai-header">
+            <label class="switch-row">
+              <input type="checkbox" id="opt-ai" class="switch-input" checked />
+              <span class="switch-track" aria-hidden="true"></span>
+              <span class="switch-text"><strong>Offline AI Verifier</strong></span>
+            </label>
+            <button id="btn-ai-help" class="help-btn" title="How does offline AI work?">?</button>
+          </div>
+          <div class="ai-note">Tiny built-in scoring model. Zero internet, zero cloud APIs.</div>
+          <div id="ai-threshold-row" class="slider-row">
+            <span class="muted">Threshold</span>
+            <input id="ai-threshold" type="range" min="0.50" max="1.00" step="0.05" value="0.85" />
+            <span id="ai-threshold-val" class="mono">0.85</span>
+          </div>
+        </div>
+
+        <div class="sidebar-section">
+          <div class="section-label">Categories (--only)</div>
+          <div class="cat-chips">
+            <button class="cat-chip active" data-cat="pci">PCI</button>
+            <button class="cat-chip active" data-cat="national_id">National IDs</button>
+            <button class="cat-chip active" data-cat="contact">Contacts</button>
+            <button class="cat-chip active" data-cat="binary_dump">Binary Dumps</button>
+          </div>
+        </div>
+
+        <div class="sidebar-section">
+          <div class="section-label">Options</div>
+          <div class="advanced-body">
+            <label class="toggle"><input type="checkbox" id="opt-base64" checked /> <span>--decode-base64</span></label>
+            <label class="toggle"><input type="checkbox" id="opt-warn-exit" /> <span>--warn-exit-code</span></label>
+            <label class="toggle"><input type="checkbox" id="opt-fail-skipped" /> <span>--fail-on-skipped</span></label>
+            <label class="toggle"><input type="checkbox" id="opt-fail-allow" /> <span>--fail-on-inline-allow</span></label>
+            <label class="toggle"><input type="checkbox" id="opt-no-path-ignores" /> <span>--no-path-ignores</span></label>
+            <label class="toggle danger"><input type="checkbox" id="opt-unredacted" checked /> <span>--unsafe-unredacted (local debug)</span></label>
+
+            <div class="field-pair">
+              <span class="muted">Name + Email line</span>
+              <select id="opt-name-email" class="select">
+                <option value="">default</option>
+                <option value="block">block</option>
+                <option value="warn">warn</option>
+                <option value="off">off</option>
+              </select>
+            </div>
+            <div class="field-pair">
+              <span class="muted">Max per file (0=all)</span>
+              <input id="opt-max-per-file" class="input mono" type="number" min="0" value="0" />
+            </div>
+            <div class="field-pair">
+              <span class="muted">Max AI calls</span>
+              <input id="opt-max-ai-calls" class="input mono" type="number" min="0" value="10000" />
+            </div>
+            <div class="section-label">veripii Binary</div>
+            <div class="binary-row">
+              <input id="binary-input" class="input mono" type="text" placeholder="veripii" />
+              <button id="btn-pick-binary" class="btn-secondary btn-sm" title="Browse for veripii binary">Browse</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="right-sidebar-footer">
+        <button id="btn-repo-footer" class="repo-link">GitHub (SecH0us3/veripii) &#8599;</button>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Drag & Drop Overlay -->
+  <div id="drop-overlay" class="drop-overlay hidden">
+    <div class="drop-box">
+      <svg viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+        <polyline points="17 8 12 3 7 8"/>
+        <line x1="12" y1="3" x2="12" y2="15"/>
+      </svg>
+      <div class="drop-title">Drop folder, file, Git repo, or image .tar to scan</div>
+      <div class="drop-sub">veripii will auto-detect the scan mode and run 100% locally</div>
+    </div>
+  </div>
+
+  <!-- Offline AI & Privacy Explainer Modal -->
+  <div id="ai-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h2>How Offline Scanning &amp; AI Work</h2>
+        <button id="btn-modal-close" class="chip-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-point">
+          <strong>100% Offline, Zero Cloud</strong>
+          <p><code>veripii</code> never sends code, files, or findings over the internet. There are no external LLM calls, no API keys, and no telemetry.</p>
+        </div>
+        <div class="modal-point">
+          <strong>Pass 1 — Deterministic Rules &amp; Math Validators</strong>
+          <p>Scans text, archives, SQLite/Parquet databases, PDFs, Office files, Git history, and container layers using regexes plus checksum validators (Luhn for cards, Mod-97 for IBAN, national ID rules).</p>
+        </div>
+        <div class="modal-point">
+          <strong>Pass 2 — Built-in Tiny Heuristic Verifier (<code>--ai</code>)</strong>
+          <p>Uncertain matches (such as person names or ambiguous phone numbers) are scored locally by a tiny deterministic model compiled directly into the binary, checking nearby context keywords without any neural network or internet access.</p>
+        </div>
+        <div class="modal-point">
+          <strong>Zero-Leak by Default</strong>
+          <p>Raw personal data stays redacted as length + fingerprint unless you explicitly enable <code>--unsafe-unredacted</code> for local debugging.</p>
+        </div>
+        <div class="modal-point">
+          <strong>Live Embedded Model Metadata (<code>veripii models info</code>)</strong>
+          <pre id="modal-model-info" class="insp-box mono">Loading local model metadata...</pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>
