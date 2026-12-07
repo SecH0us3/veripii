@@ -388,6 +388,8 @@ struct Layer {
     digest: Option<String>,
     /// The digest of the unpacked layer, from the settings.
     diff_id: Option<String>,
+    /// Foreign / nondistributable layer (may be absent after a registry pull).
+    foreign: bool,
     /// How the address names the layer.
     short: String,
 }
@@ -490,12 +492,15 @@ fn oci_images(store: &Store) -> Result<Vec<Image>, String> {
             .enumerate()
         {
             let digest = layer["digest"].as_str().unwrap_or_default().to_string();
+            let media = layer["mediaType"].as_str().unwrap_or_default();
+            let foreign = media.contains("foreign") || media.contains("nondistributable");
             let name = blob_name(&digest)?;
             layers.push(Layer {
                 short: digest[7..19].to_string(),
                 name,
                 digest: Some(digest),
                 diff_id: diff_ids.get(i).cloned(),
+                foreign,
             });
         }
         let annotations = &descriptor["annotations"];
@@ -574,6 +579,7 @@ fn legacy_images(store: &Store) -> Result<Vec<Image>, String> {
                 name,
                 digest,
                 diff_id,
+                foreign: false,
                 short,
             });
         }
@@ -840,15 +846,18 @@ impl Reader {
             if from_base[i] {
                 continue;
             }
-            let ok = match (&layer.digest, self.store.reader(&layer.name)) {
-                (_, Err(_)) => false,
-                (Some(digest), Ok(raw)) => hash(raw).as_deref() == digest.get(7..),
-                (None, Ok(_)) => true,
+            let skip_reason = match (&layer.digest, self.store.reader(&layer.name)) {
+                (_, Err(_)) if layer.foreign => Some("nondistributable"),
+                (_, Err(_)) => Some("corrupt"),
+                (Some(digest), Ok(raw)) => {
+                    (hash(raw).as_deref() != digest.get(7..)).then_some("corrupt")
+                }
+                (None, Ok(_)) => None,
             };
-            if !ok {
+            if let Some(reason) = skip_reason {
                 broken[i] = true;
                 let address = join(&self.top, &format!("{prefix}{}", layer.short));
-                if out.send(Ok(self.skip(address, "corrupt"))).is_err() {
+                if out.send(Ok(self.skip(address, reason))).is_err() {
                     return false;
                 }
             }
@@ -1257,5 +1266,45 @@ mod tests {
             )),
             "deleted .eml must be expanded as an email container and keep the (deleted) suffix"
         );
+    }
+
+    #[test]
+    fn missing_foreign_layer_is_reported_as_nondistributable() {
+        use std::collections::HashSet;
+        use std::path::PathBuf;
+        use veripii_core::ScanUnit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut reader = super::Reader {
+            store: super::Store::Dir(dir.path().to_path_buf()),
+            top: PathBuf::from("img.tar"),
+            base: HashSet::new(),
+            extract_containers: true,
+            several: false,
+            files: 0,
+        };
+        let image = super::Image {
+            label: "win".to_string(),
+            config: serde_json::json!({}),
+            layers: vec![super::Layer {
+                name:
+                    "blobs/sha256/0000000000000000000000000000000000000000000000000000000000000000"
+                        .to_string(),
+                digest: Some(
+                    "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                        .to_string(),
+                ),
+                diff_id: None,
+                foreign: true,
+                short: "000000000000".to_string(),
+            }],
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        assert!(reader.image(&image, &tx));
+        drop(tx);
+        let units: Vec<_> = rx.into_iter().map(|r| r.unwrap()).collect();
+        assert!(units.iter().any(
+            |u| matches!(u, ScanUnit::Skipped { reason, .. } if reason == "nondistributable")
+        ));
     }
 }
