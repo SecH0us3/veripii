@@ -709,23 +709,79 @@ fn write_settings(path: &Path, settings: &Value) -> Result<(), String> {
 
 /// Replaces `path` with `text` in one step, keeping its permissions.
 pub(crate) fn write_file(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write as _;
     let fail = |e: std::io::Error| format!("cannot write '{}': {e}", path.display());
     // Follow a symlinked settings file instead of replacing the link.
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(fail)?;
     }
-    let mut name = target.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".veripii-{}", std::process::id()));
-    let tmp = target.with_file_name(name);
-    std::fs::write(&tmp, text).map_err(fail)?;
-    if let Ok(metadata) = std::fs::metadata(&target) {
-        std::fs::set_permissions(&tmp, metadata.permissions()).map_err(fail)?;
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let base = target.file_name().unwrap_or_default();
+    let mut created = None;
+    for attempt in 0u32..32 {
+        let mut name = base.to_os_string();
+        name.push(format!(".veripii-{pid}-{nanos}-{attempt}"));
+        let candidate = target.with_file_name(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(fail(e)),
+        }
     }
-    std::fs::rename(&tmp, &target).map_err(|e| {
+    let (tmp, mut file) = created.ok_or_else(|| {
+        format!(
+            "cannot write '{}': could not create temporary file",
+            path.display()
+        )
+    })?;
+    if let Err(e) = file.write_all(text.as_bytes()).and_then(|()| file.flush()) {
+        drop(file);
         let _ = std::fs::remove_file(&tmp);
-        fail(e)
-    })
+        return Err(fail(e));
+    }
+    drop(file);
+    if let Ok(metadata) = std::fs::metadata(&target)
+        && let Err(e) = std::fs::set_permissions(&tmp, metadata.permissions())
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(fail(e));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        #[cfg(windows)]
+        if target.exists() {
+            let mut backup_name = base.to_os_string();
+            backup_name.push(format!(".veripii-bak-{pid}-{nanos}"));
+            let backup = target.with_file_name(backup_name);
+            if std::fs::rename(&target, &backup).is_ok() {
+                match std::fs::rename(&tmp, &target) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&backup);
+                        return Ok(());
+                    }
+                    Err(e2) => {
+                        let _ = std::fs::rename(&backup, &target);
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(fail(e2));
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(fail(e));
+    }
+    Ok(())
 }
 
 fn try_install(agent: Agent, user_scope: bool, absolute: bool, yes: bool) -> Result<(), String> {
@@ -857,5 +913,22 @@ mod tests {
         );
         assert!(windows(r"C:\Program Files\veripii\veripii.exe").is_err());
         assert!(windows("/opt/veripii").is_err());
+    }
+
+    #[test]
+    fn write_file_replaces_existing_without_leaking_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        std::fs::write(&target, "{\"old\":true}\n").unwrap();
+        super::write_file(&target, "{\"new\":true}\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "{\"new\":true}\n"
+        );
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1, "unexpected leftover files: {entries:?}");
     }
 }
