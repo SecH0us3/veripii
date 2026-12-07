@@ -1601,3 +1601,23 @@ mkdir -p ~/.zfunc && veripii completions zsh > ~/.zfunc/_veripii
 # Bash
 source <(veripii completions bash)
 ```
+
+## Stability
+
+Starting with **1.0.0**, `veripii` follows Semantic Versioning for its user-facing CLI, configuration, and machine-readable outputs. Minor (`1.x`) and patch (`1.x.y`) releases will keep the following interfaces backwards-compatible until `2.0.0`:
+
+- **CLI flags and subcommands:** Existing subcommands (`scan`, `rules`, `config`, `models`, `hook`, `mcp`, `completions`), flag names, short flags, and default behaviors remain compatible. New subcommands and optional flags may be added in minor releases.
+- **Exit codes:**
+  - `0` — clean (or only `WARN` findings without `--warn-exit-code`)
+  - `1` — `HARD_BLOCK` or `BLOCK` findings present (or inline `veripii:allow` with `--fail-on-inline-allow`)
+  - `2` — configuration, git, I/O, or runtime error (or skipped files with `--fail-on-skipped`)
+  - `3` — `WARN` findings present when `--warn-exit-code` is enabled
+- **JSON, JSONL, and SARIF outputs & fingerprints:**
+  - `--format json` (`tool`, `summary`, `findings`) and `--format jsonl` (`"type": "finding"` and `"type": "summary"` records) keep existing field names, types, verdict values, and summary/omitted fields (new optional fields may be added in minor releases).
+  - SARIF 2.1.0 (`--format sarif`) structure, built-in rule IDs, `runs[].properties` (`omittedFindings`, `omitted`, `omittedResults`, `baseImage`, `pathIgnored`, `pathIgnoredByReason`, `commitTrailersSkipped`), and `partialFingerprints` computation remain stable so GitHub and GitLab code scanning alerts do not churn across `1.x` upgrades.
+- **Configuration (`veripii.toml`) and inline suppressions:** Documented `veripii.toml` sections and keys (`[scan]` including `[[scan.path_ignores]]`, `[allowlist]`, `[categories.<id>]`, and `[[rules]]`) and inline `veripii:allow` syntax remain backwards-compatible across `1.x`; newly added keys are optional with backwards-compatible defaults.
+
+**Not covered by the 1.0 compatibility guarantee:**
+- Exact wording, colors, and table/heatmap layout of `--format human`, `--format markdown`, and `--format html`.
+- Internal Rust workspace crate APIs (`veripii-core`, `veripii-sources`, etc.).
+- Exact finding counts as detection rules, validators, and the offline `--ai` heuristic verifier are refined to reduce false positives and false negatives.
