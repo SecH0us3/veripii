@@ -184,9 +184,15 @@ impl Client {
             path: format!("/v2/{}/{tail}", self.reference.repository),
             ..self.base.clone()
         };
-        let reply = self.follow(&url, accept, self.authorization.clone())?;
+        let (reply, same_origin) = self.follow(&url, accept, self.authorization.clone())?;
         if reply.status().as_u16() != 401 {
             return Ok(reply);
+        }
+        if !same_origin {
+            return Err(format!(
+                "redirected host refused the download with HTTP 401 for '{}'",
+                self.reference.name()
+            ));
         }
         let challenge = reply
             .headers()
@@ -207,6 +213,7 @@ impl Client {
         };
         self.authorization = Some(authorization);
         self.follow(&url, accept, self.authorization.clone())
+            .map(|(reply, _)| reply)
     }
 
     /// An error for a refused login, naming where credentials come from.
@@ -250,7 +257,7 @@ impl Client {
             ..realm.clone()
         };
         let basic = self.credentials.as_ref().map(Credentials::basic);
-        let reply = self.follow_from(&url, "application/json", basic, &realm)?;
+        let (reply, _) = self.follow_from(&url, "application/json", basic, &realm)?;
         let status = reply.status().as_u16();
         if status == 401 || status == 403 {
             return Err(self.denied("refused the login"));
@@ -290,23 +297,25 @@ impl Client {
         url: &Url,
         accept: &str,
         authorization: Option<Zeroizing<String>>,
-    ) -> Result<Reply, String> {
+    ) -> Result<(Reply, bool), String> {
         self.follow_from(url, accept, authorization, &self.base)
     }
 
     /// GET with redirects. `authorization` is sent only while the URL stays
     /// on `origin`; once a redirect leaves it, it is dropped for good.
+    /// Returns the final reply and whether its URL remained on `origin`.
     fn follow_from(
         &self,
         url: &Url,
         accept: &str,
         authorization: Option<Zeroizing<String>>,
         origin: &Url,
-    ) -> Result<Reply, String> {
+    ) -> Result<(Reply, bool), String> {
         let mut url = url.clone();
         let mut authorization = authorization;
         for _ in 0..=MAX_REDIRECTS {
-            if !url.same_origin(origin) {
+            let same_origin = url.same_origin(origin);
+            if !same_origin {
                 authorization = None;
             }
             let mut request = self.agent.get(url.to_string()).header("Accept", accept);
@@ -320,7 +329,7 @@ impl Client {
             })?;
             let status = reply.status().as_u16();
             if !matches!(status, 301 | 302 | 303 | 307 | 308) {
-                return Ok(reply);
+                return Ok((reply, same_origin));
             }
             let next = reply
                 .headers()
@@ -376,6 +385,76 @@ mod tests {
         assert_eq!(
             encode("repository:org/app:pull"),
             "repository%3Aorg%2Fapp%3Apull"
+        );
+    }
+
+    #[test]
+    fn cross_origin_redirect_401_does_not_call_realm_or_leak_credentials() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let realm_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let realm_addr = realm_listener.local_addr().unwrap();
+        realm_listener.set_nonblocking(true).unwrap();
+        let realm_hit = Arc::new(AtomicBool::new(false));
+        let realm_hit_bg = Arc::clone(&realm_hit);
+
+        let cdn_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cdn_addr = cdn_listener.local_addr().unwrap();
+
+        let reg_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let reg_addr = reg_listener.local_addr().unwrap();
+
+        let reg_thread = std::thread::spawn(move || {
+            let (mut s, _) = reg_listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{cdn_addr}/blob\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+
+        let cdn_thread = std::thread::spawn(move || {
+            let (mut s, _) = cdn_listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://{realm_addr}/steal\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+
+        let reference =
+            crate::reference::Reference::parse(&format!("{reg_addr}/org/app:1")).unwrap();
+        let mut client = super::Client {
+            agent: super::agent(true),
+            base: Url {
+                scheme: "http",
+                authority: reg_addr.to_string(),
+                path: "/".to_string(),
+            },
+            reference,
+            credentials: Some(crate::auth::Credentials {
+                user: "u".to_string(),
+                secret: zeroize::Zeroizing::new("top-secret".to_string()),
+                origin: "test",
+            }),
+            authorization: None,
+        };
+        let err = client.get("blobs/sha256:abc", "*/*").unwrap_err();
+        assert!(err.contains("redirected host refused"), "{err}");
+
+        if realm_listener.accept().is_ok() {
+            realm_hit_bg.store(true, Ordering::SeqCst);
+        }
+        reg_thread.join().unwrap();
+        cdn_thread.join().unwrap();
+        assert!(
+            !realm_hit.load(Ordering::SeqCst),
+            "must never contact attacker realm after cross-origin redirect"
         );
     }
 }
