@@ -1003,6 +1003,10 @@ impl Walker {
         let encoding = db.encoding;
         let pattern = &mut table.pattern;
 
+        let mut attachments_bytes_left = self.bytes_left;
+        let mut attachments_capped: Option<Reason> = None;
+        let entries_left = self.entries_left;
+
         let walked = db.walk(table.root, &mut |rowid, record| {
             let start = text.len();
             line = line.saturating_add(1);
@@ -1033,8 +1037,19 @@ impl Walker {
                     Value::Text(raw) => push_line(&mut text, &decode(encoding, raw)),
                     Value::Blob(raw) => {
                         if format_of(Path::new("blob"), raw).is_some() {
-                            let name = format!("row-{line}-column-{}", index + 1);
-                            attachments.push((name, Zeroizing::new(raw.to_vec())));
+                            if attachments_capped.is_none() {
+                                if attachments.len() >= entries_left {
+                                    attachments_capped = Some("limit_entries");
+                                } else if let Some(rem) =
+                                    attachments_bytes_left.checked_sub(raw.len() as u64)
+                                {
+                                    attachments_bytes_left = rem;
+                                    let name = format!("row-{line}-column-{}", index + 1);
+                                    attachments.push((name, Zeroizing::new(raw.to_vec())));
+                                } else {
+                                    attachments_capped = Some("limit_size");
+                                }
+                            }
                         } else if raw.contains(&0) {
                             binary = true;
                         } else {
@@ -1066,6 +1081,11 @@ impl Walker {
                 break;
             }
             self.entry(join(address, &name), data, depth);
+        }
+        if let Some(reason) = attachments_capped
+            && !self.exhausted
+        {
+            self.note_skipped(address, reason);
         }
         walked
     }
@@ -1116,5 +1136,92 @@ mod tests {
 
         let c = columns("CREATE TABLE t(id INTEGER PRIMARY KEY DESC, v)");
         assert_eq!(c.rowid, None);
+    }
+
+    #[test]
+    fn attachment_byte_cap_keeps_text_rows_and_does_not_exhaust_walker() {
+        // Minimal 1-page SQLite DB with a table leaf on page 1 holding 2 rows:
+        // row 1: (gzip blob > 64 bytes, "row1")
+        // row 2: (NULL, "row2-keep-me")
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &[b'z'; 200]).unwrap();
+        let mut blob = gz.finish().unwrap();
+        blob.resize(80, 0);
+
+        let mut db = vec![0u8; 4096];
+        db[..16].copy_from_slice(MAGIC);
+        db[16..18].copy_from_slice(&4096u16.to_be_bytes());
+        db[56..60].copy_from_slice(&1u32.to_be_bytes()); // UTF-8
+
+        // Build record 1: header_len=4, serial1 = blob.len()*2 + 12 = 172 (2-byte varint: 0x81, 0x2c),
+        // serial2 = 4*2 + 13 = 21 (1-byte varint: 21) -> body = blob + b"row1"
+        let mut rec1 = vec![4u8, 0x81, 0x2c, 21];
+        rec1.extend_from_slice(&blob);
+        rec1.extend_from_slice(b"row1");
+
+        // Build record 2: header_len=3, serial1=0 (NULL), serial2 = 12*2 + 13 = 37 -> body = b"row2-keep-me"
+        let mut rec2 = vec![3u8, 0, 37];
+        rec2.extend_from_slice(b"row2-keep-me");
+
+        // Write cell 1 at offset 2000: payload_len (1-byte varint), rowid=1, rec1
+        let off1 = 2000usize;
+        db[off1] = rec1.len() as u8;
+        db[off1 + 1] = 1;
+        db[off1 + 2..off1 + 2 + rec1.len()].copy_from_slice(&rec1);
+
+        // Write cell 2 at offset 2500: payload_len, rowid=2, rec2
+        let off2 = 2500usize;
+        db[off2] = rec2.len() as u8;
+        db[off2 + 1] = 2;
+        db[off2 + 2..off2 + 2 + rec2.len()].copy_from_slice(&rec2);
+
+        // Page 1 B-tree table leaf header starts at byte 100.
+        db[100] = 13;
+        db[103..105].copy_from_slice(&2u16.to_be_bytes());
+        db[108..110].copy_from_slice(&(off1 as u16).to_be_bytes());
+        db[110..112].copy_from_slice(&(off2 as u16).to_be_bytes());
+
+        let mut database = Database::open(&db, 100_000).unwrap();
+        let mut table = Table {
+            name: "t".to_string(),
+            root: 1,
+            columns: Columns {
+                names: vec!["blob".to_string(), "note".to_string()],
+                rowid: None,
+            },
+            leaves: Vec::new(),
+            pattern: Vec::new(),
+        };
+        let mut walker = Walker {
+            top: PathBuf::from("a.sqlite"),
+            commit_oid: None,
+            bytes_left: 64,
+            entries_left: 10,
+            exhausted: false,
+            units: Vec::new(),
+        };
+        let mut live = Live::new();
+        walker
+            .table(
+                &mut database,
+                &mut table,
+                Path::new("a.sqlite!/t"),
+                0,
+                &mut live,
+            )
+            .unwrap();
+        assert!(
+            !walker.exhausted,
+            "attachment cap must not set Walker::exhausted"
+        );
+        assert!(walker.units.iter().any(|u| matches!(
+            u,
+            veripii_core::ScanUnit::Text { content, .. }
+                if String::from_utf8_lossy(content).contains("row2-keep-me")
+        )));
+        assert!(walker.units.iter().any(|u| matches!(
+            u,
+            veripii_core::ScanUnit::Skipped { reason, .. } if reason == "limit_size"
+        )));
     }
 }
