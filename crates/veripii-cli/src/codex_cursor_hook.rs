@@ -218,19 +218,87 @@ fn cursor_deny(why: &str, to_agent: bool) -> Value {
     answer
 }
 
-/// Splits a shell command line into words while preserving single- and
-/// double-quoted segments and backslash escapes outside single quotes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Quote {
+    Single,
+    Double,
+    AnsiC,
+}
+
+fn decode_ansi_c_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out: &mut String) {
+    let Some(esc) = chars.next() else {
+        out.push('\\');
+        return;
+    };
+    match esc {
+        '\'' => out.push('\''),
+        '"' => out.push('"'),
+        '\\' => out.push('\\'),
+        'a' => out.push('\x07'),
+        'b' => out.push('\x08'),
+        'e' | 'E' => out.push('\x1b'),
+        'f' => out.push('\x0c'),
+        'n' => out.push('\n'),
+        'r' => out.push('\r'),
+        't' => out.push('\t'),
+        'v' => out.push('\x0b'),
+        'x' | 'u' | 'U' => {
+            let max_digits = match esc {
+                'x' => 2,
+                'u' => 4,
+                _ => 8,
+            };
+            let mut val = 0u32;
+            let mut count = 0;
+            while count < max_digits {
+                let Some(&c) = chars.peek() else { break };
+                let Some(d) = c.to_digit(16) else { break };
+                val = (val << 4) | d;
+                chars.next();
+                count += 1;
+            }
+            if count > 0 {
+                if let Some(decoded) = char::from_u32(val) {
+                    out.push(decoded);
+                }
+            } else {
+                out.push('\\');
+                out.push(esc);
+            }
+        }
+        '0'..='7' => {
+            let mut val = esc as u32 - '0' as u32;
+            for _ in 0..2 {
+                let Some(&c) = chars.peek() else { break };
+                if ('0'..='7').contains(&c) {
+                    val = (val << 3) | (c as u32 - '0' as u32);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            out.push(char::from((val & 0xff) as u8));
+        }
+        other => {
+            out.push('\\');
+            out.push(other);
+        }
+    }
+}
+
+/// Splits a shell command line into words while preserving single-, double-,
+/// and ANSI-C (`$'...'`) quoted segments and backslash escapes outside single quotes.
 fn split_quoted_words(command: &str) -> Vec<(String, bool)> {
     let mut words = Vec::new();
     for line in command.lines() {
         let mut current = String::new();
         let mut was_quoted = false;
-        let mut quote: Option<char> = None;
-        let mut chars = line.chars();
+        let mut quote: Option<Quote> = None;
+        let mut chars = line.chars().peekable();
         while let Some(ch) = chars.next() {
             if let Some(q) = quote {
-                if ch == '\\' && q == '"' {
-                    match chars.next() {
+                match q {
+                    Quote::Double if ch == '\\' => match chars.next() {
                         // POSIX double-quote escapes: only `"`, `\`, `$`, `` ` ``, or newline.
                         // Keep `\` before other chars (e.g. Windows paths `"data\my file.csv"`
                         // and nested `bash -c "cat my\ customers.txt"`).
@@ -240,11 +308,12 @@ fn split_quoted_words(command: &str) -> Vec<(String, bool)> {
                             current.push(other);
                         }
                         None => current.push('\\'),
-                    }
-                } else if ch == q {
-                    quote = None;
-                } else {
-                    current.push(ch);
+                    },
+                    Quote::Double if ch == '"' => quote = None,
+                    Quote::Single if ch == '\'' => quote = None,
+                    Quote::AnsiC if ch == '\\' => decode_ansi_c_escape(&mut chars, &mut current),
+                    Quote::AnsiC if ch == '\'' => quote = None,
+                    _ => current.push(ch),
                 }
                 continue;
             }
@@ -254,8 +323,17 @@ fn split_quoted_words(command: &str) -> Vec<(String, bool)> {
                         current.push(escaped);
                     }
                 }
-                '"' | '\'' => {
-                    quote = Some(ch);
+                '$' if chars.peek() == Some(&'\'') => {
+                    chars.next();
+                    quote = Some(Quote::AnsiC);
+                    was_quoted = true;
+                }
+                '"' => {
+                    quote = Some(Quote::Double);
+                    was_quoted = true;
+                }
+                '\'' => {
+                    quote = Some(Quote::Single);
                     was_quoted = true;
                 }
                 c if c.is_whitespace()
@@ -402,6 +480,25 @@ mod tests {
             cmd.push_str(&name);
         }
         assert!(command_files(dir.path(), dir.path(), &cmd).is_err());
+    }
+
+    #[test]
+    fn command_files_handles_ansi_c_quoting() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("my customers.txt");
+        std::fs::write(&file, "alice@example.com\n").unwrap();
+
+        for cmd in [
+            "cat $'my customers.txt'",
+            r"cat $'my\x20customers.txt'",
+            r#"bash -c "cat \$'my customers.txt'""#,
+        ] {
+            let files = command_files(dir.path(), dir.path(), cmd).unwrap();
+            assert!(
+                files.iter().any(|p| p == &file),
+                "expected {file:?} from `{cmd}`, got {files:?}"
+            );
+        }
     }
 
     #[test]
