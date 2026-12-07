@@ -23,20 +23,18 @@ pub fn sanitize_untrusted_context(raw: &str) -> String {
         .collect();
 
     let mut out = cleaned;
+    let mut lower = out.to_ascii_lowercase();
     for marker in INJECTION_MARKERS {
-        out = remove_case_insensitive(&out, marker);
+        if lower.contains(marker) {
+            out = remove_case_insensitive(&out, &lower, marker);
+            lower = out.to_ascii_lowercase();
+        }
     }
 
     truncate_utf8(&out, MAX_CONTEXT_BYTES).to_string()
 }
 
-fn remove_case_insensitive(input: &str, needle: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    let needle_lower = needle.to_ascii_lowercase();
-    if !lower.contains(&needle_lower) {
-        return input.to_string();
-    }
-
+fn remove_case_insensitive(input: &str, lower: &str, needle_lower: &str) -> String {
     let mut result = String::with_capacity(input.len());
     let mut i = 0usize;
     let needle_len = needle_lower.len();
