@@ -280,6 +280,79 @@ fn encrypted_footer_pare_parquet_is_reported_as_encrypted() {
     );
 }
 
+#[cfg(feature = "parquet")]
+#[test]
+fn gzip_parquet_v2_compressed_nested_dictionary_pages_are_read_cleanly() {
+    use parquet::basic::{Compression, GzipLevel};
+    use parquet::data_type::ByteArray;
+    use parquet::file::properties::{WriterProperties, WriterVersion};
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+    use std::sync::Arc;
+
+    // Repeated nested group + optional leaf ensures non-zero repetition and definition
+    // levels; dictionary encoding + 400 rows ensures genuine gzip compression.
+    let schema = Arc::new(
+        parse_message_type(
+            "message schema { REPEATED GROUP items { OPTIONAL BINARY note (UTF8); } }",
+        )
+        .unwrap(),
+    );
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_dictionary_enabled(true)
+            .set_compression(Compression::GZIP(GzipLevel::default()))
+            .build(),
+    );
+    let mut buf = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut buf, schema, props).unwrap();
+    let mut rg = writer.next_row_group().unwrap();
+    let mut col = rg.next_column().unwrap().unwrap();
+    let long_a = format!("repeated-payload-alpha-{}", "x".repeat(120));
+    let long_b = format!("repeated-payload-beta-{}", "y".repeat(120));
+    let mut values = Vec::new();
+    let mut def_levels = Vec::new();
+    let mut rep_levels = Vec::new();
+    for i in 0..400 {
+        rep_levels.push(0i16);
+        if i % 10 == 0 {
+            def_levels.push(1i16);
+        } else {
+            def_levels.push(2i16);
+            values.push(ByteArray::from(if i == 399 {
+                PAN
+            } else if i % 2 == 0 {
+                long_a.as_str()
+            } else {
+                long_b.as_str()
+            }));
+        }
+        rep_levels.push(1i16);
+        def_levels.push(2i16);
+        values.push(ByteArray::from(long_a.as_str()));
+    }
+    col.typed::<parquet::data_type::ByteArrayType>()
+        .write_batch(&values, Some(&def_levels), Some(&rep_levels))
+        .unwrap();
+    col.close().unwrap();
+    rg.close().unwrap();
+    writer.close().unwrap();
+
+    assert!(
+        buf.len() < 10_000,
+        "expected compressed V2 page, got {} bytes",
+        buf.len()
+    );
+    let found = units("v2_gzip_nested.parquet", &buf);
+    assert!(skipped(&found).is_empty(), "skipped: {:?}", skipped(&found));
+    assert!(
+        text_at(&found, "v2_gzip_nested.parquet!/rows")
+            .0
+            .contains(PAN)
+    );
+}
+
 #[cfg(not(feature = "parquet"))]
 #[test]
 fn without_the_parquet_feature_files_are_skipped() {

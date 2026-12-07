@@ -5,11 +5,12 @@
 //! before the library decompresses anything.
 
 use std::fmt::Write as _;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use parquet::basic::{ConvertedType, LogicalType, Type as PhysicalType};
+use parquet::basic::{Compression, ConvertedType, LogicalType, Type as PhysicalType};
 use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::record::{Field, Row};
@@ -44,6 +45,15 @@ const MAX_FOOTER_BYTES: usize = 64 * 1024 * 1024;
 struct Thrift<'a> {
     bytes: &'a [u8],
     at: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PageInfo {
+    unpacked: u64,
+    packed: u64,
+    /// Uncompressed prefix bytes (V2 repetition + definition levels) before compressed data.
+    uncompressed_prefix: u64,
+    is_compressed: bool,
 }
 
 impl Thrift<'_> {
@@ -153,11 +163,18 @@ impl Thrift<'_> {
         }
     }
 
-    /// Unpacked and packed size of the page whose header starts here.
-    fn page_header(&mut self) -> Result<(u64, u64), Reason> {
+    /// Unpacked and packed size (and V2 level-prefix metadata) of the page whose header starts here.
+    fn page_header(&mut self) -> Result<PageInfo, Reason> {
+        let mut page_type: Option<i64> = None;
         let (mut unpacked, mut packed) = (None, None);
+        let mut v2_prefix: u64 = 0;
+        let mut v2_compressed: bool = true;
         self.fields(0, |t, id, kind| {
             Ok(match (id, kind) {
+                (1, 5) => {
+                    page_type = Some(t.zigzag()?);
+                    true
+                }
                 (2, 5) => {
                     unpacked = Some(t.zigzag()?);
                     true
@@ -166,11 +183,50 @@ impl Thrift<'_> {
                     packed = Some(t.zigzag()?);
                     true
                 }
+                // DataPageHeaderV2: fields 5 (definition_levels_byte_length),
+                // 6 (repetition_levels_byte_length), and 7 (is_compressed, default true).
+                (8, 12) => {
+                    let (mut def_len, mut rep_len) = (0i64, 0i64);
+                    t.fields(1, |t, id, kind| {
+                        Ok(match (id, kind) {
+                            (5, 5) => {
+                                def_len = t.zigzag()?;
+                                true
+                            }
+                            (6, 5) => {
+                                rep_len = t.zigzag()?;
+                                true
+                            }
+                            (7, 1) => {
+                                v2_compressed = true;
+                                true
+                            }
+                            (7, 2) => {
+                                v2_compressed = false;
+                                true
+                            }
+                            _ => false,
+                        })
+                    })?;
+                    if def_len < 0 || rep_len < 0 {
+                        return Err("corrupt");
+                    }
+                    v2_prefix = (def_len as u64).saturating_add(rep_len as u64);
+                    true
+                }
                 _ => false,
             })
         })?;
         match (unpacked, packed) {
-            (Some(u), Some(p)) if u >= 0 && p >= 0 => Ok((u as u64, p as u64)),
+            (Some(u), Some(p)) if u >= 0 && p >= 0 => {
+                let is_v2 = page_type == Some(3);
+                Ok(PageInfo {
+                    unpacked: u as u64,
+                    packed: p as u64,
+                    uncompressed_prefix: if is_v2 { v2_prefix } else { 0 },
+                    is_compressed: !is_v2 || v2_compressed,
+                })
+            }
             _ => Err("corrupt"),
         }
     }
@@ -258,15 +314,36 @@ fn unpacked_size(bytes: &[u8], group: &RowGroupMetaData, allowed: u64) -> Result
             at: 0,
         };
         while reader.at < chunk.len() {
-            let (unpacked, packed) = reader.page_header()?;
-            if unpacked > packed.saturating_mul(MAX_RATIO).max(RATIO_FLOOR_BYTES) {
+            let info = reader.page_header()?;
+            if info.unpacked > info.packed.saturating_mul(MAX_RATIO).max(RATIO_FLOOR_BYTES) {
                 return Err("limit_ratio");
             }
-            total = total.saturating_add(unpacked.max(PAGE_COST));
+            total = total.saturating_add(info.unpacked.max(PAGE_COST));
             if total > allowed {
                 return Err("limit_size");
             }
-            reader.advance(packed)?;
+            let payload_start = reader.at;
+            reader.advance(info.packed)?;
+            // `parquet`'s GZipCodec ignores `uncompressed_page_size` and calls
+            // unbounded `read_to_end`; verify the real unpacked size first.
+            if matches!(column.compression(), Compression::GZIP(_)) && info.is_compressed {
+                let payload = &chunk[payload_start..reader.at];
+                let prefix = usize::try_from(info.uncompressed_prefix).map_err(|_| "corrupt")?;
+                let compressed = payload.get(prefix..).ok_or("corrupt")?;
+                let expected = info
+                    .unpacked
+                    .checked_sub(info.uncompressed_prefix)
+                    .ok_or("corrupt")?;
+                if !compressed.is_empty() {
+                    let mut decoder =
+                        flate2::read::MultiGzDecoder::new(compressed).take(expected + 1);
+                    let actual =
+                        std::io::copy(&mut decoder, &mut std::io::sink()).map_err(|_| "corrupt")?;
+                    if actual > expected {
+                        return Err("limit_ratio");
+                    }
+                }
+            }
         }
     }
     Ok(total)
@@ -645,7 +722,15 @@ mod tests {
             bytes: &header,
             at: 0,
         };
-        assert_eq!(reader.page_header(), Ok((300, 20)));
+        assert_eq!(
+            reader.page_header(),
+            Ok(PageInfo {
+                unpacked: 300,
+                packed: 20,
+                uncompressed_prefix: 0,
+                is_compressed: true,
+            })
+        );
         assert_eq!(reader.at, header.len());
     }
 
