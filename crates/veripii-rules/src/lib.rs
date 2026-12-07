@@ -576,7 +576,7 @@ impl RulePack for NationalIdRulePack {
                 description: "European Health Insurance Card (EHIC, ISO 7812 Luhn)".to_string(),
                 prefilter_literals: vec![
                     "80276", "80250", "80528", "80724", "80380", "80826", "80040", "80056",
-                    "80616", "80752", "80756",
+                    "80616", "80752", "80756", "80620", "80372", "80208", "80246", "80578",
                 ]
                 .into_iter()
                 .map(String::from)
@@ -1808,5 +1808,17 @@ mod tests {
                 .unwrap();
         assert!(!nat_no_us.iter().any(|r| r.id.starts_with("us.")));
         assert!(nat_no_us.iter().any(|r| r.id == "eu.fr_nir"));
+    }
+
+    #[test]
+    fn eu_ehic_prefilter_covers_all_supported_countries() {
+        let (_, rules) = load_default_rules_and_categories();
+        let ehic = rules.iter().find(|r| r.id == "eu.ehic").unwrap();
+        for prefix in ["80620", "80372", "80208", "80246", "80578"] {
+            assert!(
+                ehic.prefilter_literals.iter().any(|p| p == prefix),
+                "missing eu.ehic prefilter literal {prefix}"
+            );
+        }
     }
 }

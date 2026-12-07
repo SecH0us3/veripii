@@ -41,6 +41,28 @@ fn escape_md_cell(s: &str) -> String {
     s.replace('|', "\\|").replace(['\r', '\n'], " ")
 }
 
+/// Wraps `s` in a Markdown code span safe inside a GFM table cell, even when
+/// `s` itself contains backticks.
+fn md_code_span(s: &str) -> String {
+    let cleaned = escape_md_cell(s);
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for b in cleaned.bytes() {
+        if b == b'`' {
+            run += 1;
+            max_run = max_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run + 1);
+    if cleaned.starts_with('`') || cleaned.ends_with('`') {
+        format!("{fence} {cleaned} {fence}")
+    } else {
+        format!("{fence}{cleaned}{fence}")
+    }
+}
+
 impl<W: Write> Reporter for MarkdownReporter<W> {
     fn write_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
         if crate::should_display_finding(finding.verdict, self.ai_enabled, self.show_ai_unconfirmed)
@@ -81,7 +103,7 @@ impl<W: Write> Reporter for MarkdownReporter<W> {
             let reasons: Vec<String> = summary
                 .path_ignored_by_reason
                 .iter()
-                .map(|(k, v)| format!("{k}={v}"))
+                .map(|(k, v)| format!("{}={v}", escape_md_cell(k)))
                 .collect();
             writeln!(
                 self.writer,
@@ -93,12 +115,11 @@ impl<W: Write> Reporter for MarkdownReporter<W> {
         if let Some(line) = crate::base_image_line(summary) {
             writeln!(self.writer, "- **Base image:** {line}")?;
         }
-        let omitted = crate::omitted_lines(summary);
+        let (omitted_total, omitted) = crate::omitted_lines(summary);
         if !omitted.is_empty() {
             writeln!(
                 self.writer,
-                "- **Not listed:** {} findings over the per-file limit, counted above:",
-                summary.omitted_findings
+                "- **Not listed:** {omitted_total} findings over the per-file limit, counted above:"
             )?;
             for line in omitted {
                 writeln!(self.writer, "  - {}", escape_md_cell(&line))?;
@@ -149,14 +170,14 @@ impl<W: Write> Reporter for MarkdownReporter<W> {
             let loc = format!("{}{}", f.location.path.display(), line);
             let mut details = format!("len={}, fp=`{}`", f.redacted.length, f.redacted.fingerprint);
             if let Some(ref preview) = f.redacted.preview {
-                details.push_str(&format!(", `{}`", escape_md_cell(preview)));
+                details.push_str(&format!(", {}", md_code_span(preview)));
             }
             writeln!(
                 self.writer,
-                "| {verdict} | `{}` | `{}` | `{}` | {details} |",
-                escape_md_cell(&f.rule_id),
-                escape_md_cell(f.category.as_str()),
-                escape_md_cell(&loc),
+                "| {verdict} | {} | {} | {} | {details} |",
+                md_code_span(&f.rule_id),
+                md_code_span(f.category.as_str()),
+                md_code_span(&loc),
             )?;
         }
         Ok(())
@@ -190,6 +211,58 @@ mod tests {
         assert!(
             text.contains("  - 7 more contact.email (WARN) in a b\\|c.csv\n"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn backticks_in_paths_are_safely_fenced() {
+        assert_eq!(md_code_span("a`b.csv"), "``a`b.csv``");
+        assert_eq!(md_code_span("`leading.csv`"), "`` `leading.csv` ``");
+        assert_eq!(md_code_span("plain.csv"), "`plain.csv`");
+    }
+
+    #[test]
+    fn omitted_header_matches_displayed_verdicts() {
+        let mut summary = ScanSummary::default();
+        summary.record_omitted(
+            OmittedFindings {
+                path: "a.csv".to_string(),
+                rule_id: "contact.email".to_string(),
+                verdict: Verdict::Warn,
+                count: 5,
+            },
+            &veripii_core::CategoryId::CONTACT,
+        );
+        summary.record_omitted(
+            OmittedFindings {
+                path: "a.csv".to_string(),
+                rule_id: "contact.email".to_string(),
+                verdict: Verdict::Ignored,
+                count: 400,
+            },
+            &veripii_core::CategoryId::CONTACT,
+        );
+        let mut buf = Vec::new();
+        MarkdownReporter::new(&mut buf, false, false, false, false)
+            .finish(&summary)
+            .unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("- **Not listed:** 5 findings"), "{text}");
+
+        // With AI enabled and show_ai_unconfirmed = false, omitted WARN groups
+        // were never checked by AI and must remain visible in "Not listed".
+        let mut ai_buf = Vec::new();
+        MarkdownReporter::new(&mut ai_buf, false, false, true, false)
+            .finish(&summary)
+            .unwrap();
+        let ai_text = String::from_utf8(ai_buf).unwrap();
+        assert!(
+            ai_text.contains("- **Not listed:** 5 findings"),
+            "{ai_text}"
+        );
+        assert!(
+            ai_text.contains("5 more contact.email (WARN) in a.csv"),
+            "{ai_text}"
         );
     }
 }

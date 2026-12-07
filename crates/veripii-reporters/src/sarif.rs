@@ -161,18 +161,29 @@ struct SarifSuppression {
 }
 
 fn normalize_sarif_path(path: &Path) -> String {
+    let stripped = crate::strip_cwd_prefix(path);
+    let path = Path::new(stripped.as_ref());
+    let mut has_root = false;
     let mut cleaned = Vec::new();
     for comp in path.components() {
-        if comp != std::path::Component::CurDir {
-            cleaned.push(comp.as_os_str().to_string_lossy().into_owned());
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::RootDir => has_root = true,
+            other => cleaned.push(other.as_os_str().to_string_lossy().into_owned()),
         }
     }
-    if cleaned.is_empty() {
-        path.to_string_lossy().into_owned()
+    let joined = if cleaned.is_empty() {
+        if has_root {
+            "/".to_string()
+        } else {
+            stripped.into_owned()
+        }
+    } else if has_root {
+        format!("/{}", cleaned.join("/"))
     } else {
         cleaned.join("/")
-    }
-    .replace('\\', "/")
+    };
+    joined.replace('\\', "/")
 }
 
 fn encode_sarif_uri(path: &Path) -> String {
@@ -354,7 +365,7 @@ impl<W: Write> Reporter for SarifReporter<W> {
                     .filter(|_| container.is_none())
                     .map(|l| SarifRegion {
                         start_line: l.max(1),
-                        start_column: f.location.column,
+                        start_column: f.location.column.map(|c| c.max(1)),
                     });
                 let norm_path = normalize_sarif_path(&f.location.path);
                 let line_hash = f
@@ -727,6 +738,37 @@ mod tests {
         assert!(!json.contains("base_image"), "{json}");
         let sarif = finish_to_string(&summary, |w| Box::new(SarifReporter::new(w)));
         assert!(!sarif.contains("properties"), "{sarif}");
+    }
+
+    #[test]
+    fn absolute_path_has_single_leading_slash_and_column_is_clamped() {
+        let abs = Path::new("/nonexistent_sarif_root/dir/file.rs");
+        assert_eq!(
+            super::normalize_sarif_path(abs),
+            "/nonexistent_sarif_root/dir/file.rs"
+        );
+        assert_eq!(
+            super::encode_sarif_uri(abs),
+            "/nonexistent_sarif_root/dir/file.rs"
+        );
+
+        let mut buf = Vec::new();
+        {
+            let mut reporter = SarifReporter::new(&mut buf);
+            let mut finding = sample_finding("example");
+            finding.location.path = abs.to_path_buf();
+            finding.location.line = Some(1);
+            finding.location.column = Some(0);
+            reporter.write_finding(&finding).unwrap();
+            reporter.finish(&ScanSummary::default()).unwrap();
+        }
+        let sarif: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        let loc = &sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"];
+        assert_eq!(
+            loc["artifactLocation"]["uri"],
+            "/nonexistent_sarif_root/dir/file.rs"
+        );
+        assert_eq!(loc["region"]["startColumn"], 1);
     }
 
     fn finish_to_string(

@@ -180,6 +180,20 @@ pub(crate) fn run_models_cmd(action: ModelsAction) -> i32 {
 }
 
 pub(crate) fn run_models_pack(binary: &PathBuf, weights: &PathBuf, output: &PathBuf) -> i32 {
+    let weights_len = match std::fs::metadata(weights) {
+        Ok(meta) => meta.len(),
+        Err(e) => {
+            eprintln!("FAIL: failed to read weights: {e}");
+            return 2;
+        }
+    };
+    if weights_len > veripii_ai::MAX_PAYLOAD_BYTES {
+        eprintln!(
+            "FAIL: weights size ({weights_len} bytes) exceeds maximum payload size ({} bytes)",
+            veripii_ai::MAX_PAYLOAD_BYTES
+        );
+        return 2;
+    }
     if let Err(e) = std::fs::copy(binary, output) {
         eprintln!("FAIL: failed to copy binary: {e}");
         return 2;
@@ -214,4 +228,24 @@ pub(crate) fn run_models_pack(binary: &PathBuf, weights: &PathBuf, output: &Path
         weights_bytes.len()
     );
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn models_pack_rejects_weights_over_max_payload_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("veripii");
+        let weights = dir.path().join("weights.bin");
+        let output = dir.path().join("veripii-packed");
+        std::fs::write(&binary, b"ELF_BINARY_STUB").unwrap();
+        let file = std::fs::File::create(&weights).unwrap();
+        file.set_len(veripii_ai::MAX_PAYLOAD_BYTES + 1).unwrap();
+
+        let code = run_models_pack(&binary, &weights, &output);
+        assert_eq!(code, 2);
+        assert!(!output.exists());
+    }
 }

@@ -79,6 +79,13 @@ impl Validator for DeSteuerIdValidator {
         if multi.len() != 1 || !matches!(multi[0], 2 | 3) {
             return ValidationStatus::Invalid;
         }
+        if multi[0] == 3
+            && d.as_bytes()[..10]
+                .windows(3)
+                .any(|w| w[0] == w[1] && w[1] == w[2])
+        {
+            return ValidationStatus::Invalid;
+        }
         // ISO 7064 Mod 11, 10
         let mut product: u32 = 10;
         for b in d[..10].bytes() {
@@ -786,6 +793,16 @@ mod tests {
         );
         assert_eq!(
             ItCodiceFiscaleValidator.validate("АБВГДЕ12Ж34З567И", &ctx()),
+            ValidationStatus::Invalid
+        );
+    }
+
+    #[test]
+    fn de_steuer_id_rejects_three_consecutive_identical_digits() {
+        // 11123456786 has a valid ISO 7064 Mod 11,10 check digit (6) and digit '1' three times
+        // in the first 10 positions, but consecutively, which Steuer-IdNr forbids.
+        assert_eq!(
+            DeSteuerIdValidator.validate("11123456786", &ctx()),
             ValidationStatus::Invalid
         );
     }

@@ -51,15 +51,21 @@ jobs:
           rm -rf "${PKG}" "${ARCHIVE}" SHA256SUMS.txt SHA256SUMS.txt.sigstore.json
 
       - name: Run veripii (no-network, heuristic verifier enabled)
+        id: scan
         run: |
           set +e
           veripii --ai --format sarif scan ci > veripii.sarif
           EXIT_CODE=$?
           echo "VERIPII_EXIT=${EXIT_CODE}" >> "$GITHUB_ENV"
+          if [ -s veripii.sarif ]; then
+            echo "has_sarif=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_sarif=false" >> "$GITHUB_OUTPUT"
+          fi
           exit 0
 
       - name: Upload SARIF to GitHub Security
-        if: always()
+        if: always() && steps.scan.outputs.has_sarif == 'true'
         uses: github/codeql-action/upload-sarif@38112626f97ac1fd7acf3df7ebca51f4677c1b38 # codeql-bundle-v2.27.6
         with:
           sarif_file: veripii.sarif

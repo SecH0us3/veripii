@@ -196,7 +196,7 @@ impl<W: Write> Reporter for HumanReporter<W> {
             String::new()
         };
 
-        let omitted = crate::omitted_lines(summary);
+        let (_, omitted) = crate::omitted_lines(summary);
         if !omitted.is_empty() {
             writeln!(
                 self.writer,
