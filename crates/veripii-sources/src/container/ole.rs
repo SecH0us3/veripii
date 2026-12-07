@@ -18,11 +18,13 @@ const NATIVE: &str = "\u{1}Ole10Native";
 const DOCUMENT_STREAMS: &[&str] = &["Package", "CONTENTS"];
 
 fn le16(bytes: &[u8], at: usize) -> Option<usize> {
-    Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?).into())
+    let end = at.checked_add(2)?;
+    Some(u16::from_le_bytes(bytes.get(at..end)?.try_into().ok()?).into())
 }
 
 fn le32(bytes: &[u8], at: usize) -> Option<usize> {
-    usize::try_from(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?)).ok()
+    let end = at.checked_add(4)?;
+    usize::try_from(u32::from_le_bytes(bytes.get(at..end)?.try_into().ok()?)).ok()
 }
 
 /// A zero-terminated string at `at`, and where the next field starts.
@@ -38,11 +40,12 @@ fn c_string(bytes: &[u8], at: usize) -> Option<(String, usize)> {
 fn native(stream: &[u8]) -> Option<(String, &[u8])> {
     let (label, at) = c_string(stream, 6)?;
     let (source, at) = c_string(stream, at)?;
-    le16(stream, at + 2)?;
-    let temporary = le32(stream, at + 4)?;
-    let at = (at + 8).checked_add(temporary)?;
+    le16(stream, at.checked_add(2)?)?;
+    let temporary = le32(stream, at.checked_add(4)?)?;
+    let at = at.checked_add(8)?.checked_add(temporary)?;
     let size = le32(stream, at)?;
-    let data = stream.get(at + 4..(at + 4).checked_add(size)?)?;
+    let start = at.checked_add(4)?;
+    let data = stream.get(start..start.checked_add(size)?)?;
     // The label is what Word shows; the path ends with the real file name.
     let from_path = source.rsplit(['\\', '/']).next().unwrap_or_default();
     let name = [from_path, label.as_str()]
@@ -146,5 +149,7 @@ mod tests {
         assert!(native(&stream).is_none());
         assert!(native(&stream[..10]).is_none());
         assert!(native(&[]).is_none());
+        assert!(le16(b"abcd", usize::MAX).is_none());
+        assert!(le32(b"abcd", usize::MAX).is_none());
     }
 }
