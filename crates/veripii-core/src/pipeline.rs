@@ -979,10 +979,12 @@ impl ScanEngine {
             )?;
 
             if config.decode_base64 {
-                for b64_match in self.base64_re.find_iter(line_bytes) {
+                let trimmed = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+                let lossy_line = String::from_utf8_lossy(trimmed);
+                for b64_match in self.base64_re.find_iter(lossy_line.as_bytes()) {
                     if let Some(decoded) = try_decode_base64_text(b64_match.as_bytes()) {
                         let b64_hash = hash_redacted_line(&self.redact_line_for_fingerprint(
-                            line_bytes,
+                            lossy_line.as_bytes(),
                             Some((b64_match.start(), b64_match.end())),
                         ));
                         self.scan_line_bytes(
@@ -1068,10 +1070,12 @@ impl ScanEngine {
             )?;
 
             if config.decode_base64 {
-                for b64_match in self.base64_re.find_iter(line_bytes) {
+                let trimmed = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+                let lossy_line = String::from_utf8_lossy(trimmed);
+                for b64_match in self.base64_re.find_iter(lossy_line.as_bytes()) {
                     if let Some(decoded) = try_decode_base64_text(b64_match.as_bytes()) {
                         let b64_hash = hash_redacted_line(&self.redact_line_for_fingerprint(
-                            line_bytes,
+                            lossy_line.as_bytes(),
                             Some((b64_match.start(), b64_match.end())),
                         ));
                         self.scan_line_bytes(
@@ -3448,5 +3452,28 @@ mod tests {
         let mut name_spans = collect_all_rule_redaction_spans(&patterns, name_line.as_bytes());
         let redacted = replace_byte_spans(name_line, &mut name_spans, "<REDACTED>");
         assert_eq!(redacted, "<REDACTED>");
+    }
+
+    #[test]
+    fn base64_fingerprint_redacts_token_after_invalid_utf8() {
+        let engine = ScanEngine::new(vec![], HashMap::new());
+        // Invalid UTF-8 bytes before a base64 token expand to 3 bytes each under lossy conversion.
+        let mut line1 = vec![0xFF, 0xFE, b' '];
+        line1.extend_from_slice(b"YWxpY2VAYWNtZS5jb20=");
+        let mut line2 = vec![0xFF, 0xFE, b' '];
+        line2.extend_from_slice(b"Ym9iQGFjbWUuY29t");
+
+        let lossy1 = String::from_utf8_lossy(&line1);
+        let m1 = engine.base64_re.find(lossy1.as_bytes()).unwrap();
+        let r1 =
+            engine.redact_line_for_fingerprint(lossy1.as_bytes(), Some((m1.start(), m1.end())));
+
+        let lossy2 = String::from_utf8_lossy(&line2);
+        let m2 = engine.base64_re.find(lossy2.as_bytes()).unwrap();
+        let r2 =
+            engine.redact_line_for_fingerprint(lossy2.as_bytes(), Some((m2.start(), m2.end())));
+
+        assert_eq!(r1, "\u{FFFD}\u{FFFD} <REDACTED>");
+        assert_eq!(r1, r2);
     }
 }
