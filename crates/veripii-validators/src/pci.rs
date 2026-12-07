@@ -26,6 +26,9 @@ impl Validator for LuhnPanValidator {
     }
 
     fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
+        if has_excessive_single_digit_groups(candidate) {
+            return ValidationStatus::Invalid;
+        }
         let digits = digits_only(candidate);
         if !(13..=19).contains(&digits.len()) {
             return ValidationStatus::Invalid;
@@ -33,11 +36,41 @@ impl Validator for LuhnPanValidator {
         if !matches_card_iin(&digits) || !luhn_check(&digits) {
             return ValidationStatus::Invalid;
         }
-        if all_same_char(&digits) || SYNTHETIC_PANS.contains(&digits.as_str()) {
+        if all_same_char(&digits)
+            || is_cyclic_digit_sequence(&digits)
+            || SYNTHETIC_PANS.contains(&digits.as_str())
+        {
             return ValidationStatus::SyntheticTest;
         }
         ValidationStatus::Valid
     }
+}
+
+/// Rejects sequences of individually separated digits such as RFC bit-ruler
+/// diagrams (`0 1 2 3 4 5 6 7 8 9 ...`). Real card numbers are either ungrouped
+/// or split into multi-digit chunks (4-4-4-4, 4-6-5, 4-6-4, etc.).
+fn has_excessive_single_digit_groups(candidate: &str) -> bool {
+    let single_digit_groups = candidate
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|g| g.len() == 1)
+        .count();
+    single_digit_groups >= 4
+}
+
+/// True when every adjacent digit steps by +1 or -1 modulo 10
+/// (e.g. `4567890123456789012` or `9876543210987654`).
+fn is_cyclic_digit_sequence(digits: &str) -> bool {
+    let b = digits.as_bytes();
+    if b.len() < 2 {
+        return false;
+    }
+    let asc = b
+        .windows(2)
+        .all(|w| (w[0] - b'0' + 1) % 10 == (w[1] - b'0'));
+    let desc = b
+        .windows(2)
+        .all(|w| (w[0] - b'0' + 9) % 10 == (w[1] - b'0'));
+    asc || desc
 }
 
 fn matches_card_iin(d: &str) -> bool {
@@ -572,6 +605,30 @@ mod tests {
         // Valid real-format Belgian IBAN (digits-only BBAN) still passes.
         assert_eq!(
             v.validate("BE68539007547034", &ctx(false)),
+            ValidationStatus::Valid
+        );
+    }
+
+    #[test]
+    fn pan_rejects_single_digit_spaced_rulers_and_cyclic_sequences() {
+        let v = LuhnPanValidator;
+        // RFC bit-ruler diagram (`0 1 2 3 4 5 6 7 8 9 ...`) in Http3FrameReader.cs.
+        assert_eq!(
+            v.validate("4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2", &ctx(false)),
+            ValidationStatus::Invalid
+        );
+        // Same cyclic ascending sequence without spaces is synthetic.
+        assert_eq!(
+            v.validate("4567890123456789012", &ctx(false)),
+            ValidationStatus::SyntheticTest
+        );
+        // Normal grouped and ungrouped PANs still validate.
+        assert_eq!(
+            v.validate("4532 0151 1283 0366", &ctx(false)),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            v.validate("4532-0151-1283-0366", &ctx(false)),
             ValidationStatus::Valid
         );
     }
