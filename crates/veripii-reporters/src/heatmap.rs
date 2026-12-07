@@ -185,7 +185,11 @@ impl Heatmap {
 
         let mut legend = format!(
             "  {} in {}  ",
-            plural(total, "finding"),
+            if total == 1 {
+                "1 finding".to_string()
+            } else {
+                format!("{} findings", compact(total))
+            },
             plural(self.files.len(), "file")
         );
         for (idx, name) in VERDICTS.iter().enumerate() {
@@ -197,8 +201,9 @@ impl Heatmap {
                 '■'
             };
             legend.push_str(&format!(
-                " {} {name} {count}",
-                palette.paint(heat, &glyph.to_string())
+                " {} {name} {}",
+                palette.paint(heat, &glyph.to_string()),
+                compact(count)
             ));
         }
         writeln!(out, "{legend}\n")?;
@@ -228,7 +233,7 @@ impl Heatmap {
             rules.sort_by_key(|(id, n)| (std::cmp::Reverse(**n), id.as_str()));
             let mut line = String::new();
             for (i, (id, n)) in rules.iter().enumerate() {
-                let item = format!("{} {}", clean(id), compact(**n));
+                let item = format!("{} {}", clip_end(&clean(id), 40), compact(**n));
                 let more = format!(" · +{} more", rules.len() - i);
                 if i > 0 && line.chars().count() + item.chars().count() + 3 > 50 {
                     line.push_str(&more);
@@ -375,17 +380,20 @@ fn stacked_bar(palette: Palette, by_verdict: &[usize; 3], largest: usize) -> Str
             continue;
         }
         seen += count;
+        // Cells kept back for the verdicts still to come.
+        let later = by_verdict[idx + 1..].iter().filter(|n| **n > 0).count();
         let end = (seen * BAR)
             .div_ceil(largest)
-            .clamp(used + 1, BAR.max(used + 1));
+            .min(BAR - later)
+            .max(used + 1);
         let glyph = if palette == Palette::Plain {
             VERDICT_GLYPHS[idx]
         } else {
             '█'
         };
-        let part: String = std::iter::repeat_n(glyph, end.min(BAR).saturating_sub(used)).collect();
+        let part: String = std::iter::repeat_n(glyph, end - used).collect();
         bar.push_str(&palette.paint(2 - idx, &part));
-        used = end.min(BAR);
+        used = end;
     }
     bar.push_str(&" ".repeat(BAR - used));
     bar
@@ -502,6 +510,22 @@ mod tests {
         let text = render(&map, Palette::Plain);
         assert!(text.contains("a?[2J?.csv"), "{text}");
         assert!(!text.contains('\x1b'), "{text}");
+    }
+
+    #[test]
+    fn a_small_verdict_keeps_its_cell_and_huge_counts_still_fit() {
+        let bar = stacked_bar(Palette::Plain, &[100, 0, 1], 101);
+        assert_eq!(bar.chars().filter(|c| *c == '░').count(), 1, "{bar}");
+        assert_eq!(bar.chars().count(), BAR, "{bar}");
+
+        let mut map = Heatmap::default();
+        let rule = "custom.".repeat(20);
+        for verdict in [Verdict::HardBlock, Verdict::Block, Verdict::Warn] {
+            map.add("a.csv", &rule, "pci", verdict, 400_000);
+        }
+        for line in render(&map, Palette::Plain).lines() {
+            assert!(line.chars().count() <= WIDTH, "{line}");
+        }
     }
 
     #[test]
