@@ -507,6 +507,8 @@ impl Walker {
         let mut unpack_left = self.bytes_left;
         let mut binary = Vec::new();
         let mut attachments = Vec::new();
+        let mut attachment_bytes_left = self.bytes_left;
+        let mut attachments_capped: Option<Reason> = None;
         let mut damaged = Vec::new();
 
         let mut read = || -> Result<(), Reason> {
@@ -522,7 +524,14 @@ impl Walker {
                             .map_err(|_| "corrupt")?;
                         for row in rows {
                             let row = row.map_err(|_| "corrupt")?;
-                            self.parquet_row(slice, &row, &mut binary, &mut attachments)?;
+                            self.parquet_row(
+                                slice,
+                                &row,
+                                &mut binary,
+                                &mut attachments,
+                                &mut attachment_bytes_left,
+                                &mut attachments_capped,
+                            )?;
                         }
                         Ok(())
                     };
@@ -563,6 +572,11 @@ impl Walker {
             }
             self.entry(address, data, depth);
         }
+        if let Some(reason) = attachments_capped
+            && !self.exhausted
+        {
+            self.note_skipped(path, reason);
+        }
         walked
     }
 
@@ -589,10 +603,13 @@ impl Walker {
         row: &Row,
         binary: &mut Vec<PathBuf>,
         attachments: &mut Vec<(PathBuf, Zeroizing<Vec<u8>>)>,
+        attachment_bytes_left: &mut u64,
+        attachments_capped: &mut Option<Reason>,
     ) -> Result<(), Reason> {
         let start = slice.text.len();
         slice.line = slice.line.saturating_add(1);
         let line = slice.line;
+        let max_attachments = self.entries_left.saturating_sub(1);
         for (index, (_, value)) in row.get_column_iter().enumerate() {
             if index > 0 {
                 slice.text.push('\t');
@@ -605,6 +622,18 @@ impl Walker {
             }
             let mut blob = |raw: &[u8], text: &mut String| {
                 if format_of(Path::new("value"), raw).is_some() {
+                    if attachments_capped.is_some() {
+                        return;
+                    }
+                    if attachments.len() >= max_attachments {
+                        *attachments_capped = Some("limit_entries");
+                        return;
+                    }
+                    let Some(rem) = attachment_bytes_left.checked_sub(raw.len() as u64) else {
+                        *attachments_capped = Some("limit_size");
+                        return;
+                    };
+                    *attachment_bytes_left = rem;
                     let name = format!("row-{line}-column-{}", index + 1);
                     attachments.push((join(&slice.address, &name), Zeroizing::new(raw.to_vec())));
                 } else if raw.contains(&0) {
@@ -760,5 +789,23 @@ mod tests {
             at: 0,
         };
         assert_eq!(reader.page_header(), Err("corrupt"));
+    }
+
+    #[test]
+    fn attachment_cap_does_not_exhaust_walker() {
+        let mut walker = Walker {
+            top: PathBuf::from("bundle.zip"),
+            commit_oid: None,
+            bytes_left: 1024,
+            entries_left: 10,
+            exhausted: false,
+            units: Vec::new(),
+        };
+        walker.note_skipped(Path::new("bundle.zip!/a.parquet"), "limit_size");
+        assert!(
+            !walker.exhausted,
+            "note_skipped must not set Walker::exhausted"
+        );
+        assert!(walker.take_entry(Path::new("bundle.zip")));
     }
 }
