@@ -739,6 +739,33 @@ fn write_settings(path: &Path, settings: &Value) -> Result<(), String> {
     write_file(path, &format!("{text}\n"))
 }
 
+/// Moves `target` aside to `backup`, renames `tmp` into `target`, and restores
+/// `backup` if the second rename fails (used on Windows where `rename` does not
+/// overwrite an existing file).
+#[cfg(any(windows, test))]
+fn replace_via_backup(
+    tmp: &Path,
+    target: &Path,
+    backup: &Path,
+    mut rename_fn: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if let Err(e) = rename_fn(target, backup) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(e);
+    }
+    match rename_fn(tmp, target) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(backup);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = rename_fn(backup, target);
+            let _ = std::fs::remove_file(tmp);
+            Err(e)
+        }
+    }
+}
+
 /// Replaces `path` with `text` in one step, keeping its permissions.
 pub(crate) fn write_file(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write as _;
@@ -796,19 +823,10 @@ pub(crate) fn write_file(path: &Path, text: &str) -> Result<(), String> {
             let mut backup_name = base.to_os_string();
             backup_name.push(format!(".veripii-bak-{pid}-{nanos}"));
             let backup = target.with_file_name(backup_name);
-            if std::fs::rename(&target, &backup).is_ok() {
-                match std::fs::rename(&tmp, &target) {
-                    Ok(()) => {
-                        let _ = std::fs::remove_file(&backup);
-                        return Ok(());
-                    }
-                    Err(e2) => {
-                        let _ = std::fs::rename(&backup, &target);
-                        let _ = std::fs::remove_file(&tmp);
-                        return Err(fail(e2));
-                    }
-                }
-            }
+            return replace_via_backup(&tmp, &target, &backup, |from, to| {
+                std::fs::rename(from, to)
+            })
+            .map_err(fail);
         }
         let _ = std::fs::remove_file(&tmp);
         return Err(fail(e));
@@ -967,6 +985,56 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(entries.len(), 1, "unexpected leftover files: {entries:?}");
+    }
+
+    #[test]
+    fn replace_via_backup_swaps_existing_file_and_removes_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        let tmp = dir.path().join("settings.json.veripii-tmp");
+        let backup = dir.path().join("settings.json.veripii-bak");
+        std::fs::write(&target, "{\"old\":true}\n").unwrap();
+        std::fs::write(&tmp, "{\"new\":true}\n").unwrap();
+
+        super::replace_via_backup(&tmp, &target, &backup, |from, to| std::fs::rename(from, to))
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "{\"new\":true}\n"
+        );
+        assert!(!tmp.exists(), "temp file must be moved away");
+        assert!(!backup.exists(), "backup file must be removed after swap");
+    }
+
+    #[test]
+    fn replace_via_backup_restores_original_when_second_rename_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        let tmp = dir.path().join("settings.json.veripii-tmp");
+        let backup = dir.path().join("settings.json.veripii-bak");
+        std::fs::write(&target, "{\"old\":true}\n").unwrap();
+        std::fs::write(&tmp, "{\"new\":true}\n").unwrap();
+
+        let mut calls = 0u32;
+        let err = super::replace_via_backup(&tmp, &target, &backup, |from, to| {
+            calls += 1;
+            if calls == 2 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated second rename failure",
+                ));
+            }
+            std::fs::rename(from, to)
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "{\"old\":true}\n",
+            "original settings file must be restored from backup"
+        );
+        assert!(!tmp.exists(), "temp file must be cleaned up on failure");
+        assert!(!backup.exists(), "backup file must be moved back to target");
     }
 
     #[test]
