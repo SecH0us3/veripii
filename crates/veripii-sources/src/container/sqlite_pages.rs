@@ -201,8 +201,11 @@ fn headless<'a>(
         return None;
     }
     for start in [at + 4, at + 5, at + 3, at + 6, at + 2] {
+        if start >= end {
+            continue;
+        }
         for lost in [1usize, 0, 2] {
-            if lost > pattern.len() || pattern[..lost].iter().any(|&k| k & NULL == 0) {
+            if lost >= pattern.len() || pattern[..lost].iter().any(|&k| k & NULL == 0) {
                 continue;
             }
             let mut types = vec![0u64; lost];
@@ -526,5 +529,22 @@ mod tests {
         let _ = leftovers(&page, 0, &[], MAX_COLUMNS, Encoding::Utf8, &work);
         let _ = cells_in(&page, 8, page.len(), MAX_COLUMNS, Encoding::Utf8, &work);
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn short_freeblock_in_one_or_two_column_table_does_not_panic() {
+        let mut page = vec![0u8; 512];
+        page[0] = 13;
+        // First freeblock at offset 200, next = 0, size = 4 (and also test size = 5).
+        page[1..3].copy_from_slice(&200u16.to_be_bytes());
+        page[5..7].copy_from_slice(&400u16.to_be_bytes());
+        for size in [4u16, 5u16] {
+            page[200..202].copy_from_slice(&0u16.to_be_bytes());
+            page[202..204].copy_from_slice(&size.to_be_bytes());
+            for pattern in [&[NULL | TEXT][..], &[NULL | TEXT, NULL | TEXT][..]] {
+                let rows = leftovers(&page, 0, pattern, 10, Encoding::Utf8, &Work::for_bytes(512));
+                assert!(rows.is_empty());
+            }
+        }
     }
 }

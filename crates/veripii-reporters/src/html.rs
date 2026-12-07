@@ -99,12 +99,11 @@ impl<W: Write> Reporter for HtmlReporter<W> {
         let mut extra_html = crate::base_image_line(summary)
             .map(|line| format!(" | Base image: <strong>{}</strong>", escape_html(&line)))
             .unwrap_or_default();
-        let omitted = crate::omitted_lines(summary);
+        let (omitted_total, omitted) = crate::omitted_lines(summary);
         if !omitted.is_empty() {
             let items: Vec<String> = omitted.iter().map(|l| escape_html(l)).collect();
             extra_html.push_str(&format!(
-                " | Not listed: <strong>{}</strong> ({})",
-                summary.omitted_findings,
+                " | Not listed: <strong>{omitted_total}</strong> ({})",
                 items.join("; ")
             ));
         }

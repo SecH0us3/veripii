@@ -323,7 +323,7 @@ impl Walker {
             Format::Gzip | Format::Zstd | Format::Xz | Format::Bzip2 => {
                 self.compressed(format, path, bytes, depth)
             }
-            Format::Tar => self.tar(path, bytes, bytes.len() as u64, depth),
+            Format::Tar => self.tar(path, bytes, bytes.len() as u64, false, depth),
             Format::Sqlite => self.sqlite(path, bytes, depth),
             Format::SqliteWal => self.sqlite_wal(path, bytes),
             Format::SqliteJournal => self.sqlite_journal(path, bytes),
@@ -380,7 +380,7 @@ impl Walker {
             ),
         };
         if is_tar(&data) {
-            return self.tar(path, &data, packed, depth);
+            return self.tar(path, &data, packed, true, depth);
         }
         let name = path
             .file_name()
@@ -400,10 +400,17 @@ impl Walker {
         Ok(())
     }
 
-    fn tar(&mut self, path: &Path, bytes: &[u8], packed: u64, depth: usize) -> Result<(), Reason> {
+    fn tar(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+        packed: u64,
+        already_charged: bool,
+        depth: usize,
+    ) -> Result<(), Reason> {
         let mut archive = tar::Archive::new(bytes);
         for item in archive.entries().map_err(|_| "corrupt")? {
-            let item = item.map_err(|_| "corrupt")?;
+            let mut item = item.map_err(|_| "corrupt")?;
             if !item.header().entry_type().is_file() {
                 continue;
             }
@@ -416,7 +423,19 @@ impl Walker {
             }
             let inner = join(path, &name);
             let size = item.size();
-            match self.read(item, packed) {
+            let result = if already_charged {
+                if size > bytes.len() as u64 {
+                    Err("corrupt")
+                } else {
+                    let mut data = Zeroizing::new(Vec::with_capacity(size as usize));
+                    item.read_to_end(&mut data)
+                        .map_err(|_| "corrupt")
+                        .map(|_| data)
+                }
+            } else {
+                self.read(item, packed)
+            };
+            match result {
                 Ok(data) if data.len() as u64 == size => self.entry(inner, data, depth),
                 Ok(_) => self.skip(&inner, "corrupt"),
                 Err(reason) => self.skip(&inner, reason),
@@ -509,4 +528,50 @@ fn push_line(text: &mut String, value: &str) {
         '\n' | '\r' | '\t' => ' ',
         c => c,
     }));
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compressed_tar_is_not_double_charged() {
+        let payload = vec![b'a'; 8192];
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "data.txt", Cursor::new(&payload))
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, &tar_buf).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+
+        // Give enough budget for one full copy of the TAR, but less than 1.5x.
+        let budget = (tar_buf.len() as u64) + 512;
+        let mut walker = Walker {
+            top: PathBuf::from("archive.tar.gz"),
+            commit_oid: None,
+            bytes_left: budget,
+            entries_left: 10,
+            exhausted: false,
+            units: Vec::new(),
+        };
+        walker
+            .compressed(Format::Gzip, Path::new("archive.tar.gz"), &gz_bytes, 0)
+            .unwrap();
+        assert!(
+            walker
+                .units
+                .iter()
+                .any(|u| matches!(u, ScanUnit::Text { .. })),
+            "inner file should be scanned without hitting limit_size from double-charging"
+        );
+        assert_eq!(walker.bytes_left, budget - tar_buf.len() as u64);
+    }
 }

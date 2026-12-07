@@ -1854,15 +1854,24 @@ impl Validator for PersonFullNameValidator {
     }
 
     fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
-        let parts: Vec<&str> = candidate.split_whitespace().collect();
-        if !(2..=4).contains(&parts.len()) {
+        let mut parts = [""; 4];
+        let mut len = 0usize;
+        for part in candidate.split_whitespace() {
+            if len == 4 {
+                return ValidationStatus::Invalid;
+            }
+            parts[len] = part;
+            len += 1;
+        }
+        if len < 2 {
             return ValidationStatus::Invalid;
         }
+        let parts = &parts[..len];
 
         let Some(first_script) = detect_script(parts[0]) else {
             return ValidationStatus::Invalid;
         };
-        let Some(last_script) = detect_script(parts[parts.len() - 1]) else {
+        let Some(last_script) = detect_script(parts[len - 1]) else {
             return ValidationStatus::Invalid;
         };
         if first_script != last_script {
@@ -1872,19 +1881,18 @@ impl Validator for PersonFullNameValidator {
         match first_script {
             NameScript::Latin => {
                 let first = fold_diacritics_lower(parts[0]);
-                let last = fold_diacritics_lower(parts[parts.len() - 1]);
-
                 if !is_latin_first_name(&first) {
                     return ValidationStatus::Invalid;
                 }
 
-                for middle in &parts[1..parts.len() - 1] {
+                for middle in &parts[1..len - 1] {
                     let m = fold_diacritics_lower(middle);
                     if SURNAME_PARTICLES.binary_search(&m.as_str()).is_err() {
                         return ValidationStatus::Invalid;
                     }
                 }
 
+                let last = fold_diacritics_lower(parts[len - 1]);
                 if !is_latin_surname(&last) {
                     return ValidationStatus::Invalid;
                 }
@@ -1896,18 +1904,17 @@ impl Validator for PersonFullNameValidator {
                 ValidationStatus::Valid
             }
             NameScript::Cyrillic => {
-                if parts.len() != 2 {
+                if len != 2 {
                     return ValidationStatus::Invalid;
                 }
                 let first = normalize_cyrillic_lower(parts[0]);
-                let last = normalize_cyrillic_lower(parts[1]);
-
                 if POPULAR_CYRILLIC_FIRST_NAMES
                     .binary_search(&first.as_str())
                     .is_err()
                 {
                     return ValidationStatus::Invalid;
                 }
+                let last = normalize_cyrillic_lower(parts[1]);
                 let Some(base_last) = is_cyrillic_surname(&last) else {
                     return ValidationStatus::Invalid;
                 };
