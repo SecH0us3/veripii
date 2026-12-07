@@ -173,7 +173,10 @@ fn cursor_pre_tool(scanner: &Scanner, cwd: &Path, event: &Value) -> Result<Value
                 .as_str()
                 .map(|d| resolve(cwd, d))
                 .unwrap_or_else(|| cwd.to_path_buf());
-            command_files(cwd, &dir, input["command"].as_str().unwrap_or_default())
+            match command_files(cwd, &dir, input["command"].as_str().unwrap_or_default()) {
+                Ok(files) => files,
+                Err(why) => return Ok(cursor_deny(&why, true)),
+            }
         }
         _ => Vec::new(),
     };
@@ -193,38 +196,112 @@ fn cursor_deny(why: &str, to_agent: bool) -> Value {
     answer
 }
 
+/// Splits a shell command line into words while preserving single- and
+/// double-quoted segments and backslash escapes outside single quotes.
+fn split_quoted_words(command: &str) -> Vec<(String, bool)> {
+    let mut words = Vec::new();
+    for line in command.lines() {
+        let mut current = String::new();
+        let mut was_quoted = false;
+        let mut quote: Option<char> = None;
+        let mut chars = line.chars();
+        while let Some(ch) = chars.next() {
+            if let Some(q) = quote {
+                if ch == '\\' && q == '"' {
+                    match chars.next() {
+                        // POSIX double-quote escapes: only `"`, `\`, `$`, `` ` ``, or newline.
+                        // Keep `\` before other chars (e.g. Windows paths `"data\my file.csv"`
+                        // and nested `bash -c "cat my\ customers.txt"`).
+                        Some(escaped @ ('"' | '\\' | '$' | '`' | '\n')) => current.push(escaped),
+                        Some(other) => {
+                            current.push('\\');
+                            current.push(other);
+                        }
+                        None => current.push('\\'),
+                    }
+                } else if ch == q {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+                continue;
+            }
+            match ch {
+                '\\' => {
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                    }
+                }
+                '"' | '\'' => {
+                    quote = Some(ch);
+                    was_quoted = true;
+                }
+                c if c.is_whitespace()
+                    || matches!(c, '|' | ';' | '&' | '<' | '>' | '(' | ')' | '`' | '=') =>
+                {
+                    if !current.is_empty() {
+                        words.push((std::mem::take(&mut current), was_quoted));
+                        was_quoted = false;
+                    }
+                }
+                c => current.push(c),
+            }
+        }
+        if !current.is_empty() {
+            words.push((current, was_quoted));
+        }
+    }
+    words
+}
+
 /// Words of a shell command that name readable files of the project.
 /// Commands name files for many reasons (`rm`, `gzip`), so files that
 /// could not be read anyway are left out instead of blocking the command.
-fn command_files(root: &Path, dir: &Path, command: &str) -> Vec<PathBuf> {
+/// Returns `Err` if more than `MAX_COMMAND_FILES` readable project files are named.
+fn command_files(root: &Path, dir: &Path, command: &str) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
-    let words = command.split(|c: char| {
-        c.is_whitespace() || matches!(c, '|' | ';' | '&' | '<' | '>' | '(' | ')' | '`' | '=')
-    });
-    for word in words {
-        let word = word.trim_matches(|c| c == '"' || c == '\'');
+    let canonical_root = std::fs::canonicalize(root).ok();
+    // Union of delimiter-based and quote/escape-aware splits (including one
+    // level of re-splitting inside quoted strings such as `bash -c "cat 'a b'"`).
+    let mut candidates: Vec<String> = command
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '|' | ';' | '&' | '<' | '>' | '(' | ')' | '`' | '=')
+        })
+        .map(|w| w.trim_matches(|c| c == '"' || c == '\'').to_string())
+        .collect();
+    for (word, was_quoted) in split_quoted_words(command) {
+        if was_quoted {
+            for (inner, _) in split_quoted_words(&word) {
+                candidates.push(inner);
+            }
+        }
+        candidates.push(word);
+    }
+    for word in candidates {
         if word.is_empty() || word.starts_with('-') {
             continue;
         }
-        let path = resolve(dir, word);
+        let path = resolve(dir, &word);
         let readable =
             std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE_BYTES);
         let unopened = path
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .is_some_and(|e| UNOPENED_EXTENSIONS.contains(&e.as_str()));
-        let inside = std::fs::canonicalize(&path)
-            .ok()
-            .zip(std::fs::canonicalize(root).ok())
-            .is_some_and(|(p, r)| p.starts_with(r));
+        let inside = canonical_root
+            .as_ref()
+            .zip(std::fs::canonicalize(&path).ok())
+            .is_some_and(|(r, p)| p.starts_with(r));
         if readable && !unopened && inside && !files.contains(&path) {
-            files.push(path);
             if files.len() == MAX_COMMAND_FILES {
-                break;
+                return Err(format!(
+                    "veripii: the command names too many files to check (over {MAX_COMMAND_FILES})"
+                ));
             }
+            files.push(path);
         }
     }
-    files
+    Ok(files)
 }
 
 /// Only the output of MCP tools can be replaced in Cursor. The answer is
@@ -244,4 +321,64 @@ fn cursor_post_tool(scanner: &Scanner, event: &Value) -> Option<Value> {
     let name = Path::new("<tool-output>");
     let new = map_values(original, &mut |text| redact(scanner, text, name));
     (new != *original).then(|| json!({"updated_mcp_tool_output": new}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_files_handles_quoted_spaces_nested_shells_and_apostrophes() {
+        let dir = tempfile::tempdir().unwrap();
+        let spaced = dir.path().join("my customers.csv");
+        let plain = dir.path().join("secret.csv");
+        std::fs::write(&spaced, "a\n").unwrap();
+        std::fs::write(&plain, "b\n").unwrap();
+
+        let got_spaced =
+            command_files(dir.path(), dir.path(), r#"cat "my customers.csv""#).unwrap();
+        assert!(got_spaced.contains(&spaced), "{got_spaced:?}");
+
+        let got_escaped = command_files(dir.path(), dir.path(), r"cat my\ customers.csv").unwrap();
+        assert!(got_escaped.contains(&spaced), "{got_escaped:?}");
+
+        let got_nested = command_files(
+            dir.path(),
+            dir.path(),
+            r#"bash -c "cat 'my customers.csv'""#,
+        )
+        .unwrap();
+        assert!(got_nested.contains(&spaced), "{got_nested:?}");
+
+        let got_nested_escaped =
+            command_files(dir.path(), dir.path(), r#"bash -c "cat my\ customers.csv""#).unwrap();
+        assert!(
+            got_nested_escaped.contains(&spaced),
+            "{got_nested_escaped:?}"
+        );
+
+        // Double-quoted Windows path separator must not be eaten by backslash escaping.
+        let win_words = split_quoted_words(r#"type "data\my customers.csv""#);
+        assert!(
+            win_words.iter().any(|(w, _)| w == r"data\my customers.csv"),
+            "{win_words:?}"
+        );
+
+        let got_bash =
+            command_files(dir.path(), dir.path(), r#"bash -c "cat secret.csv""#).unwrap();
+        assert!(got_bash.contains(&plain), "{got_bash:?}");
+
+        let got_comment = command_files(dir.path(), dir.path(), "# don't\ncat secret.csv").unwrap();
+        assert!(got_comment.contains(&plain), "{got_comment:?}");
+
+        // More than MAX_COMMAND_FILES readable files must fail closed rather than allow unchecked.
+        let mut cmd = String::from("cat");
+        for i in 0..=MAX_COMMAND_FILES {
+            let name = format!("f{i}.txt");
+            std::fs::write(dir.path().join(&name), "ok\n").unwrap();
+            cmd.push(' ');
+            cmd.push_str(&name);
+        }
+        assert!(command_files(dir.path(), dir.path(), &cmd).is_err());
+    }
 }
