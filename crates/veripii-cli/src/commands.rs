@@ -12,16 +12,25 @@ pub(crate) fn load_effective_rules(
     ),
     String,
 > {
+    let default_path = std::path::Path::new("veripii.toml");
+    let resolved = explicit_config.or_else(|| default_path.exists().then_some(default_path));
+    load_effective_rules_exact(resolved)
+}
+
+pub(crate) fn load_effective_rules_exact(
+    config_path: Option<&std::path::Path>,
+) -> Result<
+    (
+        VeripiiConfig,
+        veripii_core::DefaultCategoryRegistry,
+        Vec<veripii_core::Rule>,
+    ),
+    String,
+> {
     let (mut cats, mut rules) = veripii_rules::load_default_rules_and_categories();
-    let cfg = if let Some(path) = explicit_config {
-        VeripiiConfig::from_file(path).map_err(|e| e.to_string())?
-    } else {
-        let default_path = std::path::Path::new("veripii.toml");
-        if default_path.exists() {
-            VeripiiConfig::from_file(default_path).map_err(|e| e.to_string())?
-        } else {
-            VeripiiConfig::default()
-        }
+    let cfg = match config_path {
+        Some(path) => VeripiiConfig::from_file(path).map_err(|e| e.to_string())?,
+        None => VeripiiConfig::default(),
     };
     let validators = veripii_validators::default_validators();
     let known: std::collections::HashSet<&str> = validators.keys().map(String::as_str).collect();
