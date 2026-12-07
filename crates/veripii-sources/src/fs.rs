@@ -72,9 +72,98 @@ impl Source for FsSource {
             walker,
             pending: VecDeque::new(),
             active_utf16: None,
+            active_text: None,
             max_file_size_bytes: self.max_file_size_bytes,
             extract_containers: self.extract_containers,
         }))
+    }
+}
+
+struct ChunkedTextReader {
+    path: PathBuf,
+    reader: BufReader<File>,
+    limit: usize,
+    chunk_start_line: u32,
+    current_line: u32,
+    buf: Vec<u8>,
+    line_buf: Vec<u8>,
+    csv_header: Option<Vec<u8>>,
+    eof: bool,
+}
+
+impl ChunkedTextReader {
+    fn open(path: PathBuf, chunk_bytes: u64) -> Result<Self, SourceError> {
+        let limit = (chunk_bytes as usize).max(1024);
+        Ok(Self {
+            reader: BufReader::new(File::open(&path)?),
+            path,
+            limit,
+            chunk_start_line: 1,
+            current_line: 1,
+            buf: Vec::with_capacity(limit.min(1024 * 1024)),
+            line_buf: Vec::new(),
+            csv_header: None,
+            eof: false,
+        })
+    }
+
+    fn next_chunk(&mut self) -> Option<Result<ScanUnit, SourceError>> {
+        if self.eof {
+            return None;
+        }
+        loop {
+            self.line_buf.clear();
+            let bytes_read = match self.reader.read_until(b'\n', &mut self.line_buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    self.eof = true;
+                    return Some(Err(e.into()));
+                }
+            };
+            if bytes_read == 0 {
+                self.eof = true;
+                if self.buf.is_empty() {
+                    return None;
+                }
+                return Some(Ok(ScanUnit::Text {
+                    location: Location {
+                        path: self.path.clone(),
+                        line: Some(self.chunk_start_line),
+                        column: None,
+                        commit_oid: None,
+                        is_binary: false,
+                        container: None,
+                    },
+                    content: std::mem::take(&mut self.buf),
+                    added_lines: None,
+                    csv_header: self.csv_header.take(),
+                }));
+            }
+            if self.current_line == 1 {
+                self.csv_header = extract_csv_header_if_applicable(&self.path, &self.line_buf);
+            }
+            if !self.buf.is_empty() && self.buf.len() + self.line_buf.len() > self.limit {
+                let unit = ScanUnit::Text {
+                    location: Location {
+                        path: self.path.clone(),
+                        line: Some(self.chunk_start_line),
+                        column: None,
+                        commit_oid: None,
+                        is_binary: false,
+                        container: None,
+                    },
+                    content: std::mem::take(&mut self.buf),
+                    added_lines: None,
+                    csv_header: self.csv_header.clone(),
+                };
+                self.chunk_start_line = self.current_line;
+                self.buf.extend_from_slice(&self.line_buf);
+                self.current_line = self.current_line.saturating_add(1);
+                return Some(Ok(unit));
+            }
+            self.buf.extend_from_slice(&self.line_buf);
+            self.current_line = self.current_line.saturating_add(1);
+        }
     }
 }
 
@@ -212,12 +301,14 @@ impl ChunkedUtf16Reader {
 enum PathReadOutcome {
     Units(Vec<ScanUnit>),
     Utf16Chunked(ChunkedUtf16Reader),
+    TextChunked(ChunkedTextReader),
 }
 
 struct FsStreamIter {
     walker: Walk,
     pending: VecDeque<Result<ScanUnit, SourceError>>,
     active_utf16: Option<ChunkedUtf16Reader>,
+    active_text: Option<ChunkedTextReader>,
     max_file_size_bytes: u64,
     extract_containers: bool,
 }
@@ -236,6 +327,12 @@ impl Iterator for FsStreamIter {
                 }
                 self.active_utf16 = None;
             }
+            if let Some(chunker) = self.active_text.as_mut() {
+                if let Some(item) = chunker.next_chunk() {
+                    return Some(item);
+                }
+                self.active_text = None;
+            }
             let entry_res = self.walker.next()?;
             let entry = match entry_res {
                 Ok(e) => e,
@@ -253,6 +350,9 @@ impl Iterator for FsStreamIter {
                 }
                 Ok(PathReadOutcome::Utf16Chunked(chunker)) => {
                     self.active_utf16 = Some(chunker);
+                }
+                Ok(PathReadOutcome::TextChunked(chunker)) => {
+                    self.active_text = Some(chunker);
                 }
                 Err(e) => return Some(Err(e)),
             }
@@ -412,63 +512,12 @@ fn read_path_units(
         }]));
     }
 
-    // Large text file: stream line-aligned chunks from the beginning so line numbers stay exact
+    // Large text file: stream line-aligned chunks lazily so peak RAM stays bounded by `chunk_bytes`.
     drop(file);
-    let mut reader = BufReader::new(File::open(path)?);
-    let limit = (chunk_bytes as usize).max(1024);
-    let mut out = Vec::new();
-    let mut buf = Vec::with_capacity(limit);
-    let mut chunk_start_line: u32 = 1;
-    let mut current_line: u32 = 1;
-    let mut line_buf = Vec::new();
-    let mut csv_header: Option<Vec<u8>> = None;
-
-    loop {
-        line_buf.clear();
-        let bytes_read = reader.read_until(b'\n', &mut line_buf)?;
-        if bytes_read == 0 {
-            break;
-        }
-        if current_line == 1 {
-            csv_header = extract_csv_header_if_applicable(path, &line_buf);
-        }
-        if !buf.is_empty() && buf.len() + line_buf.len() > limit {
-            out.push(ScanUnit::Text {
-                location: Location {
-                    path: path.to_path_buf(),
-                    line: Some(chunk_start_line),
-                    column: None,
-                    commit_oid: None,
-                    is_binary: false,
-                    container: None,
-                },
-                content: std::mem::take(&mut buf),
-                added_lines: None,
-                csv_header: csv_header.clone(),
-            });
-            chunk_start_line = current_line;
-        }
-        buf.extend_from_slice(&line_buf);
-        current_line = current_line.saturating_add(1);
-    }
-
-    if !buf.is_empty() {
-        out.push(ScanUnit::Text {
-            location: Location {
-                path: path.to_path_buf(),
-                line: Some(chunk_start_line),
-                column: None,
-                commit_oid: None,
-                is_binary: false,
-                container: None,
-            },
-            content: buf,
-            added_lines: None,
-            csv_header,
-        });
-    }
-
-    Ok(PathReadOutcome::Units(out))
+    Ok(PathReadOutcome::TextChunked(ChunkedTextReader::open(
+        path.to_path_buf(),
+        chunk_bytes,
+    )?))
 }
 
 pub(crate) fn is_ignored_dir_or_file(path: &Path) -> bool {
