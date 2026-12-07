@@ -409,7 +409,7 @@ fn column_title(category: &str) -> String {
 
 /// Paths and ids come from the scanned data: no control or bidi characters
 /// may reach the terminal.
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     text.chars()
         .map(|c| match c {
             c if c.is_control() => '?',
