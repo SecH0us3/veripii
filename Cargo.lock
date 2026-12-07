@@ -1952,6 +1952,7 @@ name = "veripii-sources"
 version = "0.8.1"
 dependencies = [
  "base64",
+ "brotli 9.1.5",
  "bstr",
  "bytes",
  "bzip2",
@@ -1961,6 +1962,7 @@ dependencies = [
  "hex",
  "ignore",
  "infer",
+ "lz4_flex",
  "lzma-rust2",
  "mail-parser",
  "parquet",
