@@ -121,6 +121,25 @@ jobs:
       - name: Check that the architecture pages cover the code
         run: bash scripts/check-architecture.sh
 
+  windows-unit-tests:
+    name: Windows Unit Tests
+    runs-on: windows-2025
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run Windows CLI unit tests (including write_file backup-and-restore)
+        shell: bash
+        run: cargo test --locked -p veripii-cli --bin veripii
+
   docker-lint:
     name: Dockerfile Lint (Hadolint)
     runs-on: ubuntu-26.04
