@@ -26,6 +26,9 @@ impl Validator for LuhnPanValidator {
     }
 
     fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
+        if has_excessive_single_digit_groups(candidate) {
+            return ValidationStatus::Invalid;
+        }
         let digits = digits_only(candidate);
         if !(13..=19).contains(&digits.len()) {
             return ValidationStatus::Invalid;
@@ -33,11 +36,41 @@ impl Validator for LuhnPanValidator {
         if !matches_card_iin(&digits) || !luhn_check(&digits) {
             return ValidationStatus::Invalid;
         }
-        if all_same_char(&digits) || SYNTHETIC_PANS.contains(&digits.as_str()) {
+        if all_same_char(&digits)
+            || is_cyclic_digit_sequence(&digits)
+            || SYNTHETIC_PANS.contains(&digits.as_str())
+        {
             return ValidationStatus::SyntheticTest;
         }
         ValidationStatus::Valid
     }
+}
+
+/// Rejects sequences of individually separated digits such as RFC bit-ruler
+/// diagrams (`0 1 2 3 4 5 6 7 8 9 ...`). Real card numbers are either ungrouped
+/// or split into multi-digit chunks (4-4-4-4, 4-6-5, 4-6-4, etc.).
+fn has_excessive_single_digit_groups(candidate: &str) -> bool {
+    let single_digit_groups = candidate
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|g| g.len() == 1)
+        .count();
+    single_digit_groups >= 4
+}
+
+/// True when every adjacent digit steps by +1 or -1 modulo 10
+/// (e.g. `4567890123456789012` or `9876543210987654`).
+fn is_cyclic_digit_sequence(digits: &str) -> bool {
+    let b = digits.as_bytes();
+    if b.len() < 2 {
+        return false;
+    }
+    let asc = b
+        .windows(2)
+        .all(|w| (w[0] - b'0' + 1) % 10 == (w[1] - b'0'));
+    let desc = b
+        .windows(2)
+        .all(|w| (w[0] - b'0' + 9) % 10 == (w[1] - b'0'));
+    asc || desc
 }
 
 fn matches_card_iin(d: &str) -> bool {
@@ -138,7 +171,10 @@ impl Validator for IbanMod97Validator {
         "iban_mod97"
     }
 
-    fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
+    fn validate(&self, candidate: &str, ctx: &ValidationContext<'_>) -> ValidationStatus {
+        if is_uuid_tail(candidate, ctx.line_bytes) {
+            return ValidationStatus::Invalid;
+        }
         let mut s = normalize_alnum(candidate);
         if s.len() < 15 {
             return ValidationStatus::Invalid;
@@ -173,6 +209,9 @@ impl Validator for IbanMod97Validator {
             return ValidationStatus::Invalid;
         }
         if !s[4..].bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return ValidationStatus::Invalid;
+        }
+        if iban_bban_digits_only(&s[..2]) && !s[4..].bytes().all(|b| b.is_ascii_digit()) {
             return ValidationStatus::Invalid;
         }
         // ISO 7064 mod 97-10
@@ -288,6 +327,85 @@ fn iban_country_length(country: &str) -> Option<usize> {
         "YE" => Some(30),
         _ => None,
     }
+}
+
+/// Countries whose ISO 13616 BBAN (positions 4..) consists strictly of ASCII digits.
+fn iban_bban_digits_only(country: &str) -> bool {
+    matches!(
+        country,
+        "AE" | "AT"
+            | "BA"
+            | "BE"
+            | "BI"
+            | "CR"
+            | "CZ"
+            | "DE"
+            | "DJ"
+            | "DK"
+            | "EE"
+            | "EG"
+            | "ES"
+            | "FI"
+            | "FO"
+            | "GL"
+            | "HR"
+            | "HU"
+            | "IL"
+            | "IS"
+            | "LT"
+            | "LY"
+            | "ME"
+            | "MN"
+            | "MR"
+            | "NO"
+            | "OM"
+            | "PL"
+            | "PT"
+            | "RS"
+            | "SD"
+            | "SE"
+            | "SI"
+            | "SK"
+            | "SO"
+            | "ST"
+            | "TL"
+            | "TN"
+            | "VA"
+            | "XK"
+            | "YE"
+    )
+}
+
+/// Rejects the `XXXX-XXXXXXXXXXXX` (4-12) tail of a standard UUID (`8-4-4-4-12`)
+/// when the preceding `8-4-4-` hex prefix is present on the same line.
+fn is_uuid_tail(candidate: &str, line_bytes: &[u8]) -> bool {
+    let b = candidate.as_bytes();
+    if b.len() != 17
+        || b[4] != b'-'
+        || !b[..4].iter().all(u8::is_ascii_hexdigit)
+        || !b[5..].iter().all(u8::is_ascii_hexdigit)
+    {
+        return false;
+    }
+    // UUID prefix before the last 4-12 segments is 19 bytes: `XXXXXXXX-XXXX-XXXX-`.
+    let mut start = 0;
+    while let Some(pos) = line_bytes[start..].windows(b.len()).position(|w| w == b) {
+        let abs = start + pos;
+        if abs >= 19 {
+            let p = &line_bytes[abs - 19..abs];
+            if p[8] == b'-'
+                && p[13] == b'-'
+                && p[18] == b'-'
+                && p[..8].iter().all(u8::is_ascii_hexdigit)
+                && p[9..13].iter().all(u8::is_ascii_hexdigit)
+                && p[14..18].iter().all(u8::is_ascii_hexdigit)
+            {
+                return true;
+            }
+        }
+        start = abs + 1;
+    }
+    false
 }
 
 pub struct UsAbaValidator;
@@ -462,6 +580,56 @@ mod tests {
         assert_eq!(
             v.validate("DE89370400440532013000", &ctx(false)),
             ValidationStatus::SyntheticTest
+        );
+    }
+
+    #[test]
+    fn iban_rejects_uuid_tail_and_non_numeric_bban_for_digit_only_countries() {
+        let v = IbanMod97Validator;
+        let line = br#"Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "App""#;
+        let line_ctx = ValidationContext {
+            line_bytes: line,
+            path: std::path::Path::new("Analyzers.sln"),
+            has_context_keyword: false,
+        };
+        // Tail of Visual Studio C# SDK project GUID accidentally passes BE mod-97.
+        assert_eq!(
+            v.validate("BE54-9A1E7A4F7556", &line_ctx),
+            ValidationStatus::Invalid
+        );
+        // Even standalone without UUID context, Belgian BBAN must be digits-only.
+        assert_eq!(
+            v.validate("BE549A1E7A4F7556", &ctx(false)),
+            ValidationStatus::Invalid
+        );
+        // Valid real-format Belgian IBAN (digits-only BBAN) still passes.
+        assert_eq!(
+            v.validate("BE68539007547034", &ctx(false)),
+            ValidationStatus::Valid
+        );
+    }
+
+    #[test]
+    fn pan_rejects_single_digit_spaced_rulers_and_cyclic_sequences() {
+        let v = LuhnPanValidator;
+        // RFC bit-ruler diagram (`0 1 2 3 4 5 6 7 8 9 ...`) in Http3FrameReader.cs.
+        assert_eq!(
+            v.validate("4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2", &ctx(false)),
+            ValidationStatus::Invalid
+        );
+        // Same cyclic ascending sequence without spaces is synthetic.
+        assert_eq!(
+            v.validate("4567890123456789012", &ctx(false)),
+            ValidationStatus::SyntheticTest
+        );
+        // Normal grouped and ungrouped PANs still validate.
+        assert_eq!(
+            v.validate("4532 0151 1283 0366", &ctx(false)),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            v.validate("4532-0151-1283-0366", &ctx(false)),
+            ValidationStatus::Valid
         );
     }
 

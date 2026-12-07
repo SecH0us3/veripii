@@ -80,6 +80,7 @@ impl ProgressSink for TtyProgressSink {
             ProgressEvent::UnitScanned {
                 current_path,
                 bytes_delta,
+                progress_label,
             } => {
                 st.units_scanned += 1;
                 st.bytes_scanned += bytes_delta;
@@ -103,7 +104,19 @@ impl ProgressSink for TtyProgressSink {
                     )
                 };
                 self.bar.set_prefix(counters);
-                let head = format!("{pass} units={} ({mb:.2} MB) | ", st.units_scanned);
+                let head = match progress_label
+                    .as_deref()
+                    .map(clean)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(label) => {
+                        format!(
+                            "{pass} {label} | units={} ({mb:.2} MB) | ",
+                            st.units_scanned
+                        )
+                    }
+                    None => format!("{pass} units={} ({mb:.2} MB) | ", st.units_scanned),
+                };
                 let columns = usize::from(console::Term::stderr().size().1);
                 self.bar.set_message(scanned_line(&head, &path, columns));
             }
@@ -172,7 +185,11 @@ impl ProgressSink for CiLineProgressSink {
                 eprintln!("{prefix} Deterministic scan started (source={source_name})");
                 st.last_print = Some(Instant::now());
             }
-            ProgressEvent::UnitScanned { bytes_delta, .. } => {
+            ProgressEvent::UnitScanned {
+                bytes_delta,
+                progress_label,
+                ..
+            } => {
                 st.units_scanned += 1;
                 st.bytes_scanned += bytes_delta;
                 let should_print = st
@@ -180,12 +197,24 @@ impl ProgressSink for CiLineProgressSink {
                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
                 if should_print {
                     let mb = st.bytes_scanned as f64 / (1024.0 * 1024.0);
-                    eprintln!(
-                        "[Pass 1/2] Progress: units={} ({:.2} MB) | {}",
-                        st.units_scanned,
-                        mb,
-                        st.format_categories()
-                    );
+                    match progress_label
+                        .as_deref()
+                        .map(clean)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(label) => eprintln!(
+                            "[Pass 1/2] Progress: {label} | units={} ({:.2} MB) | {}",
+                            st.units_scanned,
+                            mb,
+                            st.format_categories()
+                        ),
+                        None => eprintln!(
+                            "[Pass 1/2] Progress: units={} ({:.2} MB) | {}",
+                            st.units_scanned,
+                            mb,
+                            st.format_categories()
+                        ),
+                    }
                     st.last_print = Some(Instant::now());
                 }
             }
@@ -251,6 +280,7 @@ mod tests {
         sink.emit(ProgressEvent::UnitScanned {
             current_path: "dir/a\nb.csv".into(),
             bytes_delta: 0,
+            progress_label: None,
         });
         assert_eq!(
             sink.bar.message(),
@@ -258,5 +288,19 @@ mod tests {
         );
         assert_eq!(sink.bar.prefix(), "BLOCK: 0 | none");
         assert!(ProgressStyle::with_template(TTY_TEMPLATE).is_ok());
+    }
+
+    #[test]
+    fn progress_label_is_shown_before_units() {
+        let sink = TtyProgressSink::new(false);
+        sink.emit(ProgressEvent::UnitScanned {
+            current_path: "src/app.cs".into(),
+            bytes_delta: 0,
+            progress_label: Some("2021-07-14".to_string()),
+        });
+        assert_eq!(
+            sink.bar.message(),
+            "[Pass 1/2] 2021-07-14 | units=1 (0.00 MB) | src/app.cs"
+        );
     }
 }

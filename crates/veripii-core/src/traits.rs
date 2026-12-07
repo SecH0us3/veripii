@@ -50,6 +50,11 @@ pub trait Source: Send + Sync {
     /// Adds what the source knows about the whole scan to the summary,
     /// after the stream has ended and before the report is written.
     fn summarize(&self, _summary: &mut ScanSummary) {}
+    /// Optional human-readable progress tag (e.g. `YYYY-MM-DD` commit date
+    /// while streaming `git-history`).
+    fn progress_label(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -121,6 +126,7 @@ pub enum ProgressEvent {
     UnitScanned {
         current_path: PathBuf,
         bytes_delta: u64,
+        progress_label: Option<String>,
     },
     FindingDetected {
         category: CategoryId,

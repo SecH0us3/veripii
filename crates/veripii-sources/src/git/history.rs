@@ -8,6 +8,7 @@ pub struct GitHistorySource {
     pub(super) repo_path: PathBuf,
     pub(super) max_file_size_bytes: u64,
     pub(super) extract_containers: bool,
+    pub(super) current_date: Arc<Mutex<Option<[u8; 10]>>>,
 }
 
 impl GitHistorySource {
@@ -16,6 +17,7 @@ impl GitHistorySource {
             repo_path: repo_path.into(),
             max_file_size_bytes: max_file_size_bytes.unwrap_or(DEFAULT_MAX_HISTORY_BLOB_BYTES),
             extract_containers: true,
+            current_date: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -41,12 +43,14 @@ impl GitHistorySource {
 }
 
 pub(super) struct GitCatFileIterator {
-    pub(super) pending_messages: std::vec::IntoIter<ScanUnit>,
+    pub(super) pending_messages: std::vec::IntoIter<(Option<[u8; 10]>, ScanUnit)>,
     pub(super) pending_units: VecDeque<ScanUnit>,
     pub(super) child: Child,
     pub(super) stdout: BufReader<ChildStdout>,
     pub(super) writer_handle: Option<JoinHandle<Result<(), std::io::Error>>>,
     pub(super) oid_to_paths: HashMap<String, Vec<PathBuf>>,
+    pub(super) oid_to_date: HashMap<String, [u8; 10]>,
+    pub(super) current_date: Arc<Mutex<Option<[u8; 10]>>>,
     pub(super) max_file_size_bytes: u64,
     pub(super) extract_containers: bool,
     pub(super) finished: bool,
@@ -65,11 +69,14 @@ impl Drop for GitCatFileIterator {
 }
 
 impl GitCatFileIterator {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn(
         repo_path: &Path,
-        message_units: Vec<ScanUnit>,
+        message_units: Vec<(Option<[u8; 10]>, ScanUnit)>,
         unique_oids: Vec<String>,
         oid_to_paths: HashMap<String, Vec<PathBuf>>,
+        oid_to_date: HashMap<String, [u8; 10]>,
+        current_date: Arc<Mutex<Option<[u8; 10]>>>,
         max_file_size_bytes: u64,
         extract_containers: bool,
     ) -> Result<Self, SourceError> {
@@ -108,10 +115,16 @@ impl GitCatFileIterator {
             stdout: BufReader::new(stdout),
             writer_handle: Some(writer_handle),
             oid_to_paths,
+            oid_to_date,
+            current_date,
             max_file_size_bytes,
             extract_containers,
             finished: false,
         })
+    }
+
+    fn set_current_date(&self, date: Option<[u8; 10]>) {
+        *self.current_date.lock().unwrap_or_else(|p| p.into_inner()) = date;
     }
 
     fn finish_child(&mut self) -> Result<(), SourceError> {
@@ -142,7 +155,8 @@ impl Iterator for GitCatFileIterator {
     type Item = Result<ScanUnit, SourceError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(msg_unit) = self.pending_messages.next() {
+        if let Some((date, msg_unit)) = self.pending_messages.next() {
+            self.set_current_date(date);
             return Some(Ok(msg_unit));
         }
         if let Some(unit) = self.pending_units.pop_front() {
@@ -202,6 +216,7 @@ impl Iterator for GitCatFileIterator {
                 }
                 continue;
             }
+            self.set_current_date(self.oid_to_date.get(&oid).copied());
 
             let mut paths = self
                 .oid_to_paths
@@ -439,37 +454,79 @@ pub(super) fn parse_raw_tag_object(
     )
 }
 
+fn parse_iso_date(bytes: &[u8]) -> Option<[u8; 10]> {
+    let trimmed = trim_ascii_whitespace(bytes);
+    if trimmed.len() != 10 {
+        return None;
+    }
+    if trimmed[4] != b'-' || trimmed[7] != b'-' {
+        return None;
+    }
+    for (i, &b) in trimmed.iter().enumerate() {
+        if i != 4 && i != 7 && !b.is_ascii_digit() {
+            return None;
+        }
+    }
+    let mut out = [0u8; 10];
+    out.copy_from_slice(trimmed);
+    Some(out)
+}
+
+fn parse_nul_commit_log_with_dates(raw: &[u8]) -> Vec<(String, Option<[u8; 10]>, Vec<u8>)> {
+    let mut commits = Vec::new();
+    let mut parts = raw.split(|&b| b == 0);
+    while let Some(oid_bytes) = parts.next() {
+        let oid = String::from_utf8_lossy(trim_ascii_whitespace(oid_bytes)).to_string();
+        if oid.is_empty() {
+            continue;
+        }
+        let date = parts.next().and_then(parse_iso_date);
+        let msg = parts.next().unwrap_or(&[]).to_vec();
+        commits.push((oid, date, msg));
+    }
+    commits
+}
+
 impl Source for GitHistorySource {
     fn name(&self) -> &'static str {
         "git-history"
     }
 
+    fn progress_label(&self) -> Option<String> {
+        let guard = self.current_date.lock().unwrap_or_else(|p| p.into_inner());
+        guard.map(|d| String::from_utf8_lossy(&d).into_owned())
+    }
+
     fn stream(
         &self,
     ) -> Result<Box<dyn Iterator<Item = Result<ScanUnit, SourceError>> + Send>, SourceError> {
+        *self.current_date.lock().unwrap_or_else(|p| p.into_inner()) = None;
         if let Ok(shallow_raw) = self.run_git(&["rev-parse", "--is-shallow-repository"])
             && String::from_utf8_lossy(&shallow_raw).trim() == "true"
         {
             eprintln!("WARNING: repository is a shallow clone; --all-history scan is incomplete");
         }
-        let mut msg_units = Vec::new();
+        let mut msg_units: Vec<(Option<[u8; 10]>, ScanUnit)> = Vec::new();
 
         // 1. Сканируем commit messages всех коммитов (разделитель NUL)
-        let log_raw = self.run_git(&["log", "--all", "--format=%H%x00%B%x00"])?;
-        for (oid, msg) in parse_nul_commit_log(&log_raw) {
+        let log_raw = self.run_git(&["log", "--all", "--format=%H%x00%cs%x00%B%x00"])?;
+        for (oid, date, msg) in parse_nul_commit_log_with_dates(&log_raw) {
             let msg_trimmed = trim_ascii_whitespace(&msg);
             if !msg_trimmed.is_empty() {
-                msg_units.push(ScanUnit::GitMessage {
-                    location: Location {
-                        path: PathBuf::from("<commit-message>"),
-                        line: None,
-                        column: None,
-                        commit_oid: Some(oid),
-                        is_binary: false,
-                        container: None,
+                msg_units.push((
+                    date,
+                    ScanUnit::GitMessage {
+                        location: Location {
+                            path: PathBuf::from("<commit-message>"),
+                            line: None,
+                            column: None,
+                            commit_oid: Some(oid),
+                            is_binary: false,
+                            container: None,
+                        },
+                        content: msg_trimmed.to_vec(),
                     },
-                    content: msg_trimmed.to_vec(),
-                });
+                ));
             }
         }
 
@@ -505,17 +562,20 @@ impl Source for GitHistorySource {
             let (target_oid, target_type, header_tag_name, body) = parse_raw_tag_object(&raw_tag);
             let name = header_tag_name.unwrap_or(display_name);
             if !body.is_empty() {
-                msg_units.push(ScanUnit::GitMessage {
-                    location: Location {
-                        path: PathBuf::from(format!("<tag-message:{name}>")),
-                        line: None,
-                        column: None,
-                        commit_oid: Some(tag_oid),
-                        is_binary: false,
-                        container: None,
+                msg_units.push((
+                    None,
+                    ScanUnit::GitMessage {
+                        location: Location {
+                            path: PathBuf::from(format!("<tag-message:{name}>")),
+                            line: None,
+                            column: None,
+                            commit_oid: Some(tag_oid),
+                            is_binary: false,
+                            container: None,
+                        },
+                        content: body.to_vec(),
                     },
-                    content: body.to_vec(),
-                });
+                ));
             }
             if target_type.as_deref() == Some("tag")
                 && let Some(next_oid) = target_oid
@@ -529,6 +589,8 @@ impl Source for GitHistorySource {
         let mut seen_oids = HashSet::new();
         let mut unique_oids = Vec::new();
         let mut oid_to_paths: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        let mut oid_to_date: HashMap<String, [u8; 10]> = HashMap::new();
+        let mut current_commit_date: Option<[u8; 10]> = None;
 
         let raw_log = self.run_git(&[
             "log",
@@ -538,13 +600,22 @@ impl Source for GitHistorySource {
             "--raw",
             "--no-abbrev",
             "--no-renames",
-            "--format=",
+            "--format=@%cs",
             "-z",
         ])?;
         let mut tokens = raw_log.split(|&b| b == 0).peekable();
         while let Some(tok) = tokens.next() {
-            let meta = tok.strip_prefix(b"\n").unwrap_or(tok);
-            let meta = meta.strip_prefix(b"\r").unwrap_or(meta);
+            let mut meta = tok;
+            while let Some(rest) = meta
+                .strip_prefix(b"\n")
+                .or_else(|| meta.strip_prefix(b"\r"))
+            {
+                meta = rest;
+            }
+            if let Some(date_bytes) = meta.strip_prefix(b"@") {
+                current_commit_date = parse_iso_date(date_bytes);
+                continue;
+            }
             if !meta.starts_with(b":") {
                 continue;
             }
@@ -573,6 +644,9 @@ impl Source for GitHistorySource {
                 entry.push(path);
             }
             if seen_oids.insert(oid_owned.clone()) {
+                if let Some(d) = current_commit_date {
+                    oid_to_date.insert(oid_owned.clone(), d);
+                }
                 unique_oids.push(oid_owned);
             }
         }
@@ -603,6 +677,8 @@ impl Source for GitHistorySource {
             msg_units,
             unique_oids,
             oid_to_paths,
+            oid_to_date,
+            Arc::clone(&self.current_date),
             self.max_file_size_bytes,
             self.extract_containers,
         )?;

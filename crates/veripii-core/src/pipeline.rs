@@ -565,6 +565,7 @@ impl ScanEngine {
                     .collect()
             };
 
+            let batch_label = source.progress_label();
             for res in results {
                 let out =
                     res.map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
@@ -577,6 +578,7 @@ impl ScanEngine {
                 progress.emit(ProgressEvent::UnitScanned {
                     current_path: out.unit_path,
                     bytes_delta: out.bytes_scanned,
+                    progress_label: batch_label.clone(),
                 });
                 for finding in out.findings {
                     if !file_caps.admit(&path, &finding) {
