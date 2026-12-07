@@ -747,7 +747,7 @@ Select the primary output format written to `stdout` via `--format <FORMAT>` (li
 
 | Format | `--format` Value | Description |
 | :--- | :--- | :--- |
-| **Human** | `human` *(default)* | Colorized terminal report with file, line, rule ID, length, BLAKE3 fingerprint, summary, and outcome |
+| **Human** | `human` *(default)* | Colorized terminal report with file, line, rule ID, length, BLAKE3 fingerprint, a heatmap in a terminal (see below), summary, and outcome |
 | **JSON Lines** | `jsonl` | Newline-delimited JSON objects (streaming-friendly for log pipelines) |
 | **JSON** | `json` | Single structured JSON document containing findings and summary |
 | **SARIF** | `sarif` | SARIF 2.1.0 for GitHub Code Scanning / IDE integration (always redacted, even with `--unsafe-unredacted`) |
@@ -755,6 +755,8 @@ Select the primary output format written to `stdout` via `--format <FORMAT>` (li
 | **HTML** | `html` | Standalone XSS-escaped HTML report |
 | **GitHub** | `github` | GitHub Actions workflow annotations (`::error` / `::warning`, capped at 10 each sorted by severity, always redacted) |
 | **GitLab Code Quality** | `gitlab-codequality` | GitLab Code Quality JSON array (`blocker` / `critical` / `minor`, deterministic `veripii/v1`-derived fingerprints, relative `/` paths, always redacted) |
+
+**Heatmap:** in a terminal the `human` report ends with a chart: findings by category (split into `HARD_BLOCK`, `BLOCK` and `WARN`, with the most frequent rules) and a file by category heatmap of the 12 files with the most findings. It counts the same findings the report lists, plus those over `--max-findings-per-file`, and holds no matched values. `--chart always` adds it to piped output, CI logs and `--report human=PATH`, `--chart never` turns it off.
 
 **Large exports:** a file with personal data on every line (a database export, a log) would list millions of findings. At most 100 findings of one rule and verdict are listed per file (`--max-findings-per-file`, `max_findings_per_file` in `veripii.toml`, `0` lists all). The rest are still counted in the summary and the exit code, and the report says how many were left out: a `Not listed` block in `human`, Markdown and HTML, `omitted_findings` and `omitted` (file, rule, verdict, count) in the JSON and JSON Lines summary, `omittedFindings` and `omitted` in the SARIF run properties. SARIF also keeps at most 25,000 results, the most severe first (`omittedResults`), the limit of GitHub code scanning. The Claude Code, Codex and Cursor hooks and the MCP server are not limited: they hide every line with a finding.
 
@@ -787,6 +789,8 @@ Options:
           Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
       --color <COLOR>
           Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --chart <CHART>
+          Heatmap of findings by category and file at the end of the human report ('auto' shows it when stdout is a terminal) [default: auto] [possible values: auto, always, never]
       --quiet
           Suppress live progress output on stderr
       --ai
@@ -870,6 +874,8 @@ Options:
           Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
       --color <COLOR>
           Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --chart <CHART>
+          Heatmap of findings by category and file at the end of the human report ('auto' shows it when stdout is a terminal) [default: auto] [possible values: auto, always, never]
       --quiet
           Suppress live progress output on stderr
       --ai
@@ -931,14 +937,16 @@ Options:
           Base Git revision/commit (default: HEAD~1)
       --color <COLOR>
           Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --chart <CHART>
+          Heatmap of findings by category and file at the end of the human report ('auto' shows it when stdout is a terminal) [default: auto] [possible values: auto, always, never]
       --head <HEAD>
           Head Git revision/commit (default: HEAD)
+      --mode <MODE>
+          Git diff scanning mode (commits, net-diff, or staged; default: commits) [possible values: commits, net-diff, staged]
       --quiet
           Suppress live progress output on stderr
       --ai
           Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
-      --mode <MODE>
-          Git diff scanning mode (commits, net-diff, or staged; default: commits) [possible values: commits, net-diff, staged]
       --all-history
           Scan all reachable commits and blobs across full Git history
       --no-ai
@@ -1001,6 +1009,8 @@ Options:
           Image this one is built on: its layers are not scanned (repeatable)
       --color <COLOR>
           Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --chart <CHART>
+          Heatmap of findings by category and file at the end of the human report ('auto' shows it when stdout is a terminal) [default: auto] [possible values: auto, always, never]
       --platform <PLATFORM>
           Platform to read from a multi-platform image, as os/arch[/variant] (default: the first)
       --quiet
@@ -1067,6 +1077,8 @@ Options:
           Image this one is built on, saved to a file or in a registry: its layers are neither downloaded nor scanned (repeatable)
       --color <COLOR>
           Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --chart <CHART>
+          Heatmap of findings by category and file at the end of the human report ('auto' shows it when stdout is a terminal) [default: auto] [possible values: auto, always, never]
       --platform <PLATFORM>
           Platform to read from a multi-platform image, as os/arch[/variant] (default: the first)
       --quiet
@@ -1134,6 +1146,8 @@ Options:
           Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
       --timeout <SECONDS>
           Give up after this many seconds (rejects the push unless --fail-open)
+      --chart <CHART>
+          Heatmap of findings by category and file at the end of the human report ('auto' shows it when stdout is a terminal) [default: auto] [possible values: auto, always, never]
       --fail-open
           Let the push through on errors or timeout (findings still reject it)
       --quiet
@@ -1197,6 +1211,8 @@ Options:
           Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
       --timeout <SECONDS>
           Give up after this many seconds (rejects the push unless --fail-open)
+      --chart <CHART>
+          Heatmap of findings by category and file at the end of the human report ('auto' shows it when stdout is a terminal) [default: auto] [possible values: auto, always, never]
       --fail-open
           Let the push through on errors or timeout (findings still reject it)
       --quiet
@@ -1263,6 +1279,8 @@ Options:
           Agent that sends the hook event on stdin [possible values: claude, codex, cursor]
       --color <COLOR>
           Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --chart <CHART>
+          Heatmap of findings by category and file at the end of the human report ('auto' shows it when stdout is a terminal) [default: auto] [possible values: auto, always, never]
       --quiet
           Suppress live progress output on stderr
       --ai
@@ -1326,12 +1344,14 @@ Options:
           Where to add the hooks: this project or your user settings [default: project] [possible values: project, user]
       --absolute-path
           Write the full path of this binary instead of `veripii`, for agents that do not see your shell's PATH (Claude Code lets every action through when it cannot find the command)
+      --chart <CHART>
+          Heatmap of findings by category and file at the end of the human report ('auto' shows it when stdout is a terminal) [default: auto] [possible values: auto, always, never]
       --quiet
           Suppress live progress output on stderr
-      --ai
-          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
       --yes
           Apply without asking
+      --ai
+          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
       --no-ai
           Force-disable heuristic verification even if enabled in veripii.toml
       --warn-exit-code
@@ -1391,6 +1411,8 @@ Options:
           Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
       --color <COLOR>
           Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --chart <CHART>
+          Heatmap of findings by category and file at the end of the human report ('auto' shows it when stdout is a terminal) [default: auto] [possible values: auto, always, never]
       --quiet
           Suppress live progress output on stderr
       --ai
@@ -1454,6 +1476,8 @@ Options:
           Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
       --root <DIR>...
           Folders whose files may be checked (one or more; repeatable). The first one's veripii.toml is used. Default: the current folder
+      --chart <CHART>
+          Heatmap of findings by category and file at the end of the human report ('auto' shows it when stdout is a terminal) [default: auto] [possible values: auto, always, never]
       --quiet
           Suppress live progress output on stderr
       --ai
@@ -1515,14 +1539,16 @@ Options:
           Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
       --scope <SCOPE>
           Where to add the server: this project or your user settings (Claude Desktop has only user settings). Default: project, user for Claude Desktop [possible values: project, user]
-      --quiet
-          Suppress live progress output on stderr
+      --chart <CHART>
+          Heatmap of findings by category and file at the end of the human report ('auto' shows it when stdout is a terminal) [default: auto] [possible values: auto, always, never]
       --root <DIR>
           Folders whose files may be checked (repeatable; required for Claude Desktop, which starts servers in the root of the disk)
-      --ai
-          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+      --quiet
+          Suppress live progress output on stderr
       --yes
           Apply without asking
+      --ai
+          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
       --no-ai
           Force-disable heuristic verification even if enabled in veripii.toml
       --warn-exit-code

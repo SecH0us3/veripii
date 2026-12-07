@@ -161,6 +161,8 @@ pub struct ReporterOptions {
     pub fail_on_skipped: bool,
     pub ai_enabled: bool,
     pub show_ai_unconfirmed: bool,
+    /// `human` only: end the report with the heatmap.
+    pub chart: bool,
 }
 
 pub trait ReporterFactory: Send + Sync {

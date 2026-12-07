@@ -43,6 +43,10 @@ pub(crate) struct GlobalOpts {
     #[arg(long, value_enum, default_value_t = CliColor::Auto, global = true)]
     pub(crate) color: CliColor,
 
+    /// Heatmap of findings by category and file at the end of the human report ('auto' shows it when stdout is a terminal)
+    #[arg(long, value_enum, default_value_t = CliChart::Auto, global = true)]
+    pub(crate) chart: CliChart,
+
     /// Suppress live progress output on stderr
     #[arg(long, global = true)]
     pub(crate) quiet: bool,
@@ -166,6 +170,13 @@ impl From<CliColor> for ColorChoice {
             CliColor::Never => ColorChoice::Never,
         }
     }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliChart {
+    Auto,
+    Always,
+    Never,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]

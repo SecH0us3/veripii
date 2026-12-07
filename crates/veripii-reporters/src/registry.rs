@@ -30,7 +30,8 @@ impl ReporterFactory for HumanReporterFactory {
                 opts.ai_enabled,
                 opts.show_ai_unconfirmed,
             )
-            .with_fail_on_skipped(opts.fail_on_skipped),
+            .with_fail_on_skipped(opts.fail_on_skipped)
+            .with_chart(opts.chart),
         )
     }
 }

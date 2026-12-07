@@ -3,6 +3,8 @@ use std::io::Write;
 use owo_colors::OwoColorize;
 use veripii_core::{Finding, ReportError, Reporter, ScanSummary, Verdict};
 
+use crate::heatmap::{Heatmap, Palette};
+
 pub struct HumanReporter<W: Write> {
     writer: W,
     use_color: bool,
@@ -12,6 +14,7 @@ pub struct HumanReporter<W: Write> {
     ai_enabled: bool,
     show_ai_unconfirmed: bool,
     findings: Vec<Finding>,
+    heatmap: Option<Heatmap>,
 }
 
 impl<W: Write> HumanReporter<W> {
@@ -36,11 +39,18 @@ impl<W: Write> HumanReporter<W> {
             ai_enabled,
             show_ai_unconfirmed,
             findings: Vec::new(),
+            heatmap: None,
         }
     }
 
     pub fn with_fail_on_skipped(mut self, fail_on_skipped: bool) -> Self {
         self.fail_on_skipped = fail_on_skipped;
+        self
+    }
+
+    /// Ends the report with a chart of findings by category and file.
+    pub fn with_chart(mut self, chart: bool) -> Self {
+        self.heatmap = chart.then(Heatmap::default);
         self
     }
 
@@ -135,6 +145,9 @@ impl<W: Write> HumanReporter<W> {
 
 impl<W: Write> Reporter for HumanReporter<W> {
     fn write_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
+        if let Some(heatmap) = &mut self.heatmap {
+            heatmap.learn(finding);
+        }
         if crate::should_display_finding(finding.verdict, self.ai_enabled, self.show_ai_unconfirmed)
         {
             self.findings.push(finding.clone());
@@ -195,6 +208,13 @@ impl<W: Write> Reporter for HumanReporter<W> {
             for line in omitted {
                 writeln!(self.writer, "  {line}")?;
             }
+        }
+        if let Some(mut heatmap) = self.heatmap.take() {
+            let (ai, unconfirmed) = (self.ai_enabled, self.show_ai_unconfirmed);
+            heatmap.collect(&buffered, summary, |verdict| {
+                crate::should_display_finding(verdict, ai, unconfirmed)
+            });
+            heatmap.render(&mut self.writer, Palette::detect(self.use_color))?;
         }
         if let Some(line) = crate::base_image_line(summary) {
             writeln!(self.writer, "base_image: {line}")?;
