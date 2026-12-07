@@ -47,6 +47,12 @@ write_outputs() {
   local findings="$2"
   local report_path="$3"
   local summary_json_path="${4:-}"
+  case "${report_path}${summary_json_path}" in
+    *$'\n'*|*$'\r'*)
+      echo "error: report paths must not contain newlines" >&2
+      exit 2
+      ;;
+  esac
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
     {
       printf 'exit_code=%s\n' "${exit_code}"
@@ -84,6 +90,10 @@ config_error() {
   write_outputs 2 "" "" ""
   exit 0
 }
+
+case "${INPUT_SARIF_FILE}" in
+  *$'\n'*|*$'\r'*) config_error "'sarif-file' must be a single line." ;;
+esac
 
 # Arguments after the script name replace the scan command (used by tests and
 # verify-release.yml). Otherwise the Action scans the image named by the `image`
@@ -193,14 +203,16 @@ parse_findings_count() {
       ;;
     json)
       awk '
-        /"hard_blocks":[[:space:]]*[0-9]+/ {
-          line = $0; gsub(/[^0-9]/, "", line); hb = line
-        }
-        /"blocks":[[:space:]]*[0-9]+/ {
-          line = $0; gsub(/[^0-9]/, "", line); b = line
-        }
-        /"warns":[[:space:]]*[0-9]+/ {
-          line = $0; gsub(/[^0-9]/, "", line); w = line
+        {
+          if (match($0, /"hard_blocks":[[:space:]]*[0-9]+/)) {
+            s = substr($0, RSTART, RLENGTH); gsub(/[^0-9]/, "", s); hb = s
+          }
+          if (match($0, /"blocks":[[:space:]]*[0-9]+/)) {
+            s = substr($0, RSTART, RLENGTH); gsub(/[^0-9]/, "", s); b = s
+          }
+          if (match($0, /"warns":[[:space:]]*[0-9]+/)) {
+            s = substr($0, RSTART, RLENGTH); gsub(/[^0-9]/, "", s); w = s
+          }
         }
         END { if (hb != "" && b != "" && w != "") print hb + b + w }
       ' "${file}"

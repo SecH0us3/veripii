@@ -1644,4 +1644,30 @@ S_VER="$("${PYTHON_BIN}" -I -c 'import json,sys; print(json.load(open(sys.argv[1
 [ "${F_TAG}" = "v${S_VER}" ] || fail "Formula (${F_TAG}) and Scoop manifest (v${S_VER}) must point to the same release"
 pass "committed Homebrew formula and Scoop manifest point to the same release"
 
+# Compact single-line JSON findings count and newline rejection in report paths.
+COMPACT_BIN="${WORK}/fake-veripii-compact"
+cat > "${COMPACT_BIN}" <<'EOF'
+#!/usr/bin/env bash
+printf '{"summary":{"hard_blocks":1,"blocks":2,"warns":3,"ignored":99}}\n'
+exit 1
+EOF
+chmod +x "${COMPACT_BIN}"
+GH_COMPACT="${WORK}/gh_compact.out"
+: > "${GH_COMPACT}"
+VERIPII_BIN="${COMPACT_BIN}" \
+  INPUT_FORMAT="json" \
+  GITHUB_OUTPUT="${GH_COMPACT}" \
+  "${SCAN_WRAPPER}" scan fs "${WORK}" >/dev/null 2>&1 || true
+[ "$(awk -F= '$1=="findings"{print $2}' "${GH_COMPACT}")" = "6" ] || fail "compact json findings count must be 6, got $(cat "${GH_COMPACT}")"
+GH_NL="${WORK}/gh_nl.out"
+: > "${GH_NL}"
+VERIPII_BIN="${COMPACT_BIN}" \
+  INPUT_FORMAT="sarif" \
+  INPUT_SARIF_FILE=$'bad\npath.sarif' \
+  GITHUB_OUTPUT="${GH_NL}" \
+  "${SCAN_WRAPPER}" scan fs "${WORK}" >/dev/null 2>&1 || true
+[ "$(awk -F= '$1=="exit_code"{print $2}' "${GH_NL}")" = "2" ] || fail "multiline INPUT_SARIF_FILE must report exit_code=2, got $(cat "${GH_NL}")"
+[ -z "$(awk -F= '$1=="report_path"{print $2}' "${GH_NL}")" ] || fail "multiline INPUT_SARIF_FILE must leave report_path empty"
+pass "scan wrapper: compact JSON count and multiline report path rejection"
+
 echo "All ${PASS} action script tests passed."
