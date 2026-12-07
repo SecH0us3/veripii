@@ -79,27 +79,43 @@ fn codex_post_tool(scanner: &Scanner, cwd: &Path, event: &Value) -> Result<Optio
         return Ok(None);
     };
     let name = output_name(cwd, event);
-    let mut changed = false;
-    map_values(response, &mut |text| {
-        let replaced = redact(scanner, text, &name);
-        changed |= replaced.is_some();
-        replaced
-    });
-    if !changed {
-        return Ok(None);
-    }
     let mut strings = Vec::new();
     collect_text(response, &mut strings);
-    let scan = scanner.scan(strings.join("\n").as_bytes(), &name)?;
-    let why = if scan.found.is_empty() {
-        "it could not be checked".to_string()
-    } else {
-        format!("it contains personal or card data: {}", scan.describe())
+    if strings.is_empty() {
+        return Ok(None);
+    }
+    let block_for = |scan: &crate::scanner::Scan| -> Option<Value> {
+        if scan.found.is_empty() && scan.skipped.is_empty() {
+            return None;
+        }
+        let why = if scan.found.is_empty() {
+            "it could not be checked".to_string()
+        } else {
+            format!("it contains personal or card data: {}", scan.describe())
+        };
+        Some(json!({
+            "decision": "block",
+            "reason": format!("veripii: the output was hidden because {why}"),
+        }))
     };
-    Ok(Some(json!({
-        "decision": "block",
-        "reason": format!("veripii: the output was hidden because {why}"),
-    })))
+    // Scan each string on its own so CSV header and file magic detection apply per field.
+    for text in &strings {
+        if text.is_empty() {
+            continue;
+        }
+        let scan = scanner.scan(text.as_bytes(), &name)?;
+        if let Some(answer) = block_for(&scan) {
+            return Ok(Some(answer));
+        }
+    }
+    if strings.len() > 1 {
+        let joined = strings.join("\n");
+        let scan = scanner.scan(joined.as_bytes(), &name)?;
+        if let Some(answer) = block_for(&scan) {
+            return Ok(Some(answer));
+        }
+    }
+    Ok(None)
 }
 
 /// A file name for output read from a file, so table rules apply.
@@ -380,5 +396,24 @@ mod tests {
             cmd.push_str(&name);
         }
         assert!(command_files(dir.path(), dir.path(), &cmd).is_err());
+    }
+
+    #[test]
+    fn codex_post_tool_preserves_per_field_csv_header_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = Scanner::new(dir.path(), None).unwrap();
+        // A multi-field response where a metadata string precedes a CSV table field.
+        // Without per-field scanning, "ok\n" becomes line 1 and breaks CSV header detection.
+        let event = json!({
+            "tool_input": {"file_path": "users.csv"},
+            "tool_response": {
+                "a_status": "ok",
+                "b_content": "username,income,marital_status,ethnicity,employer\nu1,90000,married,x,Acme\nu2,80000,single,y,Beta\nu3,70000,single,z,Gamma\n"
+            }
+        });
+        let answer = codex_post_tool(&scanner, dir.path(), &event)
+            .unwrap()
+            .expect("CSV header in second field must trigger block");
+        assert_eq!(answer["decision"], "block");
     }
 }
