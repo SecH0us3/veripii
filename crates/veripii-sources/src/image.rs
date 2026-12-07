@@ -30,6 +30,10 @@ use crate::container::{expand, is_container, join};
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 /// Files scanned in one image, all layers together.
 const MAX_FILES: usize = 1_000_000;
+/// Maximum non-whiteout tar entries recorded per layer during the fate-listing
+/// pass. Whiteouts and opaque markers are always recorded past this cap so
+/// deleted files in earlier layers are still marked `(deleted)`.
+const MAX_LAYER_LIST_ENTRIES: usize = 1_000_000;
 /// Manifests, indexes and settings are small JSON files.
 const MAX_JSON_BYTES: u64 = 16 * 1024 * 1024;
 /// Units waiting for the scanner.
@@ -132,6 +136,7 @@ impl Source for ImageSource {
             base,
             extract_containers: self.extract_containers,
             files: 0,
+            max_layer_list_entries: MAX_LAYER_LIST_ENTRIES,
         };
         let (sender, receiver) = sync_channel(QUEUE);
         std::thread::Builder::new()
@@ -798,6 +803,7 @@ struct Reader {
     base: HashSet<String>,
     extract_containers: bool,
     files: usize,
+    max_layer_list_entries: usize,
 }
 
 type Sender = SyncSender<Result<ScanUnit, SourceError>>;
@@ -865,14 +871,22 @@ impl Reader {
         let mut changes = Vec::with_capacity(image.layers.len());
         for (i, layer) in image.layers.iter().enumerate() {
             let listed = if from_base[i] {
-                Ok(Vec::new())
+                Ok((Vec::new(), false))
             } else if broken[i] {
                 Err("corrupt")
             } else {
                 self.changes(layer)
             };
             match listed {
-                Ok(list) => changes.push(list),
+                Ok((list, list_capped)) => {
+                    if list_capped {
+                        let address = join(&self.top, &format!("{prefix}{}", layer.short));
+                        if out.send(Ok(self.skip(address, "limit_entries"))).is_err() {
+                            return false;
+                        }
+                    }
+                    changes.push(list);
+                }
                 Err(reason) => {
                     if !broken[i] {
                         broken[i] = true;
@@ -957,19 +971,33 @@ impl Reader {
     }
 
     /// The entries of a layer, without their content.
-    fn changes(&self, layer: &Layer) -> Result<Vec<(Change, bool)>, &'static str> {
+    /// Returns the collected entries plus whether non-whiteout entries exceeded
+    /// `max_layer_list_entries`. Whiteouts and opaque markers are always kept
+    /// past the cap so deleted files in earlier layers are still marked `(deleted)`.
+    #[allow(clippy::type_complexity)]
+    fn changes(&self, layer: &Layer) -> Result<(Vec<(Change, bool)>, bool), &'static str> {
         let raw = self.store.reader(&layer.name).map_err(|_| "corrupt")?;
         let mut archive = tar::Archive::new(unpack(raw)?);
         let mut list = Vec::new();
+        let mut non_whiteout = 0usize;
+        let mut capped = false;
         for entry in archive.entries().map_err(|_| "corrupt")? {
             let entry = entry.map_err(|_| "corrupt")?;
             let path = clean(&String::from_utf8_lossy(&entry.path_bytes()));
             let entry_type = entry.header().entry_type();
-            if let Some(change) = change_of(&path, entry_type) {
+            let Some(change) = change_of(&path, entry_type) else {
+                continue;
+            };
+            if matches!(change, Change::Whiteout(_) | Change::Opaque(_)) {
                 list.push((change, entry_type.is_file()));
+            } else if non_whiteout < self.max_layer_list_entries {
+                non_whiteout += 1;
+                list.push((change, entry_type.is_file()));
+            } else {
+                capped = true;
             }
         }
-        Ok(list)
+        Ok((list, capped))
     }
 
     /// Scans the files of one layer. False when the scanner stopped.
@@ -1250,6 +1278,7 @@ mod tests {
             extract_containers: true,
             several: false,
             files: 0,
+            max_layer_list_entries: super::MAX_LAYER_LIST_ENTRIES,
         };
         let eml = b"From: a@example.com\r\nSubject: Hi\r\n\r\nBody text\r\n";
         let units = reader.file(
@@ -1282,6 +1311,7 @@ mod tests {
             extract_containers: true,
             several: false,
             files: 0,
+            max_layer_list_entries: super::MAX_LAYER_LIST_ENTRIES,
         };
         let image = super::Image {
             label: "win".to_string(),
@@ -1306,5 +1336,212 @@ mod tests {
         assert!(units.iter().any(
             |u| matches!(u, ScanUnit::Skipped { reason, .. } if reason == "nondistributable")
         ));
+    }
+
+    fn write_gz_layer(path: &std::path::Path, entries: &[(&str, &[u8])]) {
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            for &(name, data) in entries {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                builder
+                    .append_data(&mut hdr, name, std::io::Cursor::new(data))
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &tar_buf).unwrap();
+        std::fs::write(path, gz.finish().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn layer_entry_list_limit_keeps_scanning_layer_and_later_layers() {
+        use std::collections::HashSet;
+        use std::path::PathBuf;
+        use veripii_core::ScanUnit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        write_gz_layer(
+            &root.join("layer1.tar.gz"),
+            &[
+                ("a.txt", b"first@example.com\n"),
+                ("b.txt", b"ok\n"),
+                ("c.txt", b"ok\n"),
+                ("d.txt", b"ok\n"),
+            ],
+        );
+        write_gz_layer(
+            &root.join("layer2.tar.gz"),
+            &[("e.txt", b"second@example.com\n")],
+        );
+
+        let mut reader = super::Reader {
+            store: super::Store::Dir(root),
+            top: PathBuf::from("img.tar"),
+            base: HashSet::new(),
+            extract_containers: true,
+            several: false,
+            files: 0,
+            max_layer_list_entries: 2,
+        };
+        let image = super::Image {
+            label: "app".to_string(),
+            config: serde_json::json!({}),
+            layers: vec![
+                super::Layer {
+                    name: "layer1.tar.gz".to_string(),
+                    digest: None,
+                    diff_id: None,
+                    foreign: false,
+                    short: "layer1".to_string(),
+                },
+                super::Layer {
+                    name: "layer2.tar.gz".to_string(),
+                    digest: None,
+                    diff_id: None,
+                    foreign: false,
+                    short: "layer2".to_string(),
+                },
+            ],
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(32);
+        assert!(reader.image(&image, &tx));
+        drop(tx);
+        let units: Vec<_> = rx.into_iter().map(|r| r.unwrap()).collect();
+        assert!(units.iter().any(|u| matches!(
+            u,
+            ScanUnit::Text { content, .. } if String::from_utf8_lossy(content).contains("first@example.com")
+        )));
+        assert!(units.iter().any(|u| matches!(
+            u,
+            ScanUnit::Text { content, .. } if String::from_utf8_lossy(content).contains("second@example.com")
+        )));
+        assert!(
+            units.iter().any(
+                |u| matches!(u, ScanUnit::Skipped { reason, .. } if reason == "limit_entries")
+            )
+        );
+    }
+
+    #[test]
+    fn skipped_binary_does_not_block_later_env_file_in_same_layer() {
+        use std::collections::HashSet;
+        use std::path::PathBuf;
+        use veripii_core::ScanUnit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let big_bin = vec![0u8; 64 * 1024];
+        write_gz_layer(
+            &root.join("layer1.tar.gz"),
+            &[
+                ("model.bin", &big_bin),
+                ("app/.env", b"USER_EMAIL=ops@example.com\n"),
+            ],
+        );
+
+        let mut reader = super::Reader {
+            store: super::Store::Dir(root),
+            top: PathBuf::from("img.tar"),
+            base: HashSet::new(),
+            extract_containers: true,
+            several: false,
+            files: 0,
+            max_layer_list_entries: super::MAX_LAYER_LIST_ENTRIES,
+        };
+        let image = super::Image {
+            label: "app".to_string(),
+            config: serde_json::json!({}),
+            layers: vec![super::Layer {
+                name: "layer1.tar.gz".to_string(),
+                digest: None,
+                diff_id: None,
+                foreign: false,
+                short: "layer1".to_string(),
+            }],
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(32);
+        assert!(reader.image(&image, &tx));
+        drop(tx);
+        let units: Vec<_> = rx.into_iter().map(|r| r.unwrap()).collect();
+        assert!(units.iter().any(|u| matches!(
+            u,
+            ScanUnit::Text { content, .. } if String::from_utf8_lossy(content).contains("ops@example.com")
+        )));
+    }
+
+    #[test]
+    fn layer_entry_list_limit_keeps_collecting_whiteouts_past_cap() {
+        use std::collections::HashSet;
+        use std::path::PathBuf;
+        use veripii_core::ScanUnit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        write_gz_layer(
+            &root.join("layer1.tar.gz"),
+            &[("secret.txt", b"secret@example.com\n")],
+        );
+        write_gz_layer(
+            &root.join("layer2.tar.gz"),
+            &[
+                ("a.txt", b"ok\n"),
+                ("b.txt", b"ok\n"),
+                ("c.txt", b"ok\n"),
+                (".wh.secret.txt", b""),
+            ],
+        );
+
+        let mut reader = super::Reader {
+            store: super::Store::Dir(root),
+            top: PathBuf::from("img.tar"),
+            base: HashSet::new(),
+            extract_containers: true,
+            several: false,
+            files: 0,
+            max_layer_list_entries: 2,
+        };
+        let image = super::Image {
+            label: "app".to_string(),
+            config: serde_json::json!({}),
+            layers: vec![
+                super::Layer {
+                    name: "layer1.tar.gz".to_string(),
+                    digest: None,
+                    diff_id: None,
+                    foreign: false,
+                    short: "layer1".to_string(),
+                },
+                super::Layer {
+                    name: "layer2.tar.gz".to_string(),
+                    digest: None,
+                    diff_id: None,
+                    foreign: false,
+                    short: "layer2".to_string(),
+                },
+            ],
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(32);
+        assert!(reader.image(&image, &tx));
+        drop(tx);
+        let units: Vec<_> = rx.into_iter().map(|r| r.unwrap()).collect();
+        assert!(
+            units.iter().any(|u| matches!(
+                u,
+                ScanUnit::Text { location, .. }
+                    if location.path.to_string_lossy().ends_with("secret.txt (deleted)")
+            )),
+            "whiteout past the entry-listing cap must still mark earlier file as (deleted)"
+        );
+        assert!(
+            units.iter().any(
+                |u| matches!(u, ScanUnit::Skipped { reason, .. } if reason == "limit_entries")
+            )
+        );
     }
 }
