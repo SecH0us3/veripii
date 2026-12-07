@@ -138,7 +138,10 @@ impl Validator for IbanMod97Validator {
         "iban_mod97"
     }
 
-    fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
+    fn validate(&self, candidate: &str, ctx: &ValidationContext<'_>) -> ValidationStatus {
+        if is_uuid_tail(candidate, ctx.line_bytes) {
+            return ValidationStatus::Invalid;
+        }
         let mut s = normalize_alnum(candidate);
         if s.len() < 15 {
             return ValidationStatus::Invalid;
@@ -173,6 +176,9 @@ impl Validator for IbanMod97Validator {
             return ValidationStatus::Invalid;
         }
         if !s[4..].bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return ValidationStatus::Invalid;
+        }
+        if iban_bban_digits_only(&s[..2]) && !s[4..].bytes().all(|b| b.is_ascii_digit()) {
             return ValidationStatus::Invalid;
         }
         // ISO 7064 mod 97-10
@@ -288,6 +294,85 @@ fn iban_country_length(country: &str) -> Option<usize> {
         "YE" => Some(30),
         _ => None,
     }
+}
+
+/// Countries whose ISO 13616 BBAN (positions 4..) consists strictly of ASCII digits.
+fn iban_bban_digits_only(country: &str) -> bool {
+    matches!(
+        country,
+        "AE" | "AT"
+            | "BA"
+            | "BE"
+            | "BI"
+            | "CR"
+            | "CZ"
+            | "DE"
+            | "DJ"
+            | "DK"
+            | "EE"
+            | "EG"
+            | "ES"
+            | "FI"
+            | "FO"
+            | "GL"
+            | "HR"
+            | "HU"
+            | "IL"
+            | "IS"
+            | "LT"
+            | "LY"
+            | "ME"
+            | "MN"
+            | "MR"
+            | "NO"
+            | "OM"
+            | "PL"
+            | "PT"
+            | "RS"
+            | "SD"
+            | "SE"
+            | "SI"
+            | "SK"
+            | "SO"
+            | "ST"
+            | "TL"
+            | "TN"
+            | "VA"
+            | "XK"
+            | "YE"
+    )
+}
+
+/// Rejects the `XXXX-XXXXXXXXXXXX` (4-12) tail of a standard UUID (`8-4-4-4-12`)
+/// when the preceding `8-4-4-` hex prefix is present on the same line.
+fn is_uuid_tail(candidate: &str, line_bytes: &[u8]) -> bool {
+    let b = candidate.as_bytes();
+    if b.len() != 17
+        || b[4] != b'-'
+        || !b[..4].iter().all(u8::is_ascii_hexdigit)
+        || !b[5..].iter().all(u8::is_ascii_hexdigit)
+    {
+        return false;
+    }
+    // UUID prefix before the last 4-12 segments is 19 bytes: `XXXXXXXX-XXXX-XXXX-`.
+    let mut start = 0;
+    while let Some(pos) = line_bytes[start..].windows(b.len()).position(|w| w == b) {
+        let abs = start + pos;
+        if abs >= 19 {
+            let p = &line_bytes[abs - 19..abs];
+            if p[8] == b'-'
+                && p[13] == b'-'
+                && p[18] == b'-'
+                && p[..8].iter().all(u8::is_ascii_hexdigit)
+                && p[9..13].iter().all(u8::is_ascii_hexdigit)
+                && p[14..18].iter().all(u8::is_ascii_hexdigit)
+            {
+                return true;
+            }
+        }
+        start = abs + 1;
+    }
+    false
 }
 
 pub struct UsAbaValidator;
@@ -462,6 +547,32 @@ mod tests {
         assert_eq!(
             v.validate("DE89370400440532013000", &ctx(false)),
             ValidationStatus::SyntheticTest
+        );
+    }
+
+    #[test]
+    fn iban_rejects_uuid_tail_and_non_numeric_bban_for_digit_only_countries() {
+        let v = IbanMod97Validator;
+        let line = br#"Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "App""#;
+        let line_ctx = ValidationContext {
+            line_bytes: line,
+            path: std::path::Path::new("Analyzers.sln"),
+            has_context_keyword: false,
+        };
+        // Tail of Visual Studio C# SDK project GUID accidentally passes BE mod-97.
+        assert_eq!(
+            v.validate("BE54-9A1E7A4F7556", &line_ctx),
+            ValidationStatus::Invalid
+        );
+        // Even standalone without UUID context, Belgian BBAN must be digits-only.
+        assert_eq!(
+            v.validate("BE549A1E7A4F7556", &ctx(false)),
+            ValidationStatus::Invalid
+        );
+        // Valid real-format Belgian IBAN (digits-only BBAN) still passes.
+        assert_eq!(
+            v.validate("BE68539007547034", &ctx(false)),
+            ValidationStatus::Valid
         );
     }
 
