@@ -289,8 +289,13 @@ pub(crate) fn mentioned_files(cwd: &Path, prompt: &str) -> Vec<PathBuf> {
             }
         }
     }
-    files.dedup();
+    dedup_paths(&mut files);
     files
+}
+
+fn dedup_paths(files: &mut Vec<PathBuf>) {
+    let mut seen = std::collections::HashSet::with_capacity(files.len());
+    files.retain(|p| seen.insert(p.clone()));
 }
 
 /// Every string and number: data can arrive unquoted, for example `{"card": 4532...}`.
@@ -427,7 +432,7 @@ pub(crate) fn check_prompt(
     }
     let mut files = mentioned_files(cwd, prompt);
     files.extend(attached.iter().cloned());
-    files.dedup();
+    dedup_paths(&mut files);
     let mut warnings = Vec::new();
     for file in files {
         match check_file(scanner, cwd, &file)? {
@@ -832,8 +837,13 @@ fn try_install(agent: Agent, user_scope: bool, absolute: bool, yes: bool) -> Res
     };
     let added = add_hooks(agent, &mut settings, &command)?;
     if !absolute && !on_path("veripii") {
+        let agent_name = match agent {
+            Agent::Claude => "Claude Code",
+            Agent::Codex => "Codex",
+            Agent::Cursor => "Cursor",
+        };
         eprintln!(
-            "WARNING: `veripii` is not on PATH here. Claude Code lets every action \
+            "WARNING: `veripii` is not on PATH here. {agent_name} may let actions \
              through when it cannot find the hook command. Run this again with \
              --absolute-path to write the full path of this binary."
         );
@@ -985,5 +995,16 @@ mod tests {
             settings["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"],
             "block"
         );
+    }
+
+    #[test]
+    fn mentioned_files_deduplicates_non_adjacent_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "1").unwrap();
+        std::fs::write(&b, "2").unwrap();
+        let files = super::mentioned_files(dir.path(), "check @a.txt and @b.txt then @a.txt");
+        assert_eq!(files, vec![a, b]);
     }
 }
