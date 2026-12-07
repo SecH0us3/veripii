@@ -365,17 +365,20 @@ fn hash(mut reader: impl Read) -> Option<String> {
     }
 }
 
-/// A path inside a tar without `./`, a leading or trailing `/`.
+/// A normalized relative path inside a tar without `.`, `..`, empty segments,
+/// or leading/trailing `/`.
 fn clean(name: &str) -> String {
-    let mut name = name;
-    loop {
-        let trimmed = name.trim_start_matches("./").trim_start_matches('/');
-        if trimmed == name {
-            break;
+    let mut parts = Vec::new();
+    for part in name.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
         }
-        name = trimmed;
     }
-    name.trim_end_matches('/').to_string()
+    parts.join("/")
 }
 
 struct Layer {
@@ -1098,6 +1101,20 @@ fn fates(layers: &[Vec<(Change, bool)>]) -> Vec<HashMap<String, Fate>> {
                 out[i].insert(path.clone(), *fate);
             }
         }
+        // Apply whiteouts before creations so same-layer files take precedence
+        // over same-layer whiteouts regardless of tar entry order (OCI spec).
+        for (change, _) in changes {
+            match change {
+                Change::Whiteout(path) => {
+                    exact.insert(path, (i, Fate::Deleted));
+                    below.insert(path, (i, Fate::Deleted));
+                }
+                Change::Opaque(path) => {
+                    below.insert(path, (i, Fate::Deleted));
+                }
+                Change::Dir(_) | Change::Other(_) => {}
+            }
+        }
         for (change, _) in changes {
             match change {
                 Change::Dir(path) => {
@@ -1107,13 +1124,7 @@ fn fates(layers: &[Vec<(Change, bool)>]) -> Vec<HashMap<String, Fate>> {
                     exact.insert(path, (i, Fate::Replaced));
                     below.insert(path, (i, Fate::Deleted));
                 }
-                Change::Whiteout(path) => {
-                    exact.insert(path, (i, Fate::Deleted));
-                    below.insert(path, (i, Fate::Deleted));
-                }
-                Change::Opaque(path) => {
-                    below.insert(path, (i, Fate::Deleted));
-                }
+                Change::Whiteout(_) | Change::Opaque(_) => {}
             }
         }
     }
@@ -1128,7 +1139,24 @@ mod tests {
     fn paths_are_cleaned() {
         assert_eq!(clean("./etc/app.conf"), "etc/app.conf");
         assert_eq!(clean("/./etc/"), "etc");
-        assert_eq!(clean("."), ".");
+        assert_eq!(clean("etc/./a/../app.conf"), "etc/app.conf");
+        assert_eq!(clean("."), "");
+    }
+
+    #[test]
+    fn same_layer_file_takes_precedence_over_same_layer_whiteout() {
+        use super::{Change, Fate, fates};
+        let layer0 = vec![(Change::Other("etc/app.conf".to_string()), true)];
+        // File appears before whiteout in tar order in layer 1.
+        let layer1 = vec![
+            (Change::Other("etc/app.conf".to_string()), true),
+            (Change::Whiteout("etc/app.conf".to_string()), false),
+        ];
+        let result = fates(&[layer0, layer1]);
+        assert!(matches!(
+            result[0].get("etc/app.conf"),
+            Some(Fate::Replaced)
+        ));
     }
 
     #[test]
