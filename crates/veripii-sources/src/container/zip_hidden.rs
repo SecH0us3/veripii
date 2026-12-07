@@ -378,6 +378,9 @@ mod tests {
             bytes_left: 4,
             entries_left: 10,
             exhausted: false,
+            attachment_entries_left: 10,
+            attachment_exhausted: false,
+            in_attachment: false,
             units: Vec::new(),
         };
         walker.zip_hidden(&mut archive, Path::new("c.zip"), &bytes, 0);
