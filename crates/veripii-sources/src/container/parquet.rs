@@ -145,7 +145,7 @@ impl Thrift<'_> {
             let kind = head & 0x0f;
             id = match head >> 4 {
                 0 => self.zigzag()?,
-                delta => id + i64::from(delta),
+                delta => id.checked_add(i64::from(delta)).ok_or("corrupt")?,
             };
             if !field(self, id, kind)? {
                 self.skip(kind, depth, true)?;
@@ -660,6 +660,20 @@ mod tests {
 
         let cut = [0x15, 0x00, 0x15];
         let mut reader = Thrift { bytes: &cut, at: 0 };
+        assert_eq!(reader.page_header(), Err("corrupt"));
+    }
+
+    #[test]
+    fn overflowing_thrift_field_delta_is_corrupt_not_panic() {
+        // Explicit field ID = i64::MAX (zigzag = 0xFFFF_FFFF_FFFF_FFFE, bool true kind=1),
+        // followed by delta +1 (0x11) which would overflow i64.
+        let crafted = [
+            0x01, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x11, 0x00,
+        ];
+        let mut reader = Thrift {
+            bytes: &crafted,
+            at: 0,
+        };
         assert_eq!(reader.page_header(), Err("corrupt"));
     }
 }
