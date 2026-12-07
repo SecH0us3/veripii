@@ -250,8 +250,20 @@ pub fn parse_challenge(header: &str) -> Option<Challenge> {
     }
     let mut params = Vec::new();
     while !rest.is_empty() {
-        let (key, after) = rest.split_once('=')?;
-        let key = key.trim().to_string();
+        let Some((key, after)) = rest.split_once('=') else {
+            if params.is_empty() {
+                return None;
+            }
+            break;
+        };
+        let key = key.trim();
+        if key.is_empty() || key.contains(char::is_whitespace) {
+            if params.is_empty() {
+                return None;
+            }
+            break;
+        }
+        let key = key.to_string();
         let after = after.trim_start();
         let (value, after) = if let Some(quoted) = after.strip_prefix('"') {
             let mut value = String::new();
@@ -389,5 +401,21 @@ mod tests {
             c.basic().as_str(),
             format!("Basic {}", STANDARD.encode("u:hunter2"))
         );
+    }
+
+    #[test]
+    fn parse_challenge_stops_at_second_challenge() {
+        let c1 = parse_challenge(r#"Bearer realm="https://auth.example/token",service="s", Basic"#)
+            .expect("must parse first challenge when second has no params");
+        assert_eq!(c1.scheme, "bearer");
+        assert_eq!(c1.param("realm"), Some("https://auth.example/token"));
+        assert_eq!(c1.param("service"), Some("s"));
+
+        let c2 =
+            parse_challenge(r#"Bearer realm="https://auth.example/token", Basic realm="other""#)
+                .expect("must parse first challenge when second has params");
+        assert_eq!(c2.scheme, "bearer");
+        assert_eq!(c2.param("realm"), Some("https://auth.example/token"));
+        assert_eq!(c2.params.len(), 1);
     }
 }
