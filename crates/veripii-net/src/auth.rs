@@ -174,6 +174,64 @@ fn auth_entry(entry: &Value) -> Option<Credentials> {
     })
 }
 
+enum HelperOutput {
+    Ok(Zeroizing<Vec<u8>>),
+    Failed,
+    TimedOut,
+}
+
+fn run_helper_with_timeout(
+    mut child: std::process::Child,
+    input: &[u8],
+    timeout: std::time::Duration,
+) -> HelperOutput {
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input);
+    }
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return HelperOutput::Failed;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Detached reader thread: if a grandchild keeps stdout open past the deadline,
+    // we return `TimedOut` at the deadline without blocking on `join()`.
+    std::thread::spawn(move || {
+        let mut buf = Zeroizing::new(Vec::new());
+        let _ = stdout.take(MAX_CONFIG_BYTES).read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return HelperOutput::TimedOut;
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return HelperOutput::Failed;
+            }
+        }
+    };
+    if !status.success() {
+        return HelperOutput::Failed;
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(buf) => HelperOutput::Ok(buf),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => HelperOutput::TimedOut,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => HelperOutput::Failed,
+    }
+}
+
 /// Runs `docker-credential-<helper> get`, as `docker pull` does.
 fn credential_helper(helper: &str, reference: &Reference) -> Option<Credentials> {
     // A plain name: the program is looked up on PATH, never a path.
@@ -189,23 +247,25 @@ fn credential_helper(helper: &str, reference: &Reference) -> Option<Credentials>
     } else {
         reference.registry.clone()
     };
-    let mut child = Command::new(format!("docker-credential-{helper}"))
+    let child = Command::new(format!("docker-credential-{helper}"))
         .arg("get")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(server.as_bytes());
-    }
-    let mut answer = Zeroizing::new(Vec::new());
-    if let Some(stdout) = child.stdout.take() {
-        let _ = stdout.take(MAX_CONFIG_BYTES).read_to_end(&mut answer);
-    }
-    if !child.wait().ok()?.success() {
-        return None;
-    }
+    const HELPER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    let answer = match run_helper_with_timeout(child, server.as_bytes(), HELPER_TIMEOUT) {
+        HelperOutput::Ok(buf) => buf,
+        HelperOutput::TimedOut => {
+            eprintln!(
+                "veripii: docker-credential-{helper} timed out after {}s; continuing without its credentials",
+                HELPER_TIMEOUT.as_secs()
+            );
+            return None;
+        }
+        HelperOutput::Failed => return None,
+    };
     let value: Value = serde_json::from_slice(&answer).ok()?;
     let user = value["Username"].as_str().filter(|u| !u.is_empty())?;
     let secret = value["Secret"].as_str().filter(|s| !s.is_empty())?;
@@ -417,5 +477,47 @@ mod tests {
         assert_eq!(c2.scheme, "bearer");
         assert_eq!(c2.param("realm"), Some("https://auth.example/token"));
         assert_eq!(c2.params.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_timeout_handles_closed_stdout_hang_and_grandchild_holding_stdout() {
+        let timeout = std::time::Duration::from_millis(250);
+
+        // Case 1: helper closes stdout immediately and stays alive.
+        let child1 = Command::new("sh")
+            .args(["-c", "exec 1>&-; sleep 10"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started1 = std::time::Instant::now();
+        assert!(matches!(
+            run_helper_with_timeout(child1, b"reg", timeout),
+            HelperOutput::TimedOut
+        ));
+        assert!(
+            started1.elapsed() < std::time::Duration::from_secs(2),
+            "helper that closes stdout and sleeps must time out"
+        );
+
+        // Case 2: helper exits immediately while a grandchild keeps stdout open.
+        let child2 = Command::new("sh")
+            .args(["-c", "sleep 2 & exit 0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started2 = std::time::Instant::now();
+        assert!(matches!(
+            run_helper_with_timeout(child2, b"reg", timeout),
+            HelperOutput::TimedOut
+        ));
+        assert!(
+            started2.elapsed() < std::time::Duration::from_secs(1),
+            "grandchild holding stdout open must not block past timeout"
+        );
     }
 }
