@@ -1,0 +1,29 @@
+# veripii
+
+> veripii is an offline scanner written in Rust that finds personal and payment data in files, Git history, CI and container images before it leaks. The command line redacts found values by default; the desktop app shows them.
+
+## Documentation
+
+- [User guide](https://raw.githubusercontent.com/SecH0us3/veripii/main/README.md): installation, commands, detected data types, output formats, configuration and exit codes
+- [This website as Markdown](https://veripii.secmy.app/index.md): the overview, quick start and downloads
+- [All documentation in one file](https://veripii.secmy.app/llms-full.txt): user guide, security policy and architecture pages together
+- [Entry points](https://raw.githubusercontent.com/SecH0us3/veripii/main/docs/architecture/entry-points.md): commands, Git hooks, CI templates, agent hooks and the MCP server
+- [Data safety](https://raw.githubusercontent.com/SecH0us3/veripii/main/docs/architecture/data-safety.md): how raw values are kept out of reports and logs
+
+## CI and hook templates
+
+- [GitHub Actions workflow](https://raw.githubusercontent.com/SecH0us3/veripii/main/templates/github/veripii-pr.yml): scan a pull request
+- [GitLab CI template](https://raw.githubusercontent.com/SecH0us3/veripii/main/templates/gitlab/veripii.gitlab-ci.yml): scan a merge request
+- [GitLab CI image template](https://raw.githubusercontent.com/SecH0us3/veripii/main/templates/gitlab/veripii-image.gitlab-ci.yml): scan a saved container image
+- [pre-push hook](https://raw.githubusercontent.com/SecH0us3/veripii/main/templates/hooks/pre-push): stop a push on a developer machine
+- [pre-receive hook](https://raw.githubusercontent.com/SecH0us3/veripii/main/templates/hooks/pre-receive): stop a push on a self-managed Git server
+
+## Optional
+
+- [Architecture overview](https://raw.githubusercontent.com/SecH0us3/veripii/main/docs/ARCHITECTURE.md): diagrams of the whole program
+- [Scan pipeline](https://raw.githubusercontent.com/SecH0us3/veripii/main/docs/architecture/scan-pipeline.md): the stages from input to verdict
+- [Containers and archives](https://raw.githubusercontent.com/SecH0us3/veripii/main/docs/architecture/containers.md): how files inside files are read
+- [Crates](https://raw.githubusercontent.com/SecH0us3/veripii/main/docs/architecture/crates.md): the Rust workspace
+- [Design and threat model](https://raw.githubusercontent.com/SecH0us3/veripii/main/docs/RFC-001-architecture.md): the original design document
+- [Security policy](https://raw.githubusercontent.com/SecH0us3/veripii/main/SECURITY.md): how to report a vulnerability
+- [License](https://raw.githubusercontent.com/SecH0us3/veripii/main/LICENSE): Apache License 2.0
