@@ -12,19 +12,33 @@
   <header class="top">
     <a class="brand" href="./">veri<span>pii</span></a>
     <span class="pill">100% offline</span>
-    <nav>
-      <a href="#download">Download</a>
-      <a href="https://github.com/SecH0us3/veripii#readme">Docs</a>
-      <a href="https://github.com/SecH0us3/veripii">GitHub</a>
+    <nav class="sections" aria-label="On this page">
+      <a href="#scan"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>Scan</a>
+      <a href="#offline"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4 6v6c0 5 3.5 7.8 8 9 4.5-1.2 8-4 8-9V6z"/><path d="m9 12 2 2 4-4"/></svg>Privacy</a>
+      <a href="#ci"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M6 8.5v7M8.5 6H15a3 3 0 0 1 3 3v6.5"/></svg>CI Pipelines</a>
     </nav>
+    <nav class="links">
+      <a href="#download"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg>Download</a>
+      <a href="https://github.com/SecH0us3/veripii#readme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 6c-2-1.5-4.5-2-8-2v14c3.5 0 6 .5 8 2 2-1.5 4.5-2 8-2V4c-3.5 0-6 .5-8 2zm0 0v14"/></svg>Docs</a>
+      <a href="https://github.com/SecH0us3/veripii"><!-- GitHub mark from Primer Octicons, MIT --><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656"/></svg>GitHub</a>
+    </nav>
+    <fieldset class="theme">
+      <legend>Colour theme</legend>
+      <input type="radio" name="theme" id="theme-auto" aria-label="Match system theme" checked>
+      <label for="theme-auto" title="Match system theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8m-4-4v4"/></svg></label>
+      <input type="radio" name="theme" id="theme-light" aria-label="Light theme">
+      <label for="theme-light" title="Light theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></label>
+      <input type="radio" name="theme" id="theme-dark" aria-label="Dark theme">
+      <label for="theme-dark" title="Dark theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg></label>
+    </fieldset>
   </header>
 
   <div class="layout">
     <main>
       <section class="hero">
-        <h1>Stop personal and card data <em>before it ships</em></h1>
-        <p>One binary that scans files, Git history, CI and container images. Nothing is uploaded: your data stays on your machine.</p>
-        <a class="proof" href="#offline"><b>Offline by construction.</b> No network library is compiled into the Rust binary, and CI fails if one appears.</a>
+        <h1>Stop personal and payment data <em>before it ships</em></h1>
+        <p class="lead"><span>One binary that scans files, Git&nbsp;history, CI and container images</span><span>Nothing is uploaded: your data stays on your machine</span></p>
+        <a class="proof" href="#offline"><b>Offline by construction.</b> No network library is compiled into the Rust binary, and CI fails if one appears</a>
       </section>
 
       <section class="gallery">
@@ -35,43 +49,56 @@
         <input type="radio" name="shot" id="shot-4" aria-label="Git history">
         <input type="radio" name="shot" id="shot-5" aria-label="Blocked in CI">
         <input type="radio" name="shot" id="shot-6" aria-label="In the diff">
+        <input type="radio" name="shot" id="shot-7" aria-label="AI agent">
         <div class="stage">
           <figure>
-            <a href="img/app.png"><img src="img/app.png" width="2640" height="1650" alt="Scan results in the desktop app"></a>
+            <a class="on-dark" href="img/app.png" target="_blank" rel="noopener"><img loading="lazy" src="img/app.png" width="2640" height="1650" alt="Scan results in the desktop app"></a>
+            <a class="on-light" href="img/app-light.png" target="_blank" rel="noopener"><img loading="lazy" src="img/app-light.png" width="2640" height="1650" alt="Scan results in the desktop app"></a>
             <figcaption>Scan results in the desktop app</figcaption>
           </figure>
           <figure>
-            <a href="img/finding.png"><img src="img/finding.png" width="2640" height="1650" alt="One finding: rule, file and line"></a>
+            <a class="on-dark" href="img/finding.png" target="_blank" rel="noopener"><img loading="lazy" src="img/finding.png" width="2640" height="1650" alt="One finding: rule, file and line"></a>
+            <a class="on-light" href="img/finding-light.png" target="_blank" rel="noopener"><img loading="lazy" src="img/finding-light.png" width="2640" height="1650" alt="One finding: rule, file and line"></a>
             <figcaption>One finding: rule, file and line</figcaption>
           </figure>
           <figure>
-            <a href="img/terminal.png"><img src="img/terminal.png" width="2560" height="1600" alt="A scan in the terminal"></a>
+            <a class="on-dark" href="img/terminal.png" target="_blank" rel="noopener"><img loading="lazy" src="img/terminal.png" width="2560" height="1600" alt="A scan in the terminal"></a>
+            <a class="on-light" href="img/terminal-light.png" target="_blank" rel="noopener"><img loading="lazy" src="img/terminal-light.png" width="2560" height="1600" alt="A scan in the terminal"></a>
             <figcaption>A scan in the terminal</figcaption>
           </figure>
           <figure>
-            <a href="img/history.png"><img src="img/history.png" width="2560" height="1600" alt="A file deleted from the project, still found in Git history"></a>
+            <a class="on-dark" href="img/history.png" target="_blank" rel="noopener"><img loading="lazy" src="img/history.png" width="2560" height="1600" alt="A file deleted from the project, still found in Git history"></a>
+            <a class="on-light" href="img/history-light.png" target="_blank" rel="noopener"><img loading="lazy" src="img/history-light.png" width="2560" height="1600" alt="A file deleted from the project, still found in Git history"></a>
             <figcaption>A file deleted from the project, still found in Git history</figcaption>
           </figure>
           <figure>
-            <a href="img/ci.png"><img src="img/ci.png" width="2560" height="1600" alt="A pull request check failing in GitHub Actions"></a>
+            <a class="on-dark" href="img/ci.png" target="_blank" rel="noopener"><img loading="lazy" src="img/ci.png" width="2560" height="1600" alt="A pull request check failing in GitHub Actions"></a>
+            <a class="on-light" href="img/ci-light.png" target="_blank" rel="noopener"><img loading="lazy" src="img/ci-light.png" width="2560" height="1600" alt="A pull request check failing in GitHub Actions"></a>
             <figcaption>A pull request check failing in GitHub Actions</figcaption>
           </figure>
           <figure>
-            <a href="img/diff.png"><img src="img/diff.png" width="2634" height="1804" alt="Findings marked on the changed lines of a pull request"></a>
+            <a class="on-dark" href="img/diff.png" target="_blank" rel="noopener"><img loading="lazy" src="img/diff.png" width="2560" height="1600" alt="Findings marked on the changed lines of a pull request"></a>
+            <a class="on-light" href="img/diff-light.png" target="_blank" rel="noopener"><img loading="lazy" src="img/diff-light.png" width="2560" height="1600" alt="Findings marked on the changed lines of a pull request"></a>
             <figcaption>Findings marked on the changed lines of a pull request</figcaption>
+          </figure>
+          <figure>
+            <a class="on-dark" href="img/agent.png" target="_blank" rel="noopener"><img loading="lazy" src="img/agent.png" width="2560" height="1600" alt="Claude Code stops a prompt that contains a card number"></a>
+            <a class="on-light" href="img/agent-light.png" target="_blank" rel="noopener"><img loading="lazy" src="img/agent-light.png" width="2560" height="1600" alt="Claude Code stops a prompt that contains a card number"></a>
+            <figcaption>Claude Code stops a prompt that contains a card number</figcaption>
           </figure>
         </div>
         <div class="thumbs">
-          <label for="shot-1"><img src="img/app.png" width="2640" height="1650" alt=""><span>Desktop app</span></label>
-          <label for="shot-2"><img src="img/finding.png" width="2640" height="1650" alt=""><span>Finding details</span></label>
-          <label for="shot-3"><img src="img/terminal.png" width="2560" height="1600" alt=""><span>Command line</span></label>
-          <label for="shot-4"><img src="img/history.png" width="2560" height="1600" alt=""><span>Git history</span></label>
-          <label for="shot-5"><img src="img/ci.png" width="2560" height="1600" alt=""><span>Blocked in CI</span></label>
-          <label for="shot-6"><img src="img/diff.png" width="2634" height="1804" alt=""><span>In the diff</span></label>
+          <label for="shot-1"><img class="on-dark" loading="lazy" src="img/app.png" width="2640" height="1650" alt=""><img class="on-light" loading="lazy" src="img/app-light.png" width="2640" height="1650" alt=""><span>Desktop app</span></label>
+          <label for="shot-2"><img class="on-dark" loading="lazy" src="img/finding.png" width="2640" height="1650" alt=""><img class="on-light" loading="lazy" src="img/finding-light.png" width="2640" height="1650" alt=""><span>Finding details</span></label>
+          <label for="shot-3"><img class="on-dark" loading="lazy" src="img/terminal.png" width="2560" height="1600" alt=""><img class="on-light" loading="lazy" src="img/terminal-light.png" width="2560" height="1600" alt=""><span>Command line</span></label>
+          <label for="shot-4"><img class="on-dark" loading="lazy" src="img/history.png" width="2560" height="1600" alt=""><img class="on-light" loading="lazy" src="img/history-light.png" width="2560" height="1600" alt=""><span>Git history</span></label>
+          <label for="shot-5"><img class="on-dark" loading="lazy" src="img/ci.png" width="2560" height="1600" alt=""><img class="on-light" loading="lazy" src="img/ci-light.png" width="2560" height="1600" alt=""><span>Blocked in CI</span></label>
+          <label for="shot-6"><img class="on-dark" loading="lazy" src="img/diff.png" width="2560" height="1600" alt=""><img class="on-light" loading="lazy" src="img/diff-light.png" width="2560" height="1600" alt=""><span>In the diff</span></label>
+          <label for="shot-7"><img class="on-dark" loading="lazy" src="img/agent.png" width="2560" height="1600" alt=""><img class="on-light" loading="lazy" src="img/agent-light.png" width="2560" height="1600" alt=""><span>AI agent</span></label>
         </div>
       </section>
 
-      <section>
+      <section id="scan">
         <h2>Scan</h2>
         <pre><span class="c"># a folder or a file</span>
 veripii scan fs .
@@ -88,7 +115,7 @@ veripii scan image --input app.tar
 
 <span class="c"># a pipe</span>
 cat export.csv | veripii --format sarif &gt; report.sarif</pre>
-        <p>You get the rule, file and line. The value is replaced by its length and a fingerprint.</p>
+        <p>You get the rule, file and line. The value is replaced by its length and a fingerprint</p>
         <pre><span class="w">[WARN]</span> contact.email (contact) ./customers.csv:2 [len=21, fp=6d70e9faad3c7a7c]
 <span class="w">[WARN]</span> contact.email (contact) ./customers.csv:3 [len=21, fp=a3d79044d2a259fb]
 Summary: units=1 bytes=125 hard_block=0 block=0 warn=2 ... ignored=3</pre>
@@ -98,17 +125,17 @@ Summary: units=1 bytes=125 hard_block=0 block=0 warn=2 ... ignored=3</pre>
       <section class="offline" id="offline">
         <h2>Why it cannot phone home</h2>
         <ul>
-          <li><b>No network library is compiled in.</b> The <code>veripii</code> binary is a Rust program built without any HTTP or TLS dependency.</li>
-          <li><b>Every change is checked.</b> CI <a href="https://github.com/SecH0us3/veripii/blob/main/scripts/check-no-network.sh">fails the build</a> if such a dependency appears.</li>
-          <li><b>Networking is a separate program.</b> Pulling images from a registry is done only by <code>veripii-net</code>, which you install on purpose.</li>
-          <li><b>No cloud AI.</b> The optional verifier is a heuristic scorer inside the binary.</li>
+          <li><b>No network library is compiled in.</b> The <code>veripii</code> binary is a Rust program built without any HTTP or TLS dependency</li>
+          <li><b>Every change is checked.</b> CI <a href="https://github.com/SecH0us3/veripii/blob/main/scripts/check-no-network.sh">fails the build</a> if such a dependency appears</li>
+          <li><b>Networking is a separate program.</b> Pulling images from a registry is done only by <code>veripii-net</code>, which you install on purpose</li>
+          <li><b>No cloud AI.</b> The optional verifier is a heuristic scorer inside the binary</li>
         </ul>
         <p>Do not take our word for it. Cut the network and run it:</p>
         <pre>docker run --rm --network none -v "$PWD:/work" -w /work \
   ghcr.io/sech0us3/veripii:latest scan fs .</pre>
       </section>
 
-      <section>
+      <section id="ci">
         <h2>Block it automatically</h2>
         <h3>Before a push: <code>.git/hooks/pre-push</code></h3>
         <pre>#!/bin/sh
@@ -120,9 +147,13 @@ exec veripii scan pre-push "$@"</pre>
 - uses: SecH0us3/veripii@3dd96db2a0b77adc233ad4c51097bfcb9a949340 <span class="c"># v0.10.0</span>
   with:
     format: github</pre>
+        <h3>In GitLab CI</h3>
+        <pre class="wrap">include:
+  - remote: https://raw.githubusercontent.com/SecH0us3/veripii/3dd96db2a0b77adc233ad4c51097bfcb9a949340/templates/gitlab/veripii.gitlab-ci.yml <span class="c"># v0.10.0</span></pre>
+        <p class="small">Scans merge requests. <a href="https://github.com/SecH0us3/veripii/blob/main/templates/gitlab/veripii.gitlab-ci.yml">See what the template runs</a></p>
         <h3>Before an AI agent sees it</h3>
         <pre>veripii hook install --agent claude   <span class="c"># or codex, cursor</span></pre>
-        <p class="small">Agent hooks are a safety net with <a href="https://github.com/SecH0us3/veripii#ai-agents-claude-code-codex-cursor">documented limits</a>. GitLab CI templates and an <a href="https://github.com/SecH0us3/veripii#mcp-server">MCP server</a> are included too.</p>
+        <p class="small">Agent hooks are a safety net with <a href="https://github.com/SecH0us3/veripii#ai-agents-claude-code-codex-cursor">documented limits</a>. An <a href="https://github.com/SecH0us3/veripii#mcp-server">MCP server</a> is included too</p>
       </section>
     </main>
 
@@ -154,10 +185,10 @@ exec veripii scan pre-push "$@"</pre>
       <a class="dl" href="https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-macos-arm64.dmg"><b>macOS</b><span>Apple Silicon · .dmg</span></a>
       <a class="dl" href="https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-windows-x64-setup.exe"><b>Windows</b><span>x64 · installer</span></a>
       <a class="dl" href="https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-linux-x64.deb"><b>Linux</b><span>Debian, Ubuntu x64 · .deb</span></a>
-      <p class="small">Scanner included. The app shows found values unredacted. It is not signed with a paid certificate: on macOS use <em>Privacy &amp; Security → Open Anyway</em>, on Windows <em>More info → Run anyway</em>. <a href="https://github.com/SecH0us3/veripii/tree/main/desktop#downloads">Verify a download</a>.</p>
+      <p class="small">Scanner included. The app shows found values unredacted. It is not signed with a paid certificate: on macOS use <em>Privacy &amp; Security → Open Anyway</em>, on Windows <em>More info → Run anyway</em>. <a href="https://github.com/SecH0us3/veripii/tree/main/desktop#downloads">Verify a download</a></p>
 
       <h2>Command line</h2>
-      <p class="small">The <code>veripii</code> binary works with the network off.</p>
+      <p class="small">The <code>veripii</code> binary works with the network off</p>
       <h3>Homebrew</h3>
       <pre>brew tap SecH0us3/veripii \
   https://github.com/SecH0us3/veripii
