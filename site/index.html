@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'">
   <title>veripii: offline PII and payment data scanner</title>
   <meta name="description" content="veripii finds personal and payment data in files, Git history, CI and container images before it leaks. Offline, written in Rust.">
   <link rel="stylesheet" href="style.css">
@@ -25,6 +25,50 @@
         <h1>Stop personal and card data <em>before it ships</em></h1>
         <p>One binary that scans files, Git history, CI and container images. Nothing is uploaded: your data stays on your machine.</p>
         <a class="proof" href="#offline"><b>Offline by construction.</b> No network library is compiled into the Rust binary, and CI fails if one appears.</a>
+      </section>
+
+      <section class="gallery">
+        <h2>See it in action</h2>
+        <input type="radio" name="shot" id="shot-1" aria-label="Desktop app" checked>
+        <input type="radio" name="shot" id="shot-2" aria-label="Finding details">
+        <input type="radio" name="shot" id="shot-3" aria-label="Command line">
+        <input type="radio" name="shot" id="shot-4" aria-label="Git history">
+        <input type="radio" name="shot" id="shot-5" aria-label="Blocked in CI">
+        <input type="radio" name="shot" id="shot-6" aria-label="In the diff">
+        <div class="stage">
+          <figure>
+            <a href="img/app.png"><img src="img/app.png" width="2640" height="1650" alt="Scan results in the desktop app"></a>
+            <figcaption>Scan results in the desktop app</figcaption>
+          </figure>
+          <figure>
+            <a href="img/finding.png"><img src="img/finding.png" width="2640" height="1650" alt="One finding: rule, file and line"></a>
+            <figcaption>One finding: rule, file and line</figcaption>
+          </figure>
+          <figure>
+            <a href="img/terminal.png"><img src="img/terminal.png" width="2560" height="1600" alt="A scan in the terminal"></a>
+            <figcaption>A scan in the terminal</figcaption>
+          </figure>
+          <figure>
+            <a href="img/history.png"><img src="img/history.png" width="2560" height="1600" alt="A file deleted from the project, still found in Git history"></a>
+            <figcaption>A file deleted from the project, still found in Git history</figcaption>
+          </figure>
+          <figure>
+            <a href="img/ci.png"><img src="img/ci.png" width="2560" height="1600" alt="A pull request check failing in GitHub Actions"></a>
+            <figcaption>A pull request check failing in GitHub Actions</figcaption>
+          </figure>
+          <figure>
+            <a href="img/diff.png"><img src="img/diff.png" width="2634" height="1804" alt="Findings marked on the changed lines of a pull request"></a>
+            <figcaption>Findings marked on the changed lines of a pull request</figcaption>
+          </figure>
+        </div>
+        <div class="thumbs">
+          <label for="shot-1"><img src="img/app.png" width="2640" height="1650" alt=""><span>Desktop app</span></label>
+          <label for="shot-2"><img src="img/finding.png" width="2640" height="1650" alt=""><span>Finding details</span></label>
+          <label for="shot-3"><img src="img/terminal.png" width="2560" height="1600" alt=""><span>Command line</span></label>
+          <label for="shot-4"><img src="img/history.png" width="2560" height="1600" alt=""><span>Git history</span></label>
+          <label for="shot-5"><img src="img/ci.png" width="2560" height="1600" alt=""><span>Blocked in CI</span></label>
+          <label for="shot-6"><img src="img/diff.png" width="2634" height="1804" alt=""><span>In the diff</span></label>
+        </div>
       </section>
 
       <section>
