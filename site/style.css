@@ -15,7 +15,8 @@
 :root:has(#theme-dark:checked) { color-scheme: dark; }
 
 * { box-sizing: border-box; }
-html { scroll-behavior: smooth; }
+/* The padding keeps menu targets below the sticky header. */
+html { scroll-behavior: smooth; scroll-padding-top: 4.5rem; }
 
 body {
   margin: 0;
@@ -28,6 +29,9 @@ a { color: var(--accent); }
 code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 
 .top {
+  position: sticky;
+  top: 0;
+  z-index: 10;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -186,11 +190,28 @@ footer { text-align: center; color: var(--muted); font-size: .85rem; padding: 1r
   .pill { display: none; }
   .thumbs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
+/* Copy buttons, added by copy.js. They sit on the block's top edge so they never cover code. */
+.code { position: relative; }
+.code button {
+  position: absolute;
+  top: -.75rem;
+  right: .6rem;
+  display: flex;
+  padding: .25rem .4rem;
+  border: 1px solid #ffffff40;
+  border-radius: 7px;
+  background: #1c2733;
+  color: #9fb0bf;
+  cursor: pointer;
+}
+.code button:hover, .code button:focus-visible, .code button[aria-label="Copied"] { color: #44d19f; }
+.code button svg { width: .95rem; height: .95rem; }
 /* The section menu does not fit beside the links on narrow screens. */
 @media (max-width: 60rem) {
   .top .sections { display: none; }
   .top .links { margin-left: auto; }
 }
 @media (max-width: 30rem) {
+  html { scroll-padding-top: 7rem; }
   .top .theme { margin-left: auto; }
 }

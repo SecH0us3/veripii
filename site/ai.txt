@@ -1,0 +1,3 @@
+# Spawning ai.txt: text and data mining of this site is allowed, as in robots.txt
+User-Agent: *
+Allow: /

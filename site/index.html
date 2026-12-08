@@ -3,10 +3,82 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'">
   <title>veripii: offline PII and payment data scanner</title>
   <meta name="description" content="veripii finds personal and payment data in files, Git history, CI and container images before it leaks. Offline, written in Rust.">
+  <link rel="canonical" href="https://veripii.secmy.app/">
+  <meta name="robots" content="index, follow, max-image-preview:large">
+  <meta name="application-name" content="veripii">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b0f14" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="veripii">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:url" content="https://veripii.secmy.app/">
+  <meta property="og:title" content="veripii: offline PII and payment data scanner">
+  <meta property="og:description" content="veripii finds personal and payment data in files, Git history, CI and container images before it leaks. Offline, written in Rust.">
+  <meta property="og:image" content="https://veripii.secmy.app/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="veripii: stop personal and payment data before it ships">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="veripii: offline PII and payment data scanner">
+  <meta name="twitter:description" content="veripii finds personal and payment data in files, Git history, CI and container images before it leaks. Offline, written in Rust.">
+  <meta name="twitter:image" content="https://veripii.secmy.app/og.png">
+  <link rel="alternate" type="text/markdown" href="index.md">
+  <link rel="describedby" type="text/markdown" href="llms.txt">
   <link rel="stylesheet" href="style.css">
+  <script src="copy.js" defer></script>
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebSite",
+      "@id": "https://veripii.secmy.app/#website",
+      "url": "https://veripii.secmy.app/",
+      "name": "veripii",
+      "inLanguage": "en",
+      "about": {
+        "@id": "https://veripii.secmy.app/#app"
+      }
+    },
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://veripii.secmy.app/#app",
+      "name": "veripii",
+      "url": "https://veripii.secmy.app/",
+      "description": "veripii finds personal and payment data in files, Git history, CI and container images before it leaks. Offline, written in Rust.",
+      "applicationCategory": "SecurityApplication",
+      "operatingSystem": "macOS, Windows, Linux",
+      "isAccessibleForFree": true,
+      "offers": {
+        "@type": "Offer",
+        "price": 0,
+        "priceCurrency": "USD"
+      },
+      "license": "https://github.com/SecH0us3/veripii/blob/main/LICENSE",
+      "downloadUrl": "https://github.com/SecH0us3/veripii/releases/latest",
+      "screenshot": "https://veripii.secmy.app/img/app.png",
+      "image": "https://veripii.secmy.app/og.png",
+      "sameAs": "https://github.com/SecH0us3/veripii"
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://veripii.secmy.app/#source",
+      "name": "veripii",
+      "codeRepository": "https://github.com/SecH0us3/veripii",
+      "programmingLanguage": "Rust",
+      "license": "https://github.com/SecH0us3/veripii/blob/main/LICENSE",
+      "targetProduct": {
+        "@id": "https://veripii.secmy.app/#app"
+      }
+    }
+  ]
+}
+  </script>
 </head>
 <body>
   <header class="top">
@@ -117,7 +189,7 @@ veripii scan image --input app.tar
 <span class="c"># a pipe</span>
 cat export.csv | veripii --format sarif &gt; report.sarif</pre>
         <p>You get the rule, file and line. The value is replaced by its length and a fingerprint</p>
-        <pre><span class="w">[WARN]</span> contact.email (contact) ./customers.csv:2 [len=21, fp=6d70e9faad3c7a7c]
+        <pre class="out"><span class="w">[WARN]</span> contact.email (contact) ./customers.csv:2 [len=21, fp=6d70e9faad3c7a7c]
 <span class="w">[WARN]</span> contact.email (contact) ./customers.csv:3 [len=21, fp=a3d79044d2a259fb]
 Summary: units=1 bytes=125 hard_block=0 block=0 warn=2 ... ignored=3</pre>
         <p class="codes"><span><b>0</b> clean or warnings</span><span><b>1</b> blocked</span><span><b>2</b> error</span><span><b>3</b> warnings, with <code>--warn-exit-code</code></span></p>
@@ -142,14 +214,14 @@ Summary: units=1 bytes=125 hard_block=0 block=0 warn=2 ... ignored=3</pre>
         <pre>#!/bin/sh
 exec veripii scan pre-push "$@"</pre>
         <h3>In GitHub Actions</h3>
-        <pre>- uses: actions/checkout@&lt;40-char-sha&gt;
+        <pre data-keep-comments>- uses: actions/checkout@&lt;40-char-sha&gt;
   with:
     fetch-depth: 0
 - uses: SecH0us3/veripii@3dd96db2a0b77adc233ad4c51097bfcb9a949340 <span class="c"># v0.10.0</span>
   with:
     format: github</pre>
         <h3>In GitLab CI</h3>
-        <pre class="wrap">include:
+        <pre class="wrap" data-keep-comments>include:
   - remote: https://raw.githubusercontent.com/SecH0us3/veripii/3dd96db2a0b77adc233ad4c51097bfcb9a949340/templates/gitlab/veripii.gitlab-ci.yml <span class="c"># v0.10.0</span></pre>
         <p class="small">Scans merge requests. <a href="https://github.com/SecH0us3/veripii/blob/main/templates/gitlab/veripii.gitlab-ci.yml" target="_blank" rel="noopener">See what the template runs</a></p>
         <h3>Before an AI agent sees it</h3>

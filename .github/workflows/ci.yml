@@ -118,6 +118,9 @@ jobs:
       - name: Run veripii self-scan
         run: cargo run --locked --bin veripii -- --config .github/veripii-self.toml scan fs .
 
+      - name: Check that the documentation site builds
+        run: python3 scripts/build-site.py "$RUNNER_TEMP/site"
+
       - name: Check that the architecture pages cover the code
         run: bash scripts/check-architecture.sh
 
