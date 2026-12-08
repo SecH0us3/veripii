@@ -4,6 +4,8 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, 
 
 `veripii` catches accidental leaks of personal and payment data before they ship — including **payment cards, magnetic-stripe tracks, CVVs, PINs, and IBANs**; **passports (MRZ), driver licences, and national IDs** (US SSN/ITIN/NPI/MBI, EU Steuer-IdNr/NIR/BSN/DNI/Codice Fiscale/VAT, UK NINO/DVLA/UTR, RU/CIS SNILS/INN/IIN, BR CPF/CNS/CNPJ, and more); **emails, phone numbers, dates of birth, physical addresses, and GDPR Art. 9 health data**; **VINs, IMEIs, IMSIs, and GPS coordinates**; and **unredacted CSV/SQLite/database dumps** — using native checksum validation so you get high signal without noisy false positives.
 
+**Website:** <https://sech0us3.github.io/veripii/> (what it is for, console usage, downloads).
+
 ## Key Capabilities
 
 * **Zero-Leak by Construction (with Explicit Scope):** raw PII/PCI values are wrapped in `SensitiveText` (zeroized on drop, never serialized or logged). `ScanUnit::Text` file/diff buffers and Base64-decoded buffers are also zeroized on drop. Output only contains file, line, rule ID, length, and a **keyed BLAKE3** fingerprint (using an ephemeral random key per run by default; set `VERIPII_FINGERPRINT_KEY` for stable cross-run fingerprints; `--unsafe-unredacted` is strictly opt-in). In `sarif`, `github`, `gitlab-codequality`, step summaries, and PR comments, raw values, lengths, and short fingerprints are never emitted even when `--unsafe-unredacted` is set.
@@ -44,6 +46,10 @@ EXPECTED_SHA="$(awk -v f="${ARCHIVE}" 'NF >= 2 && $2 == f { print $1; exit }' SH
 test -n "${EXPECTED_SHA}"
 echo "${EXPECTED_SHA}  ${ARCHIVE}" | sha256sum -c -
 ```
+
+### Desktop App
+
+An optional window over the same scanner, with the scanner included: [macOS (Apple Silicon)](https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-macos-arm64.dmg), [Windows x64](https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-windows-x64-setup.exe), [Debian/Ubuntu x64](https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-linux-x64.deb). It shows found values unredacted, and the installers have no paid publisher certificate, so the system warns on first start. See [`desktop/README.md`](desktop/README.md) for that and for signature checks.
 
 ### Package Managers
 
