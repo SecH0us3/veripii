@@ -4,7 +4,7 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, 
 
 `veripii` catches accidental leaks of personal and payment data before they ship — including **payment cards, magnetic-stripe tracks, CVVs, PINs, and IBANs**; **passports (MRZ), driver licences, and national IDs** (US SSN/ITIN/NPI/MBI, EU Steuer-IdNr/NIR/BSN/DNI/Codice Fiscale/VAT, UK NINO/DVLA/UTR, RU/CIS SNILS/INN/IIN, BR CPF/CNS/CNPJ, and more); **emails, phone numbers, dates of birth, physical addresses, and GDPR Art. 9 health data**; **VINs, IMEIs, IMSIs, and GPS coordinates**; and **unredacted CSV/SQLite/database dumps** — using native checksum validation so you get high signal without noisy false positives.
 
-**Website:** <https://sech0us3.github.io/veripii/> (what it is for, console usage, downloads).
+**Website:** <https://veripii.secmy.app/> (what it is for, console usage, downloads).
 
 ## Key Capabilities
 
