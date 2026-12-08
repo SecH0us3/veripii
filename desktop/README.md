@@ -37,6 +37,8 @@ cosign verify-blob veripii-desktop-SHA256SUMS.txt --bundle veripii-desktop-SHA25
 shasum -a 256 --ignore-missing -c veripii-desktop-SHA256SUMS.txt
 ```
 
+Each installer holds `LICENSE` and the licence texts of the crates in the app and in the bundled scanner, in a `licenses/` folder among the app's resources (`desktop/scripts/licenses.sh`). A few crates of the app are under MPL-2.0 and are used unchanged.
+
 ## Binary Auto-Discovery Order
 
 On startup, `veripii Desktop` locates the `veripii` CLI binary in this order (and lets you override it in **Advanced Options**):
