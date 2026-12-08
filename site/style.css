@@ -137,24 +137,27 @@ main .offline { border-color: var(--accent); background: linear-gradient(var(--s
 .stage figure { display: none; margin: 0; }
 .stage a { display: block; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; cursor: zoom-in; }
 .stage figcaption { margin-top: .45rem; font-size: .85rem; color: var(--muted); }
-.thumbs { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: .5rem; margin-top: .75rem; }
+.thumbs { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: .5rem; margin-top: .75rem; }
 .thumbs label { cursor: pointer; border: 2px solid var(--line); border-radius: 10px; overflow: hidden; font-size: .75rem; text-align: center; color: var(--muted); }
 .thumbs span { display: block; padding: .2rem .3rem; }
 #shot-1:checked ~ .stage figure:nth-child(1),
 #shot-2:checked ~ .stage figure:nth-child(2),
 #shot-3:checked ~ .stage figure:nth-child(3),
 #shot-4:checked ~ .stage figure:nth-child(4),
-#shot-5:checked ~ .stage figure:nth-child(5) { display: block; }
+#shot-5:checked ~ .stage figure:nth-child(5),
+#shot-6:checked ~ .stage figure:nth-child(6) { display: block; }
 #shot-1:checked ~ .thumbs label:nth-child(1),
 #shot-2:checked ~ .thumbs label:nth-child(2),
 #shot-3:checked ~ .thumbs label:nth-child(3),
 #shot-4:checked ~ .thumbs label:nth-child(4),
-#shot-5:checked ~ .thumbs label:nth-child(5) { border-color: var(--accent); color: var(--text); }
+#shot-5:checked ~ .thumbs label:nth-child(5),
+#shot-6:checked ~ .thumbs label:nth-child(6) { border-color: var(--accent); color: var(--text); }
 #shot-1:focus-visible ~ .thumbs label:nth-child(1),
 #shot-2:focus-visible ~ .thumbs label:nth-child(2),
 #shot-3:focus-visible ~ .thumbs label:nth-child(3),
 #shot-4:focus-visible ~ .thumbs label:nth-child(4),
-#shot-5:focus-visible ~ .thumbs label:nth-child(5) { outline: 2px solid var(--accent); outline-offset: 2px; }
+#shot-5:focus-visible ~ .thumbs label:nth-child(5),
+#shot-6:focus-visible ~ .thumbs label:nth-child(6) { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 footer { text-align: center; color: var(--muted); font-size: .85rem; padding: 1rem 1.25rem 2.5rem; }
 
@@ -164,5 +167,5 @@ footer { text-align: center; color: var(--muted); font-size: .85rem; padding: 1r
 @media (max-width: 46rem) {
   .layout { grid-template-columns: minmax(0, 1fr); grid-template-areas: "main" "downloads" "benefits"; padding: .75rem; }
   .pill { display: none; }
-  .thumbs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .thumbs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
