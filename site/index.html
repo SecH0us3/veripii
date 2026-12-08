@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'">
+  <title>veripii: offline PII and payment data scanner</title>
+  <meta name="description" content="veripii finds personal and payment data in files, Git history, CI and container images before it leaks. Offline, written in Rust.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <nav>
+      <a class="brand" href="#top">veripii</a>
+      <a href="#problem">Why</a>
+      <a href="#console">Console</a>
+      <a href="#where">Where it runs</a>
+      <a href="#download">Download</a>
+      <a href="https://github.com/SecH0us3/veripii">GitHub</a>
+    </nav>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <h1>Find personal and payment data before it ships</h1>
+      <p class="lead">veripii is an offline scanner for files, Git repositories, CI pipelines and container images. It has no network code and does not print the values it finds unless you ask it to.</p>
+      <p>
+        <a class="button" href="#download">Download</a>
+        <a class="button ghost" href="https://github.com/SecH0us3/veripii#readme">Full reference</a>
+      </p>
+    </section>
+
+    <section id="problem">
+      <h2>The problem</h2>
+      <p>Customer exports, database dumps, card numbers and passport data end up in repositories, build images and chat prompts by accident. Once a value is in Git history or a published image, deleting the file does not remove it.</p>
+      <p>veripii checks at the points where data leaves your hands: before a push, in a pull request, in an image you are about to publish, or before an AI agent reads a file.</p>
+      <div class="cards">
+        <article>
+          <h3>What it finds</h3>
+          <p>Payment cards, magnetic-stripe tracks, CVVs, PINs and IBANs; passports, driver licences and national IDs from many countries; emails, phone numbers, dates of birth, addresses and health data; VINs, IMEIs and GPS coordinates; unredacted CSV and database dumps.</p>
+        </article>
+        <article>
+          <h3>Where it looks</h3>
+          <p>Plain files, ZIP and TAR archives, e-mail, Office and OpenDocument files, SQLite (deleted rows too), Parquet, PDF, every Git commit and every layer of a container image.</p>
+        </article>
+        <article>
+          <h3>Few false alarms</h3>
+          <p>Numbers are checked by their own checksums (Luhn, IBAN mod 97 and national schemes), and known test values are ignored. An optional offline heuristic pass scores the uncertain findings.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="console">
+      <h2>In the console</h2>
+      <pre><code># a folder or a file
+veripii scan fs ./src
+
+# what a pull request adds, commit by commit
+veripii scan git --base origin/main --head HEAD
+
+# the whole history
+veripii scan git --all-history
+
+# a saved container image: every layer and the image settings
+docker save -o app.tar my-image:latest
+veripii scan image --input app.tar
+
+# a pipe
+cat export.csv | veripii --format sarif &gt; report.sarif</code></pre>
+
+      <h3>What the output looks like</h3>
+      <p>A CSV file with two real-looking email addresses and some well-known test values:</p>
+      <pre><code>$ veripii scan fs .
+[WARN] contact.email (contact) ./customers.csv:2 [len=21, fp=6d70e9faad3c7a7c]
+[WARN] contact.email (contact) ./customers.csv:3 [len=21, fp=a3d79044d2a259fb]
+Summary: units=1 bytes=125 hard_block=0 block=0 warn=2 ... ignored=3
+Outcome: exit=0 (reason: 2 warn findings (pass --warn-exit-code to exit 3, or --ai to verify uncertain))</code></pre>
+      <p>Each finding names the rule, the file and the line. The value itself is replaced by its length and a keyed fingerprint. <code>--unsafe-unredacted</code> shows raw values for local debugging.</p>
+
+      <h3>Exit codes</h3>
+      <table>
+        <thead><tr><th>Code</th><th>Meaning</th></tr></thead>
+        <tbody>
+          <tr><td><code>0</code></td><td>Clean, or only warnings without <code>--warn-exit-code</code></td></tr>
+          <tr><td><code>1</code></td><td>Blocking findings</td></tr>
+          <tr><td><code>2</code></td><td>Configuration, Git or runtime error</td></tr>
+          <tr><td><code>3</code></td><td>Warnings, with <code>--warn-exit-code</code></td></tr>
+        </tbody>
+      </table>
+      <p>Reports come as <code>human</code>, <code>json</code>, <code>jsonl</code>, <code>sarif</code>, <code>markdown</code>, <code>html</code>, <code>github</code> and <code>gitlab-codequality</code>. Rules, paths and exceptions are set in <code>veripii.toml</code>, and single lines can be allowed with a comment.</p>
+    </section>
+
+    <section id="where">
+      <h2>Where it runs</h2>
+      <div class="cards">
+        <article>
+          <h3>CI</h3>
+          <p>A <a href="https://github.com/SecH0us3/veripii#github-action">GitHub Action</a> with annotations, job summary, pull request comment and SARIF upload, and <a href="https://github.com/SecH0us3/veripii/tree/main/templates/gitlab">GitLab templates</a>.</p>
+        </article>
+        <article>
+          <h3>Git hooks</h3>
+          <p><a href="https://github.com/SecH0us3/veripii#git-hooks-pre-push-and-pre-receive"><code>pre-push</code> and <code>pre-receive</code></a> reject a push that would add blocking findings, even if a later commit removes them.</p>
+        </article>
+        <article>
+          <h3>AI agents</h3>
+          <p><a href="https://github.com/SecH0us3/veripii#ai-agents-claude-code-codex-cursor">Hooks</a> for Claude Code, Codex and Cursor, and an <a href="https://github.com/SecH0us3/veripii#mcp-server">MCP server</a>. Hooks are a safety net with documented limits, not a complete boundary.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="download">
+      <h2>Download</h2>
+
+      <h3>Desktop app</h3>
+      <p>A window over the same scanner: pick a folder, see what was found and where. It <strong>shows the found values as they are</strong>, on your computer, so you can judge them. The scanner is included.</p>
+      <div class="downloads">
+        <a class="download" href="https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-macos-arm64.dmg"><strong>macOS</strong><span>Apple Silicon, .dmg</span></a>
+        <a class="download" href="https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-windows-x64-setup.exe"><strong>Windows</strong><span>x64, installer</span></a>
+        <a class="download" href="https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-linux-x64.deb"><strong>Linux</strong><span>Debian and Ubuntu x64, .deb</span></a>
+      </div>
+      <p>The installers have no paid publisher certificate, so the system warns on first start. On macOS, try to open the app once, then choose <em>System Settings → Privacy &amp; Security → Open Anyway</em>. On Windows, choose <em>More info → Run anyway</em>. You can <a href="https://github.com/SecH0us3/veripii/tree/main/desktop#downloads">check the signature of a download</a> first.</p>
+
+      <h3>Command line</h3>
+      <div class="cards">
+        <article>
+          <h4>Homebrew (macOS, Linux)</h4>
+          <pre><code>brew tap SecH0us3/veripii https://github.com/SecH0us3/veripii
+brew install SecH0us3/veripii/veripii</code></pre>
+        </article>
+        <article>
+          <h4>Scoop (Windows)</h4>
+          <pre><code>scoop bucket add veripii https://github.com/SecH0us3/veripii
+scoop install veripii/veripii</code></pre>
+        </article>
+        <article>
+          <h4>mise</h4>
+          <pre><code>mise use --global github:SecH0us3/veripii</code></pre>
+        </article>
+        <article>
+          <h4>Docker</h4>
+          <pre><code>docker run --rm -v "$PWD:/work" -w /work \
+  ghcr.io/sech0us3/veripii:latest scan fs .</code></pre>
+        </article>
+      </div>
+      <p>Archives for Linux (glibc and musl), macOS on Apple Silicon and Windows x64 are on the <a href="https://github.com/SecH0us3/veripii/releases/latest">latest release</a> page, with <a href="https://github.com/SecH0us3/veripii#prebuilt-binaries-github-releases">Cosign-signed checksums</a>. Intel Macs and Windows on ARM are not supported.</p>
+    </section>
+  </main>
+
+  <footer>
+    <p>veripii is open source under the <a href="https://github.com/SecH0us3/veripii/blob/main/LICENSE">Apache License 2.0</a>.</p>
+  </footer>
+</body>
+</html>
