@@ -30,7 +30,8 @@
   <link rel="alternate" type="text/markdown" href="index.md">
   <link rel="describedby" type="text/markdown" href="llms.txt">
   <link rel="stylesheet" href="style.css">
-  <script src="copy.js" defer></script>
+  <!-- data-cfasync keeps the Cloudflare Rocket Loader from rewriting this tag -->
+  <script data-cfasync="false" src="copy.js" defer></script>
   <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -174,24 +175,24 @@
       <section id="scan">
         <h2>Scan</h2>
         <pre><span class="c"># a folder or a file</span>
-veripii scan fs .
+veripii --ai scan fs .
 
 <span class="c"># only what a pull request adds, commit by commit</span>
-veripii scan git --base origin/main --head HEAD
+veripii --ai scan git --base origin/main --head HEAD
 
 <span class="c"># everything that was ever committed</span>
-veripii scan git --all-history
+veripii --ai scan git --all-history
 
 <span class="c"># every layer of a container image</span>
 docker save -o app.tar my-image:latest
-veripii scan image --input app.tar
+veripii --ai scan image --input app.tar
 
 <span class="c"># a pipe</span>
-cat export.csv | veripii --format sarif &gt; report.sarif</pre>
-        <p>You get the rule, file and line. The value is replaced by its length and a fingerprint</p>
-        <pre class="out"><span class="w">[WARN]</span> contact.email (contact) ./customers.csv:2 [len=21, fp=6d70e9faad3c7a7c]
-<span class="w">[WARN]</span> contact.email (contact) ./customers.csv:3 [len=21, fp=a3d79044d2a259fb]
-Summary: units=1 bytes=125 hard_block=0 block=0 warn=2 ... ignored=3</pre>
+cat export.csv | veripii --ai --format sarif &gt; report.sarif</pre>
+        <p>You get the rule, file and line. The value is replaced by its length and a fingerprint. <code>--ai</code> rechecks uncertain findings with a scorer built into the binary: nothing leaves your machine</p>
+        <pre class="out"><span class="w">[BLOCK]</span> contact.email (contact) ./customers.csv:2 [len=27, fp=927b02b11bf02800, ai_p=0.86]
+<span class="w">[BLOCK]</span> contact.email (contact) ./customers.csv:3 [len=27, fp=7ae1e3c838757939, ai_p=0.86]
+Summary: units=1 bytes=62 hard_block=0 block=2 warn=0 ... ignored=0</pre>
         <p class="codes"><span><b>0</b> clean or warnings</span><span><b>1</b> blocked</span><span><b>2</b> error</span><span><b>3</b> warnings, with <code>--warn-exit-code</code></span></p>
       </section>
 
@@ -205,21 +206,22 @@ Summary: units=1 bytes=125 hard_block=0 block=0 warn=2 ... ignored=3</pre>
         </ul>
         <p>Do not take our word for it. Cut the network and run it:</p>
         <pre>docker run --rm --network none -v "$PWD:/work" -w /work \
-  ghcr.io/sech0us3/veripii:latest scan fs .</pre>
+  ghcr.io/sech0us3/veripii:latest --ai scan fs .</pre>
       </section>
 
       <section id="ci">
         <h2>Block it automatically</h2>
         <h3>Before a push: <code>.git/hooks/pre-push</code></h3>
         <pre>#!/bin/sh
-exec veripii scan pre-push "$@"</pre>
+exec veripii --ai scan pre-push "$@"</pre>
         <h3>In GitHub Actions</h3>
         <pre data-keep-comments>- uses: actions/checkout@&lt;40-char-sha&gt;
   with:
     fetch-depth: 0
 - uses: SecH0us3/veripii@3dd96db2a0b77adc233ad4c51097bfcb9a949340 <span class="c"># v0.10.0</span>
   with:
-    format: github</pre>
+    format: github
+    ai: true</pre>
         <h3>In GitLab CI</h3>
         <pre class="wrap" data-keep-comments>include:
   - remote: https://raw.githubusercontent.com/SecH0us3/veripii/3dd96db2a0b77adc233ad4c51097bfcb9a949340/templates/gitlab/veripii.gitlab-ci.yml <span class="c"># v0.10.0</span></pre>
