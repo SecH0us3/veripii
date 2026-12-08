@@ -53,7 +53,7 @@ flowchart TD
 | [Crates](architecture/crates.md) | The eight crates, what each holds, how they depend on each other, the `veripii-net` build |
 | [Scan pipeline](architecture/scan-pipeline.md) | From a source to a verdict: scan units, the per-line checks, the second pass, reports and exit codes |
 | [Containers](architecture/containers.md) | How archives, office files, databases, PDF files and container images are opened; image downloads in `veripii-net`; limits and skip reasons; the PDF child process |
-| [Entry points](architecture/entry-points.md) | Commands, Git hooks, CI templates, the agent hook, the MCP server, and which source each one uses |
+| [Entry points](architecture/entry-points.md) | Commands, Git hooks, CI templates, the agent hook, the MCP server, the optional Desktop UI (`desktop/`), and which source each one uses |
 | [Data safety](architecture/data-safety.md) | Where raw values live, how they are wiped, what reaches reports, logs and the agent |
 
 ## Keeping the diagrams current
