@@ -4,6 +4,8 @@
 name = "veripii-desktop"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
+publish = false
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

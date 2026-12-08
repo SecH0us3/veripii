@@ -18,8 +18,14 @@ case "$(uname -s)-$(uname -m)" in
     *) echo "no installer is defined for $(uname -s)-$(uname -m)" >&2 && exit 2 ;;
 esac
 
+# Every installer carries the licence texts. CI generates them once and downloads
+# them here; a local build makes them itself.
+licenses="$repo_root/desktop/src-tauri/licenses"
+[ -f "$licenses/THIRD-PARTY-LICENSES-desktop.txt" ] || bash "$script_dir/licenses.sh"
+
 rm -rf "${bundle_dir:?}/$kind"
-bash "$script_dir/bundle.sh" --bundles "$kind" --config "{\"version\":\"$version\"}"
+bash "$script_dir/bundle.sh" --bundles "$kind" \
+    --config "{\"version\":\"$version\",\"bundle\":{\"resources\":{\"licenses/\":\"licenses/\"}}}"
 installer="$(find "$bundle_dir/$kind" -maxdepth 1 -type f -name "*.$ext" | head -n 1)"
 [ -n "$installer" ] || { echo "no .$ext installer was built" >&2 && exit 1; }
 
@@ -39,6 +45,11 @@ esac
 shipped="$(find "$work/out" -type f -name "$exe" | head -n 1)"
 built="$(find "$repo_root/desktop/src-tauri/binaries" -type f -name 'veripii-*' | head -n 1)"
 cmp "$built" "$shipped" || { echo "the scanner in the installer differs from the hashed one" >&2 && exit 1; }
+for file in "$licenses"/*; do
+    packed="$(find "$work/out" -type f -path "*/licenses/$(basename "$file")" | head -n 1)"
+    [ -n "$packed" ] && cmp -s "$file" "$packed" ||
+        { echo "$(basename "$file") is missing from the installer" >&2 && exit 1; }
+done
 
 mkdir -p "$dist"
 cp "$installer" "$dist/$name"

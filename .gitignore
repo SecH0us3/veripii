@@ -1,6 +1,7 @@
 /target
 /desktop/src-tauri/target
 /desktop/src-tauri/binaries
+/desktop/src-tauri/licenses
 /desktop/src-tauri/gen
 **/*.rs.bk
 .DS_Store
