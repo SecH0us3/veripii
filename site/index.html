@@ -19,8 +19,8 @@
     </nav>
     <nav class="links">
       <a href="#download"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg>Download</a>
-      <a href="https://github.com/SecH0us3/veripii#readme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 6c-2-1.5-4.5-2-8-2v14c3.5 0 6 .5 8 2 2-1.5 4.5-2 8-2V4c-3.5 0-6 .5-8 2zm0 0v14"/></svg>Docs</a>
-      <a href="https://github.com/SecH0us3/veripii"><!-- GitHub mark from Primer Octicons, MIT --><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656"/></svg>GitHub</a>
+      <a href="https://github.com/SecH0us3/veripii#readme" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 6c-2-1.5-4.5-2-8-2v14c3.5 0 6 .5 8 2 2-1.5 4.5-2 8-2V4c-3.5 0-6 .5-8 2zm0 0v14"/></svg>Docs</a>
+      <a href="https://github.com/SecH0us3/veripii" target="_blank" rel="noopener"><!-- GitHub mark from Primer Octicons, MIT --><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656"/></svg>GitHub</a>
     </nav>
     <fieldset class="theme">
       <legend>Colour theme</legend>
@@ -96,6 +96,7 @@
           <label for="shot-6"><img class="on-dark" loading="lazy" src="img/diff.png" width="2560" height="1600" alt=""><img class="on-light" loading="lazy" src="img/diff-light.png" width="2560" height="1600" alt=""><span>In the diff</span></label>
           <label for="shot-7"><img class="on-dark" loading="lazy" src="img/agent.png" width="2560" height="1600" alt=""><img class="on-light" loading="lazy" src="img/agent-light.png" width="2560" height="1600" alt=""><span>AI agent</span></label>
         </div>
+        <p class="small">See it live: <a href="https://github.com/SecH0us3/veripii/pull/94" target="_blank" rel="noopener">a demo pull request that veripii blocks</a></p>
       </section>
 
       <section id="scan">
@@ -126,7 +127,7 @@ Summary: units=1 bytes=125 hard_block=0 block=0 warn=2 ... ignored=3</pre>
         <h2>Why it cannot phone home</h2>
         <ul>
           <li><b>No network library is compiled in.</b> The <code>veripii</code> binary is a Rust program built without any HTTP or TLS dependency</li>
-          <li><b>Every change is checked.</b> CI <a href="https://github.com/SecH0us3/veripii/blob/main/scripts/check-no-network.sh">fails the build</a> if such a dependency appears</li>
+          <li><b>Every change is checked.</b> CI <a href="https://github.com/SecH0us3/veripii/blob/main/scripts/check-no-network.sh" target="_blank" rel="noopener">fails the build</a> if such a dependency appears</li>
           <li><b>Networking is a separate program.</b> Pulling images from a registry is done only by <code>veripii-net</code>, which you install on purpose</li>
           <li><b>No cloud AI.</b> The optional verifier is a heuristic scorer inside the binary</li>
         </ul>
@@ -150,10 +151,10 @@ exec veripii scan pre-push "$@"</pre>
         <h3>In GitLab CI</h3>
         <pre class="wrap">include:
   - remote: https://raw.githubusercontent.com/SecH0us3/veripii/3dd96db2a0b77adc233ad4c51097bfcb9a949340/templates/gitlab/veripii.gitlab-ci.yml <span class="c"># v0.10.0</span></pre>
-        <p class="small">Scans merge requests. <a href="https://github.com/SecH0us3/veripii/blob/main/templates/gitlab/veripii.gitlab-ci.yml">See what the template runs</a></p>
+        <p class="small">Scans merge requests. <a href="https://github.com/SecH0us3/veripii/blob/main/templates/gitlab/veripii.gitlab-ci.yml" target="_blank" rel="noopener">See what the template runs</a></p>
         <h3>Before an AI agent sees it</h3>
         <pre>veripii hook install --agent claude   <span class="c"># or codex, cursor</span></pre>
-        <p class="small">Agent hooks are a safety net with <a href="https://github.com/SecH0us3/veripii#ai-agents-claude-code-codex-cursor">documented limits</a>. An <a href="https://github.com/SecH0us3/veripii#mcp-server">MCP server</a> is included too</p>
+        <p class="small">Agent hooks are a safety net with <a href="https://github.com/SecH0us3/veripii#ai-agents-claude-code-codex-cursor" target="_blank" rel="noopener">documented limits</a>. An <a href="https://github.com/SecH0us3/veripii#mcp-server" target="_blank" rel="noopener">MCP server</a> is included too</p>
       </section>
     </main>
 
@@ -177,15 +178,15 @@ exec veripii scan pre-push "$@"</pre>
       <p class="tags"><span>Emails</span><span>Phones</span><span>Dates of birth</span><span>Addresses</span><span>Health data</span></p>
       <h3>Devices and dumps</h3>
       <p class="tags"><span>VIN</span><span>IMEI, IMSI</span><span>GPS</span><span>CSV and database dumps</span></p>
-      <p class="small"><a href="https://github.com/SecH0us3/veripii#detected-data-types--rules">All rules</a></p>
+      <p class="small"><a href="https://github.com/SecH0us3/veripii#detected-data-types--rules" target="_blank" rel="noopener">All rules</a></p>
     </aside>
 
     <aside class="downloads" id="download" aria-label="Downloads">
       <h2>Desktop app</h2>
-      <a class="dl" href="https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-macos-arm64.dmg"><b>macOS</b><span>Apple Silicon · .dmg</span></a>
-      <a class="dl" href="https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-windows-x64-setup.exe"><b>Windows</b><span>x64 · installer</span></a>
-      <a class="dl" href="https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-linux-x64.deb"><b>Linux</b><span>Debian, Ubuntu x64 · .deb</span></a>
-      <p class="small">Scanner included. The app shows found values unredacted. It is not signed with a paid certificate: on macOS use <em>Privacy &amp; Security → Open Anyway</em>, on Windows <em>More info → Run anyway</em>. <a href="https://github.com/SecH0us3/veripii/tree/main/desktop#downloads">Verify a download</a></p>
+      <a class="dl" href="https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-macos-arm64.dmg" target="_blank" rel="noopener"><b>macOS</b><span>Apple Silicon · .dmg</span></a>
+      <a class="dl" href="https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-windows-x64-setup.exe" target="_blank" rel="noopener"><b>Windows</b><span>x64 · installer</span></a>
+      <a class="dl" href="https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-linux-x64.deb" target="_blank" rel="noopener"><b>Linux</b><span>Debian, Ubuntu x64 · .deb</span></a>
+      <p class="small">Scanner included. The app shows found values unredacted. It is not signed with a paid certificate: on macOS use <em>Privacy &amp; Security → Open Anyway</em>, on Windows <em>More info → Run anyway</em>. <a href="https://github.com/SecH0us3/veripii/tree/main/desktop#downloads" target="_blank" rel="noopener">Verify a download</a></p>
 
       <h2>Command line</h2>
       <p class="small">The <code>veripii</code> binary works with the network off</p>
@@ -201,10 +202,10 @@ scoop install veripii/veripii</pre>
       <pre>mise use -g github:SecH0us3/veripii</pre>
       <h3>Docker</h3>
       <pre>docker pull ghcr.io/sech0us3/veripii</pre>
-      <p class="small"><a href="https://github.com/SecH0us3/veripii/releases/latest">All archives and signed checksums</a></p>
+      <p class="small"><a href="https://github.com/SecH0us3/veripii/releases/latest" target="_blank" rel="noopener">All archives and signed checksums</a></p>
     </aside>
   </div>
 
-  <footer>Open source under the <a href="https://github.com/SecH0us3/veripii/blob/main/LICENSE">Apache License 2.0</a></footer>
+  <footer>Open source under the <a href="https://github.com/SecH0us3/veripii/blob/main/LICENSE" target="_blank" rel="noopener">Apache License 2.0</a></footer>
 </body>
 </html>
