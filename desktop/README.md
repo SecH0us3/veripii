@@ -31,10 +31,10 @@ The installers have no paid publisher certificate, so the OS warns on first star
 To check that a download was built by this repository, verify the signed checksum list with [Cosign](https://docs.sigstore.dev/) (replace `vX.Y.Z` with the release tag):
 
 ```bash
-cosign verify-blob SHA256SUMS.txt --bundle SHA256SUMS.txt.sigstore.json \
+cosign verify-blob veripii-desktop-SHA256SUMS.txt --bundle veripii-desktop-SHA256SUMS.txt.sigstore.json \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity https://github.com/SecH0us3/veripii/.github/workflows/release.yml@refs/tags/vX.Y.Z
-shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+shasum -a 256 --ignore-missing -c veripii-desktop-SHA256SUMS.txt
 ```
 
 ## Binary Auto-Discovery Order
