@@ -514,6 +514,40 @@ function formatRuleName(ruleId) {
   return s;
 }
 
+// What each finding means and what to do about it. Keyed by rule id, then by
+// category as a fallback. The CLI's JSON carries no prose, so this lives here.
+const RULE_HELP = {
+  "pci.pan": ["Payment card number", "A valid card number (it passes the Luhn check). Anyone who reads it can attempt charges, and storing it in code or logs breaks PCI DSS.", "Delete it from the file and from Git history. Use a test card number or a tokenised value instead."],
+  "pci.iban": ["Bank account number (IBAN)", "A valid IBAN identifies a real bank account and its owner's country and bank.", "Remove it, or replace it with a documented example IBAN."],
+  "pci.cvv": ["Card security code", "A CVV next to a card number is enough for card-not-present fraud. PCI DSS forbids storing it at all after authorisation.", "Delete it everywhere. It must never be stored, not even encrypted."],
+  "contact.email": ["Email address", "Personal data under GDPR and similar laws. Real customer addresses should not sit in a repository.", "Replace with an address on example.com. Run with AI mode to drop obvious non-personal addresses."],
+  "contact.phone_e164": ["Phone number", "A phone number in international format links a record to a real person.", "Use a reserved fictional number such as +1 555 0100."],
+  "contact.person_full_name": ["Person's name", "A full name next to other fields identifies a real person.", "Replace it with a generated name, or drop the column."],
+  "us.ssn_dashed": ["US Social Security Number", "An SSN is enough to open credit in someone's name. A leak triggers breach-notification duties.", "Remove it from the file and from Git history. An SSN cannot be reissued, so if it is real, report the exposure to whoever handles privacy for you."],
+  "composite.pii_table_dump": ["Table of personal data", "Several personal columns in one file, typically a customer export. This is the shape of a real data leak.", "Remove the file. If it is already committed, scan the history and rewrite it."],
+  "composite.multi_pii_line": ["Several kinds of personal data on one line", "One line that mixes, for example, a name, an email and a phone number is a complete personal record.", "Remove the line, or replace the values with generated ones."],
+  "binary.sqlite_db": ["SQLite database", "A database file inside the repository usually holds real records, and the values are not visible in a diff.", "Keep it out of Git (add it to .gitignore) and ship a schema plus seed data instead."],
+  "binary.archive": ["Archive with sensitive content", "Personal data was found inside a packed file, where code review will not see it.", "Remove the archive, or unpack and clean it before committing."],
+};
+const CATEGORY_HELP = {
+  pci: ["Payment data", "Payment details can be used for fraud and are regulated by PCI DSS.", "Remove it and use test values or tokens."],
+  national_id: ["Government identifier", "National ID numbers identify a person for life and cannot be replaced.", "Remove it, and use documented fake numbers in tests."],
+  contact: ["Personal contact data", "Contact details link a record to a real person.", "Replace with generated values."],
+  binary_dump: ["Binary file with personal data", "Binary files hide their content from review.", "Keep it out of Git and ship synthetic data."],
+};
+
+function ruleHelp(f) {
+  const own = RULE_HELP[f.rule_id] || CATEGORY_HELP[f.category];
+  const catalog = state.rules.find((r) => r.id === f.rule_id);
+  if (own) return { title: own[0], what: catalog ? catalog.description : "", why: own[1], fix: own[2] };
+  return {
+    title: formatRuleName(f.rule_id),
+    what: catalog ? catalog.description : "",
+    why: "This matches a pattern for personal or payment data.",
+    fix: "Check the value. If it is real, remove it; if it is test data, ignore it.",
+  };
+}
+
 function verdictBadge(v) {
   switch (v) {
     case "HardBlock":
@@ -610,8 +644,12 @@ function renderInspector() {
   const f = state.findings[state.selectedFindingIdx];
   insp.classList.remove("hidden");
   el("insp-verdict").innerHTML = verdictBadge(f.verdict);
-  el("insp-rule").textContent = f.rule_id;
-  el("insp-desc").textContent = f.rule_description || "Detected sensitive data pattern.";
+  const help = ruleHelp(f);
+  el("insp-rule").textContent = help.title;
+  el("insp-id").textContent = f.rule_id;
+  el("insp-desc").textContent = f.rule_description || help.what;
+  el("insp-why").textContent = help.why;
+  el("insp-fix").textContent = help.fix;
   el("insp-full-path").textContent = f.location.path;
   const virtual = f.location.path.startsWith("<");
   el("btn-insp-reveal").disabled = virtual;
