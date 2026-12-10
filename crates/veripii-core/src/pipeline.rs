@@ -2182,7 +2182,7 @@ impl ScanEngine {
         for (idx, &b) in line_bytes.iter().enumerate() {
             let sep = matches!(
                 b,
-                b' ' | b'\t' | b'\r' | b'\n' | b'&' | b'?' | b'"' | b'\'' | b'<' | b'>' | b'='
+                b' ' | b'\t' | b'\r' | b'\n' | b'&' | b'?' | b'"' | b'\'' | b'<' | b'>'
             );
             if sep || idx + 1 == line_bytes.len() {
                 let end = if sep { idx } else { idx + 1 };
@@ -3708,5 +3708,49 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn url_encoded_value_keeps_its_key_for_context_rules() {
+        let ssn_rule = Rule {
+            id: "us.ssn_dashed".to_string(),
+            category: CategoryId::NATIONAL_ID,
+            description: String::new(),
+            prefilter_literals: vec!["ssn".to_string()],
+            pattern: Regex::new(r"\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b").unwrap(),
+            validator_id: None,
+            context_keywords: vec!["ssn".to_string()],
+            base_verdict: BaseVerdict::ContextRequired,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let engine = ScanEngine::new(vec![ssn_rule], HashMap::new());
+        let unit = ScanUnit::Text {
+            location: Location {
+                path: PathBuf::from("access.log"),
+                line: None,
+                column: None,
+                commit_oid: None,
+                is_binary: false,
+                container: None,
+            },
+            // The first digits are percent-encoded; only `ssn=` tells what the value is.
+            content: b"GET /profile?ssn=%31%32%33-45-6789\n".to_vec(),
+            added_lines: None,
+            csv_header: None,
+        };
+        let mut reporter = VecReporter::default();
+        let summary = engine
+            .run(
+                &VecSource(vec![unit]),
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut reporter,
+                &ScanConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(summary.hard_blocks, 1);
     }
 }

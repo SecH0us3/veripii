@@ -181,7 +181,7 @@ impl Walker {
                 let _tableam = cur.read_pg_str()?;
             }
             if ver >= 0x01_10_00 {
-                let _relkind = cur.read_u8()?;
+                let _relkind = cur.read_pg_int()?; // ReadInt in PostgreSQL 17
             }
             let _owner = cur.read_pg_str()?;
             let _with_oids = cur.read_pg_str()?;
@@ -214,6 +214,8 @@ impl Walker {
             }
             let dump_id = cur.read_pg_int()?;
             if block_type == BLK_BLOBS {
+                // Large objects are not read; say so instead of reporting a clean file.
+                self.skip(path, "unsupported");
                 loop {
                     let oid = cur.read_pg_int()?;
                     if oid == 0 {
@@ -344,10 +346,33 @@ mod tests {
     }
 
     fn build_synthetic_pg_dump(compress: bool) -> Vec<u8> {
+        build_pg_dump(14, if compress { Algo::Zlib } else { Algo::None })
+    }
+
+    #[derive(Clone, Copy)]
+    enum Algo {
+        None,
+        Zlib,
+        Lz4,
+        Zstd,
+    }
+
+    /// `minor` 14 is the PostgreSQL 15 layout, 16 the PostgreSQL 17 one.
+    fn build_pg_dump(minor: u8, algo: Algo) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"PGDMP");
-        out.extend_from_slice(&[1, 14, 0, 4, 8, 1]); // v1.14.0, int=4, off=8, custom=1
-        write_pg_int(&mut out, if compress { 6 } else { 0 });
+        out.extend_from_slice(&[1, minor, 0, 4, 8, 1]); // int=4, off=8, custom=1
+        if minor >= 15 {
+            // PostgreSQL 16+: one byte naming the algorithm.
+            out.push(match algo {
+                Algo::None => 0,
+                Algo::Zlib => 1,
+                Algo::Lz4 => 2,
+                Algo::Zstd => 3,
+            });
+        } else {
+            write_pg_int(&mut out, if matches!(algo, Algo::None) { 0 } else { 6 });
+        }
         for _ in 0..7 {
             write_pg_int(&mut out, 0);
         }
@@ -373,6 +398,9 @@ mod tests {
         write_pg_str(&mut out, Some("public")); // namespace
         write_pg_str(&mut out, None); // tablespace
         write_pg_str(&mut out, None); // tableam (v1.14)
+        if minor >= 16 {
+            write_pg_int(&mut out, i32::from(b'r')); // relkind: ReadInt in v1.16
+        }
         write_pg_str(&mut out, Some("postgres")); // owner
         write_pg_str(&mut out, Some("false")); // with_oids
         write_pg_str(&mut out, None); // end deps
@@ -383,12 +411,22 @@ mod tests {
         out.push(1); // BLK_DATA
         write_pg_int(&mut out, 1); // dump_id
         let payload = b"1\talice@example.com\t+14155550199\n\\.\n";
-        let data_bytes = if compress {
-            let mut enc = ZlibEncoder::new(Vec::new(), FlateCompression::default());
-            enc.write_all(payload).unwrap();
-            enc.finish().unwrap()
-        } else {
-            payload.to_vec()
+        let data_bytes = match algo {
+            Algo::None => payload.to_vec(),
+            Algo::Zlib => {
+                let mut enc = ZlibEncoder::new(Vec::new(), FlateCompression::default());
+                enc.write_all(payload).unwrap();
+                enc.finish().unwrap()
+            }
+            Algo::Lz4 => {
+                let mut enc = lz4_flex::frame::FrameEncoder::new(Vec::new());
+                enc.write_all(payload).unwrap();
+                enc.finish().unwrap()
+            }
+            Algo::Zstd => ruzstd::encoding::compress_to_vec(
+                &payload[..],
+                ruzstd::encoding::CompressionLevel::Fastest,
+            ),
         };
         write_pg_int(&mut out, data_bytes.len() as i32);
         out.extend_from_slice(&data_bytes);
@@ -415,6 +453,44 @@ mod tests {
                     && csv_header.as_deref() == Some(b"id\temail\tphone".as_slice())
             )));
         }
+    }
+
+    #[test]
+    fn postgresql_17_layout_reads_every_compression() {
+        // PostgreSQL 16 and 17 write a one-byte algorithm and, from 17, `relkind` as an int.
+        for minor in [15, 16] {
+            for algo in [Algo::None, Algo::Zlib, Algo::Lz4, Algo::Zstd] {
+                let raw = build_pg_dump(minor, algo);
+                let units = expand(Path::new("backup.dump"), None, &raw);
+                assert!(
+                    units.iter().any(|u| matches!(
+                        u,
+                        ScanUnit::Text { content, .. }
+                            if String::from_utf8_lossy(content).contains("alice@example.com")
+                    )),
+                    "no rows for 1.{minor}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn large_objects_are_reported_as_skipped() {
+        let mut raw = build_pg_dump(14, Algo::None);
+        raw.pop(); // drop the EOF marker
+        raw.push(3); // BLK_BLOBS
+        write_pg_int(&mut raw, 2);
+        write_pg_int(&mut raw, 16385); // large object oid
+        write_pg_int(&mut raw, 3);
+        raw.extend_from_slice(b"abc");
+        write_pg_int(&mut raw, 0); // end of this object's data
+        write_pg_int(&mut raw, 0); // end of objects
+        raw.push(0); // EOF
+        let units = expand(Path::new("backup.dump"), None, &raw);
+        assert!(units.iter().any(|u| matches!(
+            u,
+            ScanUnit::Skipped { reason, .. } if reason == "unsupported"
+        )));
     }
 
     #[test]
