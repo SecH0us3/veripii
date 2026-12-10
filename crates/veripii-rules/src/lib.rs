@@ -440,6 +440,26 @@ impl RulePack for NationalIdRulePack {
                 },
             },
             Rule {
+                id: "ru.oms".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Russian OMS medical insurance policy (16-digit ENP with checksum)".to_string(),
+                prefilter_literals: vec!["oms", "enp", "омс", "полис", "енп", "медполис"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(r"\b\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}\b").unwrap(),
+                validator_id: Some("ru_oms".to_string()),
+                context_keywords: vec!["oms", "enp", "омс", "полис", "енп", "медполис", "полис омс", "номер полиса"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["полис омс 1234 5678 9012 3452".to_string()],
+                    negative: vec!["полис омс 1234 5678 9012 3453".to_string()],
+                },
+            },
+            Rule {
                 id: "ua.rnokpp".to_string(),
                 category: CategoryId::NATIONAL_ID,
                 description: "Ukrainian RNOKPP / IPN (10 digits, context required)".to_string(),
@@ -1677,6 +1697,19 @@ fn resolve_selector_tokens(
             "uk_vat" => &["uk.vat"],
             "snils" => &["ru.snils"],
             "inn" => &["ru.inn"],
+            "oms" | "enp" => &["ru.oms"],
+            "phi" | "medical" => &[
+                "uk.nhs",
+                "uk.chi",
+                "eu.ehic",
+                "eu.de_kvnr",
+                "us.npi",
+                "us.mbi",
+                "us.dea",
+                "br.cns",
+                "ru.oms",
+                "contact.special_category_gdpr",
+            ],
             "rnokpp" | "ipn" => &["ua.rnokpp"],
             "iin" => &["kz.iin"],
             "sin" => &["ca.sin"],
@@ -1820,5 +1853,20 @@ mod tests {
                 "missing eu.ehic prefilter literal {prefix}"
             );
         }
+    }
+
+    #[test]
+    fn phi_and_oms_selectors_resolve() {
+        let (cats, rules) = load_default_rules_and_categories();
+        let (phi, _) =
+            filter_rules_by_only_and_exclude(rules.clone(), &cats, &["phi".into()], &[]).unwrap();
+        assert!(phi.iter().any(|r| r.id == "ru.oms"));
+        assert!(phi.iter().any(|r| r.id == "uk.nhs"));
+        assert!(phi.iter().any(|r| r.id == "us.mbi"));
+
+        let (oms, _) =
+            filter_rules_by_only_and_exclude(rules, &cats, &["oms".into()], &[]).unwrap();
+        assert_eq!(oms.len(), 1);
+        assert_eq!(oms[0].id, "ru.oms");
     }
 }

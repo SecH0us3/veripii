@@ -18,10 +18,12 @@ flowchart TD
     FORMAT -->|"Zip, Gzip, Zstd, Xz, Bzip2, Tar"| ARCH["Archive entries<br/>ZIP, TAR, one compressed file,<br/>hidden ZIP data too"]
     FORMAT -->|"Email, Mailbox, OutlookMessage"| MAIL["E-mail<br/>subject and body,<br/>attachments as entries"]
     FORMAT -->|"Zip holding OOXML<br/>or OpenDocument"| DOC["Office documents<br/>text, comments, properties,<br/>deleted and hidden text"]
-    FORMAT -->|"Sqlite, Parquet"| TAB["Tables<br/>rows under column names,<br/>deleted SQLite rows too"]
+    FORMAT -->|"Notebook"| NB["Jupyter Notebook<br/>cell sources and outputs<br/>(plain, HTML, CSV, JSON)"]
+    FORMAT -->|"Sqlite, Parquet, PgDump"| TAB["Tables<br/>rows under column names,<br/>deleted SQLite rows too"]
     FORMAT -->|"SqliteWal, SqliteJournal"| OLD["Old SQLite pages<br/>rows, each once"]
     FORMAT -->|"Pdf"| PDF["PDF pages<br/>in a child process"]
-    FORMAT -->|"OtherDatabase"| UNS["Skipped: unsupported"]
+    FORMAT -->|"Image"| IMG["Image metadata<br/>EXIF, XMP, PNG text chunks"]
+    FORMAT -->|"OtherDatabase"| UNS["Skipped: unsupported<br/>(encrypted DB, DuckDB)"]
 
     ARCH --> ENTRY["Each entry"]
     MAIL --> ENTRY
@@ -31,9 +33,11 @@ flowchart TD
     ENTRY -->|"anything else"| PLAIN
 
     DOC --> TEXT["Text units"]
+    NB --> TEXT
     TAB --> TEXT
     OLD --> TEXT
     PDF --> TEXT
+    IMG --> TEXT
 
     classDef quiet stroke:#8c959f,stroke-dasharray:4 3
     classDef child stroke:#8250df,stroke-width:2px
@@ -50,6 +54,8 @@ E-mail is read in `container/mail.rs`: `.eml` (by its name) and mailboxes (`.mbo
 In a ZIP file, the bytes that no listed entry or directory record covers are searched for local entry headers (older copies with the same name, unlisted entries); what is left, when it is text or another container, is read as a piece outside the entries (`container/zip_hidden.rs`). Archive and entry comments become one text unit.
 
 Deleted SQLite rows are read back from free blocks, unused gaps and free pages of the database (`container/sqlite_pages.rs`). A row is kept only when its value types fit the table and its text is valid; values still in live rows are left out by comparing hashes, never copies. `-wal` and `-journal` files are read as sets of old pages without a schema.
+
+PostgreSQL custom-format dumps (`PgDump`, `container/pg_dump.rs`) unpack `BLK_DATA` blocks (none, zlib, lz4, or zstd) with column headers from `COPY ... FROM stdin`. Jupyter Notebooks (`Notebook`, `container/notebook.rs`) extract cell sources and outputs (`stream`, `text/plain`, `text/html`, `text/csv`, `application/json`, errors). JPEG, PNG, and WebP images (`Image`, `container/image_meta.rs`) are scanned for EXIF, XMP, and text chunks (`COM`, `tEXt`, `zTXt`, `iTXt`, `eXIf`) without decoding pixels. DuckDB files (`DUCK` magic or `.duckdb`) are flagged as `OtherDatabase` (`unsupported`).
 
 A parser panic inside one file is caught (`catch_unwind`) and reported as `parser_panic`; the scan goes on. Code packages (`.jar`, `.whl`, `.apk` and similar) are not opened.
 

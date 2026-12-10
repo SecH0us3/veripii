@@ -55,6 +55,7 @@ pub fn default_validators() -> HashMap<String, Arc<dyn Validator>> {
         Arc::new(national_id::SePersonnummerValidator),
         Arc::new(global_id::RuSnilsValidator),
         Arc::new(global_id::RuInnValidator),
+        Arc::new(global_id::RuOmsValidator),
         Arc::new(global_id::UaRnokppValidator),
         Arc::new(global_id::KzIinValidator),
         Arc::new(global_id::CaSinValidator),

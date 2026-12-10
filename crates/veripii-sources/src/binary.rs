@@ -5,6 +5,7 @@ use veripii_core::{BinaryKind, Location, ScanUnit};
 const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
 const PGDUMP_MAGIC: &[u8] = b"PGDMP";
 const PARQUET_MAGIC: &[u8] = b"PAR1";
+const DUCKDB_MAGIC: &[u8] = b"DUCK";
 
 pub fn detect_dangerous_binary(path: &Path, head: &[u8]) -> Option<BinaryKind> {
     if head.starts_with(SQLITE_MAGIC) {
@@ -15,6 +16,9 @@ pub fn detect_dangerous_binary(path: &Path, head: &[u8]) -> Option<BinaryKind> {
     }
     if head.starts_with(PARQUET_MAGIC) {
         return Some(BinaryKind::Parquet);
+    }
+    if head.get(8..12) == Some(DUCKDB_MAGIC) {
+        return Some(BinaryKind::DatabaseBackup);
     }
 
     let ext = path
@@ -50,7 +54,7 @@ pub fn detect_dangerous_binary(path: &Path, head: &[u8]) -> Option<BinaryKind> {
     match ext.as_deref() {
         Some("sqlite" | "sqlite3" | "db") => Some(BinaryKind::SqliteDb),
         Some("dump" | "dmp") => Some(BinaryKind::PgDump),
-        Some("bak") => Some(BinaryKind::DatabaseBackup),
+        Some("bak" | "duckdb") => Some(BinaryKind::DatabaseBackup),
         Some("xlsx" | "xls") => Some(BinaryKind::Excel),
         Some("parquet") => Some(BinaryKind::Parquet),
         _ => None,
@@ -290,6 +294,16 @@ mod tests {
         assert_eq!(
             detect_dangerous_binary(Path::new("notes.dump"), b"just a text log\n"),
             None
+        );
+    }
+
+    #[test]
+    fn detects_duckdb_header() {
+        let mut buf = [0u8; 16];
+        buf[8..12].copy_from_slice(b"DUCK");
+        assert_eq!(
+            detect_dangerous_binary(Path::new("analytics.bin"), &buf),
+            Some(BinaryKind::DatabaseBackup)
         );
     }
 }
