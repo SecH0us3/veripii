@@ -4,13 +4,16 @@
 //! (`report.zip!/data.xlsx!/Sheet1`). Every limit counts bytes actually read,
 //! archive headers are not trusted. Whatever cannot be read becomes `Skipped`.
 
+mod image_meta;
 mod mail;
+mod notebook;
 mod office;
 mod ole;
 #[cfg(feature = "parquet")]
 mod parquet;
 #[cfg(feature = "pdf")]
 pub(crate) mod pdf;
+mod pg_dump;
 mod sqlite;
 mod sqlite_pages;
 mod zip_hidden;
@@ -72,6 +75,21 @@ enum Format {
     Mailbox,
     /// An Outlook message: an OLE compound file named `.msg`.
     OutlookMessage,
+    /// A Jupyter Notebook (`.ipynb`).
+    Notebook,
+    /// A PostgreSQL custom-format dump (`PGDMP`).
+    PgDump,
+    /// An image with optional EXIF/XMP/PNG metadata (`JPEG`, `PNG`, `WebP`).
+    Image,
+}
+
+fn is_notebook_head(extension: &str, head: &[u8]) -> bool {
+    if extension != "ipynb" || head.contains(&0) {
+        return false;
+    }
+    let body = head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(head);
+    let trimmed = body.iter().copied().find(|b| !b.is_ascii_whitespace());
+    trimmed == Some(b'{')
 }
 
 fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
@@ -106,8 +124,20 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
         Some(Format::SqliteWal)
     } else if is_journal(path, head) {
         Some(Format::SqliteJournal)
-    } else if matches!(extension.as_str(), "db" | "sqlite" | "sqlite3") && head.contains(&0) {
+    } else if head.starts_with(b"PGDMP") {
+        Some(Format::PgDump)
+    } else if head.get(8..12) == Some(b"DUCK".as_slice())
+        || (matches!(extension.as_str(), "db" | "sqlite" | "sqlite3" | "duckdb")
+            && head.contains(&0))
+    {
         Some(Format::OtherDatabase)
+    } else if is_notebook_head(&extension, head) {
+        Some(Format::Notebook)
+    } else if head.starts_with(&[0xFF, 0xD8, 0xFF])
+        || head.starts_with(b"\x89PNG\r\n\x1a\n")
+        || (head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP")
+    {
+        Some(Format::Image)
     } else if mail::is_mbox(head) || (extension == "mbox" && head.starts_with(b"From ")) {
         Some(Format::Mailbox)
     } else if extension == "eml" && !head.contains(&0) {
@@ -394,6 +424,9 @@ impl Walker {
             Format::Email => self.eml(path, bytes, depth),
             Format::Mailbox => self.mbox(path, bytes, depth),
             Format::OutlookMessage => self.msg(path, bytes, depth),
+            Format::Notebook => self.notebook(path, bytes),
+            Format::PgDump => self.pg_dump(path, bytes),
+            Format::Image => self.image_meta(path, bytes),
         }));
         match parsed {
             Ok(Ok(())) => {}
@@ -679,5 +712,21 @@ mod tests {
             "attachment limit_size must not exhaust outer container walk"
         );
         assert!(walker.take_entry(Path::new("a.sqlite")));
+    }
+
+    #[test]
+    fn duckdb_header_is_flagged_as_binary_and_unsupported() {
+        let mut buf = [0u8; 32];
+        buf[8..12].copy_from_slice(b"DUCK");
+        let units = expand(Path::new("analytics.duckdb"), None, &buf);
+        assert!(
+            units
+                .iter()
+                .any(|u| matches!(u, ScanUnit::BinaryArtifact { .. }))
+        );
+        assert!(units.iter().any(|u| matches!(
+            u,
+            ScanUnit::Skipped { reason, .. } if reason == "unsupported"
+        )));
     }
 }

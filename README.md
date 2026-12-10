@@ -649,6 +649,7 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 | `id.mrz_td1` | `national_id` | `mrz`, `mrz_td1` | ICAO 9303 TD1 ID card machine-readable zone (line 2, check digits) | `HARD_BLOCK` |
 | `ru.snils` | `national_id` | `snils` | Russian SNILS (mod 101, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `ru.inn` | `national_id` | `inn` | Russian individual INN (12 digits, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `ru.oms` | `national_id` | `oms`, `enp`, `phi`, `medical` | Russian OMS medical insurance policy (16-digit ENP with checksum) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `ua.rnokpp` | `national_id` | `rnokpp`, `ipn` | Ukrainian RNOKPP / IPN (10 digits, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `kz.iin` | `national_id` | `iin` | Kazakhstan IIN (12 digits, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `ca.sin` | `national_id` | `sin` | Canadian Social Insurance Number (Luhn, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
