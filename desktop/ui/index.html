@@ -313,11 +313,21 @@
             <div class="inspector-header">
               <div>
                 <div id="insp-verdict"></div>
-                <h3 id="insp-rule" class="mono"></h3>
+                <h3 id="insp-rule"></h3>
+                <div id="insp-id" class="mono muted insp-id"></div>
               </div>
               <button id="btn-insp-close" class="chip-close">&times;</button>
             </div>
             <p id="insp-desc" class="muted"></p>
+
+            <div class="insp-section insp-note">
+              <div class="insp-label">Why it matters</div>
+              <p id="insp-why"></p>
+            </div>
+            <div class="insp-section insp-note insp-todo">
+              <div class="insp-label">What to do</div>
+              <p id="insp-fix"></p>
+            </div>
 
             <div class="insp-actions">
               <button id="btn-insp-reveal" class="btn-primary-sm">Show in Folder</button>
