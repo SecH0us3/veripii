@@ -1382,3 +1382,7 @@ html, body {
   opacity: 0.45;
   cursor: default;
 }
+
+.insp-id { font-size: 11px; margin-top: 2px; }
+.insp-note p { margin: 0; font-size: 12.5px; line-height: 1.45; }
+.insp-todo { border-left: 2px solid var(--accent); padding-left: 10px; }
