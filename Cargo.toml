@@ -36,7 +36,7 @@ rayon = "1.10"
 indicatif = "0.18"
 console = "0.16"
 infer = "0.22"
-cfb = "0.14"
+cfb = "0.17"
 owo-colors = "4.1"
 regex = "1.11"
 serde = { version = "1.0", features = ["derive"] }
