@@ -321,6 +321,40 @@ impl Validator for ImeiValidator {
     }
 }
 
+pub struct RuOmsValidator;
+
+impl Validator for RuOmsValidator {
+    fn id(&self) -> &'static str {
+        "ru_oms"
+    }
+
+    fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
+        let d = digits_only(candidate);
+        if d.len() != 16 || all_same_char(&d) {
+            return ValidationStatus::Invalid;
+        }
+        let b = d.as_bytes();
+        let mut odd_num: u64 = 0;
+        for &idx in &[14usize, 12, 10, 8, 6, 4, 2, 0] {
+            odd_num = odd_num * 10 + u64::from(b[idx] - b'0');
+        }
+        let mut doubled = odd_num * 2;
+        let mut sum: u32 = 0;
+        while doubled > 0 {
+            sum += (doubled % 10) as u32;
+            doubled /= 10;
+        }
+        for &idx in &[13usize, 11, 9, 7, 5, 3, 1] {
+            sum += u32::from(b[idx] - b'0');
+        }
+        let check = (10 - (sum % 10)) % 10;
+        if check != u32::from(b[15] - b'0') {
+            return ValidationStatus::Invalid;
+        }
+        ValidationStatus::Valid
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -433,6 +467,16 @@ mod tests {
         );
         assert_eq!(
             imei.validate("490154203237519", &ctx()),
+            ValidationStatus::Invalid
+        );
+
+        let oms = RuOmsValidator;
+        assert_eq!(
+            oms.validate("1234 5678 9012 3452", &ctx()),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            oms.validate("1234 5678 9012 3453", &ctx()),
             ValidationStatus::Invalid
         );
     }

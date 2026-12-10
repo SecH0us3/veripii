@@ -1010,6 +1010,24 @@ impl ScanEngine {
                     }
                 }
             }
+
+            self.scan_url_encoded_tokens(
+                location,
+                line_no,
+                line_bytes,
+                prev_line,
+                header_line,
+                lines,
+                zero_idx,
+                inline_allow.as_ref(),
+                skip_trailer_name_email,
+                config,
+                allowlist,
+                path_ignores,
+                ignored_email_hashes,
+                candidate_mask,
+                out,
+            )?;
         }
         Ok(())
     }
@@ -1101,6 +1119,24 @@ impl ScanEngine {
                     }
                 }
             }
+
+            self.scan_url_encoded_tokens(
+                location,
+                *line_no,
+                line_bytes,
+                prev_line,
+                None,
+                &line_slices,
+                idx,
+                inline_allow.as_ref(),
+                false,
+                config,
+                allowlist,
+                path_ignores,
+                &mut ignored_email_hashes,
+                candidate_mask,
+                out,
+            )?;
         }
         emit_bulk_emails_if_needed(location, &ignored_email_hashes, config, out);
         Ok(())
@@ -2077,6 +2113,110 @@ fn try_decode_base64_text(raw: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
         return None;
     }
     Some(decoded)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn try_decode_url_token(raw: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    if !raw.contains(&b'%') {
+        return None;
+    }
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(raw.len()));
+    let mut changed = false;
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%'
+            && i + 2 < raw.len()
+            && let (Some(hi), Some(lo)) = (hex_val(raw[i + 1]), hex_val(raw[i + 2]))
+        {
+            let byte = (hi << 4) | lo;
+            if byte == 0 {
+                return None;
+            }
+            out.push(byte);
+            i += 3;
+            changed = true;
+            continue;
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    if changed && !out.is_empty() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+impl ScanEngine {
+    #[allow(clippy::too_many_arguments)]
+    fn scan_url_encoded_tokens(
+        &self,
+        location: &Location,
+        line_no: u32,
+        line_bytes: &[u8],
+        prev_line: Option<&[u8]>,
+        header_line: Option<&[u8]>,
+        lines: &[&[u8]],
+        zero_idx: usize,
+        inline_allow: Option<&InlineAllow>,
+        skip_trailer_name_email: bool,
+        config: &ScanConfig,
+        allowlist: &PreparedAllowlist,
+        path_ignores: &[CompiledPathIgnore],
+        ignored_email_hashes: &mut HashSet<[u8; 32]>,
+        candidate_mask: &mut [bool],
+        out: &mut UnitScanOutput,
+    ) -> Result<(), String> {
+        if !line_bytes.contains(&b'%') {
+            return Ok(());
+        }
+        let mut start = 0usize;
+        for (idx, &b) in line_bytes.iter().enumerate() {
+            let sep = matches!(
+                b,
+                b' ' | b'\t' | b'\r' | b'\n' | b'&' | b'?' | b'"' | b'\'' | b'<' | b'>' | b'='
+            );
+            if sep || idx + 1 == line_bytes.len() {
+                let end = if sep { idx } else { idx + 1 };
+                if end > start {
+                    let token = &line_bytes[start..end];
+                    if let Some(decoded) = try_decode_url_token(token) {
+                        let url_hash = hash_redacted_line(
+                            &self.redact_line_for_fingerprint(line_bytes, Some((start, end))),
+                        );
+                        self.scan_line_bytes(
+                            location,
+                            line_no,
+                            &decoded,
+                            prev_line,
+                            header_line,
+                            lines,
+                            zero_idx,
+                            inline_allow,
+                            skip_trailer_name_email,
+                            Some(&url_hash),
+                            config,
+                            allowlist,
+                            path_ignores,
+                            ignored_email_hashes,
+                            candidate_mask,
+                            out,
+                        )?;
+                    }
+                }
+                start = idx + 1;
+            }
+        }
+        Ok(())
+    }
 }
 
 struct PreparedAllowlist {
@@ -3488,5 +3628,85 @@ mod tests {
 
         assert_eq!(r1, "\u{FFFD}\u{FFFD} <REDACTED>");
         assert_eq!(r1, r2);
+    }
+
+    #[test]
+    fn url_encoded_tokens_are_decoded_without_duplicating_plain_pii() {
+        let email_rule = Rule {
+            id: "contact.email".to_string(),
+            category: CategoryId::CONTACT,
+            description: String::new(),
+            prefilter_literals: vec!["@".to_string()],
+            pattern: Regex::new(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}").unwrap(),
+            validator_id: None,
+            context_keywords: vec![],
+            base_verdict: BaseVerdict::HardBlockIfValid,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let phone_rule = Rule {
+            id: "contact.phone_e164".to_string(),
+            category: CategoryId::CONTACT,
+            description: String::new(),
+            prefilter_literals: vec!["+".to_string()],
+            pattern: Regex::new(r"\+[1-9][0-9]{7,14}").unwrap(),
+            validator_id: None,
+            context_keywords: vec![],
+            base_verdict: BaseVerdict::HardBlockIfValid,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let engine = ScanEngine::new(vec![email_rule, phone_rule], HashMap::new());
+        let config = ScanConfig::default();
+
+        let unit = ScanUnit::Text {
+            location: Location {
+                path: PathBuf::from("access.log"),
+                line: None,
+                column: None,
+                commit_oid: None,
+                is_binary: false,
+                container: None,
+            },
+            content: b"GET /login?email=alice.smith%40acme.com&phone=%2B14155550199\nuser=bob@acme.com&next=%2Fdashboard\n".to_vec(),
+            added_lines: None,
+            csv_header: None,
+        };
+
+        let mut reporter = VecReporter::default();
+        let summary = engine
+            .run(
+                &VecSource(vec![unit]),
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut reporter,
+                &config,
+            )
+            .unwrap();
+        assert_eq!(summary.hard_blocks, 3);
+        assert!(
+            reporter
+                .0
+                .iter()
+                .any(|f| f.rule_id == "contact.email" && f.location.line == Some(1))
+        );
+        assert!(
+            reporter
+                .0
+                .iter()
+                .any(|f| f.rule_id == "contact.phone_e164" && f.location.line == Some(1))
+        );
+        assert_eq!(
+            reporter
+                .0
+                .iter()
+                .filter(|f| f.rule_id == "contact.email" && f.location.line == Some(2))
+                .count(),
+            1
+        );
     }
 }
