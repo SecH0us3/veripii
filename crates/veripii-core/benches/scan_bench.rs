@@ -2,7 +2,8 @@
 
 use std::path::PathBuf;
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
+use std::hint::black_box;
 use veripii_core::{
     Finding, Location, NoopVerifier, ProgressEvent, ProgressSink, ReportError, Reporter,
     ScanConfig, ScanEngine, ScanSummary, ScanUnit, Source, SourceError,
