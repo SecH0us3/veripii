@@ -10,6 +10,87 @@ use zeroize::Zeroizing;
 
 use super::{Reason, Walker, join};
 
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64_text(input: &str, limit: u64) -> Option<Zeroizing<Vec<u8>>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(input.len() * 3 / 4));
+    let mut group = [0u8; 4];
+    let mut glen = 0usize;
+    let mut pad = 0usize;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if pad > 0 && b != b'=' {
+            return None;
+        }
+        if b == b'=' {
+            group[glen] = 0;
+            glen += 1;
+            pad += 1;
+        } else {
+            group[glen] = b64_val(b)?;
+            glen += 1;
+        }
+        if glen == 4 {
+            let n = match pad {
+                0 => 3,
+                1 => 2,
+                2 => 1,
+                _ => return None,
+            };
+            let v = (u32::from(group[0]) << 18)
+                | (u32::from(group[1]) << 12)
+                | (u32::from(group[2]) << 6)
+                | u32::from(group[3]);
+            let bytes = [(v >> 16) as u8, (v >> 8) as u8, v as u8];
+            for &byte in &bytes[..n] {
+                if byte == 0 || (out.len() as u64) >= limit {
+                    return None;
+                }
+                out.push(byte);
+            }
+            glen = 0;
+            if pad > 0 {
+                break;
+            }
+        }
+    }
+    if glen != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+fn is_text_mime(mime: &str) -> bool {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    base.starts_with("text/")
+        || matches!(
+            base.as_str(),
+            "application/json"
+                | "application/xml"
+                | "application/javascript"
+                | "application/x-javascript"
+                | "application/x-www-form-urlencoded"
+        )
+        || base.ends_with("+json")
+        || base.ends_with("+xml")
+}
+
 fn push_kv_array(arr: Option<&Value>, sep: &str, out: &mut Zeroizing<String>) {
     let Some(items) = arr.and_then(Value::as_array) else {
         return;
@@ -86,6 +167,8 @@ impl Walker {
             return Ok(());
         };
 
+        let mut skipped_binary_body = false;
+
         for (idx, entry) in entries.iter().enumerate() {
             if self.exhausted {
                 break;
@@ -148,10 +231,17 @@ impl Walker {
                     && !text.is_empty()
                 {
                     if content.get("encoding").and_then(Value::as_str) == Some("base64") {
-                        self.note_skipped(
-                            &join(path, &format!("entry-{idx}/response/body")),
-                            "binary",
-                        );
+                        let mime = content
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if is_text_mime(mime)
+                            && let Some(decoded) = decode_base64_text(text, self.bytes_left)
+                        {
+                            let _ = writeln!(resp_buf, "{}", String::from_utf8_lossy(&decoded));
+                        } else {
+                            skipped_binary_body = true;
+                        }
                     } else {
                         let _ = writeln!(resp_buf, "{text}");
                     }
@@ -171,6 +261,10 @@ impl Walker {
                 }
                 self.emit_har_text(path, &format!("entry-{idx}/meta"), meta_buf);
             }
+        }
+
+        if skipped_binary_body {
+            self.note_skipped(path, "binary");
         }
 
         Ok(())
@@ -274,27 +368,54 @@ mod tests {
     }
 
     #[test]
-    fn har_base64_response_reports_skipped_binary() {
+    fn har_decodes_base64_text_mime_and_emits_single_skip_for_binary_bodies() {
+        // `eyJlbWFpbCI6ImNhcm9sQGV4YW1wbGUuY29tIn0=` -> `{"email":"carol@example.com"}`
         let har = serde_json::json!({
             "log": {
                 "version": "1.2",
-                "entries": [{
-                    "response": {
-                        "content": {
-                            "encoding": "base64",
-                            "text": "SGVsbG8="
+                "entries": [
+                    {
+                        "response": {
+                            "content": {
+                                "mimeType": "application/json; charset=utf-8",
+                                "encoding": "base64",
+                                "text": "eyJlbWFpbCI6ImNhcm9sQGV4YW1wbGUuY29tIn0="
+                            }
+                        }
+                    },
+                    {
+                        "response": {
+                            "content": {
+                                "mimeType": "image/png",
+                                "encoding": "base64",
+                                "text": "iVBORw0KGgo="
+                            }
+                        }
+                    },
+                    {
+                        "response": {
+                            "content": {
+                                "mimeType": "font/woff2",
+                                "encoding": "base64",
+                                "text": "d09GMg=="
+                            }
                         }
                     }
-                }]
+                ]
             }
         });
         let raw = serde_json::to_vec(&har).unwrap();
         let units = expand(Path::new("trace.har"), None, &raw);
         assert!(units.iter().any(|u| matches!(
             u,
-            ScanUnit::Skipped { location, reason }
-                if reason == "binary"
-                    && location.path.to_string_lossy().ends_with("entry-0/response/body")
+            ScanUnit::Text { location, content, .. }
+                if location.path.to_string_lossy().ends_with("entry-0/response")
+                    && String::from_utf8_lossy(content).contains("carol@example.com")
         )));
+        let skips: Vec<_> = units
+            .iter()
+            .filter(|u| matches!(u, ScanUnit::Skipped { reason, .. } if reason == "binary"))
+            .collect();
+        assert_eq!(skips.len(), 1);
     }
 }

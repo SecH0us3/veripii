@@ -2176,7 +2176,10 @@ fn try_decode_url_token(raw: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
         {
             let byte = (hi << 4) | lo;
             if byte == 0 {
-                return None;
+                // Keep literal `%00` so subsequent percent-escapes in the token still decode.
+                out.extend_from_slice(&raw[i..i + 3]);
+                i += 3;
+                continue;
             }
             out.push(byte);
             i += 3;
@@ -2218,7 +2221,10 @@ fn try_decode_json_unicode_token(raw: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8
             && let Some(u1) = parse_hex4(&raw[i + 2..i + 6])
         {
             if u1 == 0 {
-                return None;
+                // Keep literal `\u0000` so subsequent escapes in the token still decode.
+                out.extend_from_slice(&raw[i..i + 6]);
+                i += 6;
+                continue;
             }
             if (0xD800..=0xDBFF).contains(&u1)
                 && i + 12 <= raw.len()
@@ -4119,6 +4125,65 @@ mod tests {
                     container: None,
                 },
                 content: b"GET /a?user=bob@acme.com%20x\n".to_vec(),
+                added_lines: None,
+                csv_header: None,
+            },
+        ];
+        let mut reporter = VecReporter::default();
+        let summary = engine
+            .run(
+                &VecSource(units),
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut reporter,
+                &ScanConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(summary.hard_blocks, 2);
+        assert_eq!(reporter.0.len(), 2);
+    }
+
+    #[test]
+    fn nul_escape_does_not_bypass_decoded_token_scan() {
+        let email_rule = Rule {
+            id: "contact.email".to_string(),
+            category: CategoryId::CONTACT,
+            description: String::new(),
+            prefilter_literals: vec!["@".to_string()],
+            pattern: Regex::new(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}").unwrap(),
+            validator_id: None,
+            context_keywords: vec![],
+            base_verdict: BaseVerdict::HardBlockIfValid,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let engine = ScanEngine::new(vec![email_rule], HashMap::new());
+        let units = vec![
+            ScanUnit::Text {
+                location: Location {
+                    path: PathBuf::from("bypass.json"),
+                    line: None,
+                    column: None,
+                    commit_oid: None,
+                    is_binary: false,
+                    container: None,
+                },
+                content: br#"{"a\u0000":"alice\u0040acme.com"}"#.to_vec(),
+                added_lines: None,
+                csv_header: None,
+            },
+            ScanUnit::Text {
+                location: Location {
+                    path: PathBuf::from("bypass.log"),
+                    line: None,
+                    column: None,
+                    commit_oid: None,
+                    is_binary: false,
+                    container: None,
+                },
+                content: b"q=a%00bob%40acme.com\n".to_vec(),
                 added_lines: None,
                 csv_header: None,
             },

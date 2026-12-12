@@ -96,7 +96,7 @@ impl Walker {
         let root: Value = serde_json::from_slice(bytes).map_err(|_| "corrupt")?;
         if let Some(meta) = root.get("metadata").and_then(Value::as_object)
             && !meta.is_empty()
-            && let Ok(serialized) = serde_json::to_string(meta)
+            && let Ok(serialized) = serde_json::to_string_pretty(meta)
         {
             self.emit_notebook_text(path, "metadata", Zeroizing::new(serialized));
         }
