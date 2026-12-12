@@ -282,6 +282,95 @@ fn parse_xmp_xml(xml: &[u8], out: &mut Zeroizing<String>) {
     }
 }
 
+fn iptc_dataset_name(dataset: u8) -> Option<&'static str> {
+    match dataset {
+        5 => Some("ObjectName"),
+        25 => Some("Keywords"),
+        55 => Some("DateCreated"),
+        80 => Some("Byline"),
+        85 => Some("BylineTitle"),
+        90 => Some("City"),
+        92 => Some("Sublocation"),
+        95 => Some("ProvinceState"),
+        101 => Some("Country"),
+        105 => Some("Headline"),
+        110 => Some("Credit"),
+        115 => Some("Source"),
+        116 => Some("Copyright"),
+        118 => Some("Contact"),
+        120 => Some("Caption"),
+        122 => Some("Writer"),
+        _ => None,
+    }
+}
+
+fn parse_iptc_naa(data: &[u8], out: &mut Zeroizing<String>) {
+    let mut pos = 0usize;
+    while pos + 5 <= data.len() && data[pos] == 0x1C {
+        let record = data[pos + 1];
+        let dataset = data[pos + 2];
+        let len_raw = u16::from_be_bytes([data[pos + 3], data[pos + 4]]);
+        pos += 5;
+        let data_len = if len_raw & 0x8000 != 0 {
+            let ext_bytes = (len_raw & 0x7FFF) as usize;
+            if ext_bytes == 0 || ext_bytes > 4 || pos + ext_bytes > data.len() {
+                break;
+            }
+            let mut val = 0usize;
+            for &b in &data[pos..pos + ext_bytes] {
+                val = (val << 8) | (b as usize);
+            }
+            pos += ext_bytes;
+            val
+        } else {
+            len_raw as usize
+        };
+        let Some(end) = pos.checked_add(data_len) else {
+            break;
+        };
+        if end > data.len() {
+            break;
+        }
+        if record == 2
+            && let Some(name) = iptc_dataset_name(dataset)
+        {
+            let val = String::from_utf8_lossy(&data[pos..end]);
+            let trimmed = val.trim_end_matches('\0').trim();
+            if !trimmed.is_empty() {
+                let _ = writeln!(out, "IPTC_{name}: {trimmed}");
+            }
+        }
+        pos = end;
+    }
+}
+
+fn parse_photoshop_iptc(data: &[u8], out: &mut Zeroizing<String>) {
+    let mut pos = 0usize;
+    while pos + 12 <= data.len() {
+        if &data[pos..pos + 4] != b"8BIM" {
+            break;
+        }
+        let res_id = u16::from_be_bytes([data[pos + 4], data[pos + 5]]);
+        let name_len = data[pos + 6] as usize;
+        let name_padded = (1 + name_len) + ((1 + name_len) & 1);
+        let size_off = pos + 6 + name_padded;
+        let Some(res_size) = read_u32(data, size_off, false).map(|v| v as usize) else {
+            break;
+        };
+        let data_start = size_off + 4;
+        let Some(data_end) = data_start.checked_add(res_size) else {
+            break;
+        };
+        if data_end > data.len() {
+            break;
+        }
+        if res_id == 0x0404 {
+            parse_iptc_naa(&data[data_start..data_end], out);
+        }
+        pos = data_end + (res_size & 1);
+    }
+}
+
 impl Walker {
     pub(super) fn image_meta(&mut self, path: &Path, bytes: &[u8]) -> Result<(), Reason> {
         let mut out = Zeroizing::new(String::new());
@@ -358,6 +447,10 @@ impl Walker {
                 } else if let Some(xmp) = payload.strip_prefix(b"http://ns.adobe.com/xap/1.0/\0") {
                     parse_xmp_xml(xmp, out);
                 }
+            } else if marker == 0xED
+                && let Some(irb) = payload.strip_prefix(b"Photoshop 3.0\0")
+            {
+                parse_photoshop_iptc(irb, out);
             }
             pos += len;
         }
@@ -636,5 +729,48 @@ mod tests {
             ScanUnit::Text { content, .. }
                 if String::from_utf8_lossy(content).contains("dave@acme.com")
         )));
+    }
+
+    #[test]
+    fn jpeg_extracts_iptc_app13_metadata() {
+        let contact = b"photographer@example.com";
+        let byline = b"Alice Example";
+        let mut iptc = Vec::new();
+        // Record 2, Dataset 80 (Byline)
+        iptc.extend_from_slice(&[0x1C, 2, 80]);
+        iptc.extend_from_slice(&(byline.len() as u16).to_be_bytes());
+        iptc.extend_from_slice(byline);
+        // Record 2, Dataset 118 (Contact)
+        iptc.extend_from_slice(&[0x1C, 2, 118]);
+        iptc.extend_from_slice(&(contact.len() as u16).to_be_bytes());
+        iptc.extend_from_slice(contact);
+
+        let mut irb = b"Photoshop 3.0\0".to_vec();
+        irb.extend_from_slice(b"8BIM");
+        irb.extend_from_slice(&0x0404u16.to_be_bytes());
+        irb.extend_from_slice(&[0, 0]); // empty Pascal name + pad to even
+        irb.extend_from_slice(&(iptc.len() as u32).to_be_bytes());
+        irb.extend_from_slice(&iptc);
+        if iptc.len() % 2 == 1 {
+            irb.push(0);
+        }
+
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xED];
+        jpeg.extend_from_slice(&((irb.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(&irb);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+
+        let units = expand(Path::new("photo.jpg"), None, &jpeg);
+        let meta = units
+            .iter()
+            .find_map(|u| match u {
+                ScanUnit::Text { content, .. } => {
+                    Some(String::from_utf8_lossy(content).into_owned())
+                }
+                _ => None,
+            })
+            .expect("metadata unit");
+        assert!(meta.contains("IPTC_Byline: Alice Example"));
+        assert!(meta.contains("IPTC_Contact: photographer@example.com"));
     }
 }

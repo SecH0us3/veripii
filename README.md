@@ -615,6 +615,7 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 | `pci.track1` | `pci` | `track`, `track1` | Payment card Track 1 magnetic stripe (ISO/IEC 7813, Luhn + expiry) | `HARD_BLOCK` |
 | `pci.track2` | `pci` | `track`, `track2` | Payment card Track 2 magnetic stripe (ISO/IEC 7813, Luhn + expiry) | `HARD_BLOCK` |
 | `pci.iban` | `pci` | `iban` | International Bank Account Number (ISO 7064 mod 97) | `HARD_BLOCK` |
+| `pci.swift_bic` | `pci` | `swift`, `bic` | SWIFT / BIC bank identifier code (ISO 9362, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `pci.cvv` | `pci` | `cvv` | Card verification value (CVV/CVC, explicit key-value context) | `HARD_BLOCK` |
 | `pci.banking_pin` | `pci` | `pin`, `banking_pin` | Banking / card PIN with explicit context | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `pci.us_aba` | `pci` | `aba` | US ABA Routing Transit Number (3-7-1 checksum, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |

@@ -60,6 +60,35 @@ impl RulePack for PciRulePack {
                 },
             },
             Rule {
+                id: "pci.swift_bic".to_string(),
+                category: CategoryId::PCI,
+                description: "SWIFT / BIC bank identifier code (ISO 9362, context required)".to_string(),
+                prefilter_literals: vec!["swift", "bic", "iban", "wire", "correspondent"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(r"\b[A-Z]{4}[A-Z]{2}[A-Z2-9][A-NP-Z0-9](?:[A-Z0-9]{3})?\b").unwrap(),
+                validator_id: Some("swift_bic".to_string()),
+                context_keywords: vec![
+                    "swift",
+                    "bic",
+                    "swift_code",
+                    "swift/bic",
+                    "bic/swift",
+                    "iban",
+                    "wire",
+                    "correspondent",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["swift=DEUTDEFFXXX".to_string()],
+                    negative: vec!["swift=BNPAFRP0".to_string(), "swift=1234DEFF".to_string()],
+                },
+            },
+            Rule {
                 id: "pci.cvv".to_string(),
                 category: CategoryId::PCI,
                 description: "Card verification value (CVV/CVC) with explicit context".to_string(),
@@ -1662,6 +1691,7 @@ fn resolve_selector_tokens(
             "track1" => &["pci.track1"],
             "track2" => &["pci.track2"],
             "iban" => &["pci.iban"],
+            "swift" | "bic" => &["pci.swift_bic"],
             "cvv" | "cvc" => &["pci.cvv"],
             "aba" => &["pci.us_aba"],
             "ssn" => &["us.ssn_dashed", "us.ssn_plain"],
