@@ -552,16 +552,18 @@ impl ScanEngine {
             } else {
                 batch
                     .par_iter()
-                    .map(|unit| {
-                        let mut local_mask = vec![false; self.rules.len()];
-                        self.scan_single_unit(
-                            unit,
-                            config,
-                            &allowlist,
-                            &compiled_path_ignores,
-                            &mut local_mask,
-                        )
-                    })
+                    .map_init(
+                        || vec![false; self.rules.len()],
+                        |local_mask, unit| {
+                            self.scan_single_unit(
+                                unit,
+                                config,
+                                &allowlist,
+                                &compiled_path_ignores,
+                                local_mask,
+                            )
+                        },
+                    )
                     .collect()
             };
 
@@ -1028,6 +1030,24 @@ impl ScanEngine {
                 candidate_mask,
                 out,
             )?;
+
+            self.scan_json_escaped_tokens(
+                location,
+                line_no,
+                line_bytes,
+                prev_line,
+                header_line,
+                lines,
+                zero_idx,
+                inline_allow.as_ref(),
+                skip_trailer_name_email,
+                config,
+                allowlist,
+                path_ignores,
+                ignored_email_hashes,
+                candidate_mask,
+                out,
+            )?;
         }
         Ok(())
     }
@@ -1121,6 +1141,24 @@ impl ScanEngine {
             }
 
             self.scan_url_encoded_tokens(
+                location,
+                *line_no,
+                line_bytes,
+                prev_line,
+                None,
+                &line_slices,
+                idx,
+                inline_allow.as_ref(),
+                false,
+                config,
+                allowlist,
+                path_ignores,
+                &mut ignored_email_hashes,
+                candidate_mask,
+                out,
+            )?;
+
+            self.scan_json_escaped_tokens(
                 location,
                 *line_no,
                 line_bytes,
@@ -2138,7 +2176,10 @@ fn try_decode_url_token(raw: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
         {
             let byte = (hi << 4) | lo;
             if byte == 0 {
-                return None;
+                // Keep literal `%00` so subsequent percent-escapes in the token still decode.
+                out.extend_from_slice(&raw[i..i + 3]);
+                i += 3;
+                continue;
             }
             out.push(byte);
             i += 3;
@@ -2155,7 +2196,189 @@ fn try_decode_url_token(raw: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
     }
 }
 
+fn parse_hex4(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in &bytes[..4] {
+        val = (val << 4) | u16::from(hex_val(b)?);
+    }
+    Some(val)
+}
+
+fn try_decode_json_unicode_token(raw: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    if !raw.contains(&b'\\') {
+        return None;
+    }
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(raw.len()));
+    let mut changed = false;
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'\\'
+            && i + 6 <= raw.len()
+            && raw[i + 1] == b'u'
+            && let Some(u1) = parse_hex4(&raw[i + 2..i + 6])
+        {
+            if u1 == 0 {
+                // Keep literal `\u0000` so subsequent escapes in the token still decode.
+                out.extend_from_slice(&raw[i..i + 6]);
+                i += 6;
+                continue;
+            }
+            if (0xD800..=0xDBFF).contains(&u1)
+                && i + 12 <= raw.len()
+                && raw[i + 6] == b'\\'
+                && raw[i + 7] == b'u'
+                && let Some(u2) = parse_hex4(&raw[i + 8..i + 12])
+                && (0xDC00..=0xDFFF).contains(&u2)
+            {
+                let cp = 0x10000 + (((u32::from(u1) - 0xD800) << 10) | (u32::from(u2) - 0xDC00));
+                if let Some(ch) = char::from_u32(cp) {
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    i += 12;
+                    changed = true;
+                    continue;
+                }
+            }
+            if let Some(ch) = char::from_u32(u32::from(u1)) {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                i += 6;
+                changed = true;
+                continue;
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    if changed && !out.is_empty() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn is_url_token_sep(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t' | b'\r' | b'\n' | b'&' | b'?' | b'"' | b'\'' | b'<' | b'>'
+    )
+}
+
+fn is_json_token_sep(b: u8) -> bool {
+    matches!(b, b',' | b'{' | b'}' | b'[' | b']' | b'\r' | b'\n')
+}
+
 impl ScanEngine {
+    #[allow(clippy::too_many_arguments)]
+    fn scan_decoded_tokens(
+        &self,
+        trigger: u8,
+        is_sep: fn(u8) -> bool,
+        decode: fn(&[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>>,
+        location: &Location,
+        line_no: u32,
+        line_bytes: &[u8],
+        prev_line: Option<&[u8]>,
+        header_line: Option<&[u8]>,
+        lines: &[&[u8]],
+        zero_idx: usize,
+        inline_allow: Option<&InlineAllow>,
+        skip_trailer_name_email: bool,
+        config: &ScanConfig,
+        allowlist: &PreparedAllowlist,
+        path_ignores: &[CompiledPathIgnore],
+        ignored_email_hashes: &mut HashSet<[u8; 32]>,
+        candidate_mask: &mut [bool],
+        out: &mut UnitScanOutput,
+    ) -> Result<(), String> {
+        if !line_bytes.contains(&trigger) {
+            return Ok(());
+        }
+        let mut seen: Option<HashSet<(String, String)>> = None;
+        let mut start = 0usize;
+        for (idx, &b) in line_bytes.iter().enumerate() {
+            let sep = is_sep(b);
+            if sep || idx + 1 == line_bytes.len() {
+                let end = if sep { idx } else { idx + 1 };
+                if end > start {
+                    let token = &line_bytes[start..end];
+                    if let Some(decoded) = decode(token) {
+                        let seen_set = seen.get_or_insert_with(|| {
+                            let mut set = HashSet::new();
+                            for f in out.findings.iter().rev() {
+                                if f.location.line != Some(line_no) {
+                                    break;
+                                }
+                                set.insert((f.rule_id.clone(), f.redacted.fingerprint.clone()));
+                            }
+                            for u in out.uncertain.iter().rev() {
+                                if u.finding.location.line != Some(line_no) {
+                                    break;
+                                }
+                                set.insert((
+                                    u.finding.rule_id.clone(),
+                                    u.finding.redacted.fingerprint.clone(),
+                                ));
+                            }
+                            set
+                        });
+                        let tok_hash = hash_redacted_line(
+                            &self.redact_line_for_fingerprint(line_bytes, Some((start, end))),
+                        );
+                        let f_start = out.findings.len();
+                        let u_start = out.uncertain.len();
+                        self.scan_line_bytes(
+                            location,
+                            line_no,
+                            &decoded,
+                            prev_line,
+                            header_line,
+                            lines,
+                            zero_idx,
+                            inline_allow,
+                            skip_trailer_name_email,
+                            Some(&tok_hash),
+                            config,
+                            allowlist,
+                            path_ignores,
+                            ignored_email_hashes,
+                            candidate_mask,
+                            out,
+                        )?;
+                        let added_findings: Vec<Finding> = out.findings.drain(f_start..).collect();
+                        for f in added_findings {
+                            let key = (f.rule_id.clone(), f.redacted.fingerprint.clone());
+                            if seen_set.insert(key) {
+                                out.findings.push(f);
+                            } else if let Some(n) = out.kept.get_mut(&(f.rule_id, Some(f.verdict)))
+                            {
+                                *n = n.saturating_sub(1);
+                            }
+                        }
+                        let added_uncertain: Vec<BufferedUncertain> =
+                            out.uncertain.drain(u_start..).collect();
+                        for u in added_uncertain {
+                            let key = (
+                                u.finding.rule_id.clone(),
+                                u.finding.redacted.fingerprint.clone(),
+                            );
+                            if seen_set.insert(key) {
+                                out.uncertain.push(u);
+                            } else if let Some(n) = out.kept.get_mut(&(u.finding.rule_id, None)) {
+                                *n = n.saturating_sub(1);
+                            }
+                        }
+                    }
+                }
+                start = idx + 1;
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn scan_url_encoded_tokens(
         &self,
@@ -2175,47 +2398,67 @@ impl ScanEngine {
         candidate_mask: &mut [bool],
         out: &mut UnitScanOutput,
     ) -> Result<(), String> {
-        if !line_bytes.contains(&b'%') {
-            return Ok(());
-        }
-        let mut start = 0usize;
-        for (idx, &b) in line_bytes.iter().enumerate() {
-            let sep = matches!(
-                b,
-                b' ' | b'\t' | b'\r' | b'\n' | b'&' | b'?' | b'"' | b'\'' | b'<' | b'>'
-            );
-            if sep || idx + 1 == line_bytes.len() {
-                let end = if sep { idx } else { idx + 1 };
-                if end > start {
-                    let token = &line_bytes[start..end];
-                    if let Some(decoded) = try_decode_url_token(token) {
-                        let url_hash = hash_redacted_line(
-                            &self.redact_line_for_fingerprint(line_bytes, Some((start, end))),
-                        );
-                        self.scan_line_bytes(
-                            location,
-                            line_no,
-                            &decoded,
-                            prev_line,
-                            header_line,
-                            lines,
-                            zero_idx,
-                            inline_allow,
-                            skip_trailer_name_email,
-                            Some(&url_hash),
-                            config,
-                            allowlist,
-                            path_ignores,
-                            ignored_email_hashes,
-                            candidate_mask,
-                            out,
-                        )?;
-                    }
-                }
-                start = idx + 1;
-            }
-        }
-        Ok(())
+        self.scan_decoded_tokens(
+            b'%',
+            is_url_token_sep,
+            try_decode_url_token,
+            location,
+            line_no,
+            line_bytes,
+            prev_line,
+            header_line,
+            lines,
+            zero_idx,
+            inline_allow,
+            skip_trailer_name_email,
+            config,
+            allowlist,
+            path_ignores,
+            ignored_email_hashes,
+            candidate_mask,
+            out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_json_escaped_tokens(
+        &self,
+        location: &Location,
+        line_no: u32,
+        line_bytes: &[u8],
+        prev_line: Option<&[u8]>,
+        header_line: Option<&[u8]>,
+        lines: &[&[u8]],
+        zero_idx: usize,
+        inline_allow: Option<&InlineAllow>,
+        skip_trailer_name_email: bool,
+        config: &ScanConfig,
+        allowlist: &PreparedAllowlist,
+        path_ignores: &[CompiledPathIgnore],
+        ignored_email_hashes: &mut HashSet<[u8; 32]>,
+        candidate_mask: &mut [bool],
+        out: &mut UnitScanOutput,
+    ) -> Result<(), String> {
+        self.scan_decoded_tokens(
+            b'\\',
+            is_json_token_sep,
+            try_decode_json_unicode_token,
+            location,
+            line_no,
+            line_bytes,
+            prev_line,
+            header_line,
+            lines,
+            zero_idx,
+            inline_allow,
+            skip_trailer_name_email,
+            config,
+            allowlist,
+            path_ignores,
+            ignored_email_hashes,
+            candidate_mask,
+            out,
+        )
     }
 }
 
@@ -3752,5 +3995,210 @@ mod tests {
             )
             .unwrap();
         assert_eq!(summary.hard_blocks, 1);
+    }
+
+    #[test]
+    fn json_unicode_escaped_tokens_are_decoded_without_duplicating_plain_pii() {
+        let email_rule = Rule {
+            id: "contact.email".to_string(),
+            category: CategoryId::CONTACT,
+            description: String::new(),
+            prefilter_literals: vec!["@".to_string()],
+            pattern: Regex::new(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}").unwrap(),
+            validator_id: None,
+            context_keywords: vec![],
+            base_verdict: BaseVerdict::HardBlockIfValid,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let engine = ScanEngine::new(vec![email_rule], HashMap::new());
+        let unit = ScanUnit::Text {
+            location: Location {
+                path: PathBuf::from("payload.json"),
+                line: None,
+                column: None,
+                commit_oid: None,
+                is_binary: false,
+                container: None,
+            },
+            content: br#"{"email":"alice\u0040acme.com","plain":"bob@acme.com"}"#.to_vec(),
+            added_lines: None,
+            csv_header: None,
+        };
+        let mut reporter = VecReporter::default();
+        let summary = engine
+            .run(
+                &VecSource(vec![unit]),
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut reporter,
+                &ScanConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(summary.hard_blocks, 2);
+        assert_eq!(reporter.0.len(), 2);
+    }
+
+    #[test]
+    fn json_unicode_escaped_token_preserves_context_keyword() {
+        let ssn_rule = Rule {
+            id: "us.ssn_dashed".to_string(),
+            category: CategoryId::NATIONAL_ID,
+            description: String::new(),
+            prefilter_literals: vec![],
+            pattern: Regex::new(r"\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b").unwrap(),
+            validator_id: None,
+            context_keywords: vec!["ssn".to_string()],
+            base_verdict: BaseVerdict::ContextRequired,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let engine = ScanEngine::new(vec![ssn_rule], HashMap::new());
+        let unit = ScanUnit::Text {
+            location: Location {
+                path: PathBuf::from("payload.json"),
+                line: None,
+                column: None,
+                commit_oid: None,
+                is_binary: false,
+                container: None,
+            },
+            content: br#"{"ssn": "\u0031\u0032\u0033-45-6789"}"#.to_vec(),
+            added_lines: None,
+            csv_header: None,
+        };
+        let mut reporter = VecReporter::default();
+        let summary = engine
+            .run(
+                &VecSource(vec![unit]),
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut reporter,
+                &ScanConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(summary.hard_blocks, 1);
+    }
+
+    #[test]
+    fn decoded_token_does_not_duplicate_plain_pii_with_unrelated_escapes() {
+        let email_rule = Rule {
+            id: "contact.email".to_string(),
+            category: CategoryId::CONTACT,
+            description: String::new(),
+            prefilter_literals: vec!["@".to_string()],
+            pattern: Regex::new(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}").unwrap(),
+            validator_id: None,
+            context_keywords: vec![],
+            base_verdict: BaseVerdict::HardBlockIfValid,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let engine = ScanEngine::new(vec![email_rule], HashMap::new());
+        let units = vec![
+            ScanUnit::Text {
+                location: Location {
+                    path: PathBuf::from("dup.json"),
+                    line: None,
+                    column: None,
+                    commit_oid: None,
+                    is_binary: false,
+                    container: None,
+                },
+                content: br#"{"note": "contact bob@acme.com caf\u00e9"}"#.to_vec(),
+                added_lines: None,
+                csv_header: None,
+            },
+            ScanUnit::Text {
+                location: Location {
+                    path: PathBuf::from("url.log"),
+                    line: None,
+                    column: None,
+                    commit_oid: None,
+                    is_binary: false,
+                    container: None,
+                },
+                content: b"GET /a?user=bob@acme.com%20x\n".to_vec(),
+                added_lines: None,
+                csv_header: None,
+            },
+        ];
+        let mut reporter = VecReporter::default();
+        let summary = engine
+            .run(
+                &VecSource(units),
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut reporter,
+                &ScanConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(summary.hard_blocks, 2);
+        assert_eq!(reporter.0.len(), 2);
+    }
+
+    #[test]
+    fn nul_escape_does_not_bypass_decoded_token_scan() {
+        let email_rule = Rule {
+            id: "contact.email".to_string(),
+            category: CategoryId::CONTACT,
+            description: String::new(),
+            prefilter_literals: vec!["@".to_string()],
+            pattern: Regex::new(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}").unwrap(),
+            validator_id: None,
+            context_keywords: vec![],
+            base_verdict: BaseVerdict::HardBlockIfValid,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let engine = ScanEngine::new(vec![email_rule], HashMap::new());
+        let units = vec![
+            ScanUnit::Text {
+                location: Location {
+                    path: PathBuf::from("bypass.json"),
+                    line: None,
+                    column: None,
+                    commit_oid: None,
+                    is_binary: false,
+                    container: None,
+                },
+                content: br#"{"a\u0000":"alice\u0040acme.com"}"#.to_vec(),
+                added_lines: None,
+                csv_header: None,
+            },
+            ScanUnit::Text {
+                location: Location {
+                    path: PathBuf::from("bypass.log"),
+                    line: None,
+                    column: None,
+                    commit_oid: None,
+                    is_binary: false,
+                    container: None,
+                },
+                content: b"q=a%00bob%40acme.com\n".to_vec(),
+                added_lines: None,
+                csv_header: None,
+            },
+        ];
+        let mut reporter = VecReporter::default();
+        let summary = engine
+            .run(
+                &VecSource(units),
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut reporter,
+                &ScanConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(summary.hard_blocks, 2);
+        assert_eq!(reporter.0.len(), 2);
     }
 }

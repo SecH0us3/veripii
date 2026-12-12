@@ -94,7 +94,26 @@ impl Walker {
 
     pub(super) fn notebook(&mut self, path: &Path, bytes: &[u8]) -> Result<(), Reason> {
         let root: Value = serde_json::from_slice(bytes).map_err(|_| "corrupt")?;
+        if let Some(meta) = root.get("metadata").and_then(Value::as_object)
+            && !meta.is_empty()
+            && let Ok(serialized) = serde_json::to_string_pretty(meta)
+        {
+            self.emit_notebook_text(path, "metadata", Zeroizing::new(serialized));
+        }
         let Some(cells) = root.get("cells").and_then(Value::as_array) else {
+            if root.get("metadata").is_none()
+                && !bytes.is_empty()
+                && !self.exhausted
+                && self.take_entry(path)
+            {
+                self.charge(bytes.len())?;
+                self.units.push(ScanUnit::Text {
+                    location: self.location(path, false),
+                    content: bytes.to_vec(),
+                    added_lines: None,
+                    csv_header: None,
+                });
+            }
             return Ok(());
         };
 
@@ -282,6 +301,25 @@ mod tests {
         assert!(units.iter().any(|u| matches!(
             u,
             ScanUnit::Skipped { reason, .. } if reason == "corrupt"
+        )));
+    }
+
+    #[test]
+    fn notebook_extracts_top_level_metadata_authors() {
+        let ipynb = serde_json::json!({
+            "nbformat": 4,
+            "metadata": {
+                "authors": [{"name": "Author", "email": "frank@example.com"}]
+            },
+            "cells": []
+        });
+        let raw = serde_json::to_vec(&ipynb).unwrap();
+        let units = expand(Path::new("meta.ipynb"), None, &raw);
+        assert!(units.iter().any(|u| matches!(
+            u,
+            ScanUnit::Text { location, content, .. }
+                if location.path.to_string_lossy().ends_with("metadata")
+                    && String::from_utf8_lossy(content).contains("frank@example.com")
         )));
     }
 }

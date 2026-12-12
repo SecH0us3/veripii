@@ -4,6 +4,7 @@
 //! (`report.zip!/data.xlsx!/Sheet1`). Every limit counts bytes actually read,
 //! archive headers are not trusted. Whatever cannot be read becomes `Skipped`.
 
+mod har;
 mod image_meta;
 mod mail;
 mod notebook;
@@ -77,14 +78,16 @@ enum Format {
     OutlookMessage,
     /// A Jupyter Notebook (`.ipynb`).
     Notebook,
+    /// An HTTP Archive (`.har`).
+    Har,
     /// A PostgreSQL custom-format dump (`PGDMP`).
     PgDump,
     /// An image with optional EXIF/XMP/PNG metadata (`JPEG`, `PNG`, `WebP`).
     Image,
 }
 
-fn is_notebook_head(extension: &str, head: &[u8]) -> bool {
-    if extension != "ipynb" || head.contains(&0) {
+fn is_json_object_head(extension: &str, expected_ext: &str, head: &[u8]) -> bool {
+    if extension != expected_ext || head.contains(&0) {
         return false;
     }
     let body = head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(head);
@@ -131,8 +134,10 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
             && head.contains(&0))
     {
         Some(Format::OtherDatabase)
-    } else if is_notebook_head(&extension, head) {
+    } else if is_json_object_head(&extension, "ipynb", head) {
         Some(Format::Notebook)
+    } else if is_json_object_head(&extension, "har", head) {
+        Some(Format::Har)
     } else if head.starts_with(&[0xFF, 0xD8, 0xFF])
         || head.starts_with(b"\x89PNG\r\n\x1a\n")
         || (head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP")
@@ -425,6 +430,7 @@ impl Walker {
             Format::Mailbox => self.mbox(path, bytes, depth),
             Format::OutlookMessage => self.msg(path, bytes, depth),
             Format::Notebook => self.notebook(path, bytes),
+            Format::Har => self.har(path, bytes),
             Format::PgDump => self.pg_dump(path, bytes),
             Format::Image => self.image_meta(path, bytes),
         }));

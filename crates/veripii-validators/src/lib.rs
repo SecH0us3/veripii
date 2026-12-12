@@ -21,6 +21,7 @@ pub fn default_validators() -> HashMap<String, Arc<dyn Validator>> {
         Arc::new(pci::PciTrack2Validator),
         Arc::new(pci::CvvContextValidator),
         Arc::new(pci::IbanMod97Validator),
+        Arc::new(pci::SwiftBicValidator),
         Arc::new(pci::UsAbaValidator),
         Arc::new(national_id::MrzTd3Validator),
         Arc::new(national_id::MrzTd1Validator),

@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use veripii_core::{ValidationContext, ValidationStatus, Validator};
 
 use crate::{all_same_char, digits_only, luhn_check, normalize_alnum};
@@ -504,6 +506,131 @@ impl Validator for PciTrack2Validator {
     }
 }
 
+/// Sorted ISO 3166-1 alpha-2 country codes for ISO 9362 SWIFT/BIC validation.
+const ISO_COUNTRY_CODES: &[&str] = &[
+    "AD", "AE", "AF", "AG", "AI", "AL", "AM", "AO", "AQ", "AR", "AS", "AT", "AU", "AW", "AX", "AZ",
+    "BA", "BB", "BD", "BE", "BF", "BG", "BH", "BI", "BJ", "BL", "BM", "BN", "BO", "BQ", "BR", "BS",
+    "BT", "BV", "BW", "BY", "BZ", "CA", "CC", "CD", "CF", "CG", "CH", "CI", "CK", "CL", "CM", "CN",
+    "CO", "CR", "CU", "CV", "CW", "CX", "CY", "CZ", "DE", "DJ", "DK", "DM", "DO", "DZ", "EC", "EE",
+    "EG", "EH", "ER", "ES", "ET", "FI", "FJ", "FK", "FM", "FO", "FR", "GA", "GB", "GD", "GE", "GF",
+    "GG", "GH", "GI", "GL", "GM", "GN", "GP", "GQ", "GR", "GS", "GT", "GU", "GW", "GY", "HK", "HM",
+    "HN", "HR", "HT", "HU", "ID", "IE", "IL", "IM", "IN", "IO", "IQ", "IR", "IS", "IT", "JE", "JM",
+    "JO", "JP", "KE", "KG", "KH", "KI", "KM", "KN", "KP", "KR", "KW", "KY", "KZ", "LA", "LB", "LC",
+    "LI", "LK", "LR", "LS", "LT", "LU", "LV", "LY", "MA", "MC", "MD", "ME", "MF", "MG", "MH", "MK",
+    "ML", "MM", "MN", "MO", "MP", "MQ", "MR", "MS", "MT", "MU", "MV", "MW", "MX", "MY", "MZ", "NA",
+    "NC", "NE", "NF", "NG", "NI", "NL", "NO", "NP", "NR", "NU", "NZ", "OM", "PA", "PE", "PF", "PG",
+    "PH", "PK", "PL", "PM", "PN", "PR", "PS", "PT", "PW", "PY", "QA", "RE", "RO", "RS", "RU", "RW",
+    "SA", "SB", "SC", "SD", "SE", "SG", "SH", "SI", "SJ", "SK", "SL", "SM", "SN", "SO", "SR", "SS",
+    "ST", "SV", "SX", "SY", "SZ", "TC", "TD", "TF", "TG", "TH", "TJ", "TK", "TL", "TM", "TN", "TO",
+    "TR", "TT", "TV", "TW", "TZ", "UA", "UG", "UM", "US", "UY", "UZ", "VA", "VC", "VE", "VG", "VI",
+    "VN", "VU", "WF", "WS", "XK", "YE", "YT", "ZA", "ZM", "ZW",
+];
+
+/// Common 8-letter uppercase English/code identifiers whose bytes 4..6
+/// happen to be ISO 3166-1 alpha-2 country codes.
+const COMMON_NON_BIC_WORDS: &[&str] = &[
+    "CALLBACK", "CHECKSUM", "COMMENTS", "DATABASE", "DOCUMENT", "DOWNLOAD", "ELEMENTS", "ENDPOINT",
+    "EXTERNAL", "FILENAME", "FUNCTION", "HOSTNAME", "IDENTITY", "INSTANCE", "INTERNAL", "LANGUAGE",
+    "LOCATION", "METADATA", "OPERATOR", "OPTIONAL", "OVERFLOW", "PASSWORD", "PLATFORM", "PROPERTY",
+    "PROTOCOL", "PROVIDER", "REDIRECT", "REGISTER", "REQUIRED", "RESOURCE", "RESPONSE", "SECURITY",
+    "SEQUENCE", "SETTINGS", "SHUTDOWN", "SNAPSHOT", "STANDARD", "STRATEGY", "TEMPLATE", "TERMINAL",
+    "TIMEZONE", "USERNAME", "VALIDATE", "VARIABLE", "VERIFIER", "WORKFLOW",
+];
+
+const COMMON_NON_BIC_SUFFIXES: &[&str] = &[
+    "ABLE", "ANCE", "ANTS", "CTOR", "ENCE", "ENTS", "IBLE", "INGS", "IONS", "LERS", "MENT", "NCES",
+    "NESS", "SION", "TION", "TORS", "TURE", "VIEW",
+];
+
+fn has_banking_swift_context(line_bytes: &[u8], path: &Path) -> bool {
+    let lower = String::from_utf8_lossy(line_bytes).to_ascii_lowercase();
+    for phrase in [
+        "swift_code",
+        "swift-code",
+        "swift code",
+        "swift_bic",
+        "swift/bic",
+        "bic/swift",
+        "wire_transfer",
+        "wire transfer",
+    ] {
+        if lower.contains(phrase) {
+            return true;
+        }
+    }
+    let has_explicit_word = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| matches!(w, "bic" | "iban" | "correspondent"));
+    if has_explicit_word {
+        return true;
+    }
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("swift"))
+    {
+        return false;
+    }
+    // Require an exact "swift" identifier (so "swiftui", "swift_version", etc. do not trigger).
+    lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .any(|tok| tok == "swift")
+}
+
+pub struct SwiftBicValidator;
+
+impl Validator for SwiftBicValidator {
+    fn id(&self) -> &'static str {
+        "swift_bic"
+    }
+
+    fn validate(&self, candidate: &str, ctx: &ValidationContext<'_>) -> ValidationStatus {
+        let s = candidate.trim().to_ascii_uppercase();
+        if COMMON_NON_BIC_WORDS.binary_search(&s.as_str()).is_ok() {
+            return ValidationStatus::Invalid;
+        }
+        let b = s.as_bytes();
+        if !matches!(b.len(), 8 | 11) || !b.iter().all(|c| c.is_ascii_alphanumeric()) {
+            return ValidationStatus::Invalid;
+        }
+        if !b[0..4].iter().all(|c| c.is_ascii_uppercase()) {
+            return ValidationStatus::Invalid;
+        }
+        let country = &s[4..6];
+        if ISO_COUNTRY_CODES.binary_search(&country).is_err() {
+            return ValidationStatus::Invalid;
+        }
+        if !matches!(b[6], b'A'..=b'Z' | b'2'..=b'9') {
+            return ValidationStatus::Invalid;
+        }
+        if !matches!(b[7], b'A'..=b'N' | b'P'..=b'Z' | b'0'..=b'9') {
+            return ValidationStatus::Invalid;
+        }
+        if b.len() == 11 {
+            if !b[8..11]
+                .iter()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            {
+                return ValidationStatus::Invalid;
+            }
+            if !b[6..11].iter().any(|c| c.is_ascii_digit())
+                && &b[8..11] != b"XXX"
+                && COMMON_NON_BIC_SUFFIXES.iter().any(|suf| s.ends_with(suf))
+            {
+                return ValidationStatus::Invalid;
+            }
+        }
+        if !ctx.line_bytes.is_empty() && !has_banking_swift_context(ctx.line_bytes, ctx.path) {
+            return ValidationStatus::Invalid;
+        }
+        // ISO 9362 reserves '0' in position 8 (index 7) for test/training BICs.
+        if b[7] == b'0' {
+            return ValidationStatus::SyntheticTest;
+        }
+        ValidationStatus::Valid
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -708,5 +835,69 @@ mod tests {
                 ValidationStatus::Valid
             );
         }
+    }
+
+    #[test]
+    fn swift_bic_valid_synthetic_and_invalid() {
+        assert!(ISO_COUNTRY_CODES.windows(2).all(|w| w[0] < w[1]));
+        assert!(COMMON_NON_BIC_WORDS.windows(2).all(|w| w[0] < w[1]));
+
+        let v = SwiftBicValidator;
+        assert_eq!(v.validate("DEUTDEFF", &ctx(true)), ValidationStatus::Valid);
+        assert_eq!(
+            v.validate("CHASUS33XXX", &ctx(true)),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            v.validate("BNPAFRP0", &ctx(true)),
+            ValidationStatus::SyntheticTest
+        );
+        assert_eq!(
+            v.validate("DEUTZZFF", &ctx(true)),
+            ValidationStatus::Invalid
+        );
+        assert_eq!(
+            v.validate("1234DEFF", &ctx(true)),
+            ValidationStatus::Invalid
+        );
+        for word in [
+            "DATABASE",
+            "USERNAME",
+            "SETTINGS",
+            "UITABLEVIEW",
+            "TRANSACTION",
+            "ENVIRONMENT",
+            "PERMISSIONS",
+            "CONTROLLERS",
+        ] {
+            assert_eq!(v.validate(word, &ctx(true)), ValidationStatus::Invalid);
+        }
+
+        let swift_ui_ctx = ValidationContext {
+            line_bytes: b"import SwiftUI // DEUTDEFF",
+            path: Path::new("App.swift"),
+            has_context_keyword: true,
+        };
+        assert_eq!(
+            v.validate("DEUTDEFF", &swift_ui_ctx),
+            ValidationStatus::Invalid
+        );
+
+        let swift_bic_ctx = ValidationContext {
+            line_bytes: b"bic: DEUTDEFF",
+            path: Path::new("App.swift"),
+            has_context_keyword: true,
+        };
+        assert_eq!(
+            v.validate("DEUTDEFF", &swift_bic_ctx),
+            ValidationStatus::Valid
+        );
+
+        let bank_ctx = ValidationContext {
+            line_bytes: b"swift: DEUTDEFF",
+            path: Path::new("bank.txt"),
+            has_context_keyword: true,
+        };
+        assert_eq!(v.validate("DEUTDEFF", &bank_ctx), ValidationStatus::Valid);
     }
 }
