@@ -2291,6 +2291,7 @@ impl ScanEngine {
         if !line_bytes.contains(&trigger) {
             return Ok(());
         }
+        let mut seen: Option<HashSet<(String, String)>> = None;
         let mut start = 0usize;
         for (idx, &b) in line_bytes.iter().enumerate() {
             let sep = is_sep(b);
@@ -2299,9 +2300,30 @@ impl ScanEngine {
                 if end > start {
                     let token = &line_bytes[start..end];
                     if let Some(decoded) = decode(token) {
+                        let seen_set = seen.get_or_insert_with(|| {
+                            let mut set = HashSet::new();
+                            for f in out.findings.iter().rev() {
+                                if f.location.line != Some(line_no) {
+                                    break;
+                                }
+                                set.insert((f.rule_id.clone(), f.redacted.fingerprint.clone()));
+                            }
+                            for u in out.uncertain.iter().rev() {
+                                if u.finding.location.line != Some(line_no) {
+                                    break;
+                                }
+                                set.insert((
+                                    u.finding.rule_id.clone(),
+                                    u.finding.redacted.fingerprint.clone(),
+                                ));
+                            }
+                            set
+                        });
                         let tok_hash = hash_redacted_line(
                             &self.redact_line_for_fingerprint(line_bytes, Some((start, end))),
                         );
+                        let f_start = out.findings.len();
+                        let u_start = out.uncertain.len();
                         self.scan_line_bytes(
                             location,
                             line_no,
@@ -2320,6 +2342,29 @@ impl ScanEngine {
                             candidate_mask,
                             out,
                         )?;
+                        let added_findings: Vec<Finding> = out.findings.drain(f_start..).collect();
+                        for f in added_findings {
+                            let key = (f.rule_id.clone(), f.redacted.fingerprint.clone());
+                            if seen_set.insert(key) {
+                                out.findings.push(f);
+                            } else if let Some(n) = out.kept.get_mut(&(f.rule_id, Some(f.verdict)))
+                            {
+                                *n = n.saturating_sub(1);
+                            }
+                        }
+                        let added_uncertain: Vec<BufferedUncertain> =
+                            out.uncertain.drain(u_start..).collect();
+                        for u in added_uncertain {
+                            let key = (
+                                u.finding.rule_id.clone(),
+                                u.finding.redacted.fingerprint.clone(),
+                            );
+                            if seen_set.insert(key) {
+                                out.uncertain.push(u);
+                            } else if let Some(n) = out.kept.get_mut(&(u.finding.rule_id, None)) {
+                                *n = n.saturating_sub(1);
+                            }
+                        }
                     }
                 }
                 start = idx + 1;
@@ -4031,5 +4076,64 @@ mod tests {
             )
             .unwrap();
         assert_eq!(summary.hard_blocks, 1);
+    }
+
+    #[test]
+    fn decoded_token_does_not_duplicate_plain_pii_with_unrelated_escapes() {
+        let email_rule = Rule {
+            id: "contact.email".to_string(),
+            category: CategoryId::CONTACT,
+            description: String::new(),
+            prefilter_literals: vec!["@".to_string()],
+            pattern: Regex::new(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}").unwrap(),
+            validator_id: None,
+            context_keywords: vec![],
+            base_verdict: BaseVerdict::HardBlockIfValid,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let engine = ScanEngine::new(vec![email_rule], HashMap::new());
+        let units = vec![
+            ScanUnit::Text {
+                location: Location {
+                    path: PathBuf::from("dup.json"),
+                    line: None,
+                    column: None,
+                    commit_oid: None,
+                    is_binary: false,
+                    container: None,
+                },
+                content: br#"{"note": "contact bob@acme.com caf\u00e9"}"#.to_vec(),
+                added_lines: None,
+                csv_header: None,
+            },
+            ScanUnit::Text {
+                location: Location {
+                    path: PathBuf::from("url.log"),
+                    line: None,
+                    column: None,
+                    commit_oid: None,
+                    is_binary: false,
+                    container: None,
+                },
+                content: b"GET /a?user=bob@acme.com%20x\n".to_vec(),
+                added_lines: None,
+                csv_header: None,
+            },
+        ];
+        let mut reporter = VecReporter::default();
+        let summary = engine
+            .run(
+                &VecSource(units),
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut reporter,
+                &ScanConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(summary.hard_blocks, 2);
+        assert_eq!(reporter.0.len(), 2);
     }
 }

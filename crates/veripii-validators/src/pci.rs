@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use veripii_core::{ValidationContext, ValidationStatus, Validator};
 
 use crate::{all_same_char, digits_only, luhn_check, normalize_alnum};
@@ -535,6 +537,46 @@ const COMMON_NON_BIC_WORDS: &[&str] = &[
     "TIMEZONE", "USERNAME", "VALIDATE", "VARIABLE", "VERIFIER", "WORKFLOW",
 ];
 
+const COMMON_NON_BIC_SUFFIXES: &[&str] = &[
+    "ABLE", "ANCE", "ANTS", "CTOR", "ENCE", "ENTS", "IBLE", "INGS", "IONS", "LERS", "MENT", "NCES",
+    "NESS", "SION", "TION", "TORS", "TURE", "VIEW",
+];
+
+fn has_banking_swift_context(line_bytes: &[u8], path: &Path) -> bool {
+    let lower = String::from_utf8_lossy(line_bytes).to_ascii_lowercase();
+    for phrase in [
+        "swift_code",
+        "swift-code",
+        "swift code",
+        "swift_bic",
+        "swift/bic",
+        "bic/swift",
+        "wire_transfer",
+        "wire transfer",
+    ] {
+        if lower.contains(phrase) {
+            return true;
+        }
+    }
+    let has_explicit_word = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| matches!(w, "bic" | "iban" | "correspondent"));
+    if has_explicit_word {
+        return true;
+    }
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("swift"))
+    {
+        return false;
+    }
+    // Require an exact "swift" identifier (so "swiftui", "swift_version", etc. do not trigger).
+    lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .any(|tok| tok == "swift")
+}
+
 pub struct SwiftBicValidator;
 
 impl Validator for SwiftBicValidator {
@@ -542,7 +584,7 @@ impl Validator for SwiftBicValidator {
         "swift_bic"
     }
 
-    fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
+    fn validate(&self, candidate: &str, ctx: &ValidationContext<'_>) -> ValidationStatus {
         let s = candidate.trim().to_ascii_uppercase();
         if COMMON_NON_BIC_WORDS.binary_search(&s.as_str()).is_ok() {
             return ValidationStatus::Invalid;
@@ -564,11 +606,21 @@ impl Validator for SwiftBicValidator {
         if !matches!(b[7], b'A'..=b'N' | b'P'..=b'Z' | b'0'..=b'9') {
             return ValidationStatus::Invalid;
         }
-        if b.len() == 11
-            && !b[8..11]
+        if b.len() == 11 {
+            if !b[8..11]
                 .iter()
                 .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-        {
+            {
+                return ValidationStatus::Invalid;
+            }
+            if !b[6..11].iter().any(|c| c.is_ascii_digit())
+                && &b[8..11] != b"XXX"
+                && COMMON_NON_BIC_SUFFIXES.iter().any(|suf| s.ends_with(suf))
+            {
+                return ValidationStatus::Invalid;
+            }
+        }
+        if !ctx.line_bytes.is_empty() && !has_banking_swift_context(ctx.line_bytes, ctx.path) {
             return ValidationStatus::Invalid;
         }
         // ISO 9362 reserves '0' in position 8 (index 7) for test/training BICs.
@@ -808,8 +860,44 @@ mod tests {
             v.validate("1234DEFF", &ctx(true)),
             ValidationStatus::Invalid
         );
-        for word in ["DATABASE", "USERNAME", "SETTINGS"] {
+        for word in [
+            "DATABASE",
+            "USERNAME",
+            "SETTINGS",
+            "UITABLEVIEW",
+            "TRANSACTION",
+            "ENVIRONMENT",
+            "PERMISSIONS",
+            "CONTROLLERS",
+        ] {
             assert_eq!(v.validate(word, &ctx(true)), ValidationStatus::Invalid);
         }
+
+        let swift_ui_ctx = ValidationContext {
+            line_bytes: b"import SwiftUI // DEUTDEFF",
+            path: Path::new("App.swift"),
+            has_context_keyword: true,
+        };
+        assert_eq!(
+            v.validate("DEUTDEFF", &swift_ui_ctx),
+            ValidationStatus::Invalid
+        );
+
+        let swift_bic_ctx = ValidationContext {
+            line_bytes: b"bic: DEUTDEFF",
+            path: Path::new("App.swift"),
+            has_context_keyword: true,
+        };
+        assert_eq!(
+            v.validate("DEUTDEFF", &swift_bic_ctx),
+            ValidationStatus::Valid
+        );
+
+        let bank_ctx = ValidationContext {
+            line_bytes: b"swift: DEUTDEFF",
+            path: Path::new("bank.txt"),
+            has_context_keyword: true,
+        };
+        assert_eq!(v.validate("DEUTDEFF", &bank_ctx), ValidationStatus::Valid);
     }
 }
