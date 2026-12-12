@@ -1803,17 +1803,35 @@ impl InlineAllow {
     }
 }
 
+fn has_directive_prefix(before: &str) -> bool {
+    let trimmed = before.trim_end();
+    trimmed.is_empty()
+        || trimmed.ends_with("//")
+        || trimmed.ends_with('#')
+        || trimmed.ends_with("/*")
+        || trimmed.ends_with("<!--")
+        || trimmed.ends_with("--")
+        || trimmed.ends_with(';')
+        || trimmed == "*"
+}
+
 fn parse_inline_allow(line: &[u8]) -> Option<InlineAllow> {
     let text = line.to_str().ok()?;
     let idx = text.find("veripii:allow")?;
+    let before = &text[..idx];
     let after_marker = &text[idx + "veripii:allow".len()..];
-    if after_marker.starts_with('`') {
+    if !after_marker.is_empty()
+        && !after_marker.starts_with(char::is_whitespace)
+        && !after_marker.starts_with("*/")
+        && !after_marker.starts_with("-->")
+    {
         return None;
     }
+    let comment_directive = has_directive_prefix(before);
     let rest = after_marker.trim();
 
-    if rest.is_empty() {
-        return Some(InlineAllow {
+    if rest.is_empty() || rest.starts_with("*/") || rest.starts_with("-->") {
+        return comment_directive.then_some(InlineAllow {
             rule_id: None,
             reason: None,
         });
@@ -1821,10 +1839,11 @@ fn parse_inline_allow(line: &[u8]) -> Option<InlineAllow> {
 
     let mut rule_id = None;
     let mut reason = None;
+    let mut trailing = "";
 
     if let Some(r_idx) = rest.find("reason=") {
-        let before = rest[..r_idx].trim();
-        if let Some(first) = before.split_whitespace().next()
+        let before_reason = rest[..r_idx].trim();
+        if let Some(first) = before_reason.split_whitespace().next()
             && !first.is_empty()
         {
             if first.starts_with('[') {
@@ -1841,6 +1860,7 @@ fn parse_inline_allow(line: &[u8]) -> Option<InlineAllow> {
         if !extracted.is_empty() {
             reason = Some(extracted);
         }
+        trailing = "reason=";
     } else if let Some(first) = rest.split_whitespace().next()
         && !first.starts_with("*/")
         && !first.starts_with("-->")
@@ -1849,6 +1869,23 @@ fn parse_inline_allow(line: &[u8]) -> Option<InlineAllow> {
             return None;
         }
         rule_id = Some(first.to_string());
+        trailing = rest[first.len()..].trim_start();
+    }
+
+    if !comment_directive {
+        let valid_prose_free = match &rule_id {
+            None => reason.is_some(),
+            Some(rid) => {
+                rid.contains('.')
+                    && (trailing.is_empty()
+                        || trailing.starts_with("reason=")
+                        || trailing.starts_with("*/")
+                        || trailing.starts_with("-->"))
+            }
+        };
+        if !valid_prose_free {
+            return None;
+        }
     }
 
     Some(InlineAllow { rule_id, reason })
@@ -2959,6 +2996,55 @@ mod tests {
                 reason: Some("test fixture".to_string())
             })
         );
+        assert_eq!(
+            parse_inline_allow(b"// veripii:allow"),
+            Some(InlineAllow {
+                rule_id: None,
+                reason: None
+            })
+        );
+        assert_eq!(
+            parse_inline_allow(b"// veripii:allow no.such.rule"),
+            Some(InlineAllow {
+                rule_id: Some("no.such.rule".to_string()),
+                reason: None
+            })
+        );
+        assert_eq!(
+            parse_inline_allow(b"// veripii:allow my_custom_rule"),
+            Some(InlineAllow {
+                rule_id: Some("my_custom_rule".to_string()),
+                reason: None
+            })
+        );
+        assert_eq!(
+            parse_inline_allow(b"card=4532015112830366 veripii:allow pci.pan reason=\"test\""),
+            Some(InlineAllow {
+                rule_id: Some("pci.pan".to_string()),
+                reason: Some("test".to_string())
+            })
+        );
+        assert_eq!(
+            parse_inline_allow(b"/* veripii:allow pci.pan */"),
+            Some(InlineAllow {
+                rule_id: Some("pci.pan".to_string()),
+                reason: None
+            })
+        );
+        for prose in [
+            b"  1  HARD_BLOCK or BLOCK findings present (or veripii:allow with --fail-on-inline-allow)"
+                .as_slice(),
+            b"// Item 4: git and fs parity for veripii:allow on preceding unchanged line",
+            b"\"{} inline veripii:allow findings with --fail-on-inline-allow\"",
+            b"// Item 13: veripii:allow unknown.rule warns on stderr",
+        ] {
+            assert_eq!(
+                parse_inline_allow(prose),
+                None,
+                "prose mention must not parse as directive: {}",
+                String::from_utf8_lossy(prose)
+            );
+        }
     }
 
     #[test]
