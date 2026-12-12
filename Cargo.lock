@@ -1858,7 +1858,7 @@ dependencies = [
 
 [[package]]
 name = "veripii-ai"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "hex",
  "serde",
@@ -1871,7 +1871,7 @@ dependencies = [
 
 [[package]]
 name = "veripii-cli"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base64",
  "cfb 0.17.0",
@@ -1897,7 +1897,7 @@ dependencies = [
 
 [[package]]
 name = "veripii-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "aho-corasick",
  "base64",
@@ -1918,7 +1918,7 @@ dependencies = [
 
 [[package]]
 name = "veripii-net"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base64",
  "flate2",
@@ -1936,7 +1936,7 @@ dependencies = [
 
 [[package]]
 name = "veripii-reporters"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "console",
  "indicatif",
@@ -1948,7 +1948,7 @@ dependencies = [
 
 [[package]]
 name = "veripii-rules"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "globset",
  "regex",
@@ -1961,7 +1961,7 @@ dependencies = [
 
 [[package]]
 name = "veripii-sources"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base64",
  "brotli 9.1.5",
@@ -1993,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "veripii-validators"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "veripii-core",
 ]
