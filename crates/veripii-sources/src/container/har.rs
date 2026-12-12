@@ -9,6 +9,7 @@ use veripii_core::ScanUnit;
 use zeroize::Zeroizing;
 
 use super::{Reason, Walker, join};
+use crate::binary::{decode_utf16_bytes, detect_utf16};
 
 fn b64_val(b: u8) -> Option<u8> {
     match b {
@@ -54,7 +55,7 @@ fn decode_base64_text(input: &str, limit: u64) -> Option<Zeroizing<Vec<u8>>> {
                 | u32::from(group[3]);
             let bytes = [(v >> 16) as u8, (v >> 8) as u8, v as u8];
             for &byte in &bytes[..n] {
-                if byte == 0 || (out.len() as u64) >= limit {
+                if (out.len() as u64) >= limit {
                     return None;
                 }
                 out.push(byte);
@@ -67,6 +68,14 @@ fn decode_base64_text(input: &str, limit: u64) -> Option<Zeroizing<Vec<u8>>> {
     }
     if glen != 0 {
         return None;
+    }
+    if out.contains(&0) {
+        let enc = detect_utf16(&out)?;
+        let utf8 = Zeroizing::new(decode_utf16_bytes(&out, enc)?);
+        if utf8.contains(&0) || (utf8.len() as u64) > limit {
+            return None;
+        }
+        return Some(utf8);
     }
     Some(out)
 }
@@ -417,5 +426,39 @@ mod tests {
             .filter(|u| matches!(u, ScanUnit::Skipped { reason, .. } if reason == "binary"))
             .collect();
         assert_eq!(skips.len(), 1);
+    }
+
+    #[test]
+    fn har_decodes_base64_utf16_text_mime() {
+        use base64::Engine as _;
+
+        let mut utf16 = vec![0xFFu8, 0xFE];
+        for unit in "utf16@example.com".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&utf16);
+        let har = serde_json::json!({
+            "log": {
+                "version": "1.2",
+                "entries": [{
+                    "response": {
+                        "content": {
+                            "mimeType": "text/plain; charset=utf-16le",
+                            "encoding": "base64",
+                            "text": encoded
+                        }
+                    }
+                }]
+            }
+        });
+        let raw = serde_json::to_vec(&har).unwrap();
+        let units = expand(Path::new("utf16.har"), None, &raw);
+        assert!(units.iter().any(|u| matches!(
+            u,
+            ScanUnit::Text { location, content, .. }
+                if location.path.to_string_lossy().ends_with("entry-0/response")
+                    && String::from_utf8_lossy(content).contains("utf16@example.com")
+        )));
+        assert!(!units.iter().any(|u| matches!(u, ScanUnit::Skipped { .. })));
     }
 }
