@@ -90,11 +90,17 @@ impl Walker {
                 push_kv_array(resp.get("headers"), ": ", &mut resp_buf);
                 push_kv_array(resp.get("cookies"), "=", &mut resp_buf);
                 if let Some(content) = resp.get("content")
-                    && content.get("encoding").and_then(Value::as_str) != Some("base64")
                     && let Some(text) = content.get("text").and_then(Value::as_str)
                     && !text.is_empty()
                 {
-                    let _ = writeln!(resp_buf, "{text}");
+                    if content.get("encoding").and_then(Value::as_str) == Some("base64") {
+                        self.note_skipped(
+                            &join(path, &format!("entry-{idx}/response/body")),
+                            "binary",
+                        );
+                    } else {
+                        let _ = writeln!(resp_buf, "{text}");
+                    }
                 }
                 self.emit_har_text(path, &format!("entry-{idx}/response"), resp_buf);
             }
@@ -173,6 +179,31 @@ mod tests {
         assert!(units.iter().any(|u| matches!(
             u,
             ScanUnit::Skipped { reason, .. } if reason == "corrupt"
+        )));
+    }
+
+    #[test]
+    fn har_base64_response_reports_skipped_binary() {
+        let har = serde_json::json!({
+            "log": {
+                "version": "1.2",
+                "entries": [{
+                    "response": {
+                        "content": {
+                            "encoding": "base64",
+                            "text": "SGVsbG8="
+                        }
+                    }
+                }]
+            }
+        });
+        let raw = serde_json::to_vec(&har).unwrap();
+        let units = expand(Path::new("trace.har"), None, &raw);
+        assert!(units.iter().any(|u| matches!(
+            u,
+            ScanUnit::Skipped { location, reason }
+                if reason == "binary"
+                    && location.path.to_string_lossy().ends_with("entry-0/response/body")
         )));
     }
 }

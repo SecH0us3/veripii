@@ -2262,22 +2262,7 @@ fn is_url_token_sep(b: u8) -> bool {
 }
 
 fn is_json_token_sep(b: u8) -> bool {
-    matches!(
-        b,
-        b' ' | b'\t'
-            | b'\r'
-            | b'\n'
-            | b'"'
-            | b'\''
-            | b','
-            | b'{'
-            | b'}'
-            | b'['
-            | b']'
-            | b':'
-            | b'&'
-            | b'?'
-    )
+    matches!(b, b',' | b'{' | b'}' | b'[' | b']' | b'\r' | b'\n')
 }
 
 impl ScanEngine {
@@ -4003,5 +3988,48 @@ mod tests {
             .unwrap();
         assert_eq!(summary.hard_blocks, 2);
         assert_eq!(reporter.0.len(), 2);
+    }
+
+    #[test]
+    fn json_unicode_escaped_token_preserves_context_keyword() {
+        let ssn_rule = Rule {
+            id: "us.ssn_dashed".to_string(),
+            category: CategoryId::NATIONAL_ID,
+            description: String::new(),
+            prefilter_literals: vec![],
+            pattern: Regex::new(r"\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b").unwrap(),
+            validator_id: None,
+            context_keywords: vec!["ssn".to_string()],
+            base_verdict: BaseVerdict::ContextRequired,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let engine = ScanEngine::new(vec![ssn_rule], HashMap::new());
+        let unit = ScanUnit::Text {
+            location: Location {
+                path: PathBuf::from("payload.json"),
+                line: None,
+                column: None,
+                commit_oid: None,
+                is_binary: false,
+                container: None,
+            },
+            content: br#"{"ssn": "\u0031\u0032\u0033-45-6789"}"#.to_vec(),
+            added_lines: None,
+            csv_header: None,
+        };
+        let mut reporter = VecReporter::default();
+        let summary = engine
+            .run(
+                &VecSource(vec![unit]),
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut reporter,
+                &ScanConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(summary.hard_blocks, 1);
     }
 }

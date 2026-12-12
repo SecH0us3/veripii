@@ -524,6 +524,17 @@ const ISO_COUNTRY_CODES: &[&str] = &[
     "VN", "VU", "WF", "WS", "XK", "YE", "YT", "ZA", "ZM", "ZW",
 ];
 
+/// Common 8-letter uppercase English/code identifiers whose bytes 4..6
+/// happen to be ISO 3166-1 alpha-2 country codes.
+const COMMON_NON_BIC_WORDS: &[&str] = &[
+    "CALLBACK", "CHECKSUM", "COMMENTS", "DATABASE", "DOCUMENT", "DOWNLOAD", "ELEMENTS", "ENDPOINT",
+    "EXTERNAL", "FILENAME", "FUNCTION", "HOSTNAME", "IDENTITY", "INSTANCE", "INTERNAL", "LANGUAGE",
+    "LOCATION", "METADATA", "OPERATOR", "OPTIONAL", "OVERFLOW", "PASSWORD", "PLATFORM", "PROPERTY",
+    "PROTOCOL", "PROVIDER", "REDIRECT", "REGISTER", "REQUIRED", "RESOURCE", "RESPONSE", "SECURITY",
+    "SEQUENCE", "SETTINGS", "SHUTDOWN", "SNAPSHOT", "STANDARD", "STRATEGY", "TEMPLATE", "TERMINAL",
+    "TIMEZONE", "USERNAME", "VALIDATE", "VARIABLE", "VERIFIER", "WORKFLOW",
+];
+
 pub struct SwiftBicValidator;
 
 impl Validator for SwiftBicValidator {
@@ -533,6 +544,9 @@ impl Validator for SwiftBicValidator {
 
     fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
         let s = candidate.trim().to_ascii_uppercase();
+        if COMMON_NON_BIC_WORDS.binary_search(&s.as_str()).is_ok() {
+            return ValidationStatus::Invalid;
+        }
         let b = s.as_bytes();
         if !matches!(b.len(), 8 | 11) || !b.iter().all(|c| c.is_ascii_alphanumeric()) {
             return ValidationStatus::Invalid;
@@ -773,6 +787,9 @@ mod tests {
 
     #[test]
     fn swift_bic_valid_synthetic_and_invalid() {
+        assert!(ISO_COUNTRY_CODES.windows(2).all(|w| w[0] < w[1]));
+        assert!(COMMON_NON_BIC_WORDS.windows(2).all(|w| w[0] < w[1]));
+
         let v = SwiftBicValidator;
         assert_eq!(v.validate("DEUTDEFF", &ctx(true)), ValidationStatus::Valid);
         assert_eq!(
@@ -791,5 +808,8 @@ mod tests {
             v.validate("1234DEFF", &ctx(true)),
             ValidationStatus::Invalid
         );
+        for word in ["DATABASE", "USERNAME", "SETTINGS"] {
+            assert_eq!(v.validate(word, &ctx(true)), ValidationStatus::Invalid);
+        }
     }
 }

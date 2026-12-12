@@ -63,7 +63,7 @@ impl RulePack for PciRulePack {
                 id: "pci.swift_bic".to_string(),
                 category: CategoryId::PCI,
                 description: "SWIFT / BIC bank identifier code (ISO 9362, context required)".to_string(),
-                prefilter_literals: vec!["swift", "bic", "iban", "wire", "correspondent"]
+                prefilter_literals: vec!["swift", "bic", "iban", "wire_transfer", "wire transfer", "correspondent"]
                     .into_iter()
                     .map(String::from)
                     .collect(),
@@ -76,7 +76,8 @@ impl RulePack for PciRulePack {
                     "swift/bic",
                     "bic/swift",
                     "iban",
-                    "wire",
+                    "wire_transfer",
+                    "wire transfer",
                     "correspondent",
                 ]
                 .into_iter()
