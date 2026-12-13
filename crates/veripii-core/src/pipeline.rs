@@ -439,10 +439,8 @@ impl ScanEngine {
             always_check_regex_set,
             rule_context_tokens,
             base64_re: Regex::new(r"[A-Za-z0-9+/]{16,4096}={0,2}").expect("valid base64 regex"),
-            jwt_re: Regex::new(
-                r"\beyJ[A-Za-z0-9_-]{4,4096}\.eyJ[A-Za-z0-9_-]{4,16384}\.[A-Za-z0-9_-]*",
-            )
-            .expect("valid jwt regex"),
+            jwt_re: Regex::new(r"\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*")
+                .expect("valid jwt regex"),
         }
     }
 
@@ -2748,75 +2746,73 @@ fn is_word_letter_byte(b: u8) -> bool {
 }
 
 /// Decodes `application/x-www-form-urlencoded` `+` spacers inside `key=value`
-/// query segments (`name=Ivan+Petrov` -> `name=Ivan Petrov`) while preserving
-/// phone numbers (`+14155550199`) and email plus-addressing (`alice+work@acme.com`).
+/// segments. It must see the text before percent-decoding, so that `%2B` stays
+/// a literal plus.
+///
+/// In a query-like token (it has `?`, `&` or `%`) every `+` is a space, except a
+/// value's leading one (a phone prefix) and one in the local part of an address
+/// written with a raw `@` (plus-addressing). Elsewhere only a `+` between two
+/// letters is a space, which leaves expressions such as `n=12+34` alone.
 fn decode_query_plus_spaces(raw: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
     if !raw.contains(&b'+') || !raw.contains(&b'=') {
         return None;
     }
-    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(raw.len()));
+    let query_like = raw.iter().any(|&b| matches!(b, b'?' | b'&' | b'%'));
+    let mut out = zeroize::Zeroizing::new(raw.to_vec());
     let mut changed = false;
-    let mut seg_start = 0usize;
-    for (idx, &b) in raw.iter().enumerate() {
-        let is_delim = matches!(b, b'&' | b'?');
-        if is_delim || idx + 1 == raw.len() {
-            let seg_end = if is_delim { idx } else { idx + 1 };
-            let seg = &raw[seg_start..seg_end];
-            if let Some(eq_pos) = seg.iter().position(|&c| c == b'=') {
-                let key = &seg[..=eq_pos];
-                let val = &seg[eq_pos + 1..];
-                out.extend_from_slice(key);
-                if val.contains(&b'+') && !val.contains(&b'@') {
-                    for (vi, &vb) in val.iter().enumerate() {
-                        if vb == b'+'
-                            && vi > 0
-                            && vi + 1 < val.len()
-                            && is_word_letter_byte(val[vi - 1])
-                            && is_word_letter_byte(val[vi + 1])
-                        {
-                            out.push(b' ');
-                            changed = true;
-                        } else {
-                            out.push(vb);
-                        }
-                    }
-                } else {
-                    out.extend_from_slice(val);
+    let mut start = 0usize;
+    for segment in raw.split(|&b| matches!(b, b'&' | b'?')) {
+        let end = start + segment.len();
+        if let Some(eq_pos) = segment.iter().position(|&c| c == b'=') {
+            let value_start = start + eq_pos + 1;
+            let mut in_local_part = false;
+            for i in (value_start..end).rev() {
+                let b = raw[i];
+                if b == b'@' {
+                    in_local_part = true;
+                    continue;
                 }
-            } else {
-                out.extend_from_slice(seg);
+                in_local_part &= b.is_ascii_alphanumeric() || b"._+-".contains(&b);
+                if b != b'+' || i == value_start || in_local_part {
+                    continue;
+                }
+                if query_like
+                    || (i + 1 < end
+                        && is_word_letter_byte(raw[i - 1])
+                        && is_word_letter_byte(raw[i + 1]))
+                {
+                    out[i] = b' ';
+                    changed = true;
+                }
             }
-            if is_delim {
-                out.push(b);
-            }
-            seg_start = idx + 1;
         }
+        start = end + 1;
     }
-    if changed && !out.is_empty() {
-        Some(out)
-    } else {
-        None
-    }
+    changed.then_some(out)
 }
 
 fn try_decode_url_token(raw: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
-    let mut current: Option<zeroize::Zeroizing<Vec<u8>>> = None;
+    let spaced = decode_query_plus_spaces(raw);
+    let form = spaced.as_deref().map(Vec::as_slice).unwrap_or(raw);
 
-    if let Some(once) = decode_percent_once(raw) {
-        let second = if once.contains(&b'%') {
-            decode_percent_once(&once)
-        } else {
-            None
-        };
-        current = Some(second.unwrap_or(once));
+    let Some(once) = decode_percent_once(form) else {
+        return spaced;
+    };
+    let second = if once.contains(&b'%') {
+        decode_percent_once(&once)
+    } else {
+        None
+    };
+    let decoded = second.unwrap_or(once);
+
+    // A URL that was encoded inside a parameter has its own `+` spacers.
+    let queries = |b: &[u8]| b.iter().filter(|&&c| c == b'?').count();
+    if queries(&decoded) > queries(raw)
+        && let Some(nested) = decode_query_plus_spaces(&decoded)
+    {
+        return Some(nested);
     }
-
-    let slice = current.as_deref().map(Vec::as_slice).unwrap_or(raw);
-    if let Some(plus_decoded) = decode_query_plus_spaces(slice) {
-        current = Some(plus_decoded);
-    }
-
-    current.filter(|buf| !buf.is_empty())
+    Some(decoded).filter(|buf| !buf.is_empty())
 }
 
 fn parse_hex4(bytes: &[u8]) -> Option<u16> {
@@ -3075,6 +3071,23 @@ impl ScanEngine {
                             inline_allow,
                             skip_trailer_name_email,
                             Some(&tok_hash),
+                            config,
+                            allowlist,
+                            path_ignores,
+                            ignored_email_hashes,
+                            candidate_mask,
+                            out,
+                        )?;
+                        self.scan_jwt_tokens(
+                            location,
+                            line_no,
+                            &decoded,
+                            prev_line,
+                            header_line,
+                            lines,
+                            zero_idx,
+                            inline_allow,
+                            skip_trailer_name_email,
                             config,
                             allowlist,
                             path_ignores,
@@ -5182,6 +5195,26 @@ mod tests {
                 assert!(!preview.contains("+491701234567"));
             }
         }
+    }
+
+    #[test]
+    fn form_decoding_treats_plus_as_space_before_percent_decoding() {
+        let decode = |raw: &str| {
+            try_decode_url_token(raw.as_bytes()).map(|b| String::from_utf8_lossy(&b).into_owned())
+        };
+        for (raw, expected) in [
+            ("/p?zip=%2B12+345+678", "/p?zip=+12 345 678"),
+            ("/p?q=abc%2Bdef", "/p?q=abc+def"),
+            (
+                "/p?who=Some+Body+%3Cbox%40nordic-corp.io%3E",
+                "/p?who=Some Body <box@nordic-corp.io>",
+            ),
+            ("next=%2Fp%3Fwho%3DSome%2BBody", "next=/p?who=Some Body"),
+        ] {
+            assert_eq!(decode(raw).as_deref(), Some(expected), "{raw}");
+        }
+        assert_eq!(decode("n=12+34"), None);
+        assert_eq!(decode("to=box+tag@nordic-corp.io&x=1"), None);
     }
 
     #[test]
