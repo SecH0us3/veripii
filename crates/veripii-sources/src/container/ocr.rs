@@ -144,27 +144,29 @@ fn run_probe_cmd(mut cmd: Command, timeout: Duration) -> Option<(bool, Vec<u8>)>
         let _ = child.wait();
         return None;
     };
-    let (ok, buf, timed_out) = std::thread::scope(|scope| {
-        let (done, wait) = mpsc::channel();
-        let reader = scope.spawn(move || {
-            let mut out = Vec::new();
-            let read_ok = (&mut output)
-                .take(MAX_PROBE_OUTPUT_BYTES)
-                .read_to_end(&mut out)
-                .is_ok();
-            let _ = done.send(());
-            (out, read_ok)
-        });
-        let timed_out = wait.recv_timeout(timeout).is_err();
-        if timed_out {
-            let _ = child.kill();
-        }
-        let status = child.wait();
-        let (buf, read_ok) = reader.join().unwrap_or_else(|_| (Vec::new(), false));
-        let ok = !timed_out && read_ok && status.is_ok_and(|s| s.success());
-        (ok, buf, timed_out)
+    let (tx, rx) = mpsc::channel();
+    // Detach rather than `thread::scope` so a grandchild holding stdout open past
+    // `child.kill()` cannot block return beyond `timeout`.
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let read_ok = (&mut output)
+            .take(MAX_PROBE_OUTPUT_BYTES)
+            .read_to_end(&mut out)
+            .is_ok();
+        let _ = tx.send((out, read_ok));
     });
-    (!timed_out).then_some((ok, buf))
+    match rx.recv_timeout(timeout) {
+        Ok((buf, read_ok)) => {
+            let status = child.wait();
+            let ok = read_ok && status.is_ok_and(|s| s.success());
+            Some((ok, buf))
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            None
+        }
+    }
 }
 
 fn probe_tesseract_cached(bin: &OsStr) -> Option<Option<String>> {
@@ -386,32 +388,30 @@ fn run_ocr_child(mut cmd: Command, bytes: &[u8], max_out: u64, timeout: Duration
         return OcrOutcome::Unavailable;
     };
 
-    let (buf, timed_out, exit_ok) = std::thread::scope(|scope| {
-        scope.spawn(move || {
-            let _ = input.write_all(bytes);
-        });
-        let (done, wait) = mpsc::channel();
-        let reader = scope.spawn(move || {
-            let mut out = Zeroizing::new(Vec::new());
-            let ok = (&mut output).take(cap + 1).read_to_end(&mut out).is_ok();
-            let _ = done.send(());
-            (out, ok)
-        });
-        let timed_out = wait.recv_timeout(timeout).is_err();
-        if timed_out {
-            let _ = child.kill();
-        }
-        let status = child.wait();
-        let (buf, read_ok) = reader
-            .join()
-            .unwrap_or_else(|_| (Zeroizing::new(Vec::new()), false));
-        let exit_ok = !timed_out && read_ok && status.is_ok_and(|s| s.success());
-        (buf, timed_out, exit_ok)
+    let stdin_bytes = Zeroizing::new(bytes.to_vec());
+    std::thread::spawn(move || {
+        let _ = input.write_all(&stdin_bytes);
     });
+    let (tx, rx) = mpsc::channel();
+    // Detach reader/writer so a descendant process keeping pipes open after
+    // `child.kill()` does not hold back timeout enforcement.
+    std::thread::spawn(move || {
+        let mut out = Zeroizing::new(Vec::new());
+        let ok = (&mut output).take(cap + 1).read_to_end(&mut out).is_ok();
+        let _ = tx.send((out, ok));
+    });
+    let (buf, exit_ok) = match rx.recv_timeout(timeout) {
+        Ok((buf, read_ok)) => {
+            let status = child.wait();
+            (buf, read_ok && status.is_ok_and(|s| s.success()))
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return OcrOutcome::Failed("limit_time");
+        }
+    };
 
-    if timed_out {
-        return OcrOutcome::Failed("limit_time");
-    }
     if buf.len() as u64 > cap {
         return OcrOutcome::Failed("limit_size");
     }
@@ -509,6 +509,15 @@ mod tests {
             run_ocr_child(fail_cmd, b"imgbytes", 1024, Duration::from_secs(5)),
             OcrOutcome::Failed("ocr_failed")
         ));
+
+        let mut hung_cmd = Command::new("sh");
+        hung_cmd.args(["-c", "sleep 10; true"]);
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            run_ocr_child(hung_cmd, b"imgbytes", 1024, Duration::from_millis(100)),
+            OcrOutcome::Failed("limit_time")
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
@@ -528,9 +537,9 @@ mod tests {
     #[test]
     fn probe_command_times_out_hung_binary() {
         let mut hung = Command::new("sh");
-        hung.args(["-c", "sleep 10"]);
+        hung.args(["-c", "sleep 10; true"]);
         let started = std::time::Instant::now();
         assert!(run_probe_cmd(hung, Duration::from_millis(100)).is_none());
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

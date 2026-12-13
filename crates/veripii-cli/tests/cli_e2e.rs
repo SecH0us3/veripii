@@ -6513,7 +6513,7 @@ mod filename_scanning {
             "expected redacted filename email finding: {findings:?}"
         );
         // Directory PII is deduplicated across all child files inside `client_<SSN>/`.
-        let dir_ssn_count = findings
+        let dir_finding_count = findings
             .iter()
             .filter(|f| {
                 f["rule_id"] == "us.ssn_dashed"
@@ -6523,8 +6523,8 @@ mod filename_scanning {
             })
             .count();
         assert_eq!(
-            dir_ssn_count, 1,
-            "expected 1 deduplicated finding for parent dir, got {dir_ssn_count}: {findings:?}"
+            dir_finding_count, 1,
+            "expected 1 deduplicated finding for parent dir"
         );
         assert!(
             findings.iter().any(|f| {
