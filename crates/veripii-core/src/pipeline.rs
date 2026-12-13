@@ -340,6 +340,7 @@ pub struct ScanEngine {
     /// Предварительно токенизированные context_keywords для каждого правила.
     rule_context_tokens: Vec<Vec<Vec<String>>>,
     base64_re: Regex,
+    jwt_re: Regex,
 }
 
 impl ScanEngine {
@@ -438,6 +439,10 @@ impl ScanEngine {
             always_check_regex_set,
             rule_context_tokens,
             base64_re: Regex::new(r"[A-Za-z0-9+/]{16,4096}={0,2}").expect("valid base64 regex"),
+            jwt_re: Regex::new(
+                r"\beyJ[A-Za-z0-9_-]{4,4096}\.eyJ[A-Za-z0-9_-]{4,16384}\.[A-Za-z0-9_-]*",
+            )
+            .expect("valid jwt regex"),
         }
     }
 
@@ -1159,6 +1164,24 @@ impl ScanEngine {
                 }
             }
 
+            self.scan_jwt_tokens(
+                location,
+                line_no,
+                line_bytes,
+                prev_line,
+                header_line,
+                lines,
+                zero_idx,
+                inline_allow.as_ref(),
+                skip_trailer_name_email,
+                config,
+                allowlist,
+                path_ignores,
+                ignored_email_hashes,
+                candidate_mask,
+                out,
+            )?;
+
             self.scan_url_encoded_tokens(
                 location,
                 line_no,
@@ -1285,6 +1308,24 @@ impl ScanEngine {
                     }
                 }
             }
+
+            self.scan_jwt_tokens(
+                location,
+                *line_no,
+                line_bytes,
+                prev_line,
+                None,
+                &line_slices,
+                idx,
+                inline_allow.as_ref(),
+                false,
+                config,
+                allowlist,
+                path_ignores,
+                &mut ignored_email_hashes,
+                candidate_mask,
+                out,
+            )?;
 
             self.scan_url_encoded_tokens(
                 location,
@@ -2631,6 +2672,34 @@ fn try_decode_base64_text(raw: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
     Some(decoded)
 }
 
+fn decode_base64url_json_object(segment: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(segment)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(segment))
+        .ok()?;
+    let decoded = zeroize::Zeroizing::new(raw);
+    if decoded.is_empty() || decoded.contains(&0) {
+        return None;
+    }
+    let trimmed = decoded.trim_ascii();
+    if trimmed.len() < 2 || trimmed.first() != Some(&b'{') || trimmed.last() != Some(&b'}') {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn try_decode_jwt_payload(token: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    let mut parts = token.split(|&b| b == b'.');
+    let header = parts.next()?;
+    let payload = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let _header_json = decode_base64url_json_object(header)?;
+    decode_base64url_json_object(payload)
+}
+
 fn hex_val(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -2640,7 +2709,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn try_decode_url_token(raw: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+fn decode_percent_once(raw: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
     if !raw.contains(&b'%') {
         return None;
     }
@@ -2672,6 +2741,82 @@ fn try_decode_url_token(raw: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
     } else {
         None
     }
+}
+
+fn is_word_letter_byte(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b >= 0x80
+}
+
+/// Decodes `application/x-www-form-urlencoded` `+` spacers inside `key=value`
+/// query segments (`name=Ivan+Petrov` -> `name=Ivan Petrov`) while preserving
+/// phone numbers (`+14155550199`) and email plus-addressing (`alice+work@acme.com`).
+fn decode_query_plus_spaces(raw: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    if !raw.contains(&b'+') || !raw.contains(&b'=') {
+        return None;
+    }
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(raw.len()));
+    let mut changed = false;
+    let mut seg_start = 0usize;
+    for (idx, &b) in raw.iter().enumerate() {
+        let is_delim = matches!(b, b'&' | b'?');
+        if is_delim || idx + 1 == raw.len() {
+            let seg_end = if is_delim { idx } else { idx + 1 };
+            let seg = &raw[seg_start..seg_end];
+            if let Some(eq_pos) = seg.iter().position(|&c| c == b'=') {
+                let key = &seg[..=eq_pos];
+                let val = &seg[eq_pos + 1..];
+                out.extend_from_slice(key);
+                if val.contains(&b'+') && !val.contains(&b'@') {
+                    for (vi, &vb) in val.iter().enumerate() {
+                        if vb == b'+'
+                            && vi > 0
+                            && vi + 1 < val.len()
+                            && is_word_letter_byte(val[vi - 1])
+                            && is_word_letter_byte(val[vi + 1])
+                        {
+                            out.push(b' ');
+                            changed = true;
+                        } else {
+                            out.push(vb);
+                        }
+                    }
+                } else {
+                    out.extend_from_slice(val);
+                }
+            } else {
+                out.extend_from_slice(seg);
+            }
+            if is_delim {
+                out.push(b);
+            }
+            seg_start = idx + 1;
+        }
+    }
+    if changed && !out.is_empty() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn try_decode_url_token(raw: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    let mut current: Option<zeroize::Zeroizing<Vec<u8>>> = None;
+
+    if let Some(once) = decode_percent_once(raw) {
+        let second = if once.contains(&b'%') {
+            decode_percent_once(&once)
+        } else {
+            None
+        };
+        current = Some(second.unwrap_or(once));
+    }
+
+    let slice = current.as_deref().map(Vec::as_slice).unwrap_or(raw);
+    if let Some(plus_decoded) = decode_query_plus_spaces(slice) {
+        current = Some(plus_decoded);
+    }
+
+    current.filter(|buf| !buf.is_empty())
 }
 
 fn parse_hex4(bytes: &[u8]) -> Option<u16> {
@@ -2739,10 +2884,7 @@ fn try_decode_json_unicode_token(raw: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8
 }
 
 fn is_url_token_sep(b: u8) -> bool {
-    matches!(
-        b,
-        b' ' | b'\t' | b'\r' | b'\n' | b'&' | b'?' | b'"' | b'\'' | b'<' | b'>'
-    )
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'<' | b'>')
 }
 
 fn is_json_token_sep(b: u8) -> bool {
@@ -2751,9 +2893,123 @@ fn is_json_token_sep(b: u8) -> bool {
 
 impl ScanEngine {
     #[allow(clippy::too_many_arguments)]
+    fn scan_jwt_tokens(
+        &self,
+        location: &Location,
+        line_no: u32,
+        line_bytes: &[u8],
+        prev_line: Option<&[u8]>,
+        header_line: Option<&[u8]>,
+        lines: &[&[u8]],
+        zero_idx: usize,
+        inline_allow: Option<&InlineAllow>,
+        skip_trailer_name_email: bool,
+        config: &ScanConfig,
+        allowlist: &PreparedAllowlist,
+        path_ignores: &[CompiledPathIgnore],
+        ignored_email_hashes: &mut HashSet<[u8; 32]>,
+        candidate_mask: &mut [bool],
+        out: &mut UnitScanOutput,
+    ) -> Result<(), String> {
+        if !line_bytes.windows(3).any(|w| w == b"eyJ") {
+            return Ok(());
+        }
+        let mut seen: Option<HashSet<(String, String)>> = None;
+        for m in self.jwt_re.find_iter(line_bytes) {
+            let Some(payload) = try_decode_jwt_payload(m.as_bytes()) else {
+                continue;
+            };
+            let seen_set = seen.get_or_insert_with(|| {
+                let mut set = HashSet::new();
+                for f in out.findings.iter().rev() {
+                    if f.location.line != Some(line_no) {
+                        break;
+                    }
+                    set.insert((f.rule_id.clone(), f.redacted.fingerprint.clone()));
+                }
+                for u in out.uncertain.iter().rev() {
+                    if u.finding.location.line != Some(line_no) {
+                        break;
+                    }
+                    set.insert((
+                        u.finding.rule_id.clone(),
+                        u.finding.redacted.fingerprint.clone(),
+                    ));
+                }
+                set
+            });
+            let tok_hash = hash_redacted_line(
+                &self.redact_line_for_fingerprint(line_bytes, Some((m.start(), m.end()))),
+            );
+            let f_start = out.findings.len();
+            let u_start = out.uncertain.len();
+            self.scan_line_bytes(
+                location,
+                line_no,
+                &payload,
+                prev_line,
+                header_line,
+                lines,
+                zero_idx,
+                inline_allow,
+                skip_trailer_name_email,
+                Some(&tok_hash),
+                config,
+                allowlist,
+                path_ignores,
+                ignored_email_hashes,
+                candidate_mask,
+                out,
+            )?;
+            if let Some(unescaped) = try_decode_json_unicode_token(&payload) {
+                self.scan_line_bytes(
+                    location,
+                    line_no,
+                    &unescaped,
+                    prev_line,
+                    header_line,
+                    lines,
+                    zero_idx,
+                    inline_allow,
+                    skip_trailer_name_email,
+                    Some(&tok_hash),
+                    config,
+                    allowlist,
+                    path_ignores,
+                    ignored_email_hashes,
+                    candidate_mask,
+                    out,
+                )?;
+            }
+            let added_findings: Vec<Finding> = out.findings.drain(f_start..).collect();
+            for f in added_findings {
+                let key = (f.rule_id.clone(), f.redacted.fingerprint.clone());
+                if seen_set.insert(key) {
+                    out.findings.push(f);
+                } else if let Some(n) = out.kept.get_mut(&(f.rule_id, Some(f.verdict))) {
+                    *n = n.saturating_sub(1);
+                }
+            }
+            let added_uncertain: Vec<BufferedUncertain> = out.uncertain.drain(u_start..).collect();
+            for u in added_uncertain {
+                let key = (
+                    u.finding.rule_id.clone(),
+                    u.finding.redacted.fingerprint.clone(),
+                );
+                if seen_set.insert(key) {
+                    out.uncertain.push(u);
+                } else if let Some(n) = out.kept.get_mut(&(u.finding.rule_id, None)) {
+                    *n = n.saturating_sub(1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn scan_decoded_tokens(
         &self,
-        trigger: u8,
+        should_scan: bool,
         is_sep: fn(u8) -> bool,
         decode: fn(&[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>>,
         location: &Location,
@@ -2772,7 +3028,7 @@ impl ScanEngine {
         candidate_mask: &mut [bool],
         out: &mut UnitScanOutput,
     ) -> Result<(), String> {
-        if !line_bytes.contains(&trigger) {
+        if !should_scan {
             return Ok(());
         }
         let mut seen: Option<HashSet<(String, String)>> = None;
@@ -2877,7 +3133,8 @@ impl ScanEngine {
         out: &mut UnitScanOutput,
     ) -> Result<(), String> {
         self.scan_decoded_tokens(
-            b'%',
+            line_bytes.contains(&b'%')
+                || (line_bytes.contains(&b'+') && line_bytes.contains(&b'=')),
             is_url_token_sep,
             try_decode_url_token,
             location,
@@ -2918,7 +3175,7 @@ impl ScanEngine {
         out: &mut UnitScanOutput,
     ) -> Result<(), String> {
         self.scan_decoded_tokens(
-            b'\\',
+            line_bytes.contains(&b'\\'),
             is_json_token_sep,
             try_decode_json_unicode_token,
             location,
@@ -4815,6 +5072,224 @@ mod tests {
                 .0
                 .iter()
                 .all(|f| !f.location.path.to_string_lossy().contains('@'))
+        );
+    }
+
+    #[test]
+    fn jwt_payload_is_decoded_by_default_and_triggers_multi_pii_block() {
+        let email_rule = Rule {
+            id: "contact.email".to_string(),
+            category: CategoryId::CONTACT,
+            description: String::new(),
+            prefilter_literals: vec!["@".to_string()],
+            pattern: Regex::new(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}").unwrap(),
+            validator_id: None,
+            context_keywords: vec![],
+            base_verdict: BaseVerdict::Uncertain,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let phone_rule = Rule {
+            id: "contact.phone_e164".to_string(),
+            category: CategoryId::CONTACT,
+            description: String::new(),
+            prefilter_literals: vec!["+".to_string()],
+            pattern: Regex::new(r"\+[1-9][0-9]{7,14}").unwrap(),
+            validator_id: None,
+            context_keywords: vec![],
+            base_verdict: BaseVerdict::Uncertain,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let engine = ScanEngine::new(vec![email_rule, phone_rule], HashMap::new());
+        let config = ScanConfig::default();
+        assert!(
+            !config.decode_base64,
+            "JWT decoding must work without --decode-base64"
+        );
+
+        let b64 = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s.as_bytes());
+        let jwt_plain = format!(
+            "{}.{}.dummysig123",
+            b64(r#"{"alg":"HS256","typ":"JWT"}"#),
+            b64(r#"{"sub":"42","email":"ivan.petrov@nordic-corp.io","phone":"+491701234567"}"#),
+        );
+        // alg:none (empty signature) with JSON \uXXXX escaped email (@ = \u0040)
+        let jwt_escaped = format!(
+            "{}.{}.",
+            b64(r#"{"alg":"none","typ":"JWT"}"#),
+            b64(r#"{"email":"elena.smirnova\u0040nordic-corp.io","phone":"+491709876543"}"#),
+        );
+        // Invalid base64url segments starting with eyJ must be ignored silently.
+        let not_a_jwt = "eyJnotjson.eyJalsonotjson.sig";
+
+        let content = format!(
+            "Authorization: Bearer {jwt_plain}\nX-Test-Token: {jwt_escaped}\nNote: {not_a_jwt}\n"
+        );
+        let unit = ScanUnit::Text {
+            location: Location {
+                path: PathBuf::from("requests.http"),
+                line: None,
+                column: None,
+                commit_oid: None,
+                is_binary: false,
+                container: None,
+            },
+            content: content.into_bytes(),
+            added_lines: None,
+            csv_header: None,
+        };
+
+        let mut reporter = VecReporter::default();
+        let summary = engine
+            .run(
+                &VecSource(vec![unit]),
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut reporter,
+                &config,
+            )
+            .unwrap();
+
+        assert_eq!(
+            summary.blocks, 2,
+            "expected composite BLOCK on both JWT lines"
+        );
+        assert!(
+            reporter
+                .0
+                .iter()
+                .any(|f| f.rule_id == "composite.multi_pii_line" && f.location.line == Some(1))
+        );
+        assert!(
+            reporter
+                .0
+                .iter()
+                .any(|f| f.rule_id == "composite.multi_pii_line" && f.location.line == Some(2))
+        );
+        assert!(
+            reporter.0.iter().all(|f| f.location.line != Some(3)),
+            "non-JSON eyJ token must not produce findings"
+        );
+        for f in &reporter.0 {
+            if let Some(preview) = &f.redacted.preview {
+                assert!(!preview.contains("ivan.petrov@nordic-corp.io"));
+                assert!(!preview.contains("elena.smirnova@nordic-corp.io"));
+                assert!(!preview.contains("+491701234567"));
+            }
+        }
+    }
+
+    #[test]
+    fn access_log_form_plus_and_double_encoded_query_triggers_composite_block() {
+        // Direct helper invariants: preserve phone `+` and email `+`, decode `name=Ivan+Petrov`.
+        assert_eq!(
+            try_decode_url_token(b"name=Ivan+Petrov")
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(b"name=Ivan Petrov".as_slice())
+        );
+        assert!(try_decode_url_token(b"phone=+491701234567").is_none());
+        assert!(try_decode_url_token(b"email=alice+work@nordic-corp.io").is_none());
+        assert_eq!(
+            try_decode_url_token(b"next=%2Fprofile%3Femail%3Ddouble%2540nordic-corp.io")
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(b"next=/profile?email=double@nordic-corp.io".as_slice())
+        );
+
+        let name_rule = Rule {
+            id: "person.name".to_string(),
+            category: CategoryId::new("person"),
+            description: String::new(),
+            prefilter_literals: vec!["name".to_string()],
+            pattern: Regex::new(r"\b[A-Z][a-z]{2,}\s+[A-Z][a-z]{2,}\b").unwrap(),
+            validator_id: None,
+            context_keywords: vec!["name".to_string()],
+            base_verdict: BaseVerdict::Uncertain,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let email_rule = Rule {
+            id: "contact.email".to_string(),
+            category: CategoryId::CONTACT,
+            description: String::new(),
+            prefilter_literals: vec!["@".to_string()],
+            pattern: Regex::new(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}").unwrap(),
+            validator_id: None,
+            context_keywords: vec![],
+            base_verdict: BaseVerdict::Uncertain,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let phone_rule = Rule {
+            id: "contact.phone_e164".to_string(),
+            category: CategoryId::CONTACT,
+            description: String::new(),
+            prefilter_literals: vec!["+".to_string()],
+            pattern: Regex::new(r"\+[1-9][0-9]{7,14}\b").unwrap(),
+            validator_id: None,
+            context_keywords: vec![],
+            base_verdict: BaseVerdict::Uncertain,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let engine = ScanEngine::new(vec![name_rule, email_rule, phone_rule], HashMap::new());
+        let unit = ScanUnit::Text {
+            location: Location {
+                path: PathBuf::from("access.log"),
+                line: None,
+                column: None,
+                commit_oid: None,
+                is_binary: false,
+                container: None,
+            },
+            content: concat!(
+                "192.0.2.1 - - [13/Dec/2026:10:00:00 +0000] \"GET /profile?name=Ivan+Petrov&email=ivan.petrov%40nordic-corp.io&phone=%2B491701234567 HTTP/1.1\" 200 123\n",
+                "192.0.2.1 - - [13/Dec/2026:10:00:01 +0000] \"GET /login?next=%2Faccount%3Femail%3Dredirect.user%2540nordic-corp.io HTTP/1.1\" 302 0\n",
+            )
+            .as_bytes()
+            .to_vec(),
+            added_lines: None,
+            csv_header: None,
+        };
+
+        let mut reporter = VecReporter::default();
+        let summary = engine
+            .run(
+                &VecSource(vec![unit]),
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut reporter,
+                &ScanConfig::default(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            summary.blocks, 1,
+            "query string with + name, %40 email and %2B phone should trigger composite.multi_pii_line BLOCK"
+        );
+        assert!(
+            reporter
+                .0
+                .iter()
+                .any(|f| f.rule_id == "composite.multi_pii_line" && f.location.line == Some(1))
+        );
+        assert!(
+            reporter
+                .0
+                .iter()
+                .any(|f| f.rule_id == "contact.email" && f.location.line == Some(2))
         );
     }
 }

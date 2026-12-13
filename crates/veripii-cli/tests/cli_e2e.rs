@@ -6703,6 +6703,97 @@ mod filename_scanning {
             "expected empty stdout (allow) with --no-scan-filenames: {allowed:?}"
         );
     }
+
+    #[test]
+    fn jwt_token_with_pii_is_blocked_and_redacted_by_default() {
+        let dir = tempdir().unwrap();
+        // Header: {"alg":"HS256","typ":"JWT"}
+        // Payload: {"sub":"u-1","name":"Ivan Petrov","email":"ivan.petrov@nordic-corp.io","phone":"+491701234567"}
+        let header = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+        let payload = "eyJzdWIiOiJ1LTEiLCJuYW1lIjoiSXZhbiBQZXRyb3YiLCJlbWFpbCI6Iml2YW4ucGV0cm92QG5vcmRpYy1jb3JwLmlvIiwicGhvbmUiOiIrNDkxNzAxMjM0NTY3In0";
+        let jwt = format!("{header}.{payload}.dummysignature");
+        std::fs::write(
+            dir.path().join("api.http"),
+            format!(
+                "GET https://api.nordic-corp.internal/me HTTP/1.1\nAuthorization: Bearer {jwt}\n"
+            ),
+        )
+        .unwrap();
+
+        let out = veripii_cmd()
+            .args(["--format", "json", "scan", "fs"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected BLOCK: {stdout}\n{stderr}"
+        );
+        for raw in ["Ivan Petrov", "ivan.petrov@nordic-corp.io", "+491701234567"] {
+            assert!(!stdout.contains(raw), "raw PII leaked in stdout: {raw}");
+            assert!(!stderr.contains(raw), "raw PII leaked in stderr: {raw}");
+        }
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f["rule_id"] == "composite.multi_pii_line" && f["location"]["line"] == 2),
+            "expected composite.multi_pii_line on JWT line"
+        );
+    }
+
+    #[test]
+    fn access_log_query_string_with_plus_and_double_encoding_is_blocked_and_redacted() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("access.log"),
+            concat!(
+                "192.0.2.10 - - [13/Dec/2026:12:00:00 +0000] \"GET /profile?name=Ivan+Petrov&email=ivan.petrov%40nordic-corp.io&phone=%2B491701234567 HTTP/1.1\" 200 512\n",
+                "192.0.2.10 - - [13/Dec/2026:12:00:01 +0000] \"GET /login?next=%2Faccount%3Femail%3Dredirect.user%2540nordic-corp.io HTTP/1.1\" 302 0\n",
+            ),
+        )
+        .unwrap();
+
+        let out = veripii_cmd()
+            .args(["--format", "json", "scan", "fs"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected BLOCK: {stdout}\n{stderr}"
+        );
+        for raw in [
+            "Ivan Petrov",
+            "ivan.petrov@nordic-corp.io",
+            "+491701234567",
+            "redirect.user@nordic-corp.io",
+        ] {
+            assert!(!stdout.contains(raw), "raw PII leaked in stdout: {raw}");
+            assert!(!stderr.contains(raw), "raw PII leaked in stderr: {raw}");
+        }
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f["rule_id"] == "composite.multi_pii_line" && f["location"]["line"] == 1),
+            "expected composite.multi_pii_line on line 1"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f["rule_id"] == "contact.email" && f["location"]["line"] == 2),
+            "expected contact.email on double-encoded redirect line 2"
+        );
+    }
 }
 
 #[cfg(feature = "net")]
