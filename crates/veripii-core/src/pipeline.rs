@@ -55,6 +55,8 @@ pub struct ScanConfig {
     /// Findings of one rule and verdict listed per file; the rest are only
     /// counted (`ScanSummary::omitted`). `0` lists them all.
     pub max_findings_per_file: usize,
+    /// Scan file and directory names for PII/PCI (default: true).
+    pub scan_filenames: bool,
 }
 
 impl Default for ScanConfig {
@@ -78,6 +80,7 @@ impl Default for ScanConfig {
             name_email_line: NameEmailLineMode::Block,
             effective_flags_summary: None,
             max_findings_per_file: DEFAULT_MAX_FINDINGS_PER_FILE,
+            scan_filenames: true,
         }
     }
 }
@@ -491,6 +494,7 @@ impl ScanEngine {
         let mut iter = source.stream()?;
         let mut batch: Vec<ScanUnit> = Vec::with_capacity(PARALLEL_BATCH_SIZE);
         let mut candidate_mask = vec![false; self.rules.len()];
+        let mut seen_filename_paths: HashSet<PathBuf> = HashSet::new();
 
         loop {
             batch.clear();
@@ -523,6 +527,46 @@ impl ScanEngine {
                         || unit_location.container.as_deref().is_some_and(excluded)
                     {
                         continue;
+                    }
+                }
+                if config.scan_filenames {
+                    let real_path = strip_synthetic_container_suffix(unit_path);
+                    if !real_path.as_os_str().is_empty()
+                        && seen_filename_paths.insert(real_path.clone())
+                    {
+                        let fn_out = self.scan_filename_path(
+                            &real_path,
+                            unit_location,
+                            config,
+                            &allowlist,
+                            &compiled_path_ignores,
+                            &mut candidate_mask,
+                        )?;
+                        let fn_path = fn_out.unit_path.display().to_string();
+                        for (reason, count) in fn_out.path_ignored_by_reason {
+                            summary.record_path_ignored(&reason, count);
+                        }
+                        for finding in fn_out.findings {
+                            if !file_caps.admit(&fn_path, &finding) {
+                                continue;
+                            }
+                            if finding.verdict == Verdict::HardBlock {
+                                progress.emit(ProgressEvent::FindingDetected {
+                                    category: finding.category.clone(),
+                                    verdict: Verdict::HardBlock,
+                                });
+                            }
+                            summary.record_finding(&finding);
+                            reporter.write_finding(&finding)?;
+                        }
+                        for ((rule_id, verdict), (category, count)) in fn_out.omitted {
+                            file_caps.add(&fn_path, rule_id, verdict, category, count);
+                        }
+                        for item in fn_out.uncertain {
+                            if file_caps.admit_undecided(&fn_path, &item.finding) {
+                                uncertain_buffer.push(item);
+                            }
+                        }
                     }
                 }
                 if let ScanUnit::Skipped { reason, .. } = &unit {
@@ -675,6 +719,61 @@ impl ScanEngine {
         progress.emit(ProgressEvent::Finished);
         reporter.finish(&summary)?;
         Ok(summary)
+    }
+
+    fn scan_filename_path(
+        &self,
+        real_path: &Path,
+        base_location: &Location,
+        config: &ScanConfig,
+        allowlist: &PreparedAllowlist,
+        path_ignores: &[CompiledPathIgnore],
+        candidate_mask: &mut [bool],
+    ) -> Result<UnitScanOutput, String> {
+        let mut out = UnitScanOutput::with_cap(config.max_findings_per_file);
+        out.unit_path = real_path.to_path_buf();
+        let line_bytes = normalize_path_for_scan(real_path);
+        if line_bytes.is_empty() {
+            return Ok(out);
+        }
+        let loc = Location {
+            path: real_path.to_path_buf(),
+            line: None,
+            column: None,
+            commit_oid: base_location.commit_oid.clone(),
+            is_binary: false,
+            container: base_location.container.clone(),
+        };
+        let line_slice: &[u8] = &line_bytes;
+        let all_lines = [line_slice];
+        let mut ignored_email_hashes = HashSet::new();
+        self.scan_line_bytes(
+            &loc,
+            1,
+            line_slice,
+            None,
+            None,
+            &all_lines,
+            0,
+            None,
+            false,
+            None,
+            config,
+            allowlist,
+            path_ignores,
+            &mut ignored_email_hashes,
+            candidate_mask,
+            &mut out,
+        )?;
+        for f in &mut out.findings {
+            f.location.line = None;
+            f.location.column = None;
+        }
+        for u in &mut out.uncertain {
+            u.finding.location.line = None;
+            u.finding.location.column = None;
+        }
+        Ok(out)
     }
 
     fn scan_single_unit(
@@ -1993,6 +2092,69 @@ fn tokenize_identifiers(s: &str) -> Vec<String> {
         tokens.push(cur);
     }
     tokens
+}
+
+fn strip_synthetic_container_suffix(path: &Path) -> PathBuf {
+    let mut s = path.to_string_lossy().into_owned();
+    for tag in [" (deleted)", " (hidden)", " (replaced)", " (ocr)"] {
+        if let Some(stripped) = s.strip_suffix(tag) {
+            s = stripped.to_string();
+            break;
+        }
+    }
+    if let Some((prefix, tail)) = s.rsplit_once("!/") {
+        let is_synth = matches!(
+            tail,
+            "metadata"
+                | "ocr"
+                | "body"
+                | "rows"
+                | "(comments)"
+                | "(outside entries)"
+                | "(old versions)"
+                | "(deleted)"
+                | "config (env)"
+                | "config (labels)"
+                | "config (entrypoint)"
+                | "config (history)"
+        ) || tail.starts_with("page-")
+            || tail.ends_with("#formulas");
+        if is_synth {
+            return PathBuf::from(prefix);
+        }
+    }
+    PathBuf::from(s)
+}
+
+fn normalize_path_for_scan(path: &Path) -> zeroize::Zeroizing<Vec<u8>> {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '/' || c == '\\' || c == '_' || (c == '!' && chars.get(i + 1) == Some(&'/')) {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    // Separate a trailing file extension (e.g. `.pdf`, `.jpg`) from an email/ID unless
+    // preceded by Retina `@1x`/`@2x`/`@3x`/`@4x` markers.
+    if let Some(dot) = out.rfind('.') {
+        let after = &out[dot + 1..];
+        let before = &out[..dot];
+        let is_ext = !after.is_empty()
+            && after.len() <= 8
+            && after.bytes().all(|b| b.is_ascii_alphanumeric())
+            && !before.ends_with(' ')
+            && !before.ends_with("@1x")
+            && !before.ends_with("@2x")
+            && !before.ends_with("@3x")
+            && !before.ends_with("@4x");
+        if is_ext && before.contains('@') {
+            out.replace_range(dot..=dot, " ");
+        }
+    }
+    zeroize::Zeroizing::new(out.into_bytes())
 }
 
 fn make_location(base: &Location, line_no: u32, col: usize) -> Location {
@@ -4286,5 +4448,88 @@ mod tests {
             .unwrap();
         assert_eq!(summary.hard_blocks, 2);
         assert_eq!(reporter.0.len(), 2);
+    }
+
+    #[test]
+    fn scans_filenames_and_directories_by_default_and_respects_toggle() {
+        let email_rule = Rule {
+            id: "contact.email".to_string(),
+            category: CategoryId::CONTACT,
+            description: String::new(),
+            prefilter_literals: vec!["@".to_string()],
+            pattern: Regex::new(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}").unwrap(),
+            validator_id: None,
+            context_keywords: vec![],
+            base_verdict: BaseVerdict::HardBlockIfValid,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let engine = ScanEngine::new(vec![email_rule], HashMap::new());
+        let units = vec![
+            ScanUnit::Skipped {
+                location: Location {
+                    path: PathBuf::from("client_alice@acme.io/scan.png"),
+                    line: None,
+                    column: None,
+                    commit_oid: None,
+                    is_binary: true,
+                    container: None,
+                },
+                reason: "binary".to_string(),
+            },
+            ScanUnit::Text {
+                location: Location {
+                    path: PathBuf::from("bob@acme.io.pdf!/page-1 (ocr)"),
+                    line: None,
+                    column: None,
+                    commit_oid: None,
+                    is_binary: false,
+                    container: Some(PathBuf::from("bob@acme.io.pdf")),
+                },
+                content: b"clean page\n".to_vec(),
+                added_lines: None,
+                csv_header: None,
+            },
+            ScanUnit::Text {
+                location: Location {
+                    path: PathBuf::from("bob@acme.io.pdf!/page-2 (ocr)"),
+                    line: None,
+                    column: None,
+                    commit_oid: None,
+                    is_binary: false,
+                    container: Some(PathBuf::from("bob@acme.io.pdf")),
+                },
+                content: b"clean page 2\n".to_vec(),
+                added_lines: None,
+                csv_header: None,
+            },
+        ];
+
+        let mut reporter = VecReporter::default();
+        let summary = engine
+            .run(
+                &VecSource(units),
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut reporter,
+                &ScanConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(summary.hard_blocks, 2, "expected 2 deduplicated path hits");
+        assert!(reporter.0.iter().all(|f| f.location.line.is_none()));
+        assert!(
+            reporter
+                .0
+                .iter()
+                .any(|f| f.location.path == Path::new("client_alice@acme.io/scan.png"))
+        );
+        assert!(
+            reporter
+                .0
+                .iter()
+                .any(|f| f.location.path == Path::new("bob@acme.io.pdf"))
+        );
     }
 }

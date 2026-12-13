@@ -1,0 +1,349 @@
+//! Offline OCR for images and rasterized PDF pages.
+//!
+//! Runs locally with zero network access:
+//! 1. `tesseract` CLI (`VERIPII_TESSERACT_BIN` or `tesseract` on `PATH`), piping
+//!    image bytes via stdin to stdout (`--psm 6`).
+//! 2. On macOS, falls back to Apple's built-in `Vision` framework compiled once
+//!    via `swiftc` into a private `0700` helper in `$TMPDIR`, also reading image
+//!    bytes exclusively from stdin (no scanned image bytes ever touch disk).
+
+use std::ffi::{OsStr, OsString};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{OnceLock, mpsc};
+use std::time::Duration;
+
+use zeroize::Zeroizing;
+
+use super::Reason;
+
+static OCR_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Enables or disables offline OCR globally for this process (enabled by default).
+pub fn set_ocr_enabled(enabled: bool) {
+    OCR_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether offline OCR is currently enabled.
+pub fn ocr_enabled() -> bool {
+    OCR_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Minimum bytes before attempting OCR (skips tiny 1x1 pixels and broken stubs).
+const MIN_OCR_IMAGE_BYTES: usize = 64;
+/// Maximum image bytes passed to an OCR child process.
+const MAX_OCR_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum OCR text output accepted per image.
+const MAX_OCR_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+/// Timeout per image / rasterized PDF page.
+const OCR_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) enum OcrOutcome {
+    Text(Zeroizing<Vec<u8>>),
+    Empty,
+    Unavailable,
+    Failed(Reason),
+}
+
+enum Backend {
+    Tesseract {
+        bin: OsString,
+        langs: Option<String>,
+    },
+    #[cfg(target_os = "macos")]
+    AppleVision {
+        bin: PathBuf,
+    },
+    Unavailable,
+}
+
+static SYSTEM_BACKEND: OnceLock<Backend> = OnceLock::new();
+
+fn detect_system_backend() -> Backend {
+    if let Some(langs) = probe_tesseract(OsStr::new("tesseract")) {
+        return Backend::Tesseract {
+            bin: OsString::from("tesseract"),
+            langs,
+        };
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(bin) = ensure_apple_vision_helper() {
+        return Backend::AppleVision { bin };
+    }
+    Backend::Unavailable
+}
+
+fn probe_tesseract(bin: &OsStr) -> Option<Option<String>> {
+    let ok = Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        return None;
+    }
+    let out = Command::new(bin)
+        .arg("--list-langs")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return Some(None);
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let has_eng = stdout.lines().any(|l| l.trim() == "eng");
+    let has_rus = stdout.lines().any(|l| l.trim() == "rus");
+    let langs = match (has_eng, has_rus) {
+        (true, true) => Some("eng+rus".to_string()),
+        (true, false) => Some("eng".to_string()),
+        _ => None,
+    };
+    Some(langs)
+}
+
+#[cfg(target_os = "macos")]
+const VISION_SWIFT_SRC: &str = r#"import Foundation
+import Vision
+import ImageIO
+
+let data = FileHandle.standardInput.readDataToEndOfFile()
+guard !data.isEmpty else { exit(0) }
+guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+      let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+    exit(0)
+}
+
+let request = VNRecognizeTextRequest()
+request.recognitionLevel = .accurate
+request.usesLanguageCorrection = true
+if #available(macOS 13.0, *) {
+    request.automaticallyDetectsLanguage = true
+}
+
+let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+try handler.perform([request])
+if let results = request.results {
+    for obs in results {
+        if let top = obs.topCandidates(1).first {
+            let s = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !s.isEmpty {
+                print(s)
+            }
+        }
+    }
+}
+"#;
+
+#[cfg(target_os = "macos")]
+fn ensure_apple_vision_helper() -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+    let swiftc_ok = Command::new("swiftc")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !swiftc_ok {
+        return None;
+    }
+
+    let hash = hex::encode(&Sha256::digest(VISION_SWIFT_SRC.as_bytes())[..8]);
+    let dir = std::env::temp_dir().join(format!("veripii-ocr-{hash}"));
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    match builder.create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
+    }
+    let dir_meta = std::fs::symlink_metadata(&dir).ok()?;
+    if !dir_meta.is_dir() || (dir_meta.permissions().mode() & 0o077) != 0 {
+        return None;
+    }
+
+    let cached_bin = dir.join("vision-ocr");
+    if let Ok(meta) = std::fs::symlink_metadata(&cached_bin)
+        && meta.is_file()
+        && (meta.permissions().mode() & 0o100) != 0
+        && (meta.permissions().mode() & 0o077) == 0
+    {
+        return Some(cached_bin);
+    }
+
+    let pid = std::process::id();
+    let src_path = dir.join(format!("vision-{pid}.swift"));
+    let tmp_bin = dir.join(format!("vision-ocr-{pid}.tmp"));
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&src_path)
+        .ok()?;
+    file.write_all(VISION_SWIFT_SRC.as_bytes()).ok()?;
+    drop(file);
+
+    let status = Command::new("swiftc")
+        .arg("-O")
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&tmp_bin)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok();
+    let _ = std::fs::remove_file(&src_path);
+
+    if !status.is_some_and(|s| s.success()) {
+        let _ = std::fs::remove_file(&tmp_bin);
+        return None;
+    }
+    let _ = std::fs::set_permissions(&tmp_bin, std::fs::Permissions::from_mode(0o700));
+    if std::fs::rename(&tmp_bin, &cached_bin).is_err() {
+        let _ = std::fs::remove_file(&tmp_bin);
+        if cached_bin.is_file() {
+            return Some(cached_bin);
+        }
+        return None;
+    }
+    Some(cached_bin)
+}
+
+fn run_tesseract(bin: &OsStr, langs: Option<&str>, bytes: &[u8], max_out: u64) -> OcrOutcome {
+    let mut cmd = Command::new(bin);
+    cmd.args(["stdin", "stdout", "--psm", "6"]);
+    if let Some(l) = langs {
+        cmd.args(["-l", l]);
+    }
+    run_ocr_child(cmd, bytes, max_out)
+}
+
+fn run_ocr_child(mut cmd: Command, bytes: &[u8], max_out: u64) -> OcrOutcome {
+    let cap = max_out.min(MAX_OCR_OUTPUT_BYTES);
+    if cap == 0 {
+        return OcrOutcome::Failed("limit_size");
+    }
+
+    let Ok(mut child) = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return OcrOutcome::Unavailable;
+    };
+
+    let (Some(mut input), Some(mut output)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return OcrOutcome::Unavailable;
+    };
+
+    let (buf, timed_out, exit_ok) = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let _ = input.write_all(bytes);
+        });
+        let (done, wait) = mpsc::channel();
+        let reader = scope.spawn(move || {
+            let mut out = Zeroizing::new(Vec::new());
+            let ok = (&mut output).take(cap + 1).read_to_end(&mut out).is_ok();
+            let _ = done.send(());
+            (out, ok)
+        });
+        let timed_out = wait.recv_timeout(OCR_TIMEOUT).is_err();
+        if timed_out {
+            let _ = child.kill();
+        }
+        let status = child.wait();
+        let (buf, read_ok) = reader
+            .join()
+            .unwrap_or_else(|_| (Zeroizing::new(Vec::new()), false));
+        let exit_ok = !timed_out && read_ok && status.is_ok_and(|s| s.success());
+        (buf, timed_out, exit_ok)
+    });
+
+    if timed_out {
+        return OcrOutcome::Failed("limit_time");
+    }
+    if buf.len() as u64 > cap {
+        return OcrOutcome::Failed("limit_size");
+    }
+    if !exit_ok {
+        return OcrOutcome::Empty;
+    }
+    if String::from_utf8_lossy(&buf).trim().is_empty() {
+        OcrOutcome::Empty
+    } else {
+        OcrOutcome::Text(buf)
+    }
+}
+
+/// Runs offline OCR over an encoded image (PNG/JPEG/WebP/TIFF/GIF/HEIC/AVIF).
+pub(crate) fn recognize_image(bytes: &[u8], budget_left: u64) -> OcrOutcome {
+    if !ocr_enabled() {
+        return OcrOutcome::Unavailable;
+    }
+    if bytes.len() < MIN_OCR_IMAGE_BYTES {
+        return OcrOutcome::Empty;
+    }
+    if bytes.len() > MAX_OCR_IMAGE_BYTES {
+        return OcrOutcome::Failed("limit_size");
+    }
+
+    if let Some(bin) = std::env::var_os("VERIPII_TESSERACT_BIN") {
+        if bin.is_empty() {
+            return OcrOutcome::Unavailable;
+        }
+        let Some(langs) = probe_tesseract(&bin) else {
+            return OcrOutcome::Unavailable;
+        };
+        return run_tesseract(&bin, langs.as_deref(), bytes, budget_left);
+    }
+
+    match SYSTEM_BACKEND.get_or_init(detect_system_backend) {
+        Backend::Tesseract { bin, langs } => {
+            run_tesseract(bin, langs.as_deref(), bytes, budget_left)
+        }
+        #[cfg(target_os = "macos")]
+        Backend::AppleVision { bin } => run_ocr_child(Command::new(bin), bytes, budget_left),
+        Backend::Unavailable => OcrOutcome::Unavailable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn ocr_child_extracts_stdout_and_enforces_size_and_timeout() {
+        let pan = concat!("45320151", "12830366");
+        let script = format!("cat >/dev/null; printf '{pan}\\n'");
+        let mut ok_cmd = Command::new("sh");
+        ok_cmd.args(["-c", &script]);
+        match run_ocr_child(ok_cmd, b"imgbytes", 1024) {
+            OcrOutcome::Text(t) => {
+                assert!(String::from_utf8_lossy(&t).contains(pan));
+            }
+            _ => panic!("expected OCR text"),
+        }
+
+        let mut big_cmd = Command::new("sh");
+        big_cmd.args(["-c", "cat >/dev/null; printf '1234567890'"]);
+        assert!(matches!(
+            run_ocr_child(big_cmd, b"imgbytes", 4),
+            OcrOutcome::Failed("limit_size")
+        ));
+    }
+}

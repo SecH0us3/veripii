@@ -8,6 +8,7 @@ mod har;
 mod image_meta;
 mod mail;
 mod notebook;
+pub(crate) mod ocr;
 mod office;
 mod ole;
 #[cfg(feature = "parquet")]
@@ -15,8 +16,11 @@ mod parquet;
 #[cfg(feature = "pdf")]
 pub(crate) mod pdf;
 mod pg_dump;
+mod rar;
+mod sevenz;
 mod sqlite;
 mod sqlite_pages;
+mod video_meta;
 mod zip_hidden;
 
 use std::io::{Cursor, Read};
@@ -53,6 +57,8 @@ const CODE_PACKAGES: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Format {
     Zip,
+    SevenZ,
+    Rar,
     Gzip,
     /// zstd, xz and bzip2: one compressed file, often a TAR.
     Zstd,
@@ -82,8 +88,10 @@ enum Format {
     Har,
     /// A PostgreSQL custom-format dump (`PGDMP`).
     PgDump,
-    /// An image with optional EXIF/XMP/PNG metadata (`JPEG`, `PNG`, `WebP`).
+    /// An image with optional EXIF/XMP/IPTC/PNG/GIF metadata (`JPEG`, `PNG`, `WebP`, `TIFF`, `GIF`, `HEIC`, `AVIF`).
     Image,
+    /// A video or audio container with metadata atoms (`MP4`, `MOV`, `M4V`, `M4A`).
+    Video,
 }
 
 fn is_json_object_head(extension: &str, expected_ext: &str, head: &[u8]) -> bool {
@@ -105,6 +113,10 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
     }
     if head.starts_with(b"PK\x03\x04") {
         Some(Format::Zip)
+    } else if head.starts_with(sevenz::MAGIC) {
+        Some(Format::SevenZ)
+    } else if head.starts_with(rar::RAR4_MAGIC) || head.starts_with(rar::RAR5_MAGIC) {
+        Some(Format::Rar)
     } else if head.starts_with(&[0x1f, 0x8b]) {
         Some(Format::Gzip)
     } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
@@ -141,8 +153,13 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
     } else if head.starts_with(&[0xFF, 0xD8, 0xFF])
         || head.starts_with(b"\x89PNG\r\n\x1a\n")
         || (head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP")
+        || image_meta::is_tiff(head)
+        || image_meta::is_gif(head)
+        || image_meta::is_isobmff_image(head)
     {
         Some(Format::Image)
+    } else if video_meta::is_video(path, head) {
+        Some(Format::Video)
     } else if mail::is_mbox(head) || (extension == "mbox" && head.starts_with(b"From ")) {
         Some(Format::Mailbox)
     } else if extension == "eml" && !head.contains(&0) {
@@ -409,6 +426,8 @@ impl Walker {
         // A parser bug in one file must not stop the whole scan.
         let parsed = catch_unwind(AssertUnwindSafe(|| match format {
             Format::Zip => self.zip(path, bytes, depth),
+            Format::SevenZ => self.sevenz(path, bytes, depth),
+            Format::Rar => self.rar(path, bytes, depth),
             Format::Gzip | Format::Zstd | Format::Xz | Format::Bzip2 => {
                 self.compressed(format, path, bytes, depth)
             }
@@ -421,7 +440,7 @@ impl Walker {
             #[cfg(not(feature = "parquet"))]
             Format::Parquet => Err("unsupported"),
             #[cfg(feature = "pdf")]
-            Format::Pdf => self.pdf(path, bytes),
+            Format::Pdf => self.pdf(path, bytes, depth),
             #[cfg(not(feature = "pdf"))]
             Format::Pdf => Err("unsupported"),
             Format::Ole => self.ole(path, bytes, depth),
@@ -433,6 +452,7 @@ impl Walker {
             Format::Har => self.har(path, bytes),
             Format::PgDump => self.pg_dump(path, bytes),
             Format::Image => self.image_meta(path, bytes),
+            Format::Video => self.video_meta(path, bytes),
         }));
         match parsed {
             Ok(Ok(())) => {}

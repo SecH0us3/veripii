@@ -6,6 +6,8 @@ const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
 const PGDUMP_MAGIC: &[u8] = b"PGDMP";
 const PARQUET_MAGIC: &[u8] = b"PAR1";
 const DUCKDB_MAGIC: &[u8] = b"DUCK";
+const RAR4_MAGIC: &[u8] = b"Rar!\x1A\x07\x00";
+const RAR5_MAGIC: &[u8] = b"Rar!\x1A\x07\x01\x00";
 
 pub fn detect_dangerous_binary(path: &Path, head: &[u8]) -> Option<BinaryKind> {
     if head.starts_with(SQLITE_MAGIC) {
@@ -19,6 +21,9 @@ pub fn detect_dangerous_binary(path: &Path, head: &[u8]) -> Option<BinaryKind> {
     }
     if head.get(8..12) == Some(DUCKDB_MAGIC) {
         return Some(BinaryKind::DatabaseBackup);
+    }
+    if head.starts_with(RAR4_MAGIC) || head.starts_with(RAR5_MAGIC) {
+        return Some(BinaryKind::Archive);
     }
 
     let ext = path
@@ -39,9 +44,11 @@ pub fn detect_dangerous_binary(path: &Path, head: &[u8]) -> Option<BinaryKind> {
                 | "application/x-tar"
                 | "application/gzip"
                 | "application/x-7z-compressed"
+                | "application/vnd.rar"
+                | "application/x-rar-compressed"
         ) && matches!(
             ext.as_deref(),
-            Some("zip" | "tar" | "gz" | "tgz" | "7z" | "bak" | "dump")
+            Some("zip" | "tar" | "gz" | "tgz" | "7z" | "rar" | "bak" | "dump")
         ) {
             return Some(BinaryKind::Archive);
         }

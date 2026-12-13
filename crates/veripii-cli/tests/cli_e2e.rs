@@ -4074,7 +4074,7 @@ mod agent_hooks {
         }
 
         // Formats veripii cannot open are still denied.
-        for name in ["old.doc", "old.XLS", "backup.7z", "mail.pst"] {
+        for name in ["old.doc", "old.XLS", "old.ppt", "mail.pst"] {
             let out = read(name, b"\xd0\xcf\x11\xe0 anything");
             assert!(denied(&out), "{name}: {out:?}");
             assert!(reason(&out).contains("cannot open"), "{name}: {out:?}");
@@ -5254,10 +5254,15 @@ mod mcp_server {
         let report = &result["structuredContent"];
         assert_eq!(report["verdict"], "unchecked", "{report}");
         assert_eq!(report["skipped"][0]["place"], "users.db");
-        // Images are not scanned at all, as in a Git scan.
+        // A patch does not hold image bytes either, so it cannot be verified.
         let image = "diff --git a/logo.png b/logo.png\n\
                      Binary files /dev/null and b/logo.png differ\n";
         let result = call(dir.path(), "scan_diff", json!({"diff": image}));
+        assert_eq!(result["structuredContent"]["verdict"], "unchecked");
+        // Ignored assets (fonts, icons) remain clean in diffs.
+        let font = "diff --git a/font.woff2 b/font.woff2\n\
+                    Binary files /dev/null and b/font.woff2 differ\n";
+        let result = call(dir.path(), "scan_diff", json!({"diff": font}));
         assert_eq!(result["structuredContent"]["verdict"], "clean");
 
         let result = call(dir.path(), "scan_diff", json!({"diff": "just words"}));
@@ -6432,6 +6437,125 @@ mod finding_limit {
         // The flag wins over the file.
         let flag = json(dir.path(), &["--max-findings-per-file", "5"]);
         assert_eq!(flag["findings"].as_array().unwrap().len(), 5);
+    }
+}
+
+mod filename_scanning {
+    use serde_json::Value;
+    use tempfile::tempdir;
+
+    use super::containers::zip_of;
+    use super::veripii_cmd;
+
+    const PAN: &str = concat!("45320151", "12830366");
+    const SSN: &str = concat!("512-", "48-", "9012");
+
+    #[test]
+    fn scans_filenames_dirs_and_archive_entries_and_respects_no_scan_filenames() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(format!("passport_{PAN}.jpg")),
+            b"\xFF\xD8\xFF\xD9",
+        )
+        .unwrap();
+        let sub = dir.path().join(format!("client_{SSN}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("notes.txt"), "clean text\n").unwrap();
+        let zip_bytes = zip_of(&[(&format!("card_{PAN}.bin"), &[0u8; 16])]);
+        std::fs::write(dir.path().join("export.zip"), zip_bytes).unwrap();
+
+        let out = veripii_cmd()
+            .current_dir(dir.path())
+            .args(["--no-ocr", "--format", "json", "scan", "fs", "."])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        assert!(
+            findings.iter().any(|f| {
+                f["rule_id"] == "pci.pan"
+                    && f["location"]["path"]
+                        .as_str()
+                        .is_some_and(|p| p.contains("passport_"))
+                    && f["location"].get("line").is_none()
+            }),
+            "expected filename PAN finding with line=None: {findings:?}"
+        );
+        assert!(
+            findings.iter().any(|f| {
+                f["rule_id"] == "us.ssn_dashed"
+                    && f["location"]["path"]
+                        .as_str()
+                        .is_some_and(|p| p.contains("client_"))
+                    && f["location"].get("line").is_none()
+            }),
+            "expected directory SSN finding: {findings:?}"
+        );
+        assert!(
+            findings.iter().any(|f| {
+                f["rule_id"] == "pci.pan"
+                    && f["location"]["path"]
+                        .as_str()
+                        .is_some_and(|p| p.contains("export.zip!/card_"))
+            }),
+            "expected archive entry name PAN finding: {findings:?}"
+        );
+
+        // --no-scan-filenames disables path-based PII findings
+        let off = veripii_cmd()
+            .current_dir(dir.path())
+            .args([
+                "--no-ocr",
+                "--no-scan-filenames",
+                "--exclude",
+                "binary",
+                "--format",
+                "json",
+                "scan",
+                "fs",
+                ".",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(off.status.code(), Some(0), "{off:?}");
+        let off_report: Value = serde_json::from_slice(&off.stdout).unwrap();
+        assert!(
+            off_report["findings"].as_array().unwrap().is_empty(),
+            "expected no findings with --no-scan-filenames: {off_report:?}"
+        );
+
+        // All output formats serialize line=None findings cleanly without panicking.
+        for fmt in [
+            "human",
+            "jsonl",
+            "json",
+            "sarif",
+            "markdown",
+            "html",
+            "github",
+            "gitlab-codequality",
+        ] {
+            let fmt_out = veripii_cmd()
+                .current_dir(dir.path())
+                .args([
+                    "--no-ocr", "--color", "never", "--format", fmt, "scan", "fs", ".",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(fmt_out.status.code(), Some(1), "format={fmt}: {fmt_out:?}");
+            let out_str = String::from_utf8_lossy(&fmt_out.stdout);
+            assert!(!out_str.trim().is_empty(), "empty output for format={fmt}");
+            if fmt == "json" {
+                let parsed: Value = serde_json::from_slice(&fmt_out.stdout).unwrap();
+                for f in parsed["findings"].as_array().unwrap() {
+                    assert!(
+                        f["redacted"].get("preview").is_none(),
+                        "preview must stay redacted in json: {f:?}"
+                    );
+                }
+            }
+        }
     }
 }
 

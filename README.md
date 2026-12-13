@@ -234,17 +234,19 @@ veripii models pack --binary target/release/veripii --weights weights.onnx --out
 
 | Format | What is scanned | Line number |
 | :--- | :--- | :--- |
-| ZIP, TAR, GZ (`.tar.gz`) | every file inside, nested archives too; in ZIP also older copies, unlisted entries, bytes outside the entries and comments | line of the inner file |
+| ZIP, 7z, RAR, TAR, GZ (`.tar.gz`) | every file inside, nested archives too; in ZIP also older copies, unlisted entries, bytes outside the entries and comments | line of the inner file |
 | zstd, xz, bzip2 (`.zst`, `.xz`, `.bz2`, `.tar.zst`, `.txz`, `.tbz2`) | the file inside, or every file of the TAR inside | line of the inner file |
 | E-mail: `.eml`, mailboxes (`.mbox`, Thunderbird `Inbox`), Outlook `.msg` | subject and body text (HTML turned into text), attachments (archives and documents opened in turn), attached messages; not the addresses in the header | line in the subject and body, or in the attachment |
 | XLSX | cells of every sheet (hidden ones too), shared strings, comments, pivot caches, defined names, external link caches, properties | spreadsheet row |
 | ODS | cells of every sheet, cell comments, properties | spreadsheet row |
-| DOCX, PPTX, ODT, ODP | text (deleted revisions and hidden text too), comments, form fields, alternative text of pictures, properties, external links | paragraph or table row |
+| DOCX, PPTX, ODT, ODP | text (deleted revisions and hidden text too), comments, form fields, alternative text of pictures, properties, external links, embedded media | paragraph or table row |
 | Embedded objects (`oleObject1.bin` in DOCX, XLSX, PPTX) | the file inserted as an object, or the whole document inside it | line of the inner file |
 | SQLite | rows of every table (also `WITHOUT ROWID`), text blobs, archives stored in blobs, the schema, deleted rows still in the file | 1 for the column names, then one per row |
 | SQLite `-wal`, `-journal` | rows in the old and recent page versions these files keep | one per row |
 | Parquet | rows of every row group, nested lists, structs and maps, text binary values, archives stored in values | 1 for the column names, then one per row |
-| PDF | text of every page, text inside forms (XObjects), form field values, invisible text (the OCR layer of scans), document properties | line on the page |
+| PDF | text of every page, text inside forms (XObjects), form field values, invisible text (the OCR layer of scans), embedded files (`/EmbeddedFiles` and `/FileAttachment`), document properties, and offline OCR on image-only pages | line on the page |
+| Images: JPEG, PNG, WebP, TIFF, GIF, HEIC/HEIF, AVIF | EXIF, IPTC, XMP, PNG/GIF comments & text chunks, and offline OCR on pixel text (enabled by default; `--no-ocr` to disable) | metadata line or OCR line |
+| Video: MP4, MOV, M4V, M4A | `moov/udta`, Apple `keys`/`ilst` metadata, ISO 6709 GPS coordinates, and XMP `uuid` boxes (without decoding media frames) | metadata line |
 
 A finding is addressed as `report.zip!/data.xlsx!/Sheet1:12`. The first row of a sheet is used as the column header, like in CSV; for a database table or a Parquet file, the column names are (`app.db!/users:12`, `export.parquet!/rows:12`). A PDF page is addressed as `report.pdf!/page-2:5`, its properties as `report.pdf!/metadata`. In GitHub annotations, SARIF and GitLab Code Quality the finding points at the file in the repository and the message names the entry; `json` and `jsonl` add a `container` field with that file. The `binary.excel`, `binary.archive`, `binary.sqlite_db` and `binary.parquet` rules still report the file itself.
 
@@ -257,7 +259,7 @@ extract_containers = false
 
 **Limits** per file: nesting 3, 10,000 entries (plus a separate 10,000-entry budget for SQLite and Parquet cell attachments so attachment floods do not starve later tables or archive entries), 512 MB unpacked, compression 100:1 (always allowed up to 10 MB), and archives of up to 512 MB (in Git history mode, the history blob limit). Memory use grows with the unpacked size: plan for a few times that. Nothing is written to disk.
 
-Whatever cannot be read is counted as skipped, never reported as clean (`--fail-on-skipped` makes it fail the scan): `limit_depth`, `limit_entries`, `limit_size`, `limit_ratio`, `limit_time`, `encrypted`, `corrupt`, `unsupported`, `parser_panic`, `parser_crash`, `binary`, `deleted_rows`, `old_versions`, `no_text`.
+Whatever cannot be read is counted as skipped, never reported as clean (`--fail-on-skipped` makes it fail the scan): `limit_depth`, `limit_entries`, `limit_size`, `limit_ratio`, `limit_time`, `encrypted`, `corrupt`, `unsupported`, `parser_panic`, `parser_crash`, `binary`, `ocr_unavailable`, `deleted_rows`, `old_versions`, `no_text`.
 
 **Office files: text a reader does not see.** Deleted revisions of tracked changes (Word, OpenDocument) and text formatted as hidden in Word stay in the file. They are scanned apart from the visible text, as `memo.docx!/word/document.xml (deleted)` and `… (hidden)`, so the address tells why the value is not on the page. A hidden or very hidden sheet is addressed as `book.xlsx!/Salaries (hidden)`. Hidden rows and columns are read with their sheet. An object inserted into a document (`word/embeddings/oleObject1.bin`) is opened: the file it holds is scanned as `memo.docx!/word/embeddings/oleObject1.bin!/people.csv`. An embedded old `.xls` or `.doc` and macros (`vbaProject.bin`) are not read and are skipped as `binary`; so is an object that cannot be opened.
 
@@ -276,13 +278,17 @@ Whatever cannot be read is counted as skipped, never reported as clean (`--fail-
 
 **Parquet:** read with the [`parquet`](https://crates.io/crates/parquet) crate, without Arrow; snappy, gzip, brotli, LZ4 and zstd are supported. Page sizes are checked before anything is unpacked. Row groups are read in order until the 512 MB limit; the rest is skipped as `limit_size`. Files with more than 1,000 columns are read in parts of up to 1,000 columns, each under its own address (`export.parquet!/rows, columns 1001-2000:12`). UUIDs are written as `8-4-4-4-12` hexadecimal digits. A text value that is not valid UTF-8 stops the library for the rest of its row group: that part is skipped as `corrupt`, and later row groups are still read. Encrypted files are skipped as `encrypted`; schemas nested more than 64 levels deep, a single column with more than 10,000 nested columns, and footers over 64 MB are not read either (`unsupported`, `unsupported`, `limit_size`). Release builds include Parquet support; it adds about 2.4 MB. To build without it, use `cargo build --release --no-default-features --features pdf` (Parquet files are then skipped as `unsupported`).
 
-**PDF:** read with [`hayro`](https://crates.io/crates/hayro-interpret) in a separate process. A PDF page is a small program (forms that draw other forms, streams that unpack to gigabytes), and the library cannot be stopped from outside, so `veripii` starts itself again for each PDF file and stops that process after 30 seconds (`limit_time`). On Linux the process also gets a memory limit of 2 GB on top of the file size. If it crashes, for example when it runs out of memory, only that file is lost (`parser_crash`). Spaces and line breaks are restored from where the letters are placed, as many PDFs have no space characters. Files that open only with a password are skipped as `encrypted`; files that are only protected against editing are read. Pages that hold only pictures, such as scans without an OCR layer, are skipped as `no_text`: text in pictures is not recognised. Not read yet: layers that are turned off, annotations marked as hidden, and files attached to a PDF.
+**PDF:** read with [`hayro`](https://crates.io/crates/hayro-interpret) in a separate process. A PDF page is a small program (forms that draw other forms, streams that unpack to gigabytes), and the library cannot be stopped from outside, so `veripii` starts itself again for each PDF file and stops that process after 30 seconds (`limit_time`). On Linux the process also gets a memory limit of 2 GB on top of the file size. If it crashes, for example when it runs out of memory, only that file is lost (`parser_crash`). Spaces and line breaks are restored from where the letters are placed, as many PDFs have no space characters. Files that open only with a password are skipped as `encrypted`; files that are only protected against editing are read. Embedded files (`/Names /EmbeddedFiles` and `/FileAttachment` annotations) are extracted and scanned recursively under container limits. Pages that hold only pictures without an OCR layer are rasterized (up to 20 pages per PDF) and passed through offline OCR (`--no-ocr` to disable); when OCR finds no text or no local OCR backend is available, those pages are skipped as `no_text`. Not read yet: layers that are turned off and hidden annotations.
 
 *PDF: earlier versions and covered text.* A program that saves a PDF quickly, fills in a form or signs it appends the changes to the end of the file; the earlier version stays in front of them. `veripii` reads up to 16 earlier versions, the newest first, and reports lines that are not in the current version as `invoice.pdf!/page-1 (deleted)` or `invoice.pdf!/metadata (deleted)`. If the earlier versions cannot all be read (out of time or of the size limit, or the reader fails on them), the current one is still reported and the file gets `invoice.pdf!/(old versions)` skipped as `old_versions`. A dark box drawn over text hides it on screen but leaves it in the file. Words that such a box, drawn after them, covers completely are reported apart, as `invoice.pdf!/page-1 (hidden)`. Light and see-through boxes (shading, highlights) do not count, and a word only partly covered stays in the visible text. To really remove text, use a redaction tool that deletes it (for example *Redact* in Acrobat) and save the file as a new one, not as an update. To leave such text out of the report, add `"**/*(deleted)"` or `"**/*(hidden)"` to `exclude_paths`. Release builds include PDF support; it adds about 3.6 MB. To build without it, use `cargo build --release --no-default-features --features parquet` (PDF files are then skipped as `unsupported`).
 
 **E-mail:** a message is addressed as `order.eml!/body` and `order.eml!/people.csv` for an attachment; in a mailbox as `Inbox!/message-3/body`, and an attached message as `order.eml!/reply.eml/body`. From, To, Cc and the other header fields, and the recipients of an Outlook message, are not scanned: each message has them, so a sender's name and address would be a finding in every one. A mailbox is found by its name (`.mbox`) or by its first lines (a `From ` line, then a header field), as Thunderbird names its mailboxes `Inbox` or `Sent`. Messages are read with [`mail-parser`](https://crates.io/crates/mail-parser): UTF-8, UTF-7, UTF-16 and the single-byte character sets (ISO-8859, Windows, KOI8) are decoded; in multi-byte Asian sets (Shift_JIS, Big5, GB18030 and others) only the ASCII text, such as card numbers and addresses, comes through. Outlook `.pst` files are not opened.
 
-**Not opened yet:** old `.doc`/`.xls`/`.ppt`, 7z, RAR, Outlook `.pst`, and code packages (`.jar`, `.war`, `.apk`, `.whl`, `.nupkg` and similar). Pictures inside documents are not read.
+**Not opened yet:** old `.doc`/`.xls`/`.ppt`, Outlook `.pst`, and code packages (`.jar`, `.war`, `.apk`, `.whl`, `.nupkg` and similar).
+
+**Filenames & directory paths:** file, directory, and archive entry names are also scanned by default (`scan_filenames = true`, disable with `--no-scan-filenames` or `scan.scan_filenames = false`), reporting matches with no line number (`line: None`).
+
+**Offline OCR:** enabled by default (`scan.ocr = true`, disable with `--no-ocr`) for JPEG, PNG, WebP, TIFF, GIF, HEIC/HEIF, AVIF, and PDF pages without a text layer. Uses local `tesseract` (`VERIPII_TESSERACT_BIN` or on `PATH`) or macOS Apple Vision (`swiftc`), piping image bytes via stdin without writing scanned images to disk.
 
 ## Container Images
 
@@ -447,9 +453,9 @@ The project scope writes `.claude/settings.json`, which is usually committed: ev
 | A tool returns output | every string in the output | the lines are hidden before the model sees them |
 
 * `WARN` findings pass. `veripii:allow` works. `veripii.toml` is read from the project directory.
-* Documents, archives and databases that `veripii` can open (see [Archives, Office Files and Databases](#archives-office-files-and-databases)) are checked by what is inside them. A finding names the place, such as `report.pdf!/page-2, line 5`, never the value. If a part cannot be checked (`encrypted`, `corrupt`, `limit_*`, `parser_crash` and similar), reading the file is denied. Pictures inside a document, embedded old `.xls`/`.doc` objects and macros, PDF pages without text, earlier PDF versions that ran out of time (`old_versions`) and large deleted SQLite rows (`deleted_rows`) are not checked; the read is allowed with a warning. A PDF file gets 5 seconds instead of 30.
-* Formats `veripii` cannot open yet (`.doc`, `.xls`, `.ppt`, 7z, RAR, `.pst`, Access, database dumps and backups, and similar) are denied. So is every document, archive and database when `extract_containers = false`.
-* Files over 10 MB are denied. Images and other binary files are allowed with a warning.
+* Documents, archives and databases that `veripii` can open (see [Archives, Office Files and Databases](#archives-office-files-and-databases)) are checked by what is inside them. A finding names the place, such as `report.pdf!/page-2, line 5`, never the value. If a part cannot be checked (`encrypted`, `corrupt`, `limit_*`, `parser_crash` and similar), reading the file is denied. Embedded old `.xls`/`.doc` objects and macros, PDF pages without text when OCR finds nothing, images when no local OCR backend is available (`ocr_unavailable`) or OCR finds no text, earlier PDF versions that ran out of time (`old_versions`) and large deleted SQLite rows (`deleted_rows`) are allowed with a warning. A PDF file gets 5 seconds instead of 30.
+* Formats `veripii` cannot open yet (`.doc`, `.xls`, `.ppt`, `.pst`, Access, database dumps and backups, and similar) are denied. So is every document, archive and database when `extract_containers = false`.
+* Files over 10 MB are denied. Images are checked for metadata and via offline OCR when available (images without text or without a local OCR backend, and other binary files, are allowed with a warning).
 * If the hook fails or times out, `"onFailure": "block"` in the installed entries stops the prompt or tool call. Older Claude Code versions ignore it and let the action through.
 
 **Limits.** Hooks are a safety net, not a complete boundary:
@@ -457,7 +463,7 @@ The project scope writes `.claude/settings.json`, which is usually committed: ev
 * Output of a **failed** command cannot be replaced, so it reaches the model.
 * If the hook crashes or times out *after* a tool ran, the output is not hidden.
 * Names of JSON fields in tool output are not checked, only their values.
-* Images are not read: a screenshot with a card number passes.
+* When no local OCR backend (`tesseract` or macOS Apple Vision) is installed, or `--no-ocr` is set, image pixel text is not read.
 * Only files mentioned with `@` are checked; MCP resources mentioned with `@` are not.
 * A blocked prompt may stay in the local Claude Code history.
 * The agent can edit `veripii.toml` or the hook settings, or rewrite data (for example with Base64) before printing it.
@@ -690,6 +696,8 @@ ai_enabled = false
 ai_threshold = 0.85          # 0.0..=1.0
 decode_base64 = false
 extract_containers = true    # open archives and office files
+ocr = true                   # run offline OCR on images and scanned PDF pages
+scan_filenames = true        # scan file, directory, and archive entry names
 max_findings_per_file = 100  # findings of one rule listed per file; 0 lists all
 warn_exit_code = false
 fail_on_inline_allow = false
@@ -837,6 +845,10 @@ Options:
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
       --max-findings-per-file <N>
           Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
+      --no-ocr
+          Disable offline OCR on images and scanned PDF pages
+      --no-scan-filenames
+          Disable PII/PCI scanning of file and directory names
   -h, --help
           Print help
   -V, --version
@@ -922,6 +934,10 @@ Options:
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
       --max-findings-per-file <N>
           Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
+      --no-ocr
+          Disable offline OCR on images and scanned PDF pages
+      --no-scan-filenames
+          Disable PII/PCI scanning of file and directory names
   -h, --help
           Print help
 ```
@@ -991,6 +1007,10 @@ Options:
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
       --max-findings-per-file <N>
           Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
+      --no-ocr
+          Disable offline OCR on images and scanned PDF pages
+      --no-scan-filenames
+          Disable PII/PCI scanning of file and directory names
   -h, --help
           Print help
 ```
@@ -1059,6 +1079,10 @@ Options:
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
       --max-findings-per-file <N>
           Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
+      --no-ocr
+          Disable offline OCR on images and scanned PDF pages
+      --no-scan-filenames
+          Disable PII/PCI scanning of file and directory names
   -h, --help
           Print help
 ```
@@ -1127,6 +1151,10 @@ Options:
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
       --max-findings-per-file <N>
           Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
+      --no-ocr
+          Disable offline OCR on images and scanned PDF pages
+      --no-scan-filenames
+          Disable PII/PCI scanning of file and directory names
   -h, --help
           Print help
 ```
@@ -1196,6 +1224,10 @@ Options:
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
       --max-findings-per-file <N>
           Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
+      --no-ocr
+          Disable offline OCR on images and scanned PDF pages
+      --no-scan-filenames
+          Disable PII/PCI scanning of file and directory names
   -h, --help
           Print help
 ```
@@ -1261,6 +1293,10 @@ Options:
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
       --max-findings-per-file <N>
           Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
+      --no-ocr
+          Disable offline OCR on images and scanned PDF pages
+      --no-scan-filenames
+          Disable PII/PCI scanning of file and directory names
   -h, --help
           Print help
 ```
@@ -1327,6 +1363,10 @@ Options:
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
       --max-findings-per-file <N>
           Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
+      --no-ocr
+          Disable offline OCR on images and scanned PDF pages
+      --no-scan-filenames
+          Disable PII/PCI scanning of file and directory names
   -h, --help
           Print help
 ```
@@ -1394,6 +1434,10 @@ Options:
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
       --max-findings-per-file <N>
           Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
+      --no-ocr
+          Disable offline OCR on images and scanned PDF pages
+      --no-scan-filenames
+          Disable PII/PCI scanning of file and directory names
   -h, --help
           Print help
 ```
@@ -1459,6 +1503,10 @@ Options:
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
       --max-findings-per-file <N>
           Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
+      --no-ocr
+          Disable offline OCR on images and scanned PDF pages
+      --no-scan-filenames
+          Disable PII/PCI scanning of file and directory names
   -h, --help
           Print help
 ```
@@ -1524,6 +1572,10 @@ Options:
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
       --max-findings-per-file <N>
           Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
+      --no-ocr
+          Disable offline OCR on images and scanned PDF pages
+      --no-scan-filenames
+          Disable PII/PCI scanning of file and directory names
   -h, --help
           Print help
 ```
@@ -1591,6 +1643,10 @@ Options:
           Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
       --max-findings-per-file <N>
           Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
+      --no-ocr
+          Disable offline OCR on images and scanned PDF pages
+      --no-scan-filenames
+          Disable PII/PCI scanning of file and directory names
   -h, --help
           Print help
 ```

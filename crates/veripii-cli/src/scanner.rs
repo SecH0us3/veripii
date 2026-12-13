@@ -159,6 +159,7 @@ impl Scanner {
             Some(_) => return Err("invalid scan.name_email_line in config".to_string()),
         };
         let extract_containers = file_cfg.scan.extract_containers.unwrap_or(true);
+        veripii_sources::set_ocr_enabled(file_cfg.scan.ocr.unwrap_or(true));
         let enabled_binary_rules = extract_containers.then(|| {
             BINARY_RULES_KEPT
                 .iter()
@@ -184,6 +185,7 @@ impl Scanner {
             name_email_line,
             // Hidden lines are taken from the findings: every one is needed.
             max_findings_per_file: 0,
+            scan_filenames: file_cfg.scan.scan_filenames.unwrap_or(true),
             ..ScanConfig::default()
         };
         let engine = ScanEngine::new(rules.clone(), veripii_validators::default_validators())

@@ -21,21 +21,24 @@ const MIN_CLAUDE_VERSION: [u64; 3] = [2, 1, 295];
 /// Documents, archives and databases that often hold customer data but cannot be opened yet.
 /// Keynote files are not listed because `.key` is also a PEM key.
 pub(crate) const UNOPENED_EXTENSIONS: &[&str] = &[
-    "doc", "xls", "xlsb", "ppt", "pages", "numbers", "pst", "7z", "rar", "jar", "mdb", "accdb",
-    "dump", "bak", "avro", "orc",
+    "doc", "xls", "xlsb", "ppt", "pages", "numbers", "pst", "jar", "mdb", "accdb", "dump", "bak",
+    "avro", "orc",
 ];
 
 /// Opened when `extract_containers` is on; denied unread when it is off.
 pub(crate) const OPENED_EXTENSIONS: &[&str] = &[
-    "pdf", "docx", "docm", "xlsx", "xlsm", "pptx", "odt", "ods", "odp", "zip", "tar", "gz", "tgz",
-    "sqlite", "sqlite3", "db", "parquet", "zst", "zstd", "tzst", "xz", "txz", "bz2", "tbz2", "tbz",
-    "msg",
+    "pdf", "docx", "docm", "xlsx", "xlsm", "pptx", "odt", "ods", "odp", "zip", "7z", "rar", "tar",
+    "gz", "tgz", "sqlite", "sqlite3", "db", "parquet", "zst", "zstd", "tzst", "xz", "txz", "bz2",
+    "tbz2", "tbz", "msg",
 ];
 /// `.eml` and `.mbox` are not listed: they are text and still checked as
 /// such when opening is turned off.
 pub(crate) const OPENED_MAGIC: &[&[u8]] = &[
     b"%PDF-",
     b"PK\x03\x04",
+    b"7z\xBC\xAF\x27\x1C",
+    b"Rar!\x1A\x07\x00",
+    b"Rar!\x1A\x07\x01\x00",
     b"SQLite format 3\0",
     b"PAR1",
     b"\x28\xb5\x2f\xfd",
@@ -45,8 +48,13 @@ pub(crate) const OPENED_MAGIC: &[&[u8]] = &[
 
 /// Parts of a file that may stay unchecked: pictures and deleted rows. The
 /// agent reads pictures as pictures, which no hook checks anyway.
-pub(crate) const UNCHECKED_BUT_ALLOWED: &[&str] =
-    &["binary", "no_text", "deleted_rows", "old_versions"];
+pub(crate) const UNCHECKED_BUT_ALLOWED: &[&str] = &[
+    "binary",
+    "no_text",
+    "ocr_unavailable",
+    "deleted_rows",
+    "old_versions",
+];
 
 /// The agent that sends hook events; each expects its own answers.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -218,6 +226,9 @@ pub(crate) fn check_file(scanner: &Scanner, cwd: &Path, path: &Path) -> Result<F
         let what = if allowed.len() == 1 && allowed[0].0 == shown.display().to_string() {
             match allowed[0].1.as_str() {
                 "no_text" => "holds only pictures, which were not checked".to_string(),
+                "ocr_unavailable" => {
+                    "is an image and offline OCR is not available here".to_string()
+                }
                 "deleted_rows" => "may hold deleted rows, which were not checked".to_string(),
                 _ => "is binary and was not checked".to_string(),
             }

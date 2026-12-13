@@ -158,7 +158,13 @@ fn word_and_slides_paragraphs_become_lines() {
         "Jane Roe\nSam Poe\n"
     );
     assert!(text_at(&found, "r.docx!/word/_rels/document.xml.rels").contains("jane@corp.io"));
-    assert!(skipped(&found).is_empty(), "{:?}", skipped(&found));
+    assert_eq!(
+        skipped(&found),
+        vec![(
+            "r.docx!/word/media/image1.png".to_string(),
+            "binary".to_string()
+        )]
+    );
 
     let slide = format!("<p:sld><a:p><a:r><a:t>{PAN}</a:t></a:r></a:p></p:sld>");
     let pptx = zip_of(&[
