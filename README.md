@@ -288,7 +288,7 @@ Whatever cannot be read is counted as skipped, never reported as clean (`--fail-
 
 **Filenames & directory paths:** file, directory, and archive entry names are also scanned by default (`scan_filenames = true`, disable with `--no-scan-filenames` or `scan.scan_filenames = false`), reporting matches with no line number (`line: None`).
 
-**Offline OCR:** enabled by default (`scan.ocr = true`, disable with `--no-ocr`) for JPEG, PNG, WebP, TIFF, GIF, HEIC/HEIF, AVIF, and PDF pages without a text layer. Uses local `tesseract` (`VERIPII_TESSERACT_BIN` or on `PATH`) or macOS Apple Vision (`swiftc`), piping image bytes via stdin without writing scanned images to disk.
+**Offline OCR:** enabled by default (`scan.ocr = true`, disable with `--no-ocr`) for JPEG, PNG, WebP, TIFF, GIF, HEIC/HEIF, AVIF, and PDF pages without a text layer. Uses local `tesseract` (`VERIPII_TESSERACT_BIN` or on `PATH`) or macOS Apple Vision (`swiftc`), piping image bytes via stdin without writing scanned images to disk. On macOS without `tesseract`, the Apple Vision helper binary is compiled on demand and cached in `$TMPDIR` during `veripii scan` or `veripii hook install`; agent hooks (`veripii hook`) only reuse that cached helper so they stay within the 10 s hook timeout (re-run `veripii scan` or `veripii hook install` if `$TMPDIR` is cleared).
 
 ## Container Images
 

@@ -940,7 +940,10 @@ pub(crate) fn confirm(yes: bool) -> Result<(), String> {
 
 pub fn install(agent: Agent, user_scope: bool, absolute: bool, yes: bool) -> i32 {
     match try_install(agent, user_scope, absolute, yes) {
-        Ok(()) => 0,
+        Ok(()) => {
+            veripii_sources::prewarm_ocr_backend();
+            0
+        }
         Err(message) => {
             eprintln!("veripii: {message}");
             2

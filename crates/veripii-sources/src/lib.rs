@@ -12,8 +12,8 @@ pub mod stdin;
 
 pub use ci::CiAutoSource;
 pub use container::ocr::{
-    ocr_enabled, set_ocr_allow_jit_compile, set_ocr_enabled, set_ocr_max_pdf_pages,
-    set_ocr_timeout, set_ocr_total_budget,
+    ocr_enabled, prewarm_ocr_backend, set_ocr_allow_jit_compile, set_ocr_enabled,
+    set_ocr_max_pdf_pages, set_ocr_timeout, set_ocr_total_budget,
 };
 #[cfg(feature = "pdf")]
 pub use container::pdf::{

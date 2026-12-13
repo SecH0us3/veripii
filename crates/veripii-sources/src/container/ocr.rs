@@ -7,13 +7,14 @@
 //!    via `swiftc` into a private `0700` helper in `$TMPDIR`, also reading image
 //!    bytes exclusively from stdin (no scanned image bytes ever touch disk).
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use zeroize::Zeroizing;
@@ -64,6 +65,14 @@ pub fn set_ocr_allow_jit_compile(allow: bool) {
     OCR_ALLOW_JIT_COMPILE.store(allow, Ordering::Relaxed);
 }
 
+/// Pre-warms the offline OCR helper (e.g., compiles the macOS Apple Vision helper into `$TMPDIR`).
+pub fn prewarm_ocr_backend() {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = APPLE_VISION_FALLBACK.get_or_init(ensure_apple_vision_helper);
+    }
+}
+
 /// Sets the maximum number of scanned PDF pages to OCR per document.
 pub fn set_ocr_max_pdf_pages(max: usize) {
     OCR_MAX_PDF_PAGES.store(max, Ordering::Relaxed);
@@ -80,6 +89,9 @@ const MIN_OCR_IMAGE_BYTES: usize = 64;
 const MAX_OCR_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum OCR text output accepted per image.
 const MAX_OCR_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+/// Timeout for probing an OCR binary (`--version`, `--list-langs`).
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PROBE_OUTPUT_BYTES: u64 = 64 * 1024;
 
 pub(crate) enum OcrOutcome {
     Text(Zeroizing<Vec<u8>>),
@@ -101,6 +113,8 @@ enum Backend {
 }
 
 static SYSTEM_BACKEND: OnceLock<Backend> = OnceLock::new();
+static ENV_TESSERACT_CACHE: OnceLock<Mutex<HashMap<OsString, Option<Option<String>>>>> =
+    OnceLock::new();
 #[cfg(target_os = "macos")]
 static APPLE_VISION_FALLBACK: OnceLock<Option<PathBuf>> = OnceLock::new();
 
@@ -118,28 +132,69 @@ fn detect_system_backend() -> Backend {
     Backend::Unavailable
 }
 
-fn probe_tesseract(bin: &OsStr) -> Option<Option<String>> {
-    let ok = Command::new(bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if !ok {
-        return None;
-    }
-    let out = Command::new(bin)
-        .arg("--list-langs")
+fn run_probe_cmd(mut cmd: Command, timeout: Duration) -> Option<(bool, Vec<u8>)> {
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    if !out.status.success() {
+    let Some(mut output) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let (ok, buf, timed_out) = std::thread::scope(|scope| {
+        let (done, wait) = mpsc::channel();
+        let reader = scope.spawn(move || {
+            let mut out = Vec::new();
+            let read_ok = (&mut output)
+                .take(MAX_PROBE_OUTPUT_BYTES)
+                .read_to_end(&mut out)
+                .is_ok();
+            let _ = done.send(());
+            (out, read_ok)
+        });
+        let timed_out = wait.recv_timeout(timeout).is_err();
+        if timed_out {
+            let _ = child.kill();
+        }
+        let status = child.wait();
+        let (buf, read_ok) = reader.join().unwrap_or_else(|_| (Vec::new(), false));
+        let ok = !timed_out && read_ok && status.is_ok_and(|s| s.success());
+        (ok, buf, timed_out)
+    });
+    (!timed_out).then_some((ok, buf))
+}
+
+fn probe_tesseract_cached(bin: &OsStr) -> Option<Option<String>> {
+    let cache = ENV_TESSERACT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(bin)
+    {
+        return cached.clone();
+    }
+    let probed = probe_tesseract(bin);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(bin.to_os_string(), probed.clone());
+    }
+    probed
+}
+
+fn probe_tesseract(bin: &OsStr) -> Option<Option<String>> {
+    let mut ver_cmd = Command::new(bin);
+    ver_cmd.arg("--version");
+    let (ver_ok, _) = run_probe_cmd(ver_cmd, PROBE_TIMEOUT)?;
+    if !ver_ok {
+        return None;
+    }
+    let mut langs_cmd = Command::new(bin);
+    langs_cmd.arg("--list-langs");
+    let (langs_ok, stdout_bytes) = run_probe_cmd(langs_cmd, PROBE_TIMEOUT)?;
+    if !langs_ok {
         return Some(None);
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let has_eng = stdout.lines().any(|l| l.trim() == "eng");
     let has_rus = stdout.lines().any(|l| l.trim() == "rus");
     let langs = match (has_eng, has_rus) {
@@ -396,7 +451,7 @@ pub(crate) fn recognize_image_with_timeout(
         if bin.is_empty() {
             return OcrOutcome::Unavailable;
         }
-        let Some(langs) = probe_tesseract(&bin) else {
+        let Some(langs) = probe_tesseract_cached(&bin) else {
             return OcrOutcome::Unavailable;
         };
         let outcome = run_tesseract(&bin, langs.as_deref(), bytes, budget_left, timeout);
@@ -468,5 +523,14 @@ mod tests {
         assert!(!OCR_ALLOW_JIT_COMPILE.load(Ordering::Relaxed));
         set_ocr_allow_jit_compile(true);
         assert!(OCR_ALLOW_JIT_COMPILE.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn probe_command_times_out_hung_binary() {
+        let mut hung = Command::new("sh");
+        hung.args(["-c", "sleep 10"]);
+        let started = std::time::Instant::now();
+        assert!(run_probe_cmd(hung, Duration::from_millis(100)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }
