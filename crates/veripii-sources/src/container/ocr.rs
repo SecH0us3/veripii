@@ -9,6 +9,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -321,11 +322,10 @@ pub(crate) fn recognize_image(bytes: &[u8], budget_left: u64) -> OcrOutcome {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn ocr_child_extracts_stdout_and_enforces_size_and_timeout() {
         let pan = concat!("45320151", "12830366");
