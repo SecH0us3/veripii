@@ -221,6 +221,7 @@ pub(crate) fn expand(path: &Path, commit_oid: Option<&str>, bytes: &[u8]) -> Vec
         attachment_entries_left: MAX_ENTRIES,
         attachment_exhausted: false,
         in_attachment: false,
+        ocr_deadline: ocr::ocr_total_budget().map(|d| std::time::Instant::now() + d),
     };
     walker.artifact(path, bytes);
     if let Some(format) = format_of(path, bytes) {
@@ -246,9 +247,21 @@ struct Walker {
     attachment_entries_left: usize,
     attachment_exhausted: bool,
     in_attachment: bool,
+    /// Shared OCR deadline for this top-level container when configured (hook mode).
+    ocr_deadline: Option<std::time::Instant>,
 }
 
 impl Walker {
+    fn next_ocr_timeout(&self) -> std::time::Duration {
+        let per_item = ocr::ocr_timeout();
+        match self.ocr_deadline {
+            Some(deadline) => deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .min(per_item),
+            None => per_item,
+        }
+    }
+
     fn location(&self, path: &Path, is_binary: bool) -> Location {
         Location {
             path: path.to_path_buf(),
@@ -676,6 +689,7 @@ mod tests {
             attachment_entries_left: 10,
             attachment_exhausted: false,
             in_attachment: false,
+            ocr_deadline: None,
             units: Vec::new(),
         };
         walker
@@ -706,6 +720,7 @@ mod tests {
             attachment_entries_left: 10,
             attachment_exhausted: false,
             in_attachment: false,
+            ocr_deadline: None,
             units: Vec::new(),
         };
         assert!(walker.open_attachment(

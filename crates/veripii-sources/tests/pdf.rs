@@ -494,6 +494,58 @@ fn corrupted_pdf_attachment_and_ocr_page_limit_are_reported_as_skipped() {
     );
 }
 
+#[cfg(feature = "pdf")]
+#[test]
+fn pdf_with_text_page_and_blank_page_does_not_mark_blank_page_skipped() {
+    let objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_vec(),
+        stream("", b"BT /F1 12 Tf 72 700 Td (Cover page) Tj ET"),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        // Second page has a blank white box (no text layer, OCR yields Empty).
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 7 0 R >>".to_vec(),
+        stream("", b"1 1 1 rg 0 0 200 200 re f"),
+    ];
+    let mut file = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, object) in objects.iter().enumerate() {
+        offsets.push(file.len());
+        file.extend(format!("{} 0 obj\n", i + 1).as_bytes());
+        file.extend(object);
+        file.extend(b"\nendobj\n");
+    }
+    let xref = file.len();
+    file.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for offset in offsets {
+        file.extend(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    file.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+
+    let found = units("with_blank.pdf", &file);
+    assert!(
+        texts(&found)
+            .iter()
+            .any(|(p, t)| p == "with_blank.pdf!/page-1" && t.contains("Cover page")),
+        "expected page-1 text, got {:?}",
+        texts(&found)
+    );
+    let sk = skipped(&found);
+    if sk.iter().any(|(_, r)| r == "ocr_unavailable") {
+        return;
+    }
+    assert!(
+        sk.is_empty(),
+        "blank page inspected cleanly by OCR must not be marked skipped: {sk:?}"
+    );
+}
+
 #[cfg(not(feature = "pdf"))]
 #[test]
 fn without_the_pdf_feature_files_are_skipped() {

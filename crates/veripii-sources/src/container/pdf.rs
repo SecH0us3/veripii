@@ -172,7 +172,6 @@ fn skip_to_magic(reader: &mut impl BufRead) -> bool {
 impl Walker {
     pub(super) fn pdf(&mut self, path: &Path, bytes: &[u8], depth: usize) -> Result<(), Reason> {
         let worker = WORKER.get().ok_or("unsupported")?;
-        let ocr_deadline = std::time::Instant::now() + ocr::ocr_timeout();
         let max_ocr_pages = ocr::ocr_max_pdf_pages().to_string();
         let mut child = Command::new(&worker.program)
             .args(&worker.args)
@@ -242,22 +241,22 @@ impl Walker {
                         frame.payload[3],
                     ]);
                     let address = join(path, &format!("page-{page} (ocr)"));
-                    let remaining =
-                        ocr_deadline.saturating_duration_since(std::time::Instant::now());
-                    if remaining.is_zero() {
+                    let page_timeout = self.next_ocr_timeout();
+                    if page_timeout.is_zero() {
                         ocr_skips.push((address, "limit_time"));
                         continue;
                     }
                     match ocr::recognize_image_with_timeout(
                         &frame.payload[4..],
                         self.bytes_left,
-                        remaining,
+                        page_timeout,
                     ) {
                         OcrOutcome::Text(text) => {
                             ocr_found_text = true;
                             self.pdf_text(address, text)?;
                         }
-                        OcrOutcome::Empty => ocr_skips.push((address, "no_text")),
+                        // A page that OCR inspected cleanly and found no text is not skipped.
+                        OcrOutcome::Empty => {}
                         OcrOutcome::Unavailable => ocr_skips.push((address, "ocr_unavailable")),
                         OcrOutcome::Failed(reason) => ocr_skips.push((address, reason)),
                     }

@@ -68,7 +68,9 @@ fn main() -> ExitCode {
     let is_agent_hook = matches!(cli.command, Some(Commands::Hook { action: None, .. }));
     if is_agent_hook {
         veripii_sources::set_ocr_timeout(agent_hook::HOOK_OCR_TIMEOUT);
+        veripii_sources::set_ocr_total_budget(agent_hook::HOOK_OCR_TIMEOUT);
         veripii_sources::set_ocr_max_pdf_pages(agent_hook::HOOK_OCR_MAX_PDF_PAGES);
+        veripii_sources::set_ocr_allow_jit_compile(false);
     }
     #[cfg(feature = "pdf")]
     if let Some(mut worker) = veripii_sources::PdfWorker::current_exe() {

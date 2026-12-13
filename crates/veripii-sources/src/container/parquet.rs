@@ -869,6 +869,7 @@ mod tests {
             attachment_entries_left: 10,
             attachment_exhausted: false,
             in_attachment: false,
+            ocr_deadline: None,
             units: Vec::new(),
         };
         walker.note_skipped(Path::new("bundle.zip!/a.parquet"), "limit_size");
@@ -1177,6 +1178,7 @@ mod tests {
             attachment_entries_left: crate::container::MAX_ENTRIES,
             attachment_exhausted: false,
             in_attachment: false,
+            ocr_deadline: None,
             units: Vec::new(),
         };
         let res = walker.parquet(Path::new("bombs.parquet"), &pq, 0);

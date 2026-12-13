@@ -1204,6 +1204,7 @@ mod tests {
             attachment_entries_left: 10,
             attachment_exhausted: false,
             in_attachment: false,
+            ocr_deadline: None,
             units: Vec::new(),
         };
         let mut live = Live::new();

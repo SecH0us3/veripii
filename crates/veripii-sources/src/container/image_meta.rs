@@ -590,7 +590,7 @@ impl Walker {
             return Ok(());
         }
 
-        match ocr::recognize_image(bytes, self.bytes_left) {
+        match ocr::recognize_image_with_timeout(bytes, self.bytes_left, self.next_ocr_timeout()) {
             OcrOutcome::Text(text) => {
                 if self.take_entry(path) {
                     self.charge(text.len())?;

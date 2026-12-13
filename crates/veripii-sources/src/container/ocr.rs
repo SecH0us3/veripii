@@ -22,7 +22,9 @@ use super::Reason;
 
 static OCR_ENABLED: AtomicBool = AtomicBool::new(true);
 static OCR_TIMEOUT_MS: AtomicU64 = AtomicU64::new(30_000);
+static OCR_TOTAL_BUDGET_MS: AtomicU64 = AtomicU64::new(0);
 static OCR_MAX_PDF_PAGES: AtomicUsize = AtomicUsize::new(20);
+static OCR_ALLOW_JIT_COMPILE: AtomicBool = AtomicBool::new(true);
 
 /// Enables or disables offline OCR globally for this process (enabled by default).
 pub fn set_ocr_enabled(enabled: bool) {
@@ -34,7 +36,7 @@ pub fn ocr_enabled() -> bool {
     OCR_ENABLED.load(Ordering::Relaxed)
 }
 
-/// Sets the per-image / per-PDF offline OCR timeout for this process.
+/// Sets the per-image / per-page offline OCR timeout for this process.
 pub fn set_ocr_timeout(timeout: Duration) {
     let ms = u64::try_from(timeout.as_millis())
         .unwrap_or(u64::MAX)
@@ -44,6 +46,22 @@ pub fn set_ocr_timeout(timeout: Duration) {
 
 pub(crate) fn ocr_timeout() -> Duration {
     Duration::from_millis(OCR_TIMEOUT_MS.load(Ordering::Relaxed))
+}
+
+/// Sets an optional shared OCR wall-clock budget per top-level container (`Duration::ZERO` = unlimited).
+pub fn set_ocr_total_budget(budget: Duration) {
+    let ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
+    OCR_TOTAL_BUDGET_MS.store(ms, Ordering::Relaxed);
+}
+
+pub(crate) fn ocr_total_budget() -> Option<Duration> {
+    let ms = OCR_TOTAL_BUDGET_MS.load(Ordering::Relaxed);
+    (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+/// Controls whether macOS may compile the Vision Swift helper on demand (`true` by default).
+pub fn set_ocr_allow_jit_compile(allow: bool) {
+    OCR_ALLOW_JIT_COMPILE.store(allow, Ordering::Relaxed);
 }
 
 /// Sets the maximum number of scanned PDF pages to OCR per document.
@@ -170,6 +188,24 @@ fn ensure_apple_vision_helper() -> Option<PathBuf> {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
+    let hash = hex::encode(&Sha256::digest(VISION_SWIFT_SRC.as_bytes())[..8]);
+    let dir = std::env::temp_dir().join(format!("veripii-ocr-{hash}"));
+    let cached_bin = dir.join("vision-ocr");
+    if let Ok(dir_meta) = std::fs::symlink_metadata(&dir)
+        && dir_meta.is_dir()
+        && (dir_meta.permissions().mode() & 0o077) == 0
+        && let Ok(meta) = std::fs::symlink_metadata(&cached_bin)
+        && meta.is_file()
+        && (meta.permissions().mode() & 0o100) != 0
+        && (meta.permissions().mode() & 0o077) == 0
+    {
+        return Some(cached_bin);
+    }
+
+    if !OCR_ALLOW_JIT_COMPILE.load(Ordering::Relaxed) {
+        return None;
+    }
+
     let swiftc_ok = Command::new("swiftc")
         .arg("--version")
         .stdin(Stdio::null())
@@ -181,8 +217,6 @@ fn ensure_apple_vision_helper() -> Option<PathBuf> {
         return None;
     }
 
-    let hash = hex::encode(&Sha256::digest(VISION_SWIFT_SRC.as_bytes())[..8]);
-    let dir = std::env::temp_dir().join(format!("veripii-ocr-{hash}"));
     let mut builder = std::fs::DirBuilder::new();
     builder.mode(0o700);
     match builder.create(&dir) {
@@ -193,15 +227,6 @@ fn ensure_apple_vision_helper() -> Option<PathBuf> {
     let dir_meta = std::fs::symlink_metadata(&dir).ok()?;
     if !dir_meta.is_dir() || (dir_meta.permissions().mode() & 0o077) != 0 {
         return None;
-    }
-
-    let cached_bin = dir.join("vision-ocr");
-    if let Ok(meta) = std::fs::symlink_metadata(&cached_bin)
-        && meta.is_file()
-        && (meta.permissions().mode() & 0o100) != 0
-        && (meta.permissions().mode() & 0o077) == 0
-    {
-        return Some(cached_bin);
     }
 
     let pid = std::process::id();
@@ -261,11 +286,25 @@ fn run_tesseract(
 }
 
 #[cfg(target_os = "macos")]
-fn fallback_apple_vision(bytes: &[u8], max_out: u64, timeout: Duration) -> Option<OcrOutcome> {
-    let bin = APPLE_VISION_FALLBACK
+fn fallback_apple_vision_within_deadline(
+    bytes: &[u8],
+    max_out: u64,
+    deadline: std::time::Instant,
+) -> OcrOutcome {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return OcrOutcome::Failed("limit_time");
+    }
+    let Some(bin) = APPLE_VISION_FALLBACK
         .get_or_init(ensure_apple_vision_helper)
-        .as_ref()?;
-    Some(run_ocr_child(Command::new(bin), bytes, max_out, timeout))
+        .as_ref()
+    else {
+        return OcrOutcome::Failed("ocr_failed");
+    };
+    match run_ocr_child(Command::new(bin), bytes, max_out, remaining) {
+        OcrOutcome::Unavailable => OcrOutcome::Failed("ocr_failed"),
+        other => other,
+    }
 }
 
 fn run_ocr_child(mut cmd: Command, bytes: &[u8], max_out: u64, timeout: Duration) -> OcrOutcome {
@@ -331,11 +370,6 @@ fn run_ocr_child(mut cmd: Command, bytes: &[u8], max_out: u64, timeout: Duration
     }
 }
 
-/// Runs offline OCR over an encoded image using the configured global timeout.
-pub(crate) fn recognize_image(bytes: &[u8], budget_left: u64) -> OcrOutcome {
-    recognize_image_with_timeout(bytes, budget_left, ocr_timeout())
-}
-
 /// Runs offline OCR over an encoded image bounded by an explicit `timeout`.
 pub(crate) fn recognize_image_with_timeout(
     bytes: &[u8],
@@ -355,6 +389,9 @@ pub(crate) fn recognize_image_with_timeout(
         return OcrOutcome::Failed("limit_time");
     }
 
+    #[cfg(target_os = "macos")]
+    let deadline = std::time::Instant::now() + timeout;
+
     if let Some(bin) = std::env::var_os("VERIPII_TESSERACT_BIN") {
         if bin.is_empty() {
             return OcrOutcome::Unavailable;
@@ -364,11 +401,8 @@ pub(crate) fn recognize_image_with_timeout(
         };
         let outcome = run_tesseract(&bin, langs.as_deref(), bytes, budget_left, timeout);
         #[cfg(target_os = "macos")]
-        if matches!(outcome, OcrOutcome::Failed("ocr_failed"))
-            && let Some(fb) = fallback_apple_vision(bytes, budget_left, timeout)
-            && !matches!(fb, OcrOutcome::Unavailable)
-        {
-            return fb;
+        if matches!(outcome, OcrOutcome::Failed("ocr_failed")) {
+            return fallback_apple_vision_within_deadline(bytes, budget_left, deadline);
         }
         return outcome;
     }
@@ -377,11 +411,8 @@ pub(crate) fn recognize_image_with_timeout(
         Backend::Tesseract { bin, langs } => {
             let outcome = run_tesseract(bin, langs.as_deref(), bytes, budget_left, timeout);
             #[cfg(target_os = "macos")]
-            if matches!(outcome, OcrOutcome::Failed("ocr_failed"))
-                && let Some(fb) = fallback_apple_vision(bytes, budget_left, timeout)
-                && !matches!(fb, OcrOutcome::Unavailable)
-            {
-                return fb;
+            if matches!(outcome, OcrOutcome::Failed("ocr_failed")) {
+                return fallback_apple_vision_within_deadline(bytes, budget_left, deadline);
             }
             outcome
         }
@@ -423,5 +454,19 @@ mod tests {
             run_ocr_child(fail_cmd, b"imgbytes", 1024, Duration::from_secs(5)),
             OcrOutcome::Failed("ocr_failed")
         ));
+    }
+
+    #[test]
+    fn ocr_total_budget_defaults_to_none_and_can_be_configured() {
+        assert_eq!(ocr_total_budget(), None);
+        set_ocr_total_budget(Duration::from_secs(5));
+        assert_eq!(ocr_total_budget(), Some(Duration::from_secs(5)));
+        set_ocr_total_budget(Duration::ZERO);
+        assert_eq!(ocr_total_budget(), None);
+
+        set_ocr_allow_jit_compile(false);
+        assert!(!OCR_ALLOW_JIT_COMPILE.load(Ordering::Relaxed));
+        set_ocr_allow_jit_compile(true);
+        assert!(OCR_ALLOW_JIT_COMPILE.load(Ordering::Relaxed));
     }
 }
