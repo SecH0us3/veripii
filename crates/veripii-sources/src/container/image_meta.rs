@@ -4,7 +4,6 @@
 //! without decoding pixel data.
 
 use std::collections::HashSet;
-use std::fmt::Write;
 use std::path::Path;
 
 use quick_xml::events::Event;
@@ -16,6 +15,64 @@ use super::ocr::{self, OcrOutcome};
 use super::{Reason, Walker, join};
 
 const MAX_IFD_DEPTH: usize = 4;
+pub(super) const MAX_META_BYTES: usize = 2 * 1024 * 1024;
+
+pub(super) struct MetaOut {
+    buf: Zeroizing<String>,
+    limit: usize,
+    truncated: bool,
+}
+
+impl MetaOut {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            buf: Zeroizing::new(String::new()),
+            limit,
+            truncated: false,
+        }
+    }
+
+    pub(super) fn is_full(&self) -> bool {
+        self.truncated
+    }
+
+    pub(super) fn push_str(&mut self, s: &str) {
+        if self.truncated {
+            return;
+        }
+        let remain = self.limit.saturating_sub(self.buf.len());
+        if s.len() > remain {
+            let mut take = remain;
+            while take > 0 && !s.is_char_boundary(take) {
+                take -= 1;
+            }
+            self.buf.push_str(&s[..take]);
+            self.truncated = true;
+            return;
+        }
+        self.buf.push_str(s);
+    }
+
+    pub(super) fn push_line(&mut self, s: &str) {
+        self.push_str(s);
+        if !self.truncated {
+            self.push_str("\n");
+        }
+    }
+
+    pub(super) fn push_kv(&mut self, key: &str, val: &str) {
+        self.push_str(key);
+        self.push_str(": ");
+        self.push_str(val);
+        if !self.truncated {
+            self.push_str("\n");
+        }
+    }
+
+    pub(super) fn into_parts(self) -> (Zeroizing<String>, bool) {
+        (self.buf, self.truncated)
+    }
+}
 
 fn exif_tag_name(tag: u16) -> Option<&'static str> {
     match tag {
@@ -135,7 +192,7 @@ fn extract_tiff_value(
     None
 }
 
-fn parse_gps_ifd(tiff: &[u8], ifd_off: usize, le: bool, out: &mut Zeroizing<String>) {
+fn parse_gps_ifd(tiff: &[u8], ifd_off: usize, le: bool, out: &mut MetaOut) {
     let Some(count) = read_u16(tiff, ifd_off, le) else {
         return;
     };
@@ -194,7 +251,8 @@ fn parse_gps_ifd(tiff: &[u8], ifd_off: usize, le: bool, out: &mut Zeroizing<Stri
         if lon_ref == Some('W') {
             lo = -lo;
         }
-        let _ = writeln!(out, "gps: {la:.6}, {lo:.6}");
+        let gps_line = format!("gps: {la:.6}, {lo:.6}");
+        out.push_line(&gps_line);
     }
 }
 
@@ -230,11 +288,12 @@ fn parse_ifd(
     le: bool,
     depth: usize,
     visited: &mut HashSet<usize>,
-    out: &mut Zeroizing<String>,
+    seen_raw: &mut HashSet<(u16, u32)>,
+    out: &mut MetaOut,
 ) {
     let mut ifd_off = start_off;
     for _ in 0..8 {
-        if depth >= MAX_IFD_DEPTH || ifd_off == 0 || !visited.insert(ifd_off) {
+        if out.is_full() || depth >= MAX_IFD_DEPTH || ifd_off == 0 || !visited.insert(ifd_off) {
             break;
         }
         let Some(count) = read_u16(tiff, ifd_off, le) else {
@@ -242,6 +301,9 @@ fn parse_ifd(
         };
         let entries_len = count.min(256) as usize;
         for i in 0..entries_len {
+            if out.is_full() {
+                break;
+            }
             let entry = ifd_off + 2 + i * 12;
             let Some(tag) = read_u16(tiff, entry, le) else {
                 break;
@@ -254,25 +316,33 @@ fn parse_ifd(
             };
             if tag == 0x8769 {
                 if let Some(sub) = read_u32(tiff, entry + 8, le) {
-                    parse_ifd(tiff, sub as usize, le, depth + 1, visited, out);
+                    parse_ifd(tiff, sub as usize, le, depth + 1, visited, seen_raw, out);
                 }
                 continue;
             }
             if tag == 0x8825 {
-                if let Some(gps_off) = read_u32(tiff, entry + 8, le) {
+                if let Some(gps_off) = read_u32(tiff, entry + 8, le)
+                    && seen_raw.insert((tag, gps_off))
+                {
                     parse_gps_ifd(tiff, gps_off as usize, le, out);
                 }
                 continue;
             }
             if tag == 0x02BC {
-                if let Some(raw) = extract_tiff_raw_bytes(tiff, le, typ, cnt, entry + 8, 1_048_576)
+                if let Some(ptr) = read_u32(tiff, entry + 8, le)
+                    && seen_raw.insert((tag, ptr))
+                    && let Some(raw) =
+                        extract_tiff_raw_bytes(tiff, le, typ, cnt, entry + 8, 1_048_576)
                 {
                     parse_xmp_xml(raw, out);
                 }
                 continue;
             }
             if tag == 0x83BB {
-                if let Some(raw) = extract_tiff_raw_bytes(tiff, le, typ, cnt, entry + 8, 1_048_576)
+                if let Some(ptr) = read_u32(tiff, entry + 8, le)
+                    && seen_raw.insert((tag, ptr))
+                    && let Some(raw) =
+                        extract_tiff_raw_bytes(tiff, le, typ, cnt, entry + 8, 1_048_576)
                 {
                     if raw.starts_with(b"Photoshop 3.0\0") {
                         parse_photoshop_iptc(raw, out);
@@ -285,7 +355,7 @@ fn parse_ifd(
             if let Some(name) = exif_tag_name(tag)
                 && let Some(val) = extract_tiff_value(tiff, le, tag, typ, cnt, entry + 8)
             {
-                let _ = writeln!(out, "{name}: {val}");
+                out.push_kv(name, &val);
             }
         }
         let next_off_pos = ifd_off + 2 + (count as usize) * 12;
@@ -293,7 +363,7 @@ fn parse_ifd(
     }
 }
 
-fn parse_tiff_exif(tiff: &[u8], out: &mut Zeroizing<String>) {
+fn parse_tiff_exif(tiff: &[u8], out: &mut MetaOut) {
     let le = if tiff.starts_with(b"II\x2A\x00") {
         true
     } else if tiff.starts_with(b"MM\x00\x2A") {
@@ -305,17 +375,24 @@ fn parse_tiff_exif(tiff: &[u8], out: &mut Zeroizing<String>) {
         return;
     };
     let mut visited = HashSet::new();
-    parse_ifd(tiff, ifd0 as usize, le, 0, &mut visited, out);
+    let mut seen_raw = HashSet::new();
+    parse_ifd(tiff, ifd0 as usize, le, 0, &mut visited, &mut seen_raw, out);
 }
 
-pub(super) fn parse_xmp_xml(xml: &[u8], out: &mut Zeroizing<String>) {
+pub(super) fn parse_xmp_xml(xml: &[u8], out: &mut MetaOut) {
     let mut reader = Reader::from_reader(xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     loop {
+        if out.is_full() {
+            break;
+        }
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
                 for attr in e.attributes().with_checks(false).flatten() {
+                    if out.is_full() {
+                        break;
+                    }
                     let key: &str = attr.key.as_ref();
                     if key.starts_with("xmlns") {
                         continue;
@@ -323,7 +400,7 @@ pub(super) fn parse_xmp_xml(xml: &[u8], out: &mut Zeroizing<String>) {
                     if let Ok(val) = attr.normalized_value(XmlVersion::Implicit1_0) {
                         let v = val.trim();
                         if !v.is_empty() {
-                            let _ = writeln!(out, "{key}: {v}");
+                            out.push_kv(key, v);
                         }
                     }
                 }
@@ -332,7 +409,7 @@ pub(super) fn parse_xmp_xml(xml: &[u8], out: &mut Zeroizing<String>) {
                 let text = t.xml10_content();
                 let s = text.trim();
                 if !s.is_empty() {
-                    let _ = writeln!(out, "{s}");
+                    out.push_line(s);
                 }
             }
             Ok(Event::Eof) | Err(_) => break,
@@ -364,9 +441,9 @@ fn iptc_dataset_name(dataset: u8) -> Option<&'static str> {
     }
 }
 
-fn parse_iptc_naa(data: &[u8], out: &mut Zeroizing<String>) {
+fn parse_iptc_naa(data: &[u8], out: &mut MetaOut) {
     let mut pos = 0usize;
-    while pos + 5 <= data.len() && data[pos] == 0x1C {
+    while pos + 5 <= data.len() && data[pos] == 0x1C && !out.is_full() {
         let record = data[pos + 1];
         let dataset = data[pos + 2];
         let len_raw = u16::from_be_bytes([data[pos + 3], data[pos + 4]]);
@@ -397,16 +474,17 @@ fn parse_iptc_naa(data: &[u8], out: &mut Zeroizing<String>) {
             let val = String::from_utf8_lossy(&data[pos..end]);
             let trimmed = val.trim_end_matches('\0').trim();
             if !trimmed.is_empty() {
-                let _ = writeln!(out, "IPTC_{name}: {trimmed}");
+                let key = format!("IPTC_{name}");
+                out.push_kv(&key, trimmed);
             }
         }
         pos = end;
     }
 }
 
-fn parse_photoshop_iptc(data: &[u8], out: &mut Zeroizing<String>) {
+fn parse_photoshop_iptc(data: &[u8], out: &mut MetaOut) {
     let mut pos = 0usize;
-    while pos + 12 <= data.len() {
+    while pos + 12 <= data.len() && !out.is_full() {
         if &data[pos..pos + 4] != b"8BIM" {
             break;
         }
@@ -471,21 +549,23 @@ pub(super) fn is_gif(head: &[u8]) -> bool {
 
 impl Walker {
     pub(super) fn image_meta(&mut self, path: &Path, bytes: &[u8]) -> Result<(), Reason> {
-        let mut out = Zeroizing::new(String::new());
+        let limit = self.bytes_left.min(MAX_META_BYTES as u64) as usize;
+        let mut meta_out = MetaOut::new(limit);
         if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-            self.extract_jpeg(bytes, &mut out);
+            self.extract_jpeg(bytes, &mut meta_out);
         } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            self.extract_png(bytes, &mut out);
+            self.extract_png(bytes, &mut meta_out);
         } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-            self.extract_webp(bytes, &mut out);
+            self.extract_webp(bytes, &mut meta_out);
         } else if is_tiff(bytes) {
-            parse_tiff_exif(bytes, &mut out);
+            parse_tiff_exif(bytes, &mut meta_out);
         } else if is_gif(bytes) {
-            self.extract_gif(bytes, &mut out);
+            self.extract_gif(bytes, &mut meta_out);
         } else if is_isobmff_image(bytes) {
-            self.extract_isobmff_image(bytes, &mut out);
+            self.extract_isobmff_image(bytes, &mut meta_out);
         }
 
+        let (out, meta_truncated) = meta_out.into_parts();
         if !out.trim().is_empty() && !self.exhausted && self.take_entry(path) {
             self.charge(out.len())?;
             let address = join(path, "metadata");
@@ -496,6 +576,9 @@ impl Walker {
                 added_lines: None,
                 csv_header: None,
             });
+        }
+        if meta_truncated {
+            self.note_skipped(&join(path, "metadata"), "limit_size");
         }
 
         if self.exhausted {
@@ -534,9 +617,9 @@ impl Walker {
         Ok(())
     }
 
-    fn extract_jpeg(&self, bytes: &[u8], out: &mut Zeroizing<String>) {
+    fn extract_jpeg(&self, bytes: &[u8], out: &mut MetaOut) {
         let mut pos = 2usize;
-        while pos + 2 <= bytes.len() {
+        while pos + 2 <= bytes.len() && !out.is_full() {
             if bytes[pos] != 0xFF {
                 break;
             }
@@ -570,7 +653,7 @@ impl Walker {
                 let comment = String::from_utf8_lossy(payload);
                 let trimmed = comment.trim_end_matches('\0').trim();
                 if !trimmed.is_empty() {
-                    let _ = writeln!(out, "Comment: {trimmed}");
+                    out.push_kv("Comment", trimmed);
                 }
             } else if marker == 0xE1 {
                 if let Some(tiff) = payload.strip_prefix(b"Exif\0\0") {
@@ -587,9 +670,9 @@ impl Walker {
         }
     }
 
-    fn extract_png(&mut self, bytes: &[u8], out: &mut Zeroizing<String>) {
+    fn extract_png(&mut self, bytes: &[u8], out: &mut MetaOut) {
         let mut pos = 8usize;
-        while pos + 12 <= bytes.len() {
+        while pos + 12 <= bytes.len() && !out.is_full() {
             let len =
                 u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
                     as usize;
@@ -608,7 +691,7 @@ impl Walker {
                         let key = String::from_utf8_lossy(&data[..nul]);
                         let val = String::from_utf8_lossy(&data[nul + 1..]);
                         if !val.trim().is_empty() {
-                            let _ = writeln!(out, "{key}: {}", val.trim());
+                            out.push_kv(&key, val.trim());
                         }
                     }
                 }
@@ -624,7 +707,7 @@ impl Walker {
                         ) {
                             let val = String::from_utf8_lossy(&raw);
                             if !val.trim().is_empty() {
-                                let _ = writeln!(out, "{key}: {}", val.trim());
+                                out.push_kv(&key, val.trim());
                             }
                         }
                     }
@@ -656,7 +739,7 @@ impl Walker {
                                     } else {
                                         let val = String::from_utf8_lossy(&raw);
                                         if !val.trim().is_empty() {
-                                            let _ = writeln!(out, "{key}: {}", val.trim());
+                                            out.push_kv(&key, val.trim());
                                         }
                                     }
                                 }
@@ -672,9 +755,9 @@ impl Walker {
         }
     }
 
-    fn extract_webp(&self, bytes: &[u8], out: &mut Zeroizing<String>) {
+    fn extract_webp(&self, bytes: &[u8], out: &mut MetaOut) {
         let mut pos = 12usize;
-        while pos + 8 <= bytes.len() {
+        while pos + 8 <= bytes.len() && !out.is_full() {
             let fourcc = &bytes[pos..pos + 4];
             let size = u32::from_le_bytes([
                 bytes[pos + 4],
@@ -700,7 +783,7 @@ impl Walker {
         }
     }
 
-    fn extract_gif(&self, bytes: &[u8], out: &mut Zeroizing<String>) {
+    fn extract_gif(&self, bytes: &[u8], out: &mut MetaOut) {
         if bytes.len() < 13 {
             return;
         }
@@ -711,7 +794,7 @@ impl Walker {
             pos = pos.saturating_add(gct_len);
         }
         for _ in 0..10_000 {
-            if pos >= bytes.len() {
+            if pos >= bytes.len() || out.is_full() {
                 break;
             }
             let block = bytes[pos];
@@ -745,7 +828,7 @@ impl Walker {
                             let s = String::from_utf8_lossy(&data);
                             let trimmed = s.trim_end_matches('\0').trim();
                             if !trimmed.is_empty() {
-                                let _ = writeln!(out, "Comment: {trimmed}");
+                                out.push_kv("Comment", trimmed);
                             }
                             pos = next;
                         }
@@ -784,7 +867,7 @@ impl Walker {
                             let s = String::from_utf8_lossy(&data);
                             let trimmed = s.trim_end_matches('\0').trim();
                             if !trimmed.is_empty() {
-                                let _ = writeln!(out, "PlainText: {trimmed}");
+                                out.push_kv("PlainText", trimmed);
                             }
                             pos = next;
                         }
@@ -802,9 +885,12 @@ impl Walker {
         }
     }
 
-    fn extract_isobmff_image(&self, bytes: &[u8], out: &mut Zeroizing<String>) {
+    fn extract_isobmff_image(&self, bytes: &[u8], out: &mut MetaOut) {
         let mut boxes = IsoBoxIter::new(bytes);
         while let Some((typ, payload, _full_start)) = boxes.next() {
+            if out.is_full() {
+                break;
+            }
             if typ == *b"uuid" && payload.starts_with(&XMP_UUID) {
                 parse_xmp_xml(&payload[16..], out);
             } else if typ == *b"meta" && payload.len() >= 4 {
@@ -925,8 +1011,8 @@ fn read_cstr(data: &[u8], pos: &mut usize) -> Option<String> {
     Some(s)
 }
 
-fn parse_isobmff_meta(meta_children: &[u8], file_bytes: &[u8], out: &mut Zeroizing<String>) {
-    #[derive(Clone, Copy)]
+fn parse_isobmff_meta(meta_children: &[u8], file_bytes: &[u8], out: &mut MetaOut) {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     enum ItemKind {
         Exif,
         Xmp,
@@ -1023,7 +1109,13 @@ fn parse_isobmff_meta(meta_children: &[u8], file_bytes: &[u8], out: &mut Zeroizi
         c as usize
     };
 
+    let mut seen_item_ids = HashSet::<u32>::new();
+    let mut seen_item_extents = HashSet::<(ItemKind, u16, Vec<(usize, usize)>)>::new();
+
     for _ in 0..item_count.min(4096) {
+        if out.is_full() {
+            break;
+        }
         let item_id = if version < 2 {
             let Some(b) = iloc.get(pos..pos + 2) else {
                 break;
@@ -1062,7 +1154,11 @@ fn parse_isobmff_meta(meta_children: &[u8], file_bytes: &[u8], out: &mut Zeroizi
 
         let kind = kinds.get(&item_id).copied();
         let mut assembled = Zeroizing::new(Vec::new());
-        let mut ok = kind.is_some() && data_ref_idx == 0 && extent_count <= 64;
+        let mut ok = kind.is_some()
+            && seen_item_ids.insert(item_id)
+            && data_ref_idx == 0
+            && extent_count <= 64;
+        let mut extent_spans = Vec::new();
 
         for _ in 0..extent_count {
             if read_be_uint(iloc, &mut pos, index_size).is_none() {
@@ -1091,10 +1187,11 @@ fn parse_isobmff_meta(meta_children: &[u8], file_bytes: &[u8], out: &mut Zeroizi
                 ok = false;
                 continue;
             };
-            if assembled.len().saturating_add(len) > 2 * 1024 * 1024 {
+            if assembled.len().saturating_add(len) > MAX_META_BYTES {
                 ok = false;
                 continue;
             }
+            extent_spans.push((off, len));
             let source = match construction_method {
                 0 => file_bytes,
                 1 => idat_slice.unwrap_or(&[]),
@@ -1114,6 +1211,7 @@ fn parse_isobmff_meta(meta_children: &[u8], file_bytes: &[u8], out: &mut Zeroizi
 
         if let (true, Some(kind)) = (ok, kind)
             && !assembled.is_empty()
+            && seen_item_extents.insert((kind, construction_method, extent_spans))
         {
             match kind {
                 ItemKind::Exif => {
@@ -1625,5 +1723,74 @@ mod tests {
             digits.contains(pan),
             "expected OCR digits to contain {pan}, got {ocr_text:?}"
         );
+    }
+
+    #[test]
+    fn repeated_tiff_xmp_and_heif_iloc_pointers_are_deduplicated_and_bounded() {
+        use super::{MAX_META_BYTES, MetaOut, parse_isobmff_meta, parse_tiff_exif, parse_xmp_xml};
+
+        // TIFF with 200 IFD0 entries all pointing to the same XMP block: deduplicated to 1 copy.
+        let xmp = b"<x:xmpmeta><rdf:Description dc:creator=\"dup-xmp@acme.com\"/></x:xmpmeta>";
+        let count = 200u16;
+        let xmp_off = 8u32 + 2 + u32::from(count) * 12 + 4;
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II\x2A\x00");
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&count.to_le_bytes());
+        for _ in 0..count {
+            tiff.extend_from_slice(&0x02BCu16.to_le_bytes());
+            tiff.extend_from_slice(&1u16.to_le_bytes());
+            tiff.extend_from_slice(&(xmp.len() as u32).to_le_bytes());
+            tiff.extend_from_slice(&xmp_off.to_le_bytes());
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(xmp);
+
+        let mut meta_out = MetaOut::new(MAX_META_BYTES);
+        parse_tiff_exif(&tiff, &mut meta_out);
+        let (buf, truncated) = meta_out.into_parts();
+        assert!(!truncated);
+        assert_eq!(buf.matches("dup-xmp@acme.com").count(), 1);
+
+        // Distinct pointers exceeding MetaOut limit must stop at limit and mark truncated.
+        let mut small_out = MetaOut::new(32);
+        parse_xmp_xml(
+            b"<x:xmpmeta><rdf:Description dc:a=\"1234567890\" dc:b=\"1234567890\" dc:c=\"1234567890\"/></x:xmpmeta>",
+            &mut small_out,
+        );
+        let (small_buf, small_truncated) = small_out.into_parts();
+        assert!(small_truncated);
+        assert!(small_buf.len() <= 32);
+
+        // HEIF with 100 distinct item_ids pointing to the same idat extent: emitted once.
+        let mut iinf_body = vec![0, 0, 0, 0];
+        iinf_body.extend_from_slice(&100u16.to_be_bytes());
+        let mut iloc_body = vec![1, 0, 0, 0, 0x44, 0x00];
+        iloc_body.extend_from_slice(&100u16.to_be_bytes());
+        for id in 1..=100u16 {
+            let mut infe = vec![2, 0, 0, 0];
+            infe.extend_from_slice(&id.to_be_bytes());
+            infe.extend_from_slice(&0u16.to_be_bytes());
+            infe.extend_from_slice(b"mime");
+            infe.extend_from_slice(b"XMP\0application/rdf+xml\0");
+            iinf_body.extend_from_slice(&iso_box(b"infe", &infe));
+
+            iloc_body.extend_from_slice(&id.to_be_bytes());
+            iloc_body.extend_from_slice(&1u16.to_be_bytes()); // idat
+            iloc_body.extend_from_slice(&0u16.to_be_bytes());
+            iloc_body.extend_from_slice(&1u16.to_be_bytes());
+            iloc_body.extend_from_slice(&0u32.to_be_bytes());
+            iloc_body.extend_from_slice(&(xmp.len() as u32).to_be_bytes());
+        }
+        let mut meta_body = vec![0, 0, 0, 0];
+        meta_body.extend_from_slice(&iso_box(b"iinf", &iinf_body));
+        meta_body.extend_from_slice(&iso_box(b"iloc", &iloc_body));
+        meta_body.extend_from_slice(&iso_box(b"idat", xmp));
+
+        let mut heif_out = MetaOut::new(MAX_META_BYTES);
+        parse_isobmff_meta(&meta_body[4..], &meta_body, &mut heif_out);
+        let (heif_buf, heif_trunc) = heif_out.into_parts();
+        assert!(!heif_trunc);
+        assert_eq!(heif_buf.matches("dup-xmp@acme.com").count(), 1);
     }
 }

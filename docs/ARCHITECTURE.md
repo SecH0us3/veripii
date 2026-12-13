@@ -17,8 +17,8 @@ flowchart TD
     SERVER --> READ
     CI --> READ
     AGENT --> READ
-    READ --> OPEN["2 Open containers<br/>ZIP, TAR, GZ, zstd, xz, bzip2,<br/>Office, SQLite, Parquet, PDF, e-mail"]
-    OPEN --> FIND["3 Find candidates<br/>keyword prefilter, then regular expressions"]
+    READ --> OPEN["2 Open containers & OCR<br/>ZIP, 7z, RAR, TAR, GZ, zstd, xz, bzip2,<br/>Office, SQLite, Parquet, PDF (+attachments),<br/>e-mail, image/video metadata, offline OCR"]
+    OPEN --> FIND["3 Find candidates<br/>keyword prefilter, then regex<br/>on content, metadata, OCR & filenames"]
     FIND --> CHECK["4 Check each candidate<br/>checksums, context words, allowlists"]
     CHECK -->|"certain"| BLOCK["HARD_BLOCK or BLOCK"]
     CHECK -->|"not sure"| VERIFY["5 Offline verifier<br/>only with --ai"]
@@ -40,8 +40,8 @@ flowchart TD
 ```
 
 1. **Read.** A source turns its input into scan units: lines of a file, lines added by a commit, a commit message, a file in an image layer. The `veripii` binary has no network code; only the separate `veripii-net` build downloads an image from a registry, and only for `scan image <reference>`. Nothing else is ever sent over the network.
-2. **Open containers.** Archives, office files, databases and PDF files are opened in memory, under limits. What cannot be read is reported as *skipped*, never as clean.
-3. **Find candidates.** A fast keyword search picks the rules worth running on a line; only those regular expressions run.
+2. **Open containers & OCR.** Archives (including 7z and RAR), office files, databases, PDF files (including embedded attachments), image/video metadata and offline OCR on images and scanned PDF pages run in memory or a bounded subprocess, under limits. What cannot be read is reported as *skipped*, never as clean.
+3. **Find candidates.** A fast keyword search picks the rules worth running on each line, metadata/OCR output and normalized filename or directory path; only those regular expressions run.
 4. **Check.** Checksums (Luhn, IBAN, national IDs), words around the value, the CSV header, inline `veripii:allow`, allowlists and known test values decide the verdict.
 5. **Verify.** With `--ai`, findings the rules are not sure about get a score from a small built-in model (no network, no neural network). Without it they stay `WARN`.
 6. **Report.** Reports carry a length and a keyed fingerprint instead of the value. The exit code tells CI or the hook what to do.

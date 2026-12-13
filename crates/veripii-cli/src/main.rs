@@ -65,10 +65,15 @@ fn main() -> ExitCode {
     }));
 
     let cli = Cli::parse();
+    let is_agent_hook = matches!(cli.command, Some(Commands::Hook { action: None, .. }));
+    if is_agent_hook {
+        veripii_sources::set_ocr_timeout(agent_hook::HOOK_OCR_TIMEOUT);
+        veripii_sources::set_ocr_max_pdf_pages(agent_hook::HOOK_OCR_MAX_PDF_PAGES);
+    }
     #[cfg(feature = "pdf")]
     if let Some(mut worker) = veripii_sources::PdfWorker::current_exe() {
         // An agent hook must answer before its own timeout.
-        if matches!(cli.command, Some(Commands::Hook { action: None, .. })) {
+        if is_agent_hook {
             worker.timeout = agent_hook::HOOK_PDF_TIMEOUT;
         }
         veripii_sources::set_pdf_worker(worker);
@@ -111,9 +116,14 @@ fn run(cli: Cli) -> i32 {
         return 0;
     }
 
+    let overrides = scanner::ScannerOverrides {
+        no_ocr: cli.global.no_ocr,
+        no_scan_filenames: cli.global.no_scan_filenames,
+    };
+
     if let Some(Commands::Mcp { action, root }) = &cli.command {
         return match action {
-            None => mcp::run(root, cli.global.config.as_deref()),
+            None => mcp::run(root, cli.global.config.as_deref(), overrides),
             Some(McpAction::Install {
                 client,
                 scope,
@@ -131,7 +141,9 @@ fn run(cli: Cli) -> i32 {
     if let Some(Commands::Hook { action, agent }) = &cli.command {
         return match action {
             None => match agent {
-                Some(agent) => agent_hook::run((*agent).into(), cli.global.config.as_deref()),
+                Some(agent) => {
+                    agent_hook::run((*agent).into(), cli.global.config.as_deref(), overrides)
+                }
                 None => 2,
             },
             Some(HookAction::Install {

@@ -41,6 +41,10 @@ impl Source for FsSource {
         "fs"
     }
 
+    fn scan_root(&self) -> Option<&Path> {
+        Some(&self.root)
+    }
+
     fn stream(
         &self,
     ) -> Result<Box<dyn Iterator<Item = Result<ScanUnit, SourceError>> + Send>, SourceError> {

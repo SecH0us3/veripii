@@ -57,6 +57,8 @@ const PAGE_HIDDEN: u8 = b'H';
 const OLD_VERSION: u8 = b'D';
 /// Embedded file attachment (`/Names /EmbeddedFiles` or `/FileAttachment` annotation).
 const ATTACHMENT: u8 = b'A';
+/// Embedded file attachment that could not be decoded or exceeded a limit.
+const ATTACHMENT_SKIPPED: u8 = b'a';
 /// Rasterized PNG image of a scanned PDF page that had no text layer.
 const PAGE_IMAGE: u8 = b'I';
 /// The current version is done; earlier ones follow.
@@ -64,6 +66,7 @@ const VERSIONS: u8 = b'V';
 const END: u8 = b'E';
 
 const PDF_OCR_ENV: &str = "VERIPII_PDF_OCR";
+const PDF_OCR_MAX_PAGES_ENV: &str = "VERIPII_PDF_OCR_MAX_PAGES";
 const MAX_ATTACHMENTS: usize = 1_000;
 const MAX_NAME_TREE_DEPTH: usize = 16;
 const MAX_OCR_PDF_PAGES: usize = 20;
@@ -169,9 +172,12 @@ fn skip_to_magic(reader: &mut impl BufRead) -> bool {
 impl Walker {
     pub(super) fn pdf(&mut self, path: &Path, bytes: &[u8], depth: usize) -> Result<(), Reason> {
         let worker = WORKER.get().ok_or("unsupported")?;
+        let ocr_deadline = std::time::Instant::now() + ocr::ocr_timeout();
+        let max_ocr_pages = ocr::ocr_max_pdf_pages().to_string();
         let mut child = Command::new(&worker.program)
             .args(&worker.args)
             .env(PDF_OCR_ENV, if ocr::ocr_enabled() { "1" } else { "0" })
+            .env(PDF_OCR_MAX_PAGES_ENV, &max_ocr_pages)
             .envs(worker.envs.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -206,6 +212,7 @@ impl Walker {
 
         let mut versions = false;
         let mut ocr_found_text = false;
+        let mut ocr_skips: Vec<(PathBuf, Reason)> = Vec::new();
         for mut frame in received.frames {
             match frame.tag {
                 PAGE | PAGE_SKIPPED | PAGE_HIDDEN | OLD_VERSION if frame.payload.len() >= 4 => {
@@ -221,7 +228,7 @@ impl Walker {
                         _ => join(path, &name),
                     };
                     if frame.tag == PAGE_SKIPPED {
-                        self.skip(&address, known_reason(&p[4..]));
+                        self.note_skipped(&address, known_reason(&p[4..]));
                         continue;
                     }
                     frame.payload.drain(..4);
@@ -235,13 +242,24 @@ impl Walker {
                         frame.payload[3],
                     ]);
                     let address = join(path, &format!("page-{page} (ocr)"));
-                    match ocr::recognize_image(&frame.payload[4..], self.bytes_left) {
+                    let remaining =
+                        ocr_deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        ocr_skips.push((address, "limit_time"));
+                        continue;
+                    }
+                    match ocr::recognize_image_with_timeout(
+                        &frame.payload[4..],
+                        self.bytes_left,
+                        remaining,
+                    ) {
                         OcrOutcome::Text(text) => {
                             ocr_found_text = true;
                             self.pdf_text(address, text)?;
                         }
-                        OcrOutcome::Empty | OcrOutcome::Unavailable => {}
-                        OcrOutcome::Failed(reason) => self.skip(&address, reason),
+                        OcrOutcome::Empty => ocr_skips.push((address, "no_text")),
+                        OcrOutcome::Unavailable => ocr_skips.push((address, "ocr_unavailable")),
+                        OcrOutcome::Failed(reason) => ocr_skips.push((address, reason)),
                     }
                 }
                 METADATA => self.pdf_text(join(path, "metadata"), frame.payload)?,
@@ -276,8 +294,41 @@ impl Walker {
                         self.entry(inner, data, depth);
                     }
                 }
+                ATTACHMENT_SKIPPED if frame.payload.len() >= 4 => {
+                    let name_len = u32::from_le_bytes([
+                        frame.payload[0],
+                        frame.payload[1],
+                        frame.payload[2],
+                        frame.payload[3],
+                    ]) as usize;
+                    if frame.payload.len() < 4 + name_len {
+                        return Err("corrupt");
+                    }
+                    let raw_name =
+                        String::from_utf8_lossy(&frame.payload[4..4 + name_len]).into_owned();
+                    let name = if raw_name.trim().is_empty() {
+                        "attachment".to_string()
+                    } else {
+                        raw_name
+                    };
+                    let reason = known_reason(&frame.payload[4 + name_len..]);
+                    self.note_skipped(&join(path, &name), reason);
+                }
                 VERSIONS => versions = true,
                 _ => return Err("corrupt"),
+            }
+        }
+        let has_hard_ocr_error = ocr_skips.iter().any(|(_, r)| {
+            matches!(
+                *r,
+                "ocr_failed" | "limit_time" | "limit_size" | "limit_entries"
+            )
+        });
+        let will_return_no_text =
+            received.end.as_deref() == Some("no_text") && !ocr_found_text && !has_hard_ocr_error;
+        if !will_return_no_text {
+            for (addr, reason) in ocr_skips {
+                self.note_skipped(&addr, reason);
             }
         }
         let old_versions = |walker: &mut Self| {
@@ -286,7 +337,7 @@ impl Walker {
         };
         match received.end {
             Some(reason) if reason.is_empty() => Ok(()),
-            Some(reason) if reason == "no_text" && ocr_found_text => Ok(()),
+            Some(reason) if reason == "no_text" && (ocr_found_text || has_hard_ocr_error) => Ok(()),
             Some(reason) if versions && reason == OLD_VERSIONS => old_versions(self),
             Some(reason) => Err(known_reason(reason.as_bytes())),
             // The current version was read; only earlier ones were not.
@@ -318,6 +369,9 @@ fn known_reason(reason: &[u8]) -> Reason {
         "corrupt",
         "no_text",
         "limit_size",
+        "limit_entries",
+        "limit_depth",
+        "ocr_failed",
         "parser_panic",
         "unsupported",
     ];
@@ -512,8 +566,13 @@ fn extract<W: Write>(data: Vec<u8>, writer: &mut Writer<'_, W>) -> Result<(), Re
 
     let cache = InterpreterCache::new();
     let ocr_on = std::env::var(PDF_OCR_ENV).as_deref() != Ok("0");
+    let max_ocr_pages: usize = std::env::var(PDF_OCR_MAX_PAGES_ENV)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(MAX_OCR_PDF_PAGES);
     let mut render_cache: Option<hayro::RenderCache<'_>> = None;
     let mut ocr_pages = 0usize;
+    let mut ocr_limit_reported = false;
     let mut any_text = false;
     let pages = pdf.pages();
     for (index, page) in pages.iter().enumerate() {
@@ -535,17 +594,29 @@ fn extract<W: Write>(data: Vec<u8>, writer: &mut Writer<'_, W>) -> Result<(), Re
             }
             writer.frame(tag, &[&number, text.as_bytes()])?;
         }
-        if !page_has_text
-            && ocr_on
-            && ocr_pages < MAX_OCR_PDF_PAGES
-            && let Some(png_bytes) = rasterize_page_png(
-                page,
-                render_cache.get_or_insert_with(hayro::RenderCache::new),
-            )
-        {
-            ocr_pages += 1;
-            if u64::try_from(png_bytes.len() + 4).is_ok_and(|n| n <= writer.left) {
-                writer.frame(PAGE_IMAGE, &[&number, &png_bytes])?;
+        if !page_has_text && ocr_on {
+            if ocr_pages >= max_ocr_pages {
+                if !ocr_limit_reported {
+                    ocr_limit_reported = true;
+                    writer.frame(PAGE_SKIPPED, &[&number, b"limit_entries"])?;
+                }
+            } else {
+                match rasterize_page_png(
+                    page,
+                    render_cache.get_or_insert_with(hayro::RenderCache::new),
+                ) {
+                    Some(png_bytes) => {
+                        ocr_pages += 1;
+                        if u64::try_from(png_bytes.len() + 4).is_ok_and(|n| n <= writer.left) {
+                            writer.frame(PAGE_IMAGE, &[&number, &png_bytes])?;
+                        } else {
+                            writer.frame(PAGE_SKIPPED, &[&number, b"limit_size"])?;
+                        }
+                    }
+                    None => {
+                        writer.frame(PAGE_SKIPPED, &[&number, b"no_text"])?;
+                    }
+                }
             }
         }
     }
@@ -604,13 +675,29 @@ fn earlier_versions<W: Write>(
     Ok(())
 }
 
+fn emit_attachment_skipped<W: Write>(
+    name: &[u8],
+    reason: &[u8],
+    writer: &mut Writer<'_, W>,
+) -> Result<(), Reason> {
+    let Ok(name_len) = u32::try_from(name.len()) else {
+        return Ok(());
+    };
+    writer.frame(ATTACHMENT_SKIPPED, &[&name_len.to_le_bytes(), name, reason])
+}
+
 fn emit_filespec<W: Write>(
     fs: &PdfDict<'_>,
     seen_streams: &mut HashSet<PdfObjId>,
     count: &mut usize,
+    limit_reported: &mut bool,
     writer: &mut Writer<'_, W>,
 ) -> Result<(), Reason> {
     if *count >= MAX_ATTACHMENTS {
+        if !*limit_reported {
+            *limit_reported = true;
+            emit_attachment_skipped(b"(attachments)", b"limit_entries", writer)?;
+        }
         return Ok(());
     }
     let Some(ef) = fs.get::<PdfDict<'_>>(b"EF") else {
@@ -632,9 +719,11 @@ fn emit_filespec<W: Write>(
         .unwrap_or_else(|| Zeroizing::new("attachment".to_string()));
     let name_bytes = name.as_bytes();
     let Ok(name_len) = u32::try_from(name_bytes.len()) else {
+        emit_attachment_skipped(b"attachment", b"limit_size", writer)?;
         return Ok(());
     };
     let Ok(decoded) = stream.decoded() else {
+        emit_attachment_skipped(name_bytes, b"corrupt", writer)?;
         return Ok(());
     };
     *count += 1;
@@ -650,9 +739,18 @@ fn walk_embedded_name_tree<W: Write>(
     seen_nodes: &mut HashSet<PdfObjId>,
     seen_streams: &mut HashSet<PdfObjId>,
     count: &mut usize,
+    limit_reported: &mut bool,
     writer: &mut Writer<'_, W>,
 ) -> Result<(), Reason> {
-    if depth >= MAX_NAME_TREE_DEPTH || *count >= MAX_ATTACHMENTS {
+    if *count >= MAX_ATTACHMENTS {
+        if !*limit_reported {
+            *limit_reported = true;
+            emit_attachment_skipped(b"(attachments)", b"limit_entries", writer)?;
+        }
+        return Ok(());
+    }
+    if depth >= MAX_NAME_TREE_DEPTH {
+        emit_attachment_skipped(b"(attachments)", b"limit_depth", writer)?;
         return Ok(());
     }
     if let Some(id) = node.obj_id()
@@ -667,13 +765,21 @@ fn walk_embedded_name_tree<W: Write>(
                 break;
             };
             if let Some(fs) = val.into_dict() {
-                emit_filespec(&fs, seen_streams, count, writer)?;
+                emit_filespec(&fs, seen_streams, count, limit_reported, writer)?;
             }
         }
     }
     if let Some(kids) = node.get::<PdfArray<'_>>(b"Kids") {
         for kid in kids.iter::<PdfDict<'_>>() {
-            walk_embedded_name_tree(&kid, depth + 1, seen_nodes, seen_streams, count, writer)?;
+            walk_embedded_name_tree(
+                &kid,
+                depth + 1,
+                seen_nodes,
+                seen_streams,
+                count,
+                limit_reported,
+                writer,
+            )?;
             if *count >= MAX_ATTACHMENTS {
                 break;
             }
@@ -690,6 +796,7 @@ fn extract_embedded_files<W: Write>(
     let mut seen_nodes = HashSet::new();
     let mut seen_streams = HashSet::new();
     let mut count = 0usize;
+    let mut limit_reported = false;
 
     if let Some(catalog) = pdf.xref().get::<PdfDict<'_>>(pdf.xref().root_id())
         && let Some(names) = catalog.get::<PdfDict<'_>>(b"Names")
@@ -701,12 +808,16 @@ fn extract_embedded_files<W: Write>(
             &mut seen_nodes,
             &mut seen_streams,
             &mut count,
+            &mut limit_reported,
             writer,
         )?;
     }
 
     for page in pages {
         if count >= MAX_ATTACHMENTS {
+            if !limit_reported {
+                emit_attachment_skipped(b"(attachments)", b"limit_entries", writer)?;
+            }
             break;
         }
         if let Some(annots) = page.raw().get::<PdfArray<'_>>(b"Annots") {
@@ -716,7 +827,13 @@ fn extract_embedded_files<W: Write>(
                     .is_some_and(|n| n.as_ref() == b"FileAttachment")
                     && let Some(fs) = annot.get::<PdfDict<'_>>(b"FS")
                 {
-                    emit_filespec(&fs, &mut seen_streams, &mut count, writer)?;
+                    emit_filespec(
+                        &fs,
+                        &mut seen_streams,
+                        &mut count,
+                        &mut limit_reported,
+                        writer,
+                    )?;
                 }
             }
         }

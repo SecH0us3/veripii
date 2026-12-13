@@ -6451,16 +6451,24 @@ mod filename_scanning {
     const SSN: &str = concat!("512-", "48-", "9012");
 
     #[test]
-    fn scans_filenames_dirs_and_archive_entries_and_respects_no_scan_filenames() {
+    fn scans_filenames_dirs_and_archive_entries_redacts_pii_and_respects_no_scan_filenames() {
         let dir = tempdir().unwrap();
+        let email = concat!("alice", "@", "acme.com");
         std::fs::write(
             dir.path().join(format!("passport_{PAN}.jpg")),
             b"\xFF\xD8\xFF\xD9",
         )
         .unwrap();
+        std::fs::write(
+            dir.path().join(format!("user_{email}.txt")),
+            b"clean text\n",
+        )
+        .unwrap();
         let sub = dir.path().join(format!("client_{SSN}"));
         std::fs::create_dir_all(&sub).unwrap();
-        std::fs::write(sub.join("notes.txt"), "clean text\n").unwrap();
+        std::fs::write(sub.join("notes1.txt"), "clean text 1\n").unwrap();
+        std::fs::write(sub.join("notes2.txt"), "clean text 2\n").unwrap();
+        std::fs::write(sub.join("notes3.txt"), "clean text 3\n").unwrap();
         let zip_bytes = zip_of(&[(&format!("card_{PAN}.bin"), &[0u8; 16])]);
         std::fs::write(dir.path().join("export.zip"), zip_bytes).unwrap();
 
@@ -6470,6 +6478,19 @@ mod filename_scanning {
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let raw_stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !raw_stdout.contains(PAN),
+            "PAN leaked in json: {raw_stdout}"
+        );
+        assert!(
+            !raw_stdout.contains(SSN),
+            "SSN leaked in json: {raw_stdout}"
+        );
+        assert!(
+            !raw_stdout.contains(email),
+            "email leaked in json: {raw_stdout}"
+        );
         let report: Value = serde_json::from_slice(&out.stdout).unwrap();
         let findings = report["findings"].as_array().unwrap();
         assert!(
@@ -6477,29 +6498,42 @@ mod filename_scanning {
                 f["rule_id"] == "pci.pan"
                     && f["location"]["path"]
                         .as_str()
-                        .is_some_and(|p| p.contains("passport_"))
+                        .is_some_and(|p| p.contains("passport_[REDACTED].jpg"))
                     && f["location"].get("line").is_none()
             }),
-            "expected filename PAN finding with line=None: {findings:?}"
+            "expected redacted filename PAN finding with line=None: {findings:?}"
         );
         assert!(
             findings.iter().any(|f| {
+                f["rule_id"] == "contact.email"
+                    && f["location"]["path"]
+                        .as_str()
+                        .is_some_and(|p| p.contains("user_[REDACTED].txt"))
+            }),
+            "expected redacted filename email finding: {findings:?}"
+        );
+        // Directory PII is deduplicated across all child files inside `client_<SSN>/`.
+        let dir_ssn_count = findings
+            .iter()
+            .filter(|f| {
                 f["rule_id"] == "us.ssn_dashed"
                     && f["location"]["path"]
                         .as_str()
-                        .is_some_and(|p| p.contains("client_"))
-                    && f["location"].get("line").is_none()
-            }),
-            "expected directory SSN finding: {findings:?}"
+                        .is_some_and(|p| p.contains("client_[REDACTED]"))
+            })
+            .count();
+        assert_eq!(
+            dir_ssn_count, 1,
+            "expected 1 deduplicated finding for parent dir, got {dir_ssn_count}: {findings:?}"
         );
         assert!(
             findings.iter().any(|f| {
                 f["rule_id"] == "pci.pan"
                     && f["location"]["path"]
                         .as_str()
-                        .is_some_and(|p| p.contains("export.zip!/card_"))
+                        .is_some_and(|p| p.contains("export.zip!/card_[REDACTED].bin"))
             }),
-            "expected archive entry name PAN finding: {findings:?}"
+            "expected redacted archive entry name PAN finding: {findings:?}"
         );
 
         // --no-scan-filenames disables path-based PII findings
@@ -6525,7 +6559,7 @@ mod filename_scanning {
             "expected no findings with --no-scan-filenames: {off_report:?}"
         );
 
-        // All output formats serialize line=None findings cleanly without panicking.
+        // Zero-Leak across all output formats: raw PAN/SSN/email never appear in any report format.
         for fmt in [
             "human",
             "jsonl",
@@ -6546,6 +6580,13 @@ mod filename_scanning {
             assert_eq!(fmt_out.status.code(), Some(1), "format={fmt}: {fmt_out:?}");
             let out_str = String::from_utf8_lossy(&fmt_out.stdout);
             assert!(!out_str.trim().is_empty(), "empty output for format={fmt}");
+            assert!(
+                !out_str.contains(PAN)
+                    && !out_str.contains(SSN)
+                    && !out_str.contains(email)
+                    && !out_str.contains("alice%40acme.com"),
+                "raw filename PII leaked in format={fmt}: {out_str}"
+            );
             if fmt == "json" {
                 let parsed: Value = serde_json::from_slice(&fmt_out.stdout).unwrap();
                 for f in parsed["findings"].as_array().unwrap() {
@@ -6556,6 +6597,111 @@ mod filename_scanning {
                 }
             }
         }
+    }
+
+    #[test]
+    fn scan_root_and_external_parent_dir_email_do_not_flag_clean_files_inside() {
+        let dir = tempdir().unwrap();
+        let email = concat!("owner", "@", "acme.com");
+        let root_with_email = dir.path().join(format!("Google Drive - {email}"));
+        std::fs::create_dir_all(&root_with_email).unwrap();
+        let clean_file = root_with_email.join("notes.txt");
+        std::fs::write(&clean_file, "clean text inside cloud folder\n").unwrap();
+
+        // `scan fs <root-with-email>` must NOT flag clean files inside because root is not below root.
+        let out = veripii_cmd()
+            .args([
+                "--no-ocr",
+                "--format",
+                "json",
+                "scan",
+                "fs",
+                root_with_email.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(report["findings"].as_array().unwrap().is_empty());
+
+        // Agent hook reading an absolute file outside cwd whose parent dir has an email must allow it.
+        let hook_event = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Read",
+            "cwd": dir.path().join("project"),
+            "tool_input": { "file_path": clean_file }
+        });
+        std::fs::create_dir_all(dir.path().join("project")).unwrap();
+        let mut child = veripii_cmd()
+            .args(["--no-ocr", "hook", "--agent", "claude"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write as _;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(hook_event.to_string().as_bytes())
+            .unwrap();
+        let hook_out = child.wait_with_output().unwrap();
+        assert_eq!(
+            hook_out.status.code(),
+            Some(0),
+            "hook should allow clean file inside email-named parent folder: {hook_out:?}"
+        );
+    }
+
+    #[test]
+    fn no_scan_filenames_flag_works_in_agent_hook() {
+        let dir = tempdir().unwrap();
+        let pii_file = dir.path().join(format!("card_{PAN}.txt"));
+        std::fs::write(&pii_file, "clean content\n").unwrap();
+        let event = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Read",
+            "cwd": dir.path(),
+            "tool_input": { "file_path": pii_file }
+        });
+        let run_hook = |extra_args: &[&str]| {
+            let mut cmd = veripii_cmd();
+            cmd.args(extra_args)
+                .args(["hook", "--agent", "claude"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            use std::io::Write as _;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(event.to_string().as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+
+        let blocked = run_hook(&["--no-ocr"]);
+        assert_eq!(blocked.status.code(), Some(0), "{blocked:?}");
+        let blocked_stdout = String::from_utf8_lossy(&blocked.stdout);
+        assert!(
+            !blocked_stdout.contains(PAN),
+            "PAN leaked in hook output: {blocked_stdout}"
+        );
+        let blocked_json: Value = serde_json::from_slice(&blocked.stdout).unwrap();
+        assert_eq!(
+            blocked_json["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{blocked_json:?}"
+        );
+
+        let allowed = run_hook(&["--no-ocr", "--no-scan-filenames"]);
+        assert_eq!(allowed.status.code(), Some(0), "{allowed:?}");
+        assert!(
+            allowed.stdout.is_empty(),
+            "expected empty stdout (allow) with --no-scan-filenames: {allowed:?}"
+        );
     }
 }
 

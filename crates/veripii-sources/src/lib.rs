@@ -11,7 +11,7 @@ pub mod registry;
 pub mod stdin;
 
 pub use ci::CiAutoSource;
-pub use container::ocr::{ocr_enabled, set_ocr_enabled};
+pub use container::ocr::{ocr_enabled, set_ocr_enabled, set_ocr_max_pdf_pages, set_ocr_timeout};
 #[cfg(feature = "pdf")]
 pub use container::pdf::{
     PDF_WORKER_ARG, PdfWorker, run_pdf_worker, run_pdf_worker_with, set_pdf_worker,

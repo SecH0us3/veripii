@@ -47,6 +47,8 @@ impl Walker {
 
         let mut pending: Vec<(std::path::PathBuf, Zeroizing<Vec<u8>>)> = Vec::new();
         let mut block_err: Option<(std::path::PathBuf, Reason)> = None;
+        let mut ignored_bytes_left = by_ratio.min(self.bytes_left);
+        let mut ignored_entries_left = super::MAX_ENTRIES.saturating_mul(4);
 
         // Decode entries block-by-block while enforcing Walker's entry and byte budgets.
         let iter_res = reader.for_each_entries_with_decision(|entry, stream| {
@@ -58,6 +60,37 @@ impl Walker {
             }
             let name = entry.name();
             if is_ignored_entry(name) {
+                if ignored_entries_left == 0 {
+                    block_err = Some((join(path, name), "limit_entries"));
+                    return Ok(EntryDecision::Stop);
+                }
+                ignored_entries_left -= 1;
+                if entry.size() > ignored_bytes_left {
+                    let reason = if by_ratio <= self.bytes_left {
+                        "limit_ratio"
+                    } else {
+                        "limit_size"
+                    };
+                    block_err = Some((join(path, name), reason));
+                    return Ok(EntryDecision::Stop);
+                }
+                let Ok(drained) = std::io::copy(
+                    &mut std::io::Read::take(stream, ignored_bytes_left + 1),
+                    &mut std::io::sink(),
+                ) else {
+                    block_err = Some((join(path, name), "corrupt"));
+                    return Ok(EntryDecision::Stop);
+                };
+                if drained > ignored_bytes_left {
+                    let reason = if by_ratio <= self.bytes_left {
+                        "limit_ratio"
+                    } else {
+                        "limit_size"
+                    };
+                    block_err = Some((join(path, name), reason));
+                    return Ok(EntryDecision::Stop);
+                }
+                ignored_bytes_left -= drained;
                 return Ok(EntryDecision::Continue);
             }
             if !self.take_entry(path) {
@@ -65,6 +98,15 @@ impl Walker {
             }
             let inner = join(path, name);
             let allowed = by_ratio.min(self.bytes_left);
+            if entry.size() > allowed {
+                let reason = if allowed == self.bytes_left {
+                    "limit_size"
+                } else {
+                    "limit_ratio"
+                };
+                block_err = Some((inner, reason));
+                return Ok(EntryDecision::Stop);
+            }
             let mut data = Zeroizing::new(Vec::new());
             if std::io::Read::read_to_end(&mut std::io::Read::take(stream, allowed + 1), &mut data)
                 .is_err()
@@ -169,6 +211,17 @@ mod tests {
         assert!(units.iter().any(|u| matches!(
             u,
             ScanUnit::Skipped { reason, .. } if reason == "corrupt"
+        )));
+    }
+
+    #[test]
+    fn oversized_ignored_entry_in_7z_hits_limit_ratio_without_full_unpack() {
+        let zeros = vec![0u8; 11 * 1024 * 1024];
+        let archive = build_7z(&[("node_modules/bundle.min.js", &zeros)]);
+        let units = expand(Path::new("bomb.7z"), None, &archive);
+        assert!(units.iter().any(|u| matches!(
+            u,
+            ScanUnit::Skipped { reason, .. } if reason == "limit_ratio" || reason == "limit_size"
         )));
     }
 }

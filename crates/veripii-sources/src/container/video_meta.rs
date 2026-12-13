@@ -3,13 +3,11 @@
 //! Reads `moov` -> `udta` / `meta` (`keys`/`ilst`) and XMP `uuid` boxes without
 //! reading or decoding `mdat` media frames.
 
-use std::fmt::Write;
 use std::path::Path;
 
 use veripii_core::ScanUnit;
-use zeroize::Zeroizing;
 
-use super::image_meta::{IsoBoxIter, parse_xmp_xml};
+use super::image_meta::{IsoBoxIter, MAX_META_BYTES, MetaOut, parse_xmp_xml};
 use super::{Reason, Walker, join};
 
 const XMP_UUID: [u8; 16] = [
@@ -124,17 +122,18 @@ fn parse_iso6709(s: &str) -> Option<(f64, f64)> {
     }
 }
 
-fn emit_kv(key: &str, val: &str, out: &mut Zeroizing<String>) {
+fn emit_kv(key: &str, val: &str, out: &mut MetaOut) {
     let trimmed = val.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || out.is_full() {
         return;
     }
     if (key.contains("location") || key == "Location" || key.contains("ISO6709"))
         && let Some((lat, lon)) = parse_iso6709(trimmed)
     {
-        let _ = writeln!(out, "gps: {lat:.6}, {lon:.6}");
+        let gps_line = format!("gps: {lat:.6}, {lon:.6}");
+        out.push_line(&gps_line);
     }
-    let _ = writeln!(out, "{key}: {trimmed}");
+    out.push_kv(key, trimmed);
 }
 
 /// Classic QuickTime `meta` may start with 4-byte FullBox header or directly with child boxes.
@@ -209,7 +208,7 @@ fn decode_ilst_data(data_payload: &[u8]) -> Option<String> {
     }
 }
 
-fn parse_meta_box(payload: &[u8], out: &mut Zeroizing<String>) {
+fn parse_meta_box(payload: &[u8], out: &mut MetaOut) {
     let children = meta_children(payload);
     let mut keys: Vec<String> = Vec::new();
     let mut ilst_slice: Option<&[u8]> = None;
@@ -228,6 +227,9 @@ fn parse_meta_box(payload: &[u8], out: &mut Zeroizing<String>) {
     };
     let mut items = IsoBoxIter::new(ilst);
     for _ in 0..4096 {
+        if out.is_full() {
+            break;
+        }
         let Some((item_typ, item_body, _)) = items.next() else {
             break;
         };
@@ -275,9 +277,12 @@ fn parse_meta_box(payload: &[u8], out: &mut Zeroizing<String>) {
     }
 }
 
-fn parse_udta_box(payload: &[u8], out: &mut Zeroizing<String>) {
+fn parse_udta_box(payload: &[u8], out: &mut MetaOut) {
     let mut iter = IsoBoxIter::new(payload);
     for _ in 0..4096 {
+        if out.is_full() {
+            break;
+        }
         let Some((typ, body, _)) = iter.next() else {
             break;
         };
@@ -303,12 +308,15 @@ fn parse_udta_box(payload: &[u8], out: &mut Zeroizing<String>) {
     }
 }
 
-fn walk_video_boxes(slice: &[u8], depth: usize, out: &mut Zeroizing<String>) {
-    if depth >= 8 {
+fn walk_video_boxes(slice: &[u8], depth: usize, out: &mut MetaOut) {
+    if depth >= 8 || out.is_full() {
         return;
     }
     let mut iter = IsoBoxIter::new(slice);
     for _ in 0..4096 {
+        if out.is_full() {
+            break;
+        }
         let Some((typ, body, _)) = iter.next() else {
             break;
         };
@@ -324,11 +332,16 @@ fn walk_video_boxes(slice: &[u8], depth: usize, out: &mut Zeroizing<String>) {
 
 impl Walker {
     pub(super) fn video_meta(&mut self, path: &Path, bytes: &[u8]) -> Result<(), Reason> {
-        let mut out = Zeroizing::new(String::new());
-        walk_video_boxes(bytes, 0, &mut out);
+        let limit = self.bytes_left.min(MAX_META_BYTES as u64) as usize;
+        let mut meta_out = MetaOut::new(limit);
+        walk_video_boxes(bytes, 0, &mut meta_out);
+        let (out, meta_truncated) = meta_out.into_parts();
 
         // Video/audio media streams themselves are binary.
         self.note_skipped(path, "binary");
+        if meta_truncated {
+            self.note_skipped(&join(path, "metadata"), "limit_size");
+        }
 
         if out.trim().is_empty() || self.exhausted {
             return Ok(());

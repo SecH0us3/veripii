@@ -397,6 +397,103 @@ fn text_that_mentions_the_pdf_header_is_still_text() {
     )));
 }
 
+#[cfg(feature = "pdf")]
+#[test]
+fn corrupted_pdf_attachment_and_ocr_page_limit_are_reported_as_skipped() {
+    // 1. PDF with a broken /Filter /FlateDecode attachment stream must emit Skipped("corrupt").
+    let objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /Names 6 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_vec(),
+        stream("", b"BT /F1 12 Tf 72 700 Td (Cover page) Tj ET"),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /EmbeddedFiles 7 0 R >>".to_vec(),
+        b"<< /Names [(broken.bin) 8 0 R] >>".to_vec(),
+        b"<< /Type /Filespec /F (broken.bin) /EF << /F 9 0 R >> >>".to_vec(),
+        stream("/Type /EmbeddedFile /Filter /ASCIIHexDecode", b"not-valid-hex!!"),
+    ];
+    let mut file = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, object) in objects.iter().enumerate() {
+        offsets.push(file.len());
+        file.extend(format!("{} 0 obj\n", i + 1).as_bytes());
+        file.extend(object);
+        file.extend(b"\nendobj\n");
+    }
+    let xref = file.len();
+    file.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for offset in offsets {
+        file.extend(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    file.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+
+    let found = units("broken_attach.pdf", &file);
+    assert!(
+        skipped(&found)
+            .iter()
+            .any(|(p, r)| p == "broken_attach.pdf!/broken.bin" && r == "corrupt"),
+        "expected skipped corrupt attachment, got skipped={:?}",
+        skipped(&found)
+    );
+
+    // 2. A 21-page scanned PDF (without text layers) must emit PAGE_SKIPPED("limit_entries")
+    // from the worker beyond MAX_OCR_PDF_PAGES (20) so it never silently looks fully checked.
+    let mut page_objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        Vec::new(), // placeholder for /Pages
+        stream("", b"0 0 0 rg 10 10 20 20 re f"),
+    ];
+    let mut kids = String::new();
+    for i in 0..21 {
+        let obj_id = 4 + i;
+        kids.push_str(&format!("{obj_id} 0 R "));
+        page_objs.push(
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 3 0 R >>".to_vec(),
+        );
+    }
+    page_objs[1] = format!("<< /Type /Pages /Kids [{kids}] /Count 21 >>").into_bytes();
+
+    let mut scan_pdf = b"%PDF-1.7\n".to_vec();
+    let mut scan_offsets = Vec::new();
+    for (i, object) in page_objs.iter().enumerate() {
+        scan_offsets.push(scan_pdf.len());
+        scan_pdf.extend(format!("{} 0 obj\n", i + 1).as_bytes());
+        scan_pdf.extend(object);
+        scan_pdf.extend(b"\nendobj\n");
+    }
+    let scan_xref = scan_pdf.len();
+    scan_pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", page_objs.len() + 1).as_bytes());
+    for offset in scan_offsets {
+        scan_pdf.extend(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    scan_pdf.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{scan_xref}\n%%EOF\n",
+            page_objs.len() + 1
+        )
+        .as_bytes(),
+    );
+
+    let mut worker_in = Vec::with_capacity(8 + scan_pdf.len());
+    worker_in.extend_from_slice(&(64 * 1024 * 1024u64).to_le_bytes());
+    worker_in.extend_from_slice(&scan_pdf);
+    let mut worker_out = Vec::new();
+    let exit_code = veripii_sources::run_pdf_worker_with(worker_in.as_slice(), &mut worker_out);
+    assert_eq!(exit_code, 0);
+    assert!(
+        worker_out
+            .windows(b"limit_entries".len())
+            .any(|w| w == b"limit_entries"),
+        "expected limit_entries frame in 21-page scanned PDF worker output"
+    );
+}
+
 #[cfg(not(feature = "pdf"))]
 #[test]
 fn without_the_pdf_feature_files_are_skipped() {

@@ -955,3 +955,32 @@ fn git_history_exposes_commit_date_progress_label() {
     assert!(matches!(second, ScanUnit::Text { .. }));
     assert_eq!(src.progress_label().as_deref(), Some("2021-07-14"));
 }
+
+#[test]
+fn staged_empty_added_file_emits_diff_unit_for_filename_scanning() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "user.name", "Tester"]);
+    std::fs::write(repo.join("init.txt"), "ok\n").unwrap();
+    git(repo, &["add", "init.txt"]);
+    git(repo, &["commit", "-m", "initial"]);
+
+    std::fs::write(repo.join("empty_alice@acme.com.txt"), b"").unwrap();
+    std::fs::write(repo.join("empty with spaces.txt"), b"").unwrap();
+    git(repo, &["add", "."]);
+
+    let staged_src = GitDiffSource::new(repo, "HEAD~1", "HEAD", GitDiffMode::Staged);
+    let units: Vec<ScanUnit> = staged_src.stream().unwrap().map(|r| r.unwrap()).collect();
+    assert!(units.iter().any(|u| matches!(
+        u,
+        ScanUnit::DiffLines { location, .. }
+            if location.path == Path::new("empty_alice@acme.com.txt")
+    )));
+    assert!(units.iter().any(|u| matches!(
+        u,
+        ScanUnit::DiffLines { location, .. }
+            if location.path == Path::new("empty with spaces.txt")
+    )));
+}

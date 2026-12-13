@@ -149,6 +149,8 @@ pub(super) fn parse_unified_diff_with_bins(
 
     let mut units = Vec::new();
     let mut current_file: Option<PathBuf> = None;
+    let mut diff_git_rest: Option<&[u8]> = None;
+    let mut is_new_file = false;
     let mut current_line: u32 = 0;
     let mut old_remaining: u32 = 0;
     let mut new_remaining: u32 = 0;
@@ -156,52 +158,71 @@ pub(super) fn parse_unified_diff_with_bins(
     let mut has_added = false;
 
     let flush_file = |file: &mut Option<PathBuf>,
+                      git_rest: &mut Option<&[u8]>,
+                      new_flag: &mut bool,
                       lines: &mut Vec<(u32, Vec<u8>, bool)>,
                       has_add: &mut bool,
                       out: &mut Vec<ScanUnit>| {
-        if let Some(path) = file.take()
-            && *has_add
+        if let Some(path) = file.take() {
+            if *has_add && !is_ignored_dir_or_file(&path) {
+                let needs_csv_header = is_csv_or_tsv_path(&path);
+                let rel = path.to_string_lossy();
+                if needs_csv_header
+                    && let Ok(full_blob) = resolve_new_blob(&rel)
+                    && !full_blob.is_empty()
+                    && !is_probably_binary(&full_blob[..full_blob.len().min(8192)])
+                    && added_lines_match_blob(lines, &full_blob)
+                {
+                    let added_line_nos: Vec<u32> = lines
+                        .iter()
+                        .filter_map(|(no, _, is_added)| is_added.then_some(*no))
+                        .collect();
+                    out.push(ScanUnit::Text {
+                        location: Location {
+                            path,
+                            line: None,
+                            column: None,
+                            commit_oid: commit_oid.map(String::from),
+                            is_binary: false,
+                            container: None,
+                        },
+                        content: full_blob,
+                        added_lines: Some(added_line_nos),
+                        csv_header: None,
+                    });
+                } else {
+                    out.push(ScanUnit::DiffLines {
+                        location: Location {
+                            path,
+                            line: None,
+                            column: None,
+                            commit_oid: commit_oid.map(String::from),
+                            is_binary: false,
+                            container: None,
+                        },
+                        lines: std::mem::take(lines),
+                    });
+                }
+            }
+        } else if *new_flag
+            && let Some(rest) = git_rest.take()
+            && let Some(path) = parse_diff_git_new_file_path(rest)
             && !is_ignored_dir_or_file(&path)
         {
-            let needs_csv_header = is_csv_or_tsv_path(&path);
-            let rel = path.to_string_lossy();
-            if needs_csv_header
-                && let Ok(full_blob) = resolve_new_blob(&rel)
-                && !full_blob.is_empty()
-                && !is_probably_binary(&full_blob[..full_blob.len().min(8192)])
-                && added_lines_match_blob(lines, &full_blob)
-            {
-                let added_line_nos: Vec<u32> = lines
-                    .iter()
-                    .filter_map(|(no, _, is_added)| is_added.then_some(*no))
-                    .collect();
-                out.push(ScanUnit::Text {
-                    location: Location {
-                        path,
-                        line: None,
-                        column: None,
-                        commit_oid: commit_oid.map(String::from),
-                        is_binary: false,
-                        container: None,
-                    },
-                    content: full_blob,
-                    added_lines: Some(added_line_nos),
-                    csv_header: None,
-                });
-            } else {
-                out.push(ScanUnit::DiffLines {
-                    location: Location {
-                        path,
-                        line: None,
-                        column: None,
-                        commit_oid: commit_oid.map(String::from),
-                        is_binary: false,
-                        container: None,
-                    },
-                    lines: std::mem::take(lines),
-                });
-            }
+            out.push(ScanUnit::DiffLines {
+                location: Location {
+                    path,
+                    line: None,
+                    column: None,
+                    commit_oid: commit_oid.map(String::from),
+                    is_binary: false,
+                    container: None,
+                },
+                lines: Vec::new(),
+            });
         }
+        *git_rest = None;
+        *new_flag = false;
         lines.clear();
         *has_add = false;
     };
@@ -241,13 +262,20 @@ pub(super) fn parse_unified_diff_with_bins(
             new_remaining = 0;
         }
 
-        if line.starts_with(b"diff --git ") {
+        if let Some(rest) = line.strip_prefix(b"diff --git ") {
             flush_file(
                 &mut current_file,
+                &mut diff_git_rest,
+                &mut is_new_file,
                 &mut diff_lines,
                 &mut has_added,
                 &mut units,
             );
+            diff_git_rest = Some(rest);
+            continue;
+        }
+        if line.starts_with(b"new file mode ") && !line.starts_with(b"new file mode 160000") {
+            is_new_file = true;
             continue;
         }
         if let Some(rest) = line.strip_prefix(b"+++ ") {
@@ -316,6 +344,8 @@ pub(super) fn parse_unified_diff_with_bins(
                 continue;
             };
 
+            is_new_file = false;
+            diff_git_rest = None;
             let p = PathBuf::from(&rel);
             if is_ignored_dir_or_file(&p) {
                 continue;
@@ -381,11 +411,50 @@ pub(super) fn parse_unified_diff_with_bins(
 
     flush_file(
         &mut current_file,
+        &mut diff_git_rest,
+        &mut is_new_file,
         &mut diff_lines,
         &mut has_added,
         &mut units,
     );
     Ok(units)
+}
+
+fn parse_diff_git_new_file_path(rest: &[u8]) -> Option<PathBuf> {
+    let rest = trim_ascii_whitespace(rest);
+    if !rest.starts_with(b"\"") && rest.len() >= 5 && (rest.len() - 1).is_multiple_of(2) {
+        let half = (rest.len() - 1) / 2;
+        if rest[half] == b' '
+            && rest.starts_with(b"a/")
+            && rest[half + 1..].starts_with(b"b/")
+            && rest[2..half] == rest[half + 3..]
+        {
+            return Some(PathBuf::from(
+                String::from_utf8_lossy(&rest[half + 3..]).into_owned(),
+            ));
+        }
+    }
+    let dst_raw = if rest.starts_with(b"\"") {
+        let mut i = 1usize;
+        while i < rest.len() {
+            if rest[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if rest[i] == b'"' {
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+        trim_ascii_whitespace(&rest[i..])
+    } else {
+        let pos = rest.windows(3).position(|w| w == b" b/")?;
+        &rest[pos + 1..]
+    };
+    let decoded = unescape_git_path(dst_raw).ok()?;
+    let rel = decoded.strip_prefix("b/")?;
+    Some(PathBuf::from(rel))
 }
 
 pub(super) fn is_csv_or_tsv_path(path: &Path) -> bool {

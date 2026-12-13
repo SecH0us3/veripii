@@ -491,10 +491,12 @@ impl ScanEngine {
         // Scanning needs memory in proportion to the units in flight; archives
         // can hand over many large ones at once.
         const PARALLEL_BATCH_BYTES: usize = 64 * 1024 * 1024;
+        let scan_root = source.scan_root();
         let mut iter = source.stream()?;
         let mut batch: Vec<ScanUnit> = Vec::with_capacity(PARALLEL_BATCH_SIZE);
         let mut candidate_mask = vec![false; self.rules.len()];
-        let mut seen_filename_paths: HashSet<PathBuf> = HashSet::new();
+        let mut seen_filename_targets: HashSet<PathBuf> = HashSet::new();
+        let mut redacted_segments: HashMap<PathBuf, String> = HashMap::new();
 
         loop {
             batch.clear();
@@ -531,40 +533,52 @@ impl ScanEngine {
                 }
                 if config.scan_filenames {
                     let real_path = strip_synthetic_container_suffix(unit_path);
-                    if !real_path.as_os_str().is_empty()
-                        && seen_filename_paths.insert(real_path.clone())
-                    {
-                        let fn_out = self.scan_filename_path(
-                            &real_path,
-                            unit_location,
-                            config,
-                            &allowlist,
-                            &compiled_path_ignores,
-                            &mut candidate_mask,
-                        )?;
-                        let fn_path = fn_out.unit_path.display().to_string();
-                        for (reason, count) in fn_out.path_ignored_by_reason {
-                            summary.record_path_ignored(&reason, count);
-                        }
-                        for finding in fn_out.findings {
-                            if !file_caps.admit(&fn_path, &finding) {
+                    if !real_path.as_os_str().is_empty() {
+                        for (target_path, component) in
+                            path_components_to_scan(&real_path, scan_root)
+                        {
+                            if !seen_filename_targets.insert(target_path.clone()) {
                                 continue;
                             }
-                            if finding.verdict == Verdict::HardBlock {
-                                progress.emit(ProgressEvent::FindingDetected {
-                                    category: finding.category.clone(),
-                                    verdict: Verdict::HardBlock,
-                                });
+                            let (mut fn_out, redacted_comp) = self.scan_filename_component(
+                                &target_path,
+                                &component,
+                                unit_location,
+                                config,
+                                &allowlist,
+                                &compiled_path_ignores,
+                                &mut candidate_mask,
+                            )?;
+                            if let Some(comp) = redacted_comp {
+                                redacted_segments.insert(target_path.clone(), comp);
                             }
-                            summary.record_finding(&finding);
-                            reporter.write_finding(&finding)?;
-                        }
-                        for ((rule_id, verdict), (category, count)) in fn_out.omitted {
-                            file_caps.add(&fn_path, rule_id, verdict, category, count);
-                        }
-                        for item in fn_out.uncertain {
-                            if file_caps.admit_undecided(&fn_path, &item.finding) {
-                                uncertain_buffer.push(item);
+                            if !config.unsafe_unredacted && !redacted_segments.is_empty() {
+                                redact_unit_scan_output(&mut fn_out, &redacted_segments, scan_root);
+                            }
+                            let fn_path = fn_out.unit_path.display().to_string();
+                            for (reason, count) in fn_out.path_ignored_by_reason {
+                                summary.record_path_ignored(&reason, count);
+                            }
+                            for finding in fn_out.findings {
+                                if !file_caps.admit(&fn_path, &finding) {
+                                    continue;
+                                }
+                                if finding.verdict == Verdict::HardBlock {
+                                    progress.emit(ProgressEvent::FindingDetected {
+                                        category: finding.category.clone(),
+                                        verdict: Verdict::HardBlock,
+                                    });
+                                }
+                                summary.record_finding(&finding);
+                                reporter.write_finding(&finding)?;
+                            }
+                            for ((rule_id, verdict), (category, count)) in fn_out.omitted {
+                                file_caps.add(&fn_path, rule_id, verdict, category, count);
+                            }
+                            for item in fn_out.uncertain {
+                                if file_caps.admit_undecided(&fn_path, &item.finding) {
+                                    uncertain_buffer.push(item);
+                                }
                             }
                         }
                     }
@@ -613,8 +627,11 @@ impl ScanEngine {
 
             let batch_label = source.progress_label();
             for res in results {
-                let out =
+                let mut out =
                     res.map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+                if !config.unsafe_unredacted && !redacted_segments.is_empty() {
+                    redact_unit_scan_output(&mut out, &redacted_segments, scan_root);
+                }
                 summary.bytes_scanned += out.bytes_scanned;
                 summary.record_commit_trailer_skipped(out.commit_trailers_skipped);
                 for (reason, count) in out.path_ignored_by_reason {
@@ -721,23 +738,25 @@ impl ScanEngine {
         Ok(summary)
     }
 
-    fn scan_filename_path(
+    #[allow(clippy::too_many_arguments)]
+    fn scan_filename_component(
         &self,
-        real_path: &Path,
+        target_path: &Path,
+        component: &str,
         base_location: &Location,
         config: &ScanConfig,
         allowlist: &PreparedAllowlist,
         path_ignores: &[CompiledPathIgnore],
         candidate_mask: &mut [bool],
-    ) -> Result<UnitScanOutput, String> {
+    ) -> Result<(UnitScanOutput, Option<String>), String> {
         let mut out = UnitScanOutput::with_cap(config.max_findings_per_file);
-        out.unit_path = real_path.to_path_buf();
-        let line_bytes = normalize_path_for_scan(real_path);
+        out.unit_path = target_path.to_path_buf();
+        let line_bytes = normalize_component_for_scan(component);
         if line_bytes.is_empty() {
-            return Ok(out);
+            return Ok((out, None));
         }
         let loc = Location {
-            path: real_path.to_path_buf(),
+            path: target_path.to_path_buf(),
             line: None,
             column: None,
             commit_oid: base_location.commit_oid.clone(),
@@ -765,6 +784,33 @@ impl ScanEngine {
             candidate_mask,
             &mut out,
         )?;
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        if !config.unsafe_unredacted {
+            for f in &out.findings {
+                if f.verdict != Verdict::Ignored
+                    && !f.rule_id.starts_with("composite.")
+                    && let Some(col1) = f.location.column
+                    && f.redacted.length > 0
+                {
+                    let start = col1.saturating_sub(1) as usize;
+                    let end = start.saturating_add(f.redacted.length);
+                    if start < component.len() && end <= component.len() {
+                        spans.push((start, end));
+                    }
+                }
+            }
+            for item in &out.uncertain {
+                if let Some(col1) = item.finding.location.column
+                    && item.finding.redacted.length > 0
+                {
+                    let start = col1.saturating_sub(1) as usize;
+                    let end = start.saturating_add(item.finding.redacted.length);
+                    if start < component.len() && end <= component.len() {
+                        spans.push((start, end));
+                    }
+                }
+            }
+        }
         for f in &mut out.findings {
             f.location.line = None;
             f.location.column = None;
@@ -773,7 +819,8 @@ impl ScanEngine {
             u.finding.location.line = None;
             u.finding.location.column = None;
         }
-        Ok(out)
+        let redacted_comp = redact_component(component, &mut spans);
+        Ok((out, redacted_comp))
     }
 
     fn scan_single_unit(
@@ -2126,35 +2173,267 @@ fn strip_synthetic_container_suffix(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn normalize_path_for_scan(path: &Path) -> zeroize::Zeroizing<Vec<u8>> {
-    let raw = path.to_string_lossy();
-    let mut out = String::with_capacity(raw.len());
-    let chars: Vec<char> = raw.chars().collect();
-    for (i, &c) in chars.iter().enumerate() {
-        if c == '/' || c == '\\' || c == '_' || (c == '!' && chars.get(i + 1) == Some(&'/')) {
-            out.push(' ');
-        } else {
-            out.push(c);
+fn normalize_component_for_scan(component: &str) -> zeroize::Zeroizing<Vec<u8>> {
+    let mut out = component.as_bytes().to_vec();
+    for b in &mut out {
+        if *b == b'_' {
+            *b = b' ';
         }
     }
     // Separate a trailing file extension (e.g. `.pdf`, `.jpg`) from an email/ID unless
-    // preceded by Retina `@1x`/`@2x`/`@3x`/`@4x` markers.
-    if let Some(dot) = out.rfind('.') {
+    // preceded by Retina `@1x`/`@2x`/`@3x`/`@4x` markers or when the dot is the email domain's TLD itself.
+    if let Some(dot) = out.iter().rposition(|&b| b == b'.') {
         let after = &out[dot + 1..];
         let before = &out[..dot];
         let is_ext = !after.is_empty()
             && after.len() <= 8
-            && after.bytes().all(|b| b.is_ascii_alphanumeric())
-            && !before.ends_with(' ')
-            && !before.ends_with("@1x")
-            && !before.ends_with("@2x")
-            && !before.ends_with("@3x")
-            && !before.ends_with("@4x");
-        if is_ext && before.contains('@') {
-            out.replace_range(dot..=dot, " ");
+            && after.iter().all(|b| b.is_ascii_alphanumeric())
+            && !before.ends_with(b" ")
+            && !before.ends_with(b"@1x")
+            && !before.ends_with(b"@2x")
+            && !before.ends_with(b"@3x")
+            && !before.ends_with(b"@4x");
+        if is_ext
+            && let Some(at) = before.iter().rposition(|&b| b == b'@')
+            && before[at + 1..].contains(&b'.')
+        {
+            out[dot] = b' ';
         }
     }
-    zeroize::Zeroizing::new(out.into_bytes())
+    zeroize::Zeroizing::new(out)
+}
+
+fn path_components_to_scan(real_path: &Path, scan_root: Option<&Path>) -> Vec<(PathBuf, String)> {
+    let raw = real_path.to_string_lossy();
+    let mut segs = raw.split("!/");
+    let outer_raw = segs.next().unwrap_or("");
+    let outer_path = Path::new(outer_raw);
+    let mut out = Vec::new();
+
+    if !outer_raw.is_empty() {
+        if let Some(root) = scan_root
+            && let Ok(rel) = outer_path.strip_prefix(root)
+        {
+            if rel.as_os_str().is_empty() {
+                if let Some(name) = outer_path.file_name() {
+                    out.push((
+                        outer_path.to_path_buf(),
+                        name.to_string_lossy().into_owned(),
+                    ));
+                }
+            } else {
+                let mut cur = root.to_path_buf();
+                for comp in rel.components() {
+                    if let std::path::Component::Normal(os) = comp {
+                        cur.push(os);
+                        out.push((cur.clone(), os.to_string_lossy().into_owned()));
+                    }
+                }
+            }
+        } else if outer_path.is_absolute() {
+            // Do not flag ancestor directories outside scan_root (e.g. cloud drive folders).
+            if let Some(name) = outer_path.file_name() {
+                out.push((
+                    outer_path.to_path_buf(),
+                    name.to_string_lossy().into_owned(),
+                ));
+            }
+        } else {
+            let mut cur = PathBuf::new();
+            for comp in outer_path.components() {
+                match comp {
+                    std::path::Component::Normal(os) => {
+                        cur.push(os);
+                        out.push((cur.clone(), os.to_string_lossy().into_owned()));
+                    }
+                    other => cur.push(other.as_os_str()),
+                }
+            }
+        }
+    }
+
+    let mut container_prefix = outer_raw.to_string();
+    for seg in segs {
+        let mut inner_rel = String::new();
+        for part in seg.split(['/', '\\']).filter(|p| !p.is_empty()) {
+            if !inner_rel.is_empty() {
+                inner_rel.push('/');
+            }
+            inner_rel.push_str(part);
+            out.push((
+                PathBuf::from(format!("{container_prefix}!/{inner_rel}")),
+                part.to_string(),
+            ));
+        }
+        if inner_rel.is_empty() {
+            container_prefix = format!("{container_prefix}!/");
+        } else {
+            container_prefix = format!("{container_prefix}!/{inner_rel}");
+        }
+    }
+
+    out
+}
+
+fn redact_component(component: &str, spans: &mut [(usize, usize)]) -> Option<String> {
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for &(mut s, mut e) in spans.iter() {
+        s = s.min(component.len());
+        e = e.min(component.len());
+        while s > 0 && !component.is_char_boundary(s) {
+            s -= 1;
+        }
+        while e < component.len() && !component.is_char_boundary(e) {
+            e += 1;
+        }
+        if s >= e {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    if merged.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(component.len());
+    let mut prev = 0usize;
+    for (s, e) in merged {
+        out.push_str(&component[prev..s]);
+        out.push_str("[REDACTED]");
+        prev = e;
+    }
+    out.push_str(&component[prev..]);
+    Some(out)
+}
+
+fn redact_location_path(
+    path: &Path,
+    redacted_segments: &HashMap<PathBuf, String>,
+    scan_root: Option<&Path>,
+) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let mut segs = raw.split("!/");
+    let outer_raw = segs.next().unwrap_or("");
+    let outer_path = Path::new(outer_raw);
+
+    let redacted_outer = if !outer_raw.is_empty() {
+        if let Some(root) = scan_root
+            && let Ok(rel) = outer_path.strip_prefix(root)
+        {
+            if rel.as_os_str().is_empty() {
+                if let Some(rep) = redacted_segments.get(outer_path) {
+                    outer_path.with_file_name(rep)
+                } else {
+                    outer_path.to_path_buf()
+                }
+            } else {
+                let mut cur = root.to_path_buf();
+                let mut out_p = root.to_path_buf();
+                for comp in rel.components() {
+                    if let std::path::Component::Normal(os) = comp {
+                        cur.push(os);
+                        if let Some(rep) = redacted_segments.get(&cur) {
+                            out_p.push(rep);
+                        } else {
+                            out_p.push(os);
+                        }
+                    }
+                }
+                out_p
+            }
+        } else if outer_path.is_absolute() {
+            if let Some(rep) = redacted_segments.get(outer_path) {
+                outer_path.with_file_name(rep)
+            } else {
+                outer_path.to_path_buf()
+            }
+        } else {
+            let mut cur = PathBuf::new();
+            let mut out_p = PathBuf::new();
+            for comp in outer_path.components() {
+                match comp {
+                    std::path::Component::Normal(os) => {
+                        cur.push(os);
+                        if let Some(rep) = redacted_segments.get(&cur) {
+                            out_p.push(rep);
+                        } else {
+                            out_p.push(os);
+                        }
+                    }
+                    other => {
+                        cur.push(other.as_os_str());
+                        out_p.push(other.as_os_str());
+                    }
+                }
+            }
+            out_p
+        }
+    } else {
+        PathBuf::new()
+    };
+
+    let rest: Vec<&str> = segs.collect();
+    if rest.is_empty() {
+        return redacted_outer;
+    }
+
+    let mut raw_prefix = outer_raw.to_string();
+    let mut out_str = redacted_outer.to_string_lossy().into_owned();
+    for seg in rest {
+        let mut raw_rel = String::new();
+        let mut red_rel = String::new();
+        for part in seg.split(['/', '\\']).filter(|p| !p.is_empty()) {
+            if !raw_rel.is_empty() {
+                raw_rel.push('/');
+                red_rel.push('/');
+            }
+            raw_rel.push_str(part);
+            let key = PathBuf::from(format!("{raw_prefix}!/{raw_rel}"));
+            if let Some(rep) = redacted_segments.get(&key) {
+                red_rel.push_str(rep);
+            } else {
+                red_rel.push_str(part);
+            }
+        }
+        if raw_rel.is_empty() {
+            raw_prefix = format!("{raw_prefix}!/");
+            out_str = format!("{out_str}!/{seg}");
+        } else {
+            raw_prefix = format!("{raw_prefix}!/{raw_rel}");
+            out_str = format!("{out_str}!/{red_rel}");
+        }
+    }
+    PathBuf::from(out_str)
+}
+
+fn redact_unit_scan_output(
+    out: &mut UnitScanOutput,
+    redacted_segments: &HashMap<PathBuf, String>,
+    scan_root: Option<&Path>,
+) {
+    out.unit_path = redact_location_path(&out.unit_path, redacted_segments, scan_root);
+    for f in &mut out.findings {
+        f.location.path = redact_location_path(&f.location.path, redacted_segments, scan_root);
+        if let Some(ref mut container) = f.location.container {
+            *container = redact_location_path(container, redacted_segments, scan_root);
+        }
+    }
+    for item in &mut out.uncertain {
+        item.finding.location.path =
+            redact_location_path(&item.finding.location.path, redacted_segments, scan_root);
+        if let Some(ref mut container) = item.finding.location.container {
+            *container = redact_location_path(container, redacted_segments, scan_root);
+        }
+    }
 }
 
 fn make_location(base: &Location, line_no: u32, col: usize) -> Location {
@@ -4523,13 +4802,19 @@ mod tests {
             reporter
                 .0
                 .iter()
-                .any(|f| f.location.path == Path::new("client_alice@acme.io/scan.png"))
+                .any(|f| f.location.path == Path::new("client_[REDACTED]"))
         );
         assert!(
             reporter
                 .0
                 .iter()
-                .any(|f| f.location.path == Path::new("bob@acme.io.pdf"))
+                .any(|f| f.location.path == Path::new("[REDACTED].pdf"))
+        );
+        assert!(
+            reporter
+                .0
+                .iter()
+                .all(|f| !f.location.path.to_string_lossy().contains('@'))
         );
     }
 }

@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
@@ -21,6 +21,8 @@ use zeroize::Zeroizing;
 use super::Reason;
 
 static OCR_ENABLED: AtomicBool = AtomicBool::new(true);
+static OCR_TIMEOUT_MS: AtomicU64 = AtomicU64::new(30_000);
+static OCR_MAX_PDF_PAGES: AtomicUsize = AtomicUsize::new(20);
 
 /// Enables or disables offline OCR globally for this process (enabled by default).
 pub fn set_ocr_enabled(enabled: bool) {
@@ -32,14 +34,34 @@ pub fn ocr_enabled() -> bool {
     OCR_ENABLED.load(Ordering::Relaxed)
 }
 
+/// Sets the per-image / per-PDF offline OCR timeout for this process.
+pub fn set_ocr_timeout(timeout: Duration) {
+    let ms = u64::try_from(timeout.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    OCR_TIMEOUT_MS.store(ms, Ordering::Relaxed);
+}
+
+pub(crate) fn ocr_timeout() -> Duration {
+    Duration::from_millis(OCR_TIMEOUT_MS.load(Ordering::Relaxed))
+}
+
+/// Sets the maximum number of scanned PDF pages to OCR per document.
+pub fn set_ocr_max_pdf_pages(max: usize) {
+    OCR_MAX_PDF_PAGES.store(max, Ordering::Relaxed);
+}
+
+#[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+pub(crate) fn ocr_max_pdf_pages() -> usize {
+    OCR_MAX_PDF_PAGES.load(Ordering::Relaxed)
+}
+
 /// Minimum bytes before attempting OCR (skips tiny 1x1 pixels and broken stubs).
 const MIN_OCR_IMAGE_BYTES: usize = 64;
 /// Maximum image bytes passed to an OCR child process.
 const MAX_OCR_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum OCR text output accepted per image.
 const MAX_OCR_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
-/// Timeout per image / rasterized PDF page.
-const OCR_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) enum OcrOutcome {
     Text(Zeroizing<Vec<u8>>),
@@ -61,6 +83,8 @@ enum Backend {
 }
 
 static SYSTEM_BACKEND: OnceLock<Backend> = OnceLock::new();
+#[cfg(target_os = "macos")]
+static APPLE_VISION_FALLBACK: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 fn detect_system_backend() -> Backend {
     if let Some(langs) = probe_tesseract(OsStr::new("tesseract")) {
@@ -117,7 +141,7 @@ let data = FileHandle.standardInput.readDataToEndOfFile()
 guard !data.isEmpty else { exit(0) }
 guard let src = CGImageSourceCreateWithData(data as CFData, nil),
       let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
-    exit(0)
+    exit(1)
 }
 
 let request = VNRecognizeTextRequest()
@@ -221,16 +245,33 @@ fn ensure_apple_vision_helper() -> Option<PathBuf> {
     Some(cached_bin)
 }
 
-fn run_tesseract(bin: &OsStr, langs: Option<&str>, bytes: &[u8], max_out: u64) -> OcrOutcome {
+fn run_tesseract(
+    bin: &OsStr,
+    langs: Option<&str>,
+    bytes: &[u8],
+    max_out: u64,
+    timeout: Duration,
+) -> OcrOutcome {
     let mut cmd = Command::new(bin);
     cmd.args(["stdin", "stdout", "--psm", "6"]);
     if let Some(l) = langs {
         cmd.args(["-l", l]);
     }
-    run_ocr_child(cmd, bytes, max_out)
+    run_ocr_child(cmd, bytes, max_out, timeout)
 }
 
-fn run_ocr_child(mut cmd: Command, bytes: &[u8], max_out: u64) -> OcrOutcome {
+#[cfg(target_os = "macos")]
+fn fallback_apple_vision(bytes: &[u8], max_out: u64, timeout: Duration) -> Option<OcrOutcome> {
+    let bin = APPLE_VISION_FALLBACK
+        .get_or_init(ensure_apple_vision_helper)
+        .as_ref()?;
+    Some(run_ocr_child(Command::new(bin), bytes, max_out, timeout))
+}
+
+fn run_ocr_child(mut cmd: Command, bytes: &[u8], max_out: u64, timeout: Duration) -> OcrOutcome {
+    if timeout.is_zero() {
+        return OcrOutcome::Failed("limit_time");
+    }
     let cap = max_out.min(MAX_OCR_OUTPUT_BYTES);
     if cap == 0 {
         return OcrOutcome::Failed("limit_size");
@@ -262,7 +303,7 @@ fn run_ocr_child(mut cmd: Command, bytes: &[u8], max_out: u64) -> OcrOutcome {
             let _ = done.send(());
             (out, ok)
         });
-        let timed_out = wait.recv_timeout(OCR_TIMEOUT).is_err();
+        let timed_out = wait.recv_timeout(timeout).is_err();
         if timed_out {
             let _ = child.kill();
         }
@@ -281,7 +322,7 @@ fn run_ocr_child(mut cmd: Command, bytes: &[u8], max_out: u64) -> OcrOutcome {
         return OcrOutcome::Failed("limit_size");
     }
     if !exit_ok {
-        return OcrOutcome::Empty;
+        return OcrOutcome::Failed("ocr_failed");
     }
     if String::from_utf8_lossy(&buf).trim().is_empty() {
         OcrOutcome::Empty
@@ -290,8 +331,17 @@ fn run_ocr_child(mut cmd: Command, bytes: &[u8], max_out: u64) -> OcrOutcome {
     }
 }
 
-/// Runs offline OCR over an encoded image (PNG/JPEG/WebP/TIFF/GIF/HEIC/AVIF).
+/// Runs offline OCR over an encoded image using the configured global timeout.
 pub(crate) fn recognize_image(bytes: &[u8], budget_left: u64) -> OcrOutcome {
+    recognize_image_with_timeout(bytes, budget_left, ocr_timeout())
+}
+
+/// Runs offline OCR over an encoded image bounded by an explicit `timeout`.
+pub(crate) fn recognize_image_with_timeout(
+    bytes: &[u8],
+    budget_left: u64,
+    timeout: Duration,
+) -> OcrOutcome {
     if !ocr_enabled() {
         return OcrOutcome::Unavailable;
     }
@@ -301,6 +351,9 @@ pub(crate) fn recognize_image(bytes: &[u8], budget_left: u64) -> OcrOutcome {
     if bytes.len() > MAX_OCR_IMAGE_BYTES {
         return OcrOutcome::Failed("limit_size");
     }
+    if timeout.is_zero() {
+        return OcrOutcome::Failed("limit_time");
+    }
 
     if let Some(bin) = std::env::var_os("VERIPII_TESSERACT_BIN") {
         if bin.is_empty() {
@@ -309,15 +362,33 @@ pub(crate) fn recognize_image(bytes: &[u8], budget_left: u64) -> OcrOutcome {
         let Some(langs) = probe_tesseract(&bin) else {
             return OcrOutcome::Unavailable;
         };
-        return run_tesseract(&bin, langs.as_deref(), bytes, budget_left);
+        let outcome = run_tesseract(&bin, langs.as_deref(), bytes, budget_left, timeout);
+        #[cfg(target_os = "macos")]
+        if matches!(outcome, OcrOutcome::Failed("ocr_failed"))
+            && let Some(fb) = fallback_apple_vision(bytes, budget_left, timeout)
+            && !matches!(fb, OcrOutcome::Unavailable)
+        {
+            return fb;
+        }
+        return outcome;
     }
 
     match SYSTEM_BACKEND.get_or_init(detect_system_backend) {
         Backend::Tesseract { bin, langs } => {
-            run_tesseract(bin, langs.as_deref(), bytes, budget_left)
+            let outcome = run_tesseract(bin, langs.as_deref(), bytes, budget_left, timeout);
+            #[cfg(target_os = "macos")]
+            if matches!(outcome, OcrOutcome::Failed("ocr_failed"))
+                && let Some(fb) = fallback_apple_vision(bytes, budget_left, timeout)
+                && !matches!(fb, OcrOutcome::Unavailable)
+            {
+                return fb;
+            }
+            outcome
         }
         #[cfg(target_os = "macos")]
-        Backend::AppleVision { bin } => run_ocr_child(Command::new(bin), bytes, budget_left),
+        Backend::AppleVision { bin } => {
+            run_ocr_child(Command::new(bin), bytes, budget_left, timeout)
+        }
         Backend::Unavailable => OcrOutcome::Unavailable,
     }
 }
@@ -332,7 +403,7 @@ mod tests {
         let script = format!("cat >/dev/null; printf '{pan}\\n'");
         let mut ok_cmd = Command::new("sh");
         ok_cmd.args(["-c", &script]);
-        match run_ocr_child(ok_cmd, b"imgbytes", 1024) {
+        match run_ocr_child(ok_cmd, b"imgbytes", 1024, Duration::from_secs(5)) {
             OcrOutcome::Text(t) => {
                 assert!(String::from_utf8_lossy(&t).contains(pan));
             }
@@ -342,8 +413,15 @@ mod tests {
         let mut big_cmd = Command::new("sh");
         big_cmd.args(["-c", "cat >/dev/null; printf '1234567890'"]);
         assert!(matches!(
-            run_ocr_child(big_cmd, b"imgbytes", 4),
+            run_ocr_child(big_cmd, b"imgbytes", 4, Duration::from_secs(5)),
             OcrOutcome::Failed("limit_size")
+        ));
+
+        let mut fail_cmd = Command::new("sh");
+        fail_cmd.args(["-c", "cat >/dev/null; exit 1"]);
+        assert!(matches!(
+            run_ocr_child(fail_cmd, b"imgbytes", 1024, Duration::from_secs(5)),
+            OcrOutcome::Failed("ocr_failed")
         ));
     }
 }
