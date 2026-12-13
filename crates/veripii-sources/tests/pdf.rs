@@ -256,6 +256,135 @@ fn hostile_files_lose_only_themselves() {
     assert!(!skipped(&found).is_empty() || !texts(&found).is_empty());
 }
 
+#[cfg(feature = "pdf")]
+#[test]
+fn extracts_embedded_files_from_pdf_catalog_and_annotations() {
+    let csv = format!("name,card\nAlice,{PAN}\n");
+    let annot_txt = "email: bob@acme.com\n";
+    let objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /Names 6 0 R >>".to_vec(), // 1
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),     // 2
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Annots [10 0 R] >>".to_vec(), // 3
+        stream("", b"BT /F1 12 Tf 72 700 Td (Cover page) Tj ET"),   // 4
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(), // 5
+        b"<< /EmbeddedFiles 7 0 R >>".to_vec(),                      // 6
+        b"<< /Names [(secret.csv) 8 0 R] >>".to_vec(),               // 7
+        b"<< /Type /Filespec /F (secret.csv) /UF (secret.csv) /EF << /F 9 0 R /UF 9 0 R >> >>".to_vec(), // 8
+        stream("/Type /EmbeddedFile", csv.as_bytes()),               // 9
+        b"<< /Type /Annot /Subtype /FileAttachment /Rect [0 0 10 10] /FS 11 0 R >>".to_vec(), // 10
+        b"<< /Type /Filespec /F (note.txt) /EF << /F 12 0 R >> >>".to_vec(), // 11
+        stream("/Type /EmbeddedFile", annot_txt.as_bytes()),         // 12
+    ];
+    let mut file = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, object) in objects.iter().enumerate() {
+        offsets.push(file.len());
+        file.extend(format!("{} 0 obj\n", i + 1).as_bytes());
+        file.extend(object);
+        file.extend(b"\nendobj\n");
+    }
+    let xref = file.len();
+    file.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for offset in offsets {
+        file.extend(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    file.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+
+    let found = units("bundle.pdf", &file);
+    let all_texts = texts(&found);
+    assert!(
+        all_texts
+            .iter()
+            .any(|(p, t)| p == "bundle.pdf!/secret.csv" && t.contains(PAN)),
+        "expected secret.csv attachment, got: {all_texts:?}"
+    );
+    assert!(
+        all_texts
+            .iter()
+            .any(|(p, t)| p == "bundle.pdf!/note.txt" && t.contains("bob@acme.com")),
+        "expected note.txt attachment, got: {all_texts:?}"
+    );
+    assert!(skipped(&found).is_empty(), "skipped={:?}", skipped(&found));
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+fn ocr_reads_scanned_pdf_page_without_text_layer() {
+    fn glyph(ch: char) -> [u8; 7] {
+        match ch {
+            '0' => [
+                0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+            ],
+            '1' => [
+                0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+            ],
+            '2' => [
+                0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+            ],
+            '3' => [
+                0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+            ],
+            '4' => [
+                0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+            ],
+            '5' => [
+                0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+            ],
+            '6' => [
+                0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110,
+            ],
+            '8' => [
+                0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+            ],
+            _ => [0; 7],
+        }
+    }
+
+    // Draw digits as filled rectangles only (no text operators -> no text layer).
+    let mut ops = String::from("0 0 0 rg\n");
+    let cell = 4.0f32;
+    let start_x = 40.0f32;
+    let base_y = 400.0f32;
+    for (idx, ch) in PAN.chars().enumerate() {
+        let bits = glyph(ch);
+        let ox = start_x + (idx as f32) * 28.0;
+        for (row, &mask) in bits.iter().enumerate() {
+            for col in 0..5 {
+                if (mask >> (4 - col)) & 1 == 1 {
+                    let x = ox + (col as f32) * cell;
+                    let y = base_y + ((6 - row) as f32) * cell;
+                    ops.push_str(&format!("{x} {y} {cell} {cell} re f\n"));
+                }
+            }
+        }
+    }
+    let pdf = handmade(ops.as_bytes(), "", &[]);
+    let found = units("scan_card.pdf", &pdf);
+    if skipped(&found).iter().any(|(_, r)| r == "no_text") {
+        // Only possible when no OCR backend is available in the environment.
+        if cfg!(target_os = "macos") && std::env::var_os("VERIPII_TESSERACT_BIN").is_none() {
+            panic!("macOS should OCR the scanned PDF page");
+        }
+        return;
+    }
+    let all_texts = texts(&found);
+    let ocr_text = all_texts
+        .iter()
+        .find_map(|(p, t)| (p == "scan_card.pdf!/page-1 (ocr)").then_some(t.as_str()))
+        .expect("expected page-1 (ocr) text unit");
+    let digits: String = ocr_text.chars().filter(char::is_ascii_digit).collect();
+    assert!(
+        digits.contains(PAN),
+        "expected scanned PDF OCR digits to contain {PAN}, got {ocr_text:?}"
+    );
+}
+
 #[test]
 fn text_that_mentions_the_pdf_header_is_still_text() {
     let card = concat!("45320151", "12830366");
@@ -266,6 +395,155 @@ fn text_that_mentions_the_pdf_header_is_still_text() {
         u,
         ScanUnit::Text { content, .. } if content == notes.as_bytes()
     )));
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+fn corrupted_pdf_attachment_and_ocr_page_limit_are_reported_as_skipped() {
+    // 1. PDF with a broken /Filter /FlateDecode attachment stream must emit Skipped("corrupt").
+    let objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /Names 6 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_vec(),
+        stream("", b"BT /F1 12 Tf 72 700 Td (Cover page) Tj ET"),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /EmbeddedFiles 7 0 R >>".to_vec(),
+        b"<< /Names [(broken.bin) 8 0 R] >>".to_vec(),
+        b"<< /Type /Filespec /F (broken.bin) /EF << /F 9 0 R >> >>".to_vec(),
+        stream("/Type /EmbeddedFile /Filter /ASCIIHexDecode", b"not-valid-hex!!"),
+    ];
+    let mut file = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, object) in objects.iter().enumerate() {
+        offsets.push(file.len());
+        file.extend(format!("{} 0 obj\n", i + 1).as_bytes());
+        file.extend(object);
+        file.extend(b"\nendobj\n");
+    }
+    let xref = file.len();
+    file.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for offset in offsets {
+        file.extend(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    file.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+
+    let found = units("broken_attach.pdf", &file);
+    assert!(
+        skipped(&found)
+            .iter()
+            .any(|(p, r)| p == "broken_attach.pdf!/broken.bin" && r == "corrupt"),
+        "expected skipped corrupt attachment, got skipped={:?}",
+        skipped(&found)
+    );
+
+    // 2. A 21-page scanned PDF (without text layers) must emit PAGE_SKIPPED("limit_entries")
+    // from the worker beyond MAX_OCR_PDF_PAGES (20) so it never silently looks fully checked.
+    let mut page_objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        Vec::new(), // placeholder for /Pages
+        stream("", b"0 0 0 rg 10 10 20 20 re f"),
+    ];
+    let mut kids = String::new();
+    for i in 0..21 {
+        let obj_id = 4 + i;
+        kids.push_str(&format!("{obj_id} 0 R "));
+        page_objs.push(
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 3 0 R >>".to_vec(),
+        );
+    }
+    page_objs[1] = format!("<< /Type /Pages /Kids [{kids}] /Count 21 >>").into_bytes();
+
+    let mut scan_pdf = b"%PDF-1.7\n".to_vec();
+    let mut scan_offsets = Vec::new();
+    for (i, object) in page_objs.iter().enumerate() {
+        scan_offsets.push(scan_pdf.len());
+        scan_pdf.extend(format!("{} 0 obj\n", i + 1).as_bytes());
+        scan_pdf.extend(object);
+        scan_pdf.extend(b"\nendobj\n");
+    }
+    let scan_xref = scan_pdf.len();
+    scan_pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", page_objs.len() + 1).as_bytes());
+    for offset in scan_offsets {
+        scan_pdf.extend(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    scan_pdf.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{scan_xref}\n%%EOF\n",
+            page_objs.len() + 1
+        )
+        .as_bytes(),
+    );
+
+    let mut worker_in = Vec::with_capacity(8 + scan_pdf.len());
+    worker_in.extend_from_slice(&(64 * 1024 * 1024u64).to_le_bytes());
+    worker_in.extend_from_slice(&scan_pdf);
+    let mut worker_out = Vec::new();
+    let exit_code = veripii_sources::run_pdf_worker_with(worker_in.as_slice(), &mut worker_out);
+    assert_eq!(exit_code, 0);
+    assert!(
+        worker_out
+            .windows(b"limit_entries".len())
+            .any(|w| w == b"limit_entries"),
+        "expected limit_entries frame in 21-page scanned PDF worker output"
+    );
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+fn pdf_with_text_page_and_blank_page_does_not_mark_blank_page_skipped() {
+    let objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_vec(),
+        stream("", b"BT /F1 12 Tf 72 700 Td (Cover page) Tj ET"),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        // Second page has a blank white box (no text layer, OCR yields Empty).
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 7 0 R >>".to_vec(),
+        stream("", b"1 1 1 rg 0 0 200 200 re f"),
+    ];
+    let mut file = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, object) in objects.iter().enumerate() {
+        offsets.push(file.len());
+        file.extend(format!("{} 0 obj\n", i + 1).as_bytes());
+        file.extend(object);
+        file.extend(b"\nendobj\n");
+    }
+    let xref = file.len();
+    file.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for offset in offsets {
+        file.extend(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    file.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+
+    let found = units("with_blank.pdf", &file);
+    assert!(
+        texts(&found)
+            .iter()
+            .any(|(p, t)| p == "with_blank.pdf!/page-1" && t.contains("Cover page")),
+        "expected page-1 text, got {:?}",
+        texts(&found)
+    );
+    let sk = skipped(&found);
+    if sk.iter().any(|(_, r)| r == "ocr_unavailable") {
+        return;
+    }
+    assert!(
+        sk.is_empty(),
+        "blank page inspected cleanly by OCR must not be marked skipped: {sk:?}"
+    );
 }
 
 #[cfg(not(feature = "pdf"))]

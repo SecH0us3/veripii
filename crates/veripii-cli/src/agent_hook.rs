@@ -8,34 +8,41 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use crate::scanner::Scanner;
+use crate::scanner::{Scanner, ScannerOverrides};
 
 pub(crate) const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const HOOK_TIMEOUT_SECONDS: u64 = 10;
 /// Time for one PDF file inside the hook, well under `HOOK_TIMEOUT_SECONDS`.
 #[cfg(feature = "pdf")]
-pub(crate) const HOOK_PDF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const HOOK_PDF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Offline OCR budget inside the 10-second agent hook (`HOOK_PDF_TIMEOUT + HOOK_OCR_TIMEOUT < 10s`).
+pub(crate) const HOOK_OCR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+/// Cap scanned PDF pages per hook check to stay within `HOOK_TIMEOUT_SECONDS`.
+pub(crate) const HOOK_OCR_MAX_PDF_PAGES: usize = 3;
 /// First Claude Code version that honours `"onFailure": "block"`.
 const MIN_CLAUDE_VERSION: [u64; 3] = [2, 1, 295];
 
 /// Documents, archives and databases that often hold customer data but cannot be opened yet.
 /// Keynote files are not listed because `.key` is also a PEM key.
 pub(crate) const UNOPENED_EXTENSIONS: &[&str] = &[
-    "doc", "xls", "xlsb", "ppt", "pages", "numbers", "pst", "7z", "rar", "jar", "mdb", "accdb",
-    "dump", "bak", "avro", "orc",
+    "doc", "xls", "xlsb", "ppt", "pages", "numbers", "pst", "jar", "mdb", "accdb", "dump", "bak",
+    "avro", "orc",
 ];
 
 /// Opened when `extract_containers` is on; denied unread when it is off.
 pub(crate) const OPENED_EXTENSIONS: &[&str] = &[
-    "pdf", "docx", "docm", "xlsx", "xlsm", "pptx", "odt", "ods", "odp", "zip", "tar", "gz", "tgz",
-    "sqlite", "sqlite3", "db", "parquet", "zst", "zstd", "tzst", "xz", "txz", "bz2", "tbz2", "tbz",
-    "msg",
+    "pdf", "docx", "docm", "xlsx", "xlsm", "pptx", "odt", "ods", "odp", "zip", "7z", "rar", "tar",
+    "gz", "tgz", "sqlite", "sqlite3", "db", "parquet", "zst", "zstd", "tzst", "xz", "txz", "bz2",
+    "tbz2", "tbz", "msg",
 ];
 /// `.eml` and `.mbox` are not listed: they are text and still checked as
 /// such when opening is turned off.
 pub(crate) const OPENED_MAGIC: &[&[u8]] = &[
     b"%PDF-",
     b"PK\x03\x04",
+    b"7z\xBC\xAF\x27\x1C",
+    b"Rar!\x1A\x07\x00",
+    b"Rar!\x1A\x07\x01\x00",
     b"SQLite format 3\0",
     b"PAR1",
     b"\x28\xb5\x2f\xfd",
@@ -45,8 +52,13 @@ pub(crate) const OPENED_MAGIC: &[&[u8]] = &[
 
 /// Parts of a file that may stay unchecked: pictures and deleted rows. The
 /// agent reads pictures as pictures, which no hook checks anyway.
-pub(crate) const UNCHECKED_BUT_ALLOWED: &[&str] =
-    &["binary", "no_text", "deleted_rows", "old_versions"];
+pub(crate) const UNCHECKED_BUT_ALLOWED: &[&str] = &[
+    "binary",
+    "no_text",
+    "ocr_unavailable",
+    "deleted_rows",
+    "old_versions",
+];
 
 /// The agent that sends hook events; each expects its own answers.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -198,9 +210,17 @@ pub(crate) fn check_file(scanner: &Scanner, cwd: &Path, path: &Path) -> Result<F
     }
     let scan = scanner.scan(&content, shown)?;
     if !scan.found.is_empty() {
+        let shown_safe = scan
+            .hits
+            .iter()
+            .filter_map(|h| {
+                let outer = h.path.split("!/").next().unwrap_or(&h.path);
+                outer.contains("[REDACTED]").then_some(outer.to_string())
+            })
+            .max_by_key(String::len)
+            .unwrap_or_else(|| shown.display().to_string());
         return Ok(FileCheck::Deny(format!(
-            "veripii: '{}' contains personal or card data: {}",
-            shown.display(),
+            "veripii: '{shown_safe}' contains personal or card data: {}",
             scan.describe()
         )));
     }
@@ -218,6 +238,9 @@ pub(crate) fn check_file(scanner: &Scanner, cwd: &Path, path: &Path) -> Result<F
         let what = if allowed.len() == 1 && allowed[0].0 == shown.display().to_string() {
             match allowed[0].1.as_str() {
                 "no_text" => "holds only pictures, which were not checked".to_string(),
+                "ocr_unavailable" => {
+                    "is an image and offline OCR is not available here".to_string()
+                }
                 "deleted_rows" => "may hold deleted rows, which were not checked".to_string(),
                 _ => "is binary and was not checked".to_string(),
             }
@@ -507,7 +530,7 @@ pub(crate) fn emit(answer: &Value) -> i32 {
 }
 
 /// Handles one hook event from stdin. Exit code 2 makes the agent block the action.
-pub fn run(agent: Agent, explicit_config: Option<&Path>) -> i32 {
+pub fn run(agent: Agent, explicit_config: Option<&Path>, overrides: ScannerOverrides) -> i32 {
     let mut raw = String::new();
     if std::io::stdin().read_to_string(&mut raw).is_err() {
         eprintln!("veripii: cannot read the hook event");
@@ -528,18 +551,20 @@ pub fn run(agent: Agent, explicit_config: Option<&Path>) -> i32 {
     if agent != Agent::Claude {
         return crate::codex_cursor_hook::run(
             agent,
-            Scanner::new(&cwd, explicit_config),
+            Scanner::new_with_overrides(&cwd, explicit_config, overrides),
             &cwd,
             kind,
             &event,
         );
     }
-    let answer = Scanner::new(&cwd, explicit_config).and_then(|scanner| match kind {
-        "UserPromptSubmit" => on_prompt(&scanner, &cwd, &event),
-        "PreToolUse" => on_pre_tool(&scanner, &cwd, &event),
-        "PostToolUse" => Ok(on_post_tool(&scanner, &cwd, &event)),
-        _ => Err("unsupported hook event".to_string()),
-    });
+    let answer = Scanner::new_with_overrides(&cwd, explicit_config, overrides).and_then(
+        |scanner| match kind {
+            "UserPromptSubmit" => on_prompt(&scanner, &cwd, &event),
+            "PreToolUse" => on_pre_tool(&scanner, &cwd, &event),
+            "PostToolUse" => Ok(on_post_tool(&scanner, &cwd, &event)),
+            _ => Err("unsupported hook event".to_string()),
+        },
+    );
     match answer {
         Ok(Some(answer)) => emit(&answer),
         Ok(None) => 0,
@@ -915,7 +940,10 @@ pub(crate) fn confirm(yes: bool) -> Result<(), String> {
 
 pub fn install(agent: Agent, user_scope: bool, absolute: bool, yes: bool) -> i32 {
     match try_install(agent, user_scope, absolute, yes) {
-        Ok(()) => 0,
+        Ok(()) => {
+            veripii_sources::prewarm_ocr_backend();
+            0
+        }
         Err(message) => {
             eprintln!("veripii: {message}");
             2

@@ -11,7 +11,8 @@ flowchart TD
     SOURCE["Source.stream()<br/>fs, git, stdin, ci, pre-push, pre-receive"]
     SOURCE --> EXCL{"exclude_paths<br/>matches the file<br/>or its container?"}
     EXCL -->|"yes"| DROP["Dropped"]
-    EXCL -->|"no"| UNITS{"ScanUnit kind"}
+    EXCL -->|"no"| PATHSCAN["File/directory name scan<br/>(unless --no-scan-filenames)"]
+    PATHSCAN --> UNITS{"ScanUnit kind"}
 
     UNITS -->|"Skipped"| SKIP["Counted by reason<br/>--fail-on-skipped makes it exit 2"]
     UNITS -->|"other kinds"| BATCH["Batches of 32 units or 64 MB<br/>checked in parallel (rayon)<br/>a text of 1 MB or more: by ranges of lines"]
@@ -51,7 +52,7 @@ flowchart TD
     class SKIP,DROP,S2 quiet
 ```
 
-Units are checked in parallel, and a text unit of 1 MB or more is also checked in parallel by ranges of about 256 KB of lines. Each line is still checked with the whole text around it (the line before it, the CSV header), so the findings, their order and their fingerprints are the same as from one thread; the emails of all ranges are counted together for `composite.bulk_emails`.
+Units are checked in parallel, and a text unit of 1 MB or more is also checked in parallel by ranges of about 256 KB of lines. Each line is still checked with the whole text around it (the line before it, the CSV header), so the findings, their order and their fingerprints are the same as from one thread; the emails of all ranges are counted together for `composite.bulk_emails`. File, directory, and archive entry paths are normalized and scanned once per unique path (`scan_filenames`, disabled with `--no-scan-filenames` or `scan.scan_filenames = false`), emitting findings with `line: None`.
 
 A file with personal data on every line would list millions of findings, so at most 100 findings of one rule and verdict are listed per file (`max_findings_per_file`, counted across all units of the file). The rest are counted in the summary and the exit code and listed as `omitted` (file, rule, verdict, count); uncertain ones past the limit count as `WARN` without the second pass. The hook and the MCP server set no limit, because they hide every line with a finding.
 

@@ -125,7 +125,7 @@ pub(crate) fn run_rules_list(explicit_config: Option<&std::path::Path>) -> i32 {
             ("binary.excel", "Excel OOXML spreadsheet (.xlsx)"),
             (
                 "binary.archive",
-                "Archive / compressed dump (.zip/.tar/.gz/.7z/.bak/.dump)",
+                "Archive / compressed dump (.zip/.tar/.gz/.7z/.rar/.bak/.dump)",
             ),
             (
                 "binary.database_backup",

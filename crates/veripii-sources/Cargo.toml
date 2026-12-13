@@ -31,6 +31,9 @@ brotli = { workspace = true, optional = true }
 lz4_flex.workspace = true
 bytes = { workspace = true, optional = true }
 hayro-interpret = { workspace = true, optional = true }
+hayro = { workspace = true, optional = true }
+sevenz-rust2.workspace = true
+rar-reader.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rlimit = { workspace = true, optional = true }
@@ -38,10 +41,11 @@ rlimit = { workspace = true, optional = true }
 [features]
 default = ["parquet", "pdf"]
 parquet = ["dep:parquet", "dep:brotli", "dep:bytes"]
-pdf = ["dep:hayro-interpret", "dep:rlimit"]
+pdf = ["dep:hayro-interpret", "dep:hayro", "dep:rlimit"]
 
 [dev-dependencies]
 lzma-rust2 = { workspace = true, features = ["encoder"] }
+sevenz-rust2 = { workspace = true, features = ["compress"] }
 bzip2.workspace = true
 ruzstd.workspace = true
 tempfile.workspace = true

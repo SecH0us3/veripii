@@ -19,10 +19,18 @@ use crate::commands::load_effective_rules_exact;
 /// Database dumps and backups keep theirs: they cannot be opened.
 const BINARY_RULES_KEPT: &[&str] = &["binary.pg_dump", "binary.database_backup"];
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ScannerOverrides {
+    pub(crate) no_ocr: bool,
+    pub(crate) no_scan_filenames: bool,
+}
+
 pub(crate) struct Scanner {
     engine: ScanEngine,
     config: ScanConfig,
     pub(crate) extract_containers: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) ocr_enabled: bool,
 }
 
 /// Units already built in memory; the engine reads them once.
@@ -145,7 +153,16 @@ impl Scan {
 }
 
 impl Scanner {
+    #[allow(dead_code)]
     pub(crate) fn new(cwd: &Path, explicit_config: Option<&Path>) -> Result<Self, String> {
+        Self::new_with_overrides(cwd, explicit_config, ScannerOverrides::default())
+    }
+
+    pub(crate) fn new_with_overrides(
+        cwd: &Path,
+        explicit_config: Option<&Path>,
+        overrides: ScannerOverrides,
+    ) -> Result<Self, String> {
         // The config belongs to the project the agent works in.
         let project_config = cwd.join("veripii.toml");
         let config_path = explicit_config
@@ -159,6 +176,17 @@ impl Scanner {
             Some(_) => return Err("invalid scan.name_email_line in config".to_string()),
         };
         let extract_containers = file_cfg.scan.extract_containers.unwrap_or(true);
+        let ocr_enabled = if overrides.no_ocr {
+            false
+        } else {
+            file_cfg.scan.ocr.unwrap_or(true)
+        };
+        veripii_sources::set_ocr_enabled(ocr_enabled);
+        let scan_filenames = if overrides.no_scan_filenames {
+            false
+        } else {
+            file_cfg.scan.scan_filenames.unwrap_or(true)
+        };
         let enabled_binary_rules = extract_containers.then(|| {
             BINARY_RULES_KEPT
                 .iter()
@@ -184,6 +212,7 @@ impl Scanner {
             name_email_line,
             // Hidden lines are taken from the findings: every one is needed.
             max_findings_per_file: 0,
+            scan_filenames,
             ..ScanConfig::default()
         };
         let engine = ScanEngine::new(rules.clone(), veripii_validators::default_validators())
@@ -192,6 +221,7 @@ impl Scanner {
             engine,
             config,
             extract_containers,
+            ocr_enabled,
         })
     }
 
@@ -258,5 +288,27 @@ mod tests {
         .unwrap();
         let scanner_off = Scanner::new(dir.path(), None).unwrap();
         assert!(!scanner_off.extract_containers);
+    }
+
+    #[test]
+    fn scanner_overrides_disable_ocr_and_scan_filenames() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("veripii.toml"),
+            "[scan]\nocr = true\nscan_filenames = true\n",
+        )
+        .unwrap();
+        let scanner = Scanner::new_with_overrides(
+            dir.path(),
+            None,
+            ScannerOverrides {
+                no_ocr: true,
+                no_scan_filenames: true,
+            },
+        )
+        .unwrap();
+        assert!(!scanner.config.scan_filenames);
+        assert!(!scanner.ocr_enabled);
+        veripii_sources::set_ocr_enabled(true);
     }
 }

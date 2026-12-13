@@ -50,6 +50,11 @@ pub trait Source: Send + Sync {
     /// Adds what the source knows about the whole scan to the summary,
     /// after the stream has ended and before the report is written.
     fn summarize(&self, _summary: &mut ScanSummary) {}
+    /// Root path being scanned, when the source walks a directory/file tree.
+    /// Used so parent directories above the scan root are not treated as filename PII.
+    fn scan_root(&self) -> Option<&std::path::Path> {
+        None
+    }
     /// Optional human-readable progress tag (e.g. `YYYY-MM-DD` commit date
     /// while streaming `git-history`).
     fn progress_label(&self) -> Option<String> {

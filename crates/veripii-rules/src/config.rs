@@ -70,6 +70,10 @@ pub struct ScanSection {
     pub name_email_line: Option<String>,
     /// Open archives and office files and scan what is inside (default: true).
     pub extract_containers: Option<bool>,
+    /// Run offline OCR on images and scanned PDF pages without text (default: true).
+    pub ocr: Option<bool>,
+    /// Scan file and directory names for PII/PCI (default: true).
+    pub scan_filenames: Option<bool>,
     /// Findings of one rule and verdict listed per file (default: 100; 0: all).
     pub max_findings_per_file: Option<usize>,
 }

@@ -122,6 +122,14 @@ pub(crate) struct GlobalOpts {
     /// Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
     #[arg(long, global = true, value_name = "N")]
     pub(crate) max_findings_per_file: Option<usize>,
+
+    /// Disable offline OCR on images and scanned PDF pages
+    #[arg(long, global = true)]
+    pub(crate) no_ocr: bool,
+
+    /// Disable PII/PCI scanning of file and directory names
+    #[arg(long, global = true)]
+    pub(crate) no_scan_filenames: bool,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]

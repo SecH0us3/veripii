@@ -14,7 +14,7 @@ use veripii_core::Verdict;
 
 use crate::agent_hook::{MAX_FILE_BYTES, OPENED_EXTENSIONS, OPENED_MAGIC, UNOPENED_EXTENSIONS};
 use crate::mcp_install::plain;
-use crate::scanner::{Hit, Scan, Scanner};
+use crate::scanner::{Hit, Scan, Scanner, ScannerOverrides};
 
 /// Protocol versions this server speaks, the newest first.
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -34,7 +34,7 @@ scan_file or scan_diff before writing, committing or sending data, and redact_te
 a copy with the values replaced. Results name the rule and the place, never the value.";
 
 /// Runs the server until stdin ends. Returns the exit code.
-pub fn run(roots: &[PathBuf], explicit_config: Option<&Path>) -> i32 {
+pub fn run(roots: &[PathBuf], explicit_config: Option<&Path>, overrides: ScannerOverrides) -> i32 {
     let given = if roots.is_empty() {
         let Ok(current) = std::env::current_dir() else {
             eprintln!("veripii: the current folder cannot be opened; pass --root DIR");
@@ -67,7 +67,7 @@ pub fn run(roots: &[PathBuf], explicit_config: Option<&Path>) -> i32 {
             }
         }
     }
-    let scanner = match Scanner::new(&folders[0], explicit_config) {
+    let scanner = match Scanner::new_with_overrides(&folders[0], explicit_config, overrides) {
         Ok(scanner) => scanner,
         Err(message) => {
             eprintln!("veripii: {message}");

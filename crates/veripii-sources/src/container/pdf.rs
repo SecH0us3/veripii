@@ -21,6 +21,10 @@ use std::time::Duration;
 
 use hayro_interpret::font::{Glyph, GlyphRun};
 use hayro_interpret::hayro_cmap::{BfString, WritingMode};
+use hayro_interpret::hayro_syntax::object::{
+    Array as PdfArray, Dict as PdfDict, Name as PdfName, Object as PdfObject,
+    ObjectIdentifier as PdfObjId, Stream as PdfStream, String as PdfString,
+};
 use hayro_interpret::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use hayro_interpret::kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 use hayro_interpret::{
@@ -29,7 +33,8 @@ use hayro_interpret::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{Reason, Walker, join};
+use super::ocr::{self, OcrOutcome};
+use super::{Reason, Walker, is_ignored_entry, join};
 
 /// The first argument that turns the binary into a PDF reader.
 pub const PDF_WORKER_ARG: &str = "__pdf-worker";
@@ -50,9 +55,21 @@ const PAGE_SKIPPED: u8 = b'S';
 const PAGE_HIDDEN: u8 = b'H';
 /// Lines of an earlier version of the file: page 0 is the metadata.
 const OLD_VERSION: u8 = b'D';
+/// Embedded file attachment (`/Names /EmbeddedFiles` or `/FileAttachment` annotation).
+const ATTACHMENT: u8 = b'A';
+/// Embedded file attachment that could not be decoded or exceeded a limit.
+const ATTACHMENT_SKIPPED: u8 = b'a';
+/// Rasterized PNG image of a scanned PDF page that had no text layer.
+const PAGE_IMAGE: u8 = b'I';
 /// The current version is done; earlier ones follow.
 const VERSIONS: u8 = b'V';
 const END: u8 = b'E';
+
+const PDF_OCR_ENV: &str = "VERIPII_PDF_OCR";
+const PDF_OCR_MAX_PAGES_ENV: &str = "VERIPII_PDF_OCR_MAX_PAGES";
+const MAX_ATTACHMENTS: usize = 1_000;
+const MAX_NAME_TREE_DEPTH: usize = 16;
+const MAX_OCR_PDF_PAGES: usize = 20;
 
 /// Earlier versions of the file could not all be read; the current one was.
 const OLD_VERSIONS: Reason = "old_versions";
@@ -153,10 +170,13 @@ fn skip_to_magic(reader: &mut impl BufRead) -> bool {
 }
 
 impl Walker {
-    pub(super) fn pdf(&mut self, path: &Path, bytes: &[u8]) -> Result<(), Reason> {
+    pub(super) fn pdf(&mut self, path: &Path, bytes: &[u8], depth: usize) -> Result<(), Reason> {
         let worker = WORKER.get().ok_or("unsupported")?;
+        let max_ocr_pages = ocr::ocr_max_pdf_pages().to_string();
         let mut child = Command::new(&worker.program)
             .args(&worker.args)
+            .env(PDF_OCR_ENV, if ocr::ocr_enabled() { "1" } else { "0" })
+            .env(PDF_OCR_MAX_PAGES_ENV, &max_ocr_pages)
             .envs(worker.envs.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -190,6 +210,8 @@ impl Walker {
         });
 
         let mut versions = false;
+        let mut ocr_found_text = false;
+        let mut ocr_skips: Vec<(PathBuf, Reason)> = Vec::new();
         for mut frame in received.frames {
             match frame.tag {
                 PAGE | PAGE_SKIPPED | PAGE_HIDDEN | OLD_VERSION if frame.payload.len() >= 4 => {
@@ -205,15 +227,107 @@ impl Walker {
                         _ => join(path, &name),
                     };
                     if frame.tag == PAGE_SKIPPED {
-                        self.skip(&address, known_reason(&p[4..]));
+                        self.note_skipped(&address, known_reason(&p[4..]));
                         continue;
                     }
                     frame.payload.drain(..4);
                     self.pdf_text(address, frame.payload)?;
                 }
+                PAGE_IMAGE if frame.payload.len() >= 4 => {
+                    let page = u32::from_le_bytes([
+                        frame.payload[0],
+                        frame.payload[1],
+                        frame.payload[2],
+                        frame.payload[3],
+                    ]);
+                    let address = join(path, &format!("page-{page} (ocr)"));
+                    let page_timeout = self.next_ocr_timeout();
+                    if page_timeout.is_zero() {
+                        ocr_skips.push((address, "limit_time"));
+                        continue;
+                    }
+                    match ocr::recognize_image_with_timeout(
+                        &frame.payload[4..],
+                        self.bytes_left,
+                        page_timeout,
+                    ) {
+                        OcrOutcome::Text(text) => {
+                            ocr_found_text = true;
+                            self.pdf_text(address, text)?;
+                        }
+                        // A page that OCR inspected cleanly and found no text is not skipped.
+                        OcrOutcome::Empty => {}
+                        OcrOutcome::Unavailable => ocr_skips.push((address, "ocr_unavailable")),
+                        OcrOutcome::Failed(reason) => ocr_skips.push((address, reason)),
+                    }
+                }
                 METADATA => self.pdf_text(join(path, "metadata"), frame.payload)?,
+                ATTACHMENT if frame.payload.len() >= 4 => {
+                    let name_len = u32::from_le_bytes([
+                        frame.payload[0],
+                        frame.payload[1],
+                        frame.payload[2],
+                        frame.payload[3],
+                    ]) as usize;
+                    if frame.payload.len() < 4 + name_len {
+                        return Err("corrupt");
+                    }
+                    let raw_name =
+                        String::from_utf8_lossy(&frame.payload[4..4 + name_len]).into_owned();
+                    let name = if raw_name.trim().is_empty() {
+                        "attachment".to_string()
+                    } else {
+                        raw_name
+                    };
+                    if is_ignored_entry(&name) {
+                        continue;
+                    }
+                    if !self.take_entry(path) {
+                        continue;
+                    }
+                    let data = Zeroizing::new(frame.payload[4 + name_len..].to_vec());
+                    let inner = join(path, &name);
+                    if let Err(reason) = self.charge(data.len()) {
+                        self.skip(&inner, reason);
+                    } else {
+                        self.entry(inner, data, depth);
+                    }
+                }
+                ATTACHMENT_SKIPPED if frame.payload.len() >= 4 => {
+                    let name_len = u32::from_le_bytes([
+                        frame.payload[0],
+                        frame.payload[1],
+                        frame.payload[2],
+                        frame.payload[3],
+                    ]) as usize;
+                    if frame.payload.len() < 4 + name_len {
+                        return Err("corrupt");
+                    }
+                    let raw_name =
+                        String::from_utf8_lossy(&frame.payload[4..4 + name_len]).into_owned();
+                    let name = if raw_name.trim().is_empty() {
+                        "attachment".to_string()
+                    } else {
+                        raw_name
+                    };
+                    let reason = known_reason(&frame.payload[4 + name_len..]);
+                    self.note_skipped(&join(path, &name), reason);
+                }
                 VERSIONS => versions = true,
                 _ => return Err("corrupt"),
+            }
+        }
+        let has_hard_ocr_error = ocr_skips.iter().any(|(_, r)| {
+            matches!(
+                *r,
+                "ocr_failed" | "limit_time" | "limit_size" | "limit_entries"
+            )
+        });
+        let will_return_no_text =
+            received.end.as_deref() == Some("no_text") && !ocr_found_text && !has_hard_ocr_error;
+        if !will_return_no_text {
+            for (addr, reason) in ocr_skips {
+                self.note_skipped(&addr, reason);
             }
         }
         let old_versions = |walker: &mut Self| {
@@ -222,6 +336,7 @@ impl Walker {
         };
         match received.end {
             Some(reason) if reason.is_empty() => Ok(()),
+            Some(reason) if reason == "no_text" && (ocr_found_text || has_hard_ocr_error) => Ok(()),
             Some(reason) if versions && reason == OLD_VERSIONS => old_versions(self),
             Some(reason) => Err(known_reason(reason.as_bytes())),
             // The current version was read; only earlier ones were not.
@@ -253,6 +368,9 @@ fn known_reason(reason: &[u8]) -> Reason {
         "corrupt",
         "no_text",
         "limit_size",
+        "limit_entries",
+        "limit_depth",
+        "ocr_failed",
         "parser_panic",
         "unsupported",
     ];
@@ -363,6 +481,37 @@ fn earlier_ends(data: &[u8]) -> Vec<usize> {
     ends
 }
 
+/// Rasterizes a PDF page without a text layer to a PNG for offline OCR.
+fn rasterize_page_png<'a>(
+    page: &'a hayro_interpret::hayro_syntax::page::Page<'a>,
+    cache: &mut hayro::RenderCache<'a>,
+) -> Option<Zeroizing<Vec<u8>>> {
+    let (w, h) = page.render_dimensions();
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let scale = 2.0f32.min(2400.0 / w.max(h).max(1.0));
+    if scale <= 0.0 {
+        return None;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let pixmap = hayro::render(
+            page,
+            cache,
+            &InterpreterSettings::default(),
+            &hayro::RenderSettings::default(),
+            &hayro::PixmapSettings {
+                x_scale: scale,
+                y_scale: scale,
+                bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+            },
+        );
+        pixmap.into_png().ok().map(Zeroizing::new)
+    }))
+    .ok()
+    .flatten()
+}
+
 /// Visible and covered text of one page, or `None` when the reader panicked.
 fn read_page<'a>(
     page: &hayro_interpret::hayro_syntax::page::Page<'a>,
@@ -415,6 +564,14 @@ fn extract<W: Write>(data: Vec<u8>, writer: &mut Writer<'_, W>) -> Result<(), Re
     new_lines(&metadata, &mut seen, &state);
 
     let cache = InterpreterCache::new();
+    let ocr_on = std::env::var(PDF_OCR_ENV).as_deref() != Ok("0");
+    let max_ocr_pages: usize = std::env::var(PDF_OCR_MAX_PAGES_ENV)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(MAX_OCR_PDF_PAGES);
+    let mut render_cache: Option<hayro::RenderCache<'_>> = None;
+    let mut ocr_pages = 0usize;
+    let mut ocr_limit_reported = false;
     let mut any_text = false;
     let pages = pdf.pages();
     for (index, page) in pages.iter().enumerate() {
@@ -423,10 +580,12 @@ fn extract<W: Write>(data: Vec<u8>, writer: &mut Writer<'_, W>) -> Result<(), Re
             writer.frame(PAGE_SKIPPED, &[&number, b"parser_panic"])?;
             continue;
         };
+        let mut page_has_text = false;
         for (tag, mut text) in [(PAGE, visible), (PAGE_HIDDEN, hidden)] {
             if text.trim().is_empty() {
                 continue;
             }
+            page_has_text = true;
             any_text = true;
             new_lines(&text, &mut seen, &state);
             if !text.ends_with('\n') {
@@ -434,8 +593,34 @@ fn extract<W: Write>(data: Vec<u8>, writer: &mut Writer<'_, W>) -> Result<(), Re
             }
             writer.frame(tag, &[&number, text.as_bytes()])?;
         }
+        if !page_has_text && ocr_on {
+            if ocr_pages >= max_ocr_pages {
+                if !ocr_limit_reported {
+                    ocr_limit_reported = true;
+                    writer.frame(PAGE_SKIPPED, &[&number, b"limit_entries"])?;
+                }
+            } else {
+                match rasterize_page_png(
+                    page,
+                    render_cache.get_or_insert_with(hayro::RenderCache::new),
+                ) {
+                    Some(png_bytes) => {
+                        ocr_pages += 1;
+                        if u64::try_from(png_bytes.len() + 4).is_ok_and(|n| n <= writer.left) {
+                            writer.frame(PAGE_IMAGE, &[&number, &png_bytes])?;
+                        } else {
+                            writer.frame(PAGE_SKIPPED, &[&number, b"limit_size"])?;
+                        }
+                    }
+                    None => {
+                        writer.frame(PAGE_SKIPPED, &[&number, b"no_text"])?;
+                    }
+                }
+            }
+        }
     }
     let no_text = !any_text && !pages.is_empty();
+    extract_embedded_files(&pdf, pages, writer)?;
     drop(pdf);
 
     writer.frame(VERSIONS, &[])?;
@@ -483,6 +668,172 @@ fn earlier_versions<W: Write>(
             lines.push_str(&new_lines(&hidden, seen, state));
             if !lines.is_empty() {
                 writer.frame(OLD_VERSION, &[&number, lines.as_bytes()])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_attachment_skipped<W: Write>(
+    name: &[u8],
+    reason: &[u8],
+    writer: &mut Writer<'_, W>,
+) -> Result<(), Reason> {
+    let Ok(name_len) = u32::try_from(name.len()) else {
+        return Ok(());
+    };
+    writer.frame(ATTACHMENT_SKIPPED, &[&name_len.to_le_bytes(), name, reason])
+}
+
+fn emit_filespec<W: Write>(
+    fs: &PdfDict<'_>,
+    seen_streams: &mut HashSet<PdfObjId>,
+    count: &mut usize,
+    limit_reported: &mut bool,
+    writer: &mut Writer<'_, W>,
+) -> Result<(), Reason> {
+    if *count >= MAX_ATTACHMENTS {
+        if !*limit_reported {
+            *limit_reported = true;
+            emit_attachment_skipped(b"(attachments)", b"limit_entries", writer)?;
+        }
+        return Ok(());
+    }
+    let Some(ef) = fs.get::<PdfDict<'_>>(b"EF") else {
+        return Ok(());
+    };
+    let Some(stream) = ef
+        .get::<PdfStream<'_>>(b"UF")
+        .or_else(|| ef.get::<PdfStream<'_>>(b"F"))
+    else {
+        return Ok(());
+    };
+    if !seen_streams.insert(stream.obj_id()) {
+        return Ok(());
+    }
+    let name = fs
+        .get::<PdfString<'_>>(b"UF")
+        .or_else(|| fs.get::<PdfString<'_>>(b"F"))
+        .map(|s| decode_text_string(s.as_bytes()))
+        .unwrap_or_else(|| Zeroizing::new("attachment".to_string()));
+    let name_bytes = name.as_bytes();
+    let Ok(name_len) = u32::try_from(name_bytes.len()) else {
+        emit_attachment_skipped(b"attachment", b"limit_size", writer)?;
+        return Ok(());
+    };
+    let Ok(decoded) = stream.decoded() else {
+        emit_attachment_skipped(name_bytes, b"corrupt", writer)?;
+        return Ok(());
+    };
+    *count += 1;
+    writer.frame(
+        ATTACHMENT,
+        &[&name_len.to_le_bytes(), name_bytes, decoded.as_ref()],
+    )
+}
+
+fn walk_embedded_name_tree<W: Write>(
+    node: &PdfDict<'_>,
+    depth: usize,
+    seen_nodes: &mut HashSet<PdfObjId>,
+    seen_streams: &mut HashSet<PdfObjId>,
+    count: &mut usize,
+    limit_reported: &mut bool,
+    writer: &mut Writer<'_, W>,
+) -> Result<(), Reason> {
+    if *count >= MAX_ATTACHMENTS {
+        if !*limit_reported {
+            *limit_reported = true;
+            emit_attachment_skipped(b"(attachments)", b"limit_entries", writer)?;
+        }
+        return Ok(());
+    }
+    if depth >= MAX_NAME_TREE_DEPTH {
+        emit_attachment_skipped(b"(attachments)", b"limit_depth", writer)?;
+        return Ok(());
+    }
+    if let Some(id) = node.obj_id()
+        && !seen_nodes.insert(id)
+    {
+        return Ok(());
+    }
+    if let Some(names) = node.get::<PdfArray<'_>>(b"Names") {
+        let mut iter = names.iter::<PdfObject<'_>>();
+        while let Some(_key) = iter.next() {
+            let Some(val) = iter.next() else {
+                break;
+            };
+            if let Some(fs) = val.into_dict() {
+                emit_filespec(&fs, seen_streams, count, limit_reported, writer)?;
+            }
+        }
+    }
+    if let Some(kids) = node.get::<PdfArray<'_>>(b"Kids") {
+        for kid in kids.iter::<PdfDict<'_>>() {
+            walk_embedded_name_tree(
+                &kid,
+                depth + 1,
+                seen_nodes,
+                seen_streams,
+                count,
+                limit_reported,
+                writer,
+            )?;
+            if *count >= MAX_ATTACHMENTS {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_embedded_files<W: Write>(
+    pdf: &Pdf,
+    pages: &[hayro_interpret::hayro_syntax::page::Page<'_>],
+    writer: &mut Writer<'_, W>,
+) -> Result<(), Reason> {
+    let mut seen_nodes = HashSet::new();
+    let mut seen_streams = HashSet::new();
+    let mut count = 0usize;
+    let mut limit_reported = false;
+
+    if let Some(catalog) = pdf.xref().get::<PdfDict<'_>>(pdf.xref().root_id())
+        && let Some(names) = catalog.get::<PdfDict<'_>>(b"Names")
+        && let Some(embedded) = names.get::<PdfDict<'_>>(b"EmbeddedFiles")
+    {
+        walk_embedded_name_tree(
+            &embedded,
+            0,
+            &mut seen_nodes,
+            &mut seen_streams,
+            &mut count,
+            &mut limit_reported,
+            writer,
+        )?;
+    }
+
+    for page in pages {
+        if count >= MAX_ATTACHMENTS {
+            if !limit_reported {
+                emit_attachment_skipped(b"(attachments)", b"limit_entries", writer)?;
+            }
+            break;
+        }
+        if let Some(annots) = page.raw().get::<PdfArray<'_>>(b"Annots") {
+            for annot in annots.iter::<PdfDict<'_>>() {
+                if annot
+                    .get::<PdfName<'_>>(b"Subtype")
+                    .is_some_and(|n| n.as_ref() == b"FileAttachment")
+                    && let Some(fs) = annot.get::<PdfDict<'_>>(b"FS")
+                {
+                    emit_filespec(
+                        &fs,
+                        &mut seen_streams,
+                        &mut count,
+                        &mut limit_reported,
+                        writer,
+                    )?;
+                }
             }
         }
     }

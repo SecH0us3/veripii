@@ -41,6 +41,10 @@ impl Source for FsSource {
         "fs"
     }
 
+    fn scan_root(&self) -> Option<&Path> {
+        Some(&self.root)
+    }
+
     fn stream(
         &self,
     ) -> Result<Box<dyn Iterator<Item = Result<ScanUnit, SourceError>> + Send>, SourceError> {
@@ -549,19 +553,7 @@ pub(crate) fn is_ignored_dir_or_file(path: &Path) -> bool {
         let lower = ext.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "map"
-                | "png"
-                | "jpg"
-                | "jpeg"
-                | "gif"
-                | "webp"
-                | "ico"
-                | "woff"
-                | "woff2"
-                | "ttf"
-                | "otf"
-                | "mp4"
-                | "mp3"
+            "map" | "ico" | "woff" | "woff2" | "ttf" | "otf" | "mp3"
         ) {
             return true;
         }

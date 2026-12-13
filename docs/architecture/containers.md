@@ -15,19 +15,21 @@ flowchart TD
     BIG -->|"yes"| ART["binary.* finding for the file itself,<br/>when the format is a risky one"]
     ART --> FORMAT{"Format"}
 
-    FORMAT -->|"Zip, Gzip, Zstd, Xz, Bzip2, Tar"| ARCH["Archive entries<br/>ZIP, TAR, one compressed file,<br/>hidden ZIP data too"]
+    FORMAT -->|"Zip, SevenZ, Rar, Gzip,<br/>Zstd, Xz, Bzip2, Tar"| ARCH["Archive entries<br/>ZIP, 7z, RAR, TAR, compressed,<br/>hidden ZIP data too"]
     FORMAT -->|"Email, Mailbox, OutlookMessage"| MAIL["E-mail<br/>subject and body,<br/>attachments as entries"]
     FORMAT -->|"Zip holding OOXML<br/>or OpenDocument"| DOC["Office documents<br/>text, comments, properties,<br/>deleted and hidden text"]
     FORMAT -->|"Notebook, Har"| NB["Notebook / HAR<br/>cell sources and outputs,<br/>HTTP requests and responses"]
     FORMAT -->|"Sqlite, Parquet, PgDump"| TAB["Tables<br/>rows under column names,<br/>deleted SQLite rows too"]
     FORMAT -->|"SqliteWal, SqliteJournal"| OLD["Old SQLite pages<br/>rows, each once"]
-    FORMAT -->|"Pdf"| PDF["PDF pages<br/>in a child process"]
-    FORMAT -->|"Image"| IMG["Image metadata<br/>EXIF, IPTC, XMP, PNG chunks"]
+    FORMAT -->|"Pdf"| PDF["PDF pages and files<br/>text, EmbeddedFiles, OCR<br/>in a child process"]
+    FORMAT -->|"Image"| IMG["Image metadata and OCR<br/>EXIF, IPTC, XMP, PNG/GIF,<br/>HEIC/AVIF, offline OCR"]
+    FORMAT -->|"Video"| VID["Video metadata<br/>MP4/MOV udta, keys/ilst,<br/>ISO 6709 GPS, XMP"]
     FORMAT -->|"OtherDatabase"| UNS["Skipped: unsupported<br/>(encrypted DB, DuckDB)"]
 
     ARCH --> ENTRY["Each entry"]
     MAIL --> ENTRY
     MAIL --> TEXT
+    PDF --> ENTRY
     TAB -->|"blobs and values<br/>that are files"| ENTRY
     ENTRY -.->|"another container,<br/>nesting 3 at most"| FORMAT
     ENTRY -->|"anything else"| PLAIN
@@ -38,6 +40,7 @@ flowchart TD
     OLD --> TEXT
     PDF --> TEXT
     IMG --> TEXT
+    VID --> TEXT
 
     classDef quiet stroke:#8c959f,stroke-dasharray:4 3
     classDef child stroke:#8250df,stroke-width:2px
@@ -55,7 +58,11 @@ In a ZIP file, the bytes that no listed entry or directory record covers are sea
 
 Deleted SQLite rows are read back from free blocks, unused gaps and free pages of the database (`container/sqlite_pages.rs`). A row is kept only when its value types fit the table and its text is valid; values still in live rows are left out by comparing hashes, never copies. `-wal` and `-journal` files are read as sets of old pages without a schema.
 
-PostgreSQL custom-format dumps (`PgDump`, `container/pg_dump.rs`) unpack `BLK_DATA` blocks (none, zlib, lz4, or zstd) with column headers from `COPY ... FROM stdin`. Jupyter Notebooks (`Notebook`, `container/notebook.rs`) extract cell sources and outputs (`stream`, `text/plain`, `text/html`, `text/csv`, `application/json`, errors). HTTP Archives (`Har`, `container/har.rs`) extract request URLs, headers, query strings, cookies, and text bodies. JPEG, PNG, and WebP images (`Image`, `container/image_meta.rs`) are scanned for EXIF, IPTC (`APP13`), XMP, and text chunks (`COM`, `tEXt`, `zTXt`, `iTXt`, `eXIf`) without decoding pixels. DuckDB files (`DUCK` magic or `.duckdb`) are flagged as `OtherDatabase` (`unsupported`).
+PostgreSQL custom-format dumps (`PgDump`, `container/pg_dump.rs`) unpack `BLK_DATA` blocks (none, zlib, lz4, or zstd) with column headers from `COPY ... FROM stdin`. Jupyter Notebooks (`Notebook`, `container/notebook.rs`) extract cell sources and outputs (`stream`, `text/plain`, `text/html`, `text/csv`, `application/json`, errors). HTTP Archives (`Har`, `container/har.rs`) extract request URLs, headers, query strings, cookies, and text bodies.
+
+`SevenZ` archives (`container/sevenz.rs`) are opened in memory with `sevenz-rust2`, and `Rar` archives (RAR 1.5–4.x and RAR 5, `container/rar.rs`) with `rar-reader`; encrypted archives/entries are reported as `encrypted`.
+
+JPEG, PNG, WebP, TIFF, GIF, HEIC/HEIF, and AVIF images (`Image`, `container/image_meta.rs`) are scanned for EXIF, IPTC (`APP13` and TIFF tag), XMP, GIF extensions, ISO BMFF `iinf`/`iloc` items, and PNG text chunks (`COM`, `tEXt`, `zTXt`, `iTXt`, `eXIf`). When offline OCR is enabled (default; disable with `--no-ocr` or `scan.ocr = false`), `container/ocr.rs` also runs `tesseract` or the macOS Apple Vision helper via stdin/stdout without writing image bytes to disk. MP4, MOV, M4V, and M4A containers (`Video`, `container/video_meta.rs`) are scanned for `moov/udta`, QuickTime `keys`/`ilst`, ISO 6709 GPS coordinates, and XMP `uuid` boxes without reading `mdat` media frames. DuckDB files (`DUCK` magic or `.duckdb`) are flagged as `OtherDatabase` (`unsupported`).
 
 A parser panic inside one file is caught (`catch_unwind`) and reported as `parser_panic`; the scan goes on. Code packages (`.jar`, `.whl`, `.apk` and similar) are not opened.
 
@@ -72,8 +79,9 @@ A parser panic inside one file is caught (`catch_unwind`) and reported as `parse
 | Schema nesting (Parquet) | 64 levels | `unsupported` |
 | PDF reading time | 30 seconds per file | `limit_time` |
 | PDF reader memory (Linux) | 2 GB plus the file size | `parser_crash` |
+| OCR per image / scanned PDF page | 30 seconds, 32 MB input, max 20 scanned pages per PDF | `limit_time`, `limit_size` |
 
-Other reasons: `encrypted`, `corrupt`, `unsupported`, `parser_panic`, `binary` (a value or entry that is not text), `deleted_rows` (text of large deleted SQLite rows in overflow pages), `old_versions` (earlier versions of a PDF file not read: out of time, over the size limit or a reader failure after the current version was sent), `no_text` (PDF pages with pictures only).
+Other reasons: `encrypted`, `corrupt`, `unsupported`, `parser_panic`, `binary` (a value or entry that is not text), `ocr_unavailable` (OCR enabled with no local OCR backend available), `deleted_rows` (text of large deleted SQLite rows in overflow pages), `old_versions` (earlier versions of a PDF file not read: out of time, over the size limit or a reader failure after the current version was sent), `no_text` (PDF pages with pictures only when OCR produces no text).
 
 ## Container images
 
@@ -160,9 +168,9 @@ sequenceDiagram
     Note over C: Linux: memory limit set first (rlimit)
     C->>W: magic line "veripii-pdf-1"
     loop each page
-        C->>W: frame M (properties), P (page text),<br/>H (covered text) or S (page skipped)
+        C->>W: frame M (properties), P (page text),<br/>H (covered text), I (page PNG) or S (skipped)
     end
-    C->>W: frame V (current version done)
+    C->>W: frame A (embedded files), then V (current done)
     loop each earlier version, newest first, at most 16
         C->>W: frame D (lines not in the current version)
     end

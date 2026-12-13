@@ -65,10 +65,17 @@ fn main() -> ExitCode {
     }));
 
     let cli = Cli::parse();
+    let is_agent_hook = matches!(cli.command, Some(Commands::Hook { action: None, .. }));
+    if is_agent_hook {
+        veripii_sources::set_ocr_timeout(agent_hook::HOOK_OCR_TIMEOUT);
+        veripii_sources::set_ocr_total_budget(agent_hook::HOOK_OCR_TIMEOUT);
+        veripii_sources::set_ocr_max_pdf_pages(agent_hook::HOOK_OCR_MAX_PDF_PAGES);
+        veripii_sources::set_ocr_allow_jit_compile(false);
+    }
     #[cfg(feature = "pdf")]
     if let Some(mut worker) = veripii_sources::PdfWorker::current_exe() {
         // An agent hook must answer before its own timeout.
-        if matches!(cli.command, Some(Commands::Hook { action: None, .. })) {
+        if is_agent_hook {
             worker.timeout = agent_hook::HOOK_PDF_TIMEOUT;
         }
         veripii_sources::set_pdf_worker(worker);
@@ -111,9 +118,14 @@ fn run(cli: Cli) -> i32 {
         return 0;
     }
 
+    let overrides = scanner::ScannerOverrides {
+        no_ocr: cli.global.no_ocr,
+        no_scan_filenames: cli.global.no_scan_filenames,
+    };
+
     if let Some(Commands::Mcp { action, root }) = &cli.command {
         return match action {
-            None => mcp::run(root, cli.global.config.as_deref()),
+            None => mcp::run(root, cli.global.config.as_deref(), overrides),
             Some(McpAction::Install {
                 client,
                 scope,
@@ -131,7 +143,9 @@ fn run(cli: Cli) -> i32 {
     if let Some(Commands::Hook { action, agent }) = &cli.command {
         return match action {
             None => match agent {
-                Some(agent) => agent_hook::run((*agent).into(), cli.global.config.as_deref()),
+                Some(agent) => {
+                    agent_hook::run((*agent).into(), cli.global.config.as_deref(), overrides)
+                }
                 None => 2,
             },
             Some(HookAction::Install {
@@ -198,6 +212,8 @@ fn run_scan_with_reports(
 
     let registry = DefaultSourceRegistry::default();
     let extract_containers = file_cfg.scan.extract_containers.unwrap_or(true);
+    let ocr_enabled = !cli.global.no_ocr && file_cfg.scan.ocr.unwrap_or(true);
+    veripii_sources::set_ocr_enabled(ocr_enabled);
     let source = match resolve_source(&registry, &cli.command, extract_containers) {
         Ok(s) => s,
         Err(e) => {
@@ -284,6 +300,8 @@ fn run_scan_with_reports(
 
     let scan_commit_trailers =
         cli.global.scan_commit_trailers || file_cfg.scan.scan_commit_trailers.unwrap_or(false);
+    let scan_filenames =
+        !cli.global.no_scan_filenames && file_cfg.scan.scan_filenames.unwrap_or(true);
     let builtin_path_ignores = file_cfg.scan.builtin_path_ignores.unwrap_or(true);
     let no_path_ignores = cli.global.no_path_ignores;
     let path_ignores: Vec<PathIgnoreRule> = file_cfg
@@ -333,6 +351,7 @@ fn run_scan_with_reports(
             .max_findings_per_file
             .or(file_cfg.scan.max_findings_per_file)
             .unwrap_or(veripii_core::DEFAULT_MAX_FINDINGS_PER_FILE),
+        scan_filenames,
         ..ScanConfig::default()
     };
 
