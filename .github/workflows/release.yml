@@ -394,3 +394,56 @@ jobs:
           set -euo pipefail
           IMAGE_NAME="$(echo "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           cosign sign --yes "${IMAGE_NAME}@${IMAGE_DIGEST}"
+
+  update-package-manifests:
+    name: Update Homebrew & Scoop Manifests PR
+    needs: [validate-tag, release]
+    if: ${{ needs.validate-tag.outputs.is_prerelease != 'true' }}
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Update Homebrew and Scoop manifests
+        shell: bash
+        env:
+          VERSION_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          bash scripts/update-package-manifests.sh "${VERSION_TAG}"
+
+      - name: Open packaging pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.validate-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- Formula/veripii.rb bucket/veripii.json; then
+            echo "Package manifests are already up to date for ${VERSION_TAG}."
+            exit 0
+          fi
+          BRANCH="chore/packaging-${VERSION}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "${BRANCH}"
+          git add Formula/veripii.rb bucket/veripii.json
+          git commit -m "chore(packaging): point Homebrew and Scoop at ${VERSION_TAG}"
+          git push --force-with-lease origin "HEAD:refs/heads/${BRANCH}"
+          EXISTING="$(gh pr list --base main --head "${BRANCH}" --state open --json number --jq 'length')"
+          if [ "${EXISTING}" = "0" ]; then
+            gh pr create \
+              --base main \
+              --head "${BRANCH}" \
+              --title "chore(packaging): point Homebrew and Scoop at ${VERSION_TAG}" \
+              --body "Automated update of \`Formula/veripii.rb\` and \`bucket/veripii.json\` from the Cosign-verified \`SHA256SUMS.txt\` of release \`${VERSION_TAG}\`."
+          fi
