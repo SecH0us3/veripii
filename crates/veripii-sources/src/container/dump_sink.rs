@@ -93,6 +93,16 @@ impl<'a> DumpSink<'a> {
         Ok(())
     }
 
+    /// Ends the line of one record, even a record that wrote nothing, so that
+    /// line numbers follow record numbers.
+    pub(super) fn end_record(&mut self) -> Result<(), Reason> {
+        self.lines.push(b'\n');
+        if self.lines.len() >= CHUNK_BYTES {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
     /// Opens a stored value that is a file or compressed data of its own.
     pub(super) fn attach(&mut self, data: &[u8]) {
         self.values += 1;

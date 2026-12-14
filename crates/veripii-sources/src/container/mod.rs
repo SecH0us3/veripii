@@ -115,6 +115,10 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+    // A BSON document length can read as a short magic such as gzip's.
+    if bson::is_bson(path, head) {
+        return Some(Format::Bson);
+    }
     if CODE_PACKAGES.contains(&extension.as_str()) {
         return None;
     }
@@ -150,8 +154,6 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
         Some(Format::PgDump)
     } else if redis_rdb::is_redis_rdb(head) {
         Some(Format::RedisRdb)
-    } else if bson::is_bson(path, head) {
-        Some(Format::Bson)
     } else if head.get(8..12) == Some(b"DUCK".as_slice())
         || (matches!(extension.as_str(), "db" | "sqlite" | "sqlite3" | "duckdb")
             && head.contains(&0))

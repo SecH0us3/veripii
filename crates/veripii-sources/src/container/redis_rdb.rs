@@ -159,12 +159,17 @@ fn read_value(
                 let member = parser.string(items.sink)?;
                 items.add(&member)?;
                 if kind == 0x03 {
+                    // 253 to 255 stand for NaN and the infinities.
                     let len = parser.read_u8().ok_or(CUT)?;
                     if len < 253 {
-                        parser.read_exact(usize::from(len)).ok_or(CUT)?;
+                        let score = parser.read_exact(usize::from(len)).ok_or(CUT)?;
+                        items.add(score)?;
                     }
                 } else {
-                    parser.read_exact(8).ok_or(CUT)?;
+                    let score = parser.read_exact(8).ok_or(CUT)?;
+                    let mut raw = [0; 8];
+                    raw.copy_from_slice(score);
+                    items.add(f64::from_le_bytes(raw).to_string().as_bytes())?;
                 }
             }
         }
@@ -220,7 +225,7 @@ fn read_value(
     Ok(())
 }
 
-/// Writes the elements of one value on its line: `a b c`, or `f=v g=w` for a hash.
+/// Writes the elements of one value on its line: `a, b`, or `f=v, g=w` for a hash.
 struct Items<'a, 'w> {
     sink: &'a mut DumpSink<'w>,
     hash: bool,
@@ -231,7 +236,8 @@ impl Items<'_, '_> {
     fn add(&mut self, item: &[u8]) -> Result<(), Reason> {
         if self.count > 0 {
             let value_of_field = self.hash && self.count % 2 == 1;
-            self.sink.push(if value_of_field { b"=" } else { b" " })?;
+            // Not a lone space: card and phone rules read across one.
+            self.sink.push(if value_of_field { b"=" } else { b", " })?;
         }
         self.count += 1;
         // Compressed values are not text; anything else goes on the line.
@@ -537,7 +543,7 @@ fn decompress_lzf(input: &[u8], expected_len: usize) -> Option<Zeroizing<Vec<u8>
             }
         }
     }
-    Some(out)
+    (out.len() == expected_len).then_some(out)
 }
 
 #[cfg(test)]
@@ -599,7 +605,7 @@ mod tests {
         rdb.push(0xFF);
 
         let (text, skipped) = texts(&rdb);
-        assert_eq!(text, "user:1: name=Anna dob=123456789\n");
+        assert_eq!(text, "user:1: name=Anna, dob=123456789\n");
         assert!(skipped.is_empty(), "{skipped:?}");
     }
 
@@ -661,6 +667,15 @@ mod tests {
         assert!(text.contains("after=value"), "{text}");
         assert!(text.contains("appended"), "{text}");
         assert_eq!(skipped, ["limit_size"]);
+    }
+
+    #[test]
+    fn neighbouring_numbers_stay_apart() {
+        let mut rdb = b"REDIS0011\x02\x01k\x02".to_vec();
+        push_rdb_str(&mut rdb, "12345");
+        push_rdb_str(&mut rdb, "67890");
+        rdb.push(0xFF);
+        assert_eq!(texts(&rdb).0, "k=12345, 67890\n");
     }
 
     #[test]

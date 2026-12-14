@@ -11,10 +11,11 @@ use super::{Reason, Walker, is_container};
 
 /// Maximum nesting depth for embedded BSON documents and arrays.
 const MAX_BSON_DEPTH: usize = 64;
-/// Maximum documents emitted per file to guard against crafted floods.
+/// Longest dotted field name of a nested document.
 const MAX_NAME_BYTES: usize = 1024;
 /// Binary values up to this size are keys, hashes and the like.
 const MAX_IDENTIFIER_BYTES: usize = 64;
+/// Maximum documents emitted per file to guard against crafted floods.
 const MAX_BSON_DOCS: usize = 500_000;
 
 /// Returns `true` when `path` has a `.bson` extension and `head` begins with a
@@ -64,7 +65,7 @@ fn read_documents(bytes: &[u8], sink: &mut DumpSink<'_>) -> Option<Reason> {
         };
         let mut first = true;
         let parsed = parse_doc_body(&doc[4..doc.len() - 1], 0, "", false, &mut first, sink);
-        if let Err(reason) = sink.end_line() {
+        if let Err(reason) = sink.end_record() {
             return Some(reason);
         }
         match parsed {
@@ -382,7 +383,7 @@ fn push_kv(
     val: &[u8],
 ) -> Result<(), Reason> {
     if !*first {
-        out.push(b" ")?;
+        out.push(b", ")?;
     }
     *first = false;
     if in_array {
@@ -481,7 +482,7 @@ mod tests {
         body.extend_from_slice(&doc_of(b"\x02number\x00\x02\x00\x00\x00X\x00"));
 
         let (text, skipped) = read_back(&doc_of(&body));
-        assert_eq!(text, "dob=1985-07-09 passport.number=X\n");
+        assert_eq!(text, "dob=1985-07-09, passport.number=X\n");
         assert!(skipped.is_empty(), "{skipped:?}");
     }
 
@@ -491,7 +492,7 @@ mod tests {
         dump.extend_from_slice(&doc_of(b"\x60bad\x00"));
         dump.extend_from_slice(&bson_doc(&[("b", "two")]));
         let (text, skipped) = read_back(&dump);
-        assert_eq!(text, "a=one\nb=two\n");
+        assert_eq!(text, "a=one\n\nb=two\n");
         assert_eq!(skipped, ["corrupt"]);
     }
 
@@ -517,7 +518,10 @@ mod tests {
         body.extend_from_slice(&gz);
 
         let (text, skipped) = read_back(&doc_of(&body));
-        assert!(text.contains("balance=123.45 match=pattern-text"), "{text}");
+        assert!(
+            text.contains("balance=123.45, match=pattern-text"),
+            "{text}"
+        );
         assert!(text.contains("inside=the-attachment"), "{text}");
         assert!(skipped.is_empty(), "{skipped:?}");
     }
