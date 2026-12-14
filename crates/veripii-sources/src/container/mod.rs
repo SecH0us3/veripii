@@ -4,6 +4,7 @@
 //! (`report.zip!/data.xlsx!/Sheet1`). Every limit counts bytes actually read,
 //! archive headers are not trusted. Whatever cannot be read becomes `Skipped`.
 
+mod bson;
 mod har;
 mod image_meta;
 mod mail;
@@ -17,6 +18,7 @@ mod parquet;
 pub(crate) mod pdf;
 mod pg_dump;
 mod rar;
+mod redis_rdb;
 mod sevenz;
 mod sqlite;
 mod sqlite_pages;
@@ -88,6 +90,10 @@ enum Format {
     Har,
     /// A PostgreSQL custom-format dump (`PGDMP`).
     PgDump,
+    /// A Redis RDB snapshot (`REDIS00xx`).
+    RedisRdb,
+    /// A MongoDB BSON dump (`.bson`).
+    Bson,
     /// An image with optional EXIF/XMP/IPTC/PNG/GIF metadata (`JPEG`, `PNG`, `WebP`, `TIFF`, `GIF`, `HEIC`, `AVIF`).
     Image,
     /// A video or audio container with metadata atoms (`MP4`, `MOV`, `M4V`, `M4A`).
@@ -141,6 +147,10 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
         Some(Format::SqliteJournal)
     } else if head.starts_with(b"PGDMP") {
         Some(Format::PgDump)
+    } else if redis_rdb::is_redis_rdb(head) {
+        Some(Format::RedisRdb)
+    } else if bson::is_bson(path, head) {
+        Some(Format::Bson)
     } else if head.get(8..12) == Some(b"DUCK".as_slice())
         || (matches!(extension.as_str(), "db" | "sqlite" | "sqlite3" | "duckdb")
             && head.contains(&0))
@@ -464,6 +474,14 @@ impl Walker {
             Format::Notebook => self.notebook(path, bytes),
             Format::Har => self.har(path, bytes),
             Format::PgDump => self.pg_dump(path, bytes),
+            Format::RedisRdb => {
+                redis_rdb::read(self, path, bytes);
+                Ok(())
+            }
+            Format::Bson => {
+                bson::read(self, path, bytes);
+                Ok(())
+            }
             Format::Image => self.image_meta(path, bytes),
             Format::Video => self.video_meta(path, bytes),
         }));
