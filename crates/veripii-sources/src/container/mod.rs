@@ -20,6 +20,7 @@ mod rar;
 mod sevenz;
 mod sqlite;
 mod sqlite_pages;
+mod tfstate;
 mod video_meta;
 mod zip_hidden;
 
@@ -86,6 +87,8 @@ enum Format {
     Notebook,
     /// An HTTP Archive (`.har`).
     Har,
+    /// A Terraform state file (`.tfstate`, `.tfstate.backup`).
+    TfState,
     /// A PostgreSQL custom-format dump (`PGDMP`).
     PgDump,
     /// An image with optional EXIF/XMP/IPTC/PNG/GIF metadata (`JPEG`, `PNG`, `WebP`, `TIFF`, `GIF`, `HEIC`, `AVIF`).
@@ -150,6 +153,8 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
         Some(Format::Notebook)
     } else if is_json_object_head(&extension, "har", head) {
         Some(Format::Har)
+    } else if tfstate::is_tfstate(path, head) {
+        Some(Format::TfState)
     } else if head.starts_with(&[0xFF, 0xD8, 0xFF])
         || head.starts_with(b"\x89PNG\r\n\x1a\n")
         || (head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP")
@@ -463,6 +468,10 @@ impl Walker {
             Format::OutlookMessage => self.msg(path, bytes, depth),
             Format::Notebook => self.notebook(path, bytes),
             Format::Har => self.har(path, bytes),
+            Format::TfState => {
+                tfstate::read(self, path, bytes);
+                Ok(())
+            }
             Format::PgDump => self.pg_dump(path, bytes),
             Format::Image => self.image_meta(path, bytes),
             Format::Video => self.video_meta(path, bytes),

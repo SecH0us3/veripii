@@ -18,7 +18,7 @@ flowchart TD
     FORMAT -->|"Zip, SevenZ, Rar, Gzip,<br/>Zstd, Xz, Bzip2, Tar"| ARCH["Archive entries<br/>ZIP, 7z, RAR, TAR, compressed,<br/>hidden ZIP data too"]
     FORMAT -->|"Email, Mailbox, OutlookMessage"| MAIL["E-mail<br/>subject and body,<br/>attachments as entries"]
     FORMAT -->|"Zip holding OOXML<br/>or OpenDocument"| DOC["Office documents<br/>text, comments, properties,<br/>deleted and hidden text"]
-    FORMAT -->|"Notebook, Har"| NB["Notebook / HAR<br/>cell sources and outputs,<br/>HTTP requests and responses"]
+    FORMAT -->|"Notebook, Har, TfState"| NB["Notebook / HAR / TfState<br/>cell outputs, HTTP bodies,<br/>Terraform state resources"]
     FORMAT -->|"Sqlite, Parquet, PgDump"| TAB["Tables<br/>rows under column names,<br/>deleted SQLite rows too"]
     FORMAT -->|"SqliteWal, SqliteJournal"| OLD["Old SQLite pages<br/>rows, each once"]
     FORMAT -->|"Pdf"| PDF["PDF pages and files<br/>text, EmbeddedFiles, OCR<br/>in a child process"]
@@ -58,7 +58,7 @@ In a ZIP file, the bytes that no listed entry or directory record covers are sea
 
 Deleted SQLite rows are read back from free blocks, unused gaps and free pages of the database (`container/sqlite_pages.rs`). A row is kept only when its value types fit the table and its text is valid; values still in live rows are left out by comparing hashes, never copies. `-wal` and `-journal` files are read as sets of old pages without a schema.
 
-PostgreSQL custom-format dumps (`PgDump`, `container/pg_dump.rs`) unpack `BLK_DATA` blocks (none, zlib, lz4, or zstd) with column headers from `COPY ... FROM stdin`. Jupyter Notebooks (`Notebook`, `container/notebook.rs`) extract cell sources and outputs (`stream`, `text/plain`, `text/html`, `text/csv`, `application/json`, errors). HTTP Archives (`Har`, `container/har.rs`) extract request URLs, headers, query strings, cookies, and text bodies.
+PostgreSQL custom-format dumps (`PgDump`, `container/pg_dump.rs`) unpack `BLK_DATA` blocks (none, zlib, lz4, or zstd) with column headers from `COPY ... FROM stdin`. Jupyter Notebooks (`Notebook`, `container/notebook.rs`) extract cell sources and outputs (`stream`, `text/plain`, `text/html`, `text/csv`, `application/json`, errors). HTTP Archives (`Har`, `container/har.rs`) extract request URLs, headers, query strings, cookies, and text bodies. Terraform state files (`TfState`, `container/tfstate.rs`, `.tfstate` / `.tfstate.backup`) flatten outputs and per-resource attributes onto single `key=value` lines so multi-field PII triggers composite rules.
 
 `SevenZ` archives (`container/sevenz.rs`) are opened in memory with `sevenz-rust2`, and `Rar` archives (RAR 1.5–4.x and RAR 5, `container/rar.rs`) with `rar-reader`; encrypted archives/entries are reported as `encrypted`.
 

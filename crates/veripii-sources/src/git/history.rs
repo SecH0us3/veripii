@@ -8,6 +8,8 @@ pub struct GitHistorySource {
     pub(super) repo_path: PathBuf,
     pub(super) max_file_size_bytes: u64,
     pub(super) extract_containers: bool,
+    pub(super) include_stashes: bool,
+    pub(super) scan_authors: bool,
     pub(super) current_date: Arc<Mutex<Option<[u8; 10]>>>,
 }
 
@@ -17,6 +19,8 @@ impl GitHistorySource {
             repo_path: repo_path.into(),
             max_file_size_bytes: max_file_size_bytes.unwrap_or(DEFAULT_MAX_HISTORY_BLOB_BYTES),
             extract_containers: true,
+            include_stashes: false,
+            scan_authors: false,
             current_date: Arc::new(Mutex::new(None)),
         }
     }
@@ -24,6 +28,18 @@ impl GitHistorySource {
     /// Whether archives and office files are opened (default: yes).
     pub fn extract_containers(mut self, on: bool) -> Self {
         self.extract_containers = on;
+        self
+    }
+
+    /// Whether to also scan `refs/stash` reflog entries (default: no).
+    pub fn include_stashes(mut self, on: bool) -> Self {
+        self.include_stashes = on;
+        self
+    }
+
+    /// Whether to also scan commit author/committer names and emails (default: no).
+    pub fn scan_authors(mut self, on: bool) -> Self {
+        self.scan_authors = on;
         self
     }
 
@@ -530,6 +546,36 @@ impl Source for GitHistorySource {
             }
         }
 
+        // 1а. Опционально сканируем метаданные авторов/коммиттеров (например, перед публикацией репо)
+        if self.scan_authors {
+            let authors_raw = self.run_git(&[
+                "log",
+                "--all",
+                "--format=%H%x00%cs%x00%an <%ae>%n%cn <%ce>%x00",
+            ])?;
+            for (oid, date, meta) in parse_nul_commit_log_with_dates(&authors_raw) {
+                let trimmed = trim_ascii_whitespace(&meta);
+                if !trimmed.is_empty() {
+                    msg_units.push((
+                        date,
+                        ScanUnit::Text {
+                            location: Location {
+                                path: PathBuf::from("<commit-author>"),
+                                line: None,
+                                column: None,
+                                commit_oid: Some(oid),
+                                is_binary: false,
+                                container: None,
+                            },
+                            content: trimmed.to_vec(),
+                            added_lines: None,
+                            csv_header: None,
+                        },
+                    ));
+                }
+            }
+        }
+
         // 1б. Сканируем сообщения аннотированных тегов (включая вложенные теги)
         let tags_raw = self.run_git(&[
             "for-each-ref",
@@ -668,6 +714,84 @@ impl Source for GitHistorySource {
             if seen_oids.insert(oid.clone()) {
                 oid_to_paths.entry(oid.clone()).or_default().push(path);
                 unique_oids.push(oid);
+            }
+        }
+
+        // 2б. Опционально сканируем записи `refs/stash` (сообщения и блобы из дерева stash и untracked ^3)
+        if self.include_stashes
+            && let Ok(stash_raw) =
+                self.run_git(&["reflog", "--format=%H%x00%cs%x00%B%x00", "refs/stash"])
+        {
+            for (stash_idx, (stash_oid, date, msg)) in parse_nul_commit_log_with_dates(&stash_raw)
+                .into_iter()
+                .enumerate()
+            {
+                let stash_label = format!("stash@{{{stash_idx}}}");
+                let msg_trimmed = trim_ascii_whitespace(&msg);
+                if !msg_trimmed.is_empty() {
+                    msg_units.push((
+                        date,
+                        ScanUnit::GitMessage {
+                            location: Location {
+                                path: PathBuf::from(format!("<{stash_label}-message>")),
+                                line: None,
+                                column: None,
+                                commit_oid: Some(stash_oid.clone()),
+                                is_binary: false,
+                                container: None,
+                            },
+                            content: msg_trimmed.to_vec(),
+                        },
+                    ));
+                }
+                let mut tree_refs = vec![stash_oid.clone()];
+                let untracked_ref = format!("{stash_oid}^3");
+                if self
+                    .run_git(&["rev-parse", "--verify", "--quiet", &untracked_ref])
+                    .is_ok()
+                {
+                    tree_refs.push(untracked_ref);
+                }
+                for tree_ref in tree_refs {
+                    let Ok(tree_raw) =
+                        self.run_git(&["ls-tree", "-r", "--full-tree", "-z", &tree_ref])
+                    else {
+                        continue;
+                    };
+                    for entry in tree_raw.split(|&b| b == 0) {
+                        let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+                            continue;
+                        };
+                        let meta = String::from_utf8_lossy(&entry[..tab]);
+                        let mut parts = meta.split_whitespace();
+                        let _mode = parts.next();
+                        let obj_type = parts.next();
+                        let obj_oid = parts.next();
+                        if obj_type != Some("blob") {
+                            continue;
+                        }
+                        let Some(oid) = obj_oid.map(str::to_string) else {
+                            continue;
+                        };
+                        let rel =
+                            PathBuf::from(String::from_utf8_lossy(&entry[tab + 1..]).as_ref());
+                        if rel.as_os_str().is_empty() || is_ignored_dir_or_file(&rel) {
+                            continue;
+                        }
+                        let display_path =
+                            PathBuf::from(format!("{stash_label}/{}", rel.display()));
+                        let paths = oid_to_paths.entry(oid.clone()).or_default();
+                        if !paths.contains(&display_path) {
+                            paths.push(display_path);
+                        }
+                        if seen_oids.insert(oid.clone()) {
+                            if let Some(d) = date {
+                                oid_to_date.insert(oid.clone(), d);
+                            }
+                            unique_oids.push(oid);
+                        }
+                    }
+                }
             }
         }
 

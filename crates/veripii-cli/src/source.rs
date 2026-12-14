@@ -24,10 +24,15 @@ pub(crate) fn resolve_source(
                 head,
                 mode,
                 all_history,
+                include_stashes,
+                scan_authors,
             }) => {
                 if *all_history {
                     return Ok(Box::new(
-                        GitHistorySource::new(repo, None).extract_containers(extract_containers),
+                        GitHistorySource::new(repo, None)
+                            .extract_containers(extract_containers)
+                            .include_stashes(*include_stashes)
+                            .scan_authors(*scan_authors),
                     ));
                 }
                 let opts = SourceOptions {

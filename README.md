@@ -973,8 +973,12 @@ Options:
           Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
       --all-history
           Scan all reachable commits and blobs across full Git history
+      --include-stashes
+          Also scan `git stash` entries (requires --all-history)
       --no-ai
           Force-disable heuristic verification even if enabled in veripii.toml
+      --scan-authors
+          Also scan commit author/committer names and emails (requires --all-history)
       --warn-exit-code
           Exit with code 3 instead of 0 when WARN findings remain
       --fail-on-inline-allow
