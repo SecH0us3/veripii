@@ -10,6 +10,7 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
 use regex::bytes::{Regex, RegexSet};
 
+use crate::baseline::{Baseline, BaselineFingerprintTracker};
 use crate::category::CategoryId;
 use crate::model::{
     BaseVerdict, Finding, Location, OmittedFindings, Rule, ScanSummary, ScanUnit,
@@ -57,6 +58,8 @@ pub struct ScanConfig {
     pub max_findings_per_file: usize,
     /// Scan file and directory names for PII/PCI (default: true).
     pub scan_filenames: bool,
+    /// Optional baseline of known finding fingerprints to suppress as `IGNORED`.
+    pub baseline: Option<Arc<Baseline>>,
 }
 
 impl Default for ScanConfig {
@@ -81,6 +84,7 @@ impl Default for ScanConfig {
             effective_flags_summary: None,
             max_findings_per_file: DEFAULT_MAX_FINDINGS_PER_FILE,
             scan_filenames: true,
+            baseline: None,
         }
     }
 }
@@ -470,6 +474,8 @@ impl ScanEngine {
         let exclude_set = build_exclude_globset(&config.exclude_paths)?;
         let compiled_path_ignores = build_compiled_path_ignores(&config.path_ignores)?;
         let allowlist = PreparedAllowlist::new(&config.custom_synthetic_values);
+        let mut baseline_tracker = BaselineFingerprintTracker::default();
+        let baseline = config.baseline.as_deref();
 
         let effective_flags = config.effective_flags_summary.clone().unwrap_or_else(|| {
             format!(
@@ -563,8 +569,14 @@ impl ScanEngine {
                             for (reason, count) in fn_out.path_ignored_by_reason {
                                 summary.record_path_ignored(&reason, count);
                             }
-                            for finding in fn_out.findings {
-                                if !file_caps.admit(&fn_path, &finding) {
+                            for mut finding in fn_out.findings {
+                                let baselined = Self::apply_baseline_if_matched(
+                                    &mut finding,
+                                    baseline,
+                                    &mut baseline_tracker,
+                                    &mut summary,
+                                );
+                                if !baselined && !file_caps.admit(&fn_path, &finding) {
                                     continue;
                                 }
                                 if finding.verdict == Verdict::HardBlock {
@@ -580,7 +592,9 @@ impl ScanEngine {
                                 file_caps.add(&fn_path, rule_id, verdict, category, count);
                             }
                             for item in fn_out.uncertain {
-                                if file_caps.admit_undecided(&fn_path, &item.finding) {
+                                if baseline.is_some()
+                                    || file_caps.admit_undecided(&fn_path, &item.finding)
+                                {
                                     uncertain_buffer.push(item);
                                 }
                             }
@@ -649,8 +663,14 @@ impl ScanEngine {
                     bytes_delta: out.bytes_scanned,
                     progress_label: batch_label.clone(),
                 });
-                for finding in out.findings {
-                    if !file_caps.admit(&path, &finding) {
+                for mut finding in out.findings {
+                    let baselined = Self::apply_baseline_if_matched(
+                        &mut finding,
+                        baseline,
+                        &mut baseline_tracker,
+                        &mut summary,
+                    );
+                    if !baselined && !file_caps.admit(&path, &finding) {
                         continue;
                     }
                     if finding.verdict == Verdict::HardBlock {
@@ -666,7 +686,7 @@ impl ScanEngine {
                     file_caps.add(&path, rule_id, verdict, category, count);
                 }
                 for item in out.uncertain {
-                    if file_caps.admit_undecided(&path, &item.finding) {
+                    if baseline.is_some() || file_caps.admit_undecided(&path, &item.finding) {
                         uncertain_buffer.push(item);
                     }
                 }
@@ -681,6 +701,22 @@ impl ScanEngine {
             });
 
             for (idx, mut item) in uncertain_buffer.into_iter().enumerate() {
+                if Self::apply_baseline_if_matched(
+                    &mut item.finding,
+                    baseline,
+                    &mut baseline_tracker,
+                    &mut summary,
+                ) {
+                    summary.record_finding(&item.finding);
+                    reporter.write_finding(&item.finding)?;
+                    continue;
+                }
+                if baseline.is_some() {
+                    let path = item.finding.location.path.display().to_string();
+                    if !file_caps.admit_undecided(&path, &item.finding) {
+                        continue;
+                    }
+                }
                 summary.ai_checked += 1;
                 let file_path_str = item.finding.location.path.to_string_lossy().to_string();
                 let req = VerificationRequest {
@@ -726,6 +762,22 @@ impl ScanEngine {
             }
         } else {
             for mut item in uncertain_buffer {
+                if Self::apply_baseline_if_matched(
+                    &mut item.finding,
+                    baseline,
+                    &mut baseline_tracker,
+                    &mut summary,
+                ) {
+                    summary.record_finding(&item.finding);
+                    reporter.write_finding(&item.finding)?;
+                    continue;
+                }
+                if baseline.is_some() {
+                    let path = item.finding.location.path.display().to_string();
+                    if !file_caps.admit_undecided(&path, &item.finding) {
+                        continue;
+                    }
+                }
                 item.finding.verdict = Verdict::Warn;
                 progress.emit(ProgressEvent::FindingDetected {
                     category: item.finding.category.clone(),
@@ -744,6 +796,28 @@ impl ScanEngine {
         Ok(summary)
     }
 
+    fn apply_baseline_if_matched(
+        finding: &mut Finding,
+        baseline: Option<&Baseline>,
+        tracker: &mut BaselineFingerprintTracker,
+        summary: &mut ScanSummary,
+    ) -> bool {
+        if finding.verdict == Verdict::Ignored {
+            return false;
+        }
+        let Some(baseline) = baseline else {
+            return false;
+        };
+        let (fp, _) = tracker.fingerprint_for(finding);
+        if baseline.contains(&fp) {
+            finding.verdict = Verdict::Ignored;
+            finding.suppression_reason = Some("baseline".to_string());
+            summary.record_baseline_ignored();
+            return true;
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn scan_filename_component(
         &self,
@@ -755,7 +829,12 @@ impl ScanEngine {
         path_ignores: &[CompiledPathIgnore],
         candidate_mask: &mut [bool],
     ) -> Result<(UnitScanOutput, Option<String>), String> {
-        let mut out = UnitScanOutput::with_cap(config.max_findings_per_file);
+        let unit_cap = if config.baseline.is_some() {
+            0
+        } else {
+            config.max_findings_per_file
+        };
+        let mut out = UnitScanOutput::with_cap(unit_cap);
         out.unit_path = target_path.to_path_buf();
         let line_bytes = normalize_component_for_scan(component);
         if line_bytes.is_empty() {
@@ -864,7 +943,12 @@ impl ScanEngine {
         path_ignores: &[CompiledPathIgnore],
         candidate_mask: &mut [bool],
     ) -> Result<UnitScanOutput, String> {
-        let mut out = UnitScanOutput::with_cap(config.max_findings_per_file);
+        let unit_cap = if config.baseline.is_some() {
+            0
+        } else {
+            config.max_findings_per_file
+        };
+        let mut out = UnitScanOutput::with_cap(unit_cap);
         match unit {
             ScanUnit::BinaryArtifact {
                 location,
@@ -5361,5 +5445,218 @@ mod tests {
                 .iter()
                 .any(|f| f.rule_id == "contact.email" && f.location.line == Some(2))
         );
+    }
+
+    #[test]
+    fn baseline_suppresses_hard_block_across_line_shifts_and_catches_new_findings() {
+        let email_rule = Rule {
+            id: "contact.email".to_string(),
+            category: CategoryId::CONTACT,
+            description: "Email".to_string(),
+            prefilter_literals: vec!["@".to_string()],
+            pattern: Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap(),
+            validator_id: None,
+            context_keywords: vec![],
+            base_verdict: BaseVerdict::HardBlockIfValid,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let engine = ScanEngine::new(vec![email_rule], HashMap::new());
+        let make_unit = |content: &str| ScanUnit::Text {
+            location: Location {
+                path: PathBuf::from("src/users.txt"),
+                line: None,
+                column: None,
+                commit_oid: None,
+                is_binary: false,
+                container: None,
+            },
+            content: content.as_bytes().to_vec(),
+            added_lines: None,
+            csv_header: None,
+        };
+
+        // Initial run without baseline captures the fingerprint.
+        let mut initial_rep = VecReporter::default();
+        let initial_sum = engine
+            .run(
+                &VecSource(vec![make_unit("owner=alice@example.org\n")]),
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut initial_rep,
+                &ScanConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(initial_sum.hard_blocks, 1);
+
+        let mut tracker = BaselineFingerprintTracker::default();
+        let entries = initial_rep
+            .0
+            .iter()
+            .map(|f| {
+                let (fp, path) = tracker.fingerprint_for(f);
+                crate::baseline::BaselineEntry {
+                    fingerprint: fp,
+                    rule_id: f.rule_id.clone(),
+                    path,
+                }
+            })
+            .collect();
+        let baseline = Arc::new(Baseline::from_file(&crate::baseline::BaselineFile::new(
+            entries,
+        )));
+        let cfg = ScanConfig {
+            baseline: Some(baseline),
+            ..ScanConfig::default()
+        };
+
+        // Line shifted down by 3 lines -> still suppressed.
+        let mut shifted_rep = VecReporter::default();
+        let shifted_sum = engine
+            .run(
+                &VecSource(vec![make_unit("\n\n\nowner=alice@example.org\n")]),
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut shifted_rep,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(shifted_sum.hard_blocks, 0);
+        assert_eq!(shifted_sum.baseline_ignored, 1);
+        assert_eq!(shifted_sum.ignored, 1);
+        assert_eq!(shifted_sum.exit_code(false, false), 0);
+        assert_eq!(shifted_rep.0[0].verdict, Verdict::Ignored);
+        assert_eq!(
+            shifted_rep.0[0].suppression_reason.as_deref(),
+            Some("baseline")
+        );
+
+        // New finding added -> baselined one stays Ignored, new one triggers HardBlock.
+        let mut added_rep = VecReporter::default();
+        let added_sum = engine
+            .run(
+                &VecSource(vec![make_unit(
+                    "\n\nowner=alice@example.org\nbackup=bob@example.org\n",
+                )]),
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut added_rep,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(added_sum.baseline_ignored, 1);
+        assert_eq!(added_sum.hard_blocks, 1);
+        assert_eq!(added_sum.exit_code(false, false), 1);
+    }
+
+    #[test]
+    fn baseline_suppresses_uncertain_finding_without_calling_ai_verifier() {
+        use crate::model::{ReasonCode, VerificationDecision};
+        use crate::traits::VerifyError;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingVerifier(AtomicUsize);
+        impl Verifier for CountingVerifier {
+            fn id(&self) -> &'static str {
+                "counting"
+            }
+            fn verify(
+                &self,
+                _req: &VerificationRequest<'_>,
+            ) -> Result<VerificationDecision, VerifyError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(VerificationDecision {
+                    p_real_pii: 0.99,
+                    reason_code: ReasonCode::RealData,
+                })
+            }
+        }
+
+        let rule = Rule {
+            id: "contact.email".to_string(),
+            category: CategoryId::CONTACT,
+            description: "Email".to_string(),
+            prefilter_literals: vec!["@".to_string()],
+            pattern: Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap(),
+            validator_id: None,
+            context_keywords: vec![],
+            base_verdict: BaseVerdict::Uncertain,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let engine = ScanEngine::new(vec![rule], HashMap::new());
+        let unit = ScanUnit::Text {
+            location: Location {
+                path: PathBuf::from("notes.txt"),
+                line: None,
+                column: None,
+                commit_oid: None,
+                is_binary: false,
+                container: None,
+            },
+            content: b"contact: alice@example.org\n".to_vec(),
+            added_lines: None,
+            csv_header: None,
+        };
+
+        let mut initial_rep = VecReporter::default();
+        let _ = engine
+            .run(
+                &VecSource(vec![ScanUnit::Text {
+                    location: Location {
+                        path: PathBuf::from("notes.txt"),
+                        line: None,
+                        column: None,
+                        commit_oid: None,
+                        is_binary: false,
+                        container: None,
+                    },
+                    content: b"contact: alice@example.org\n".to_vec(),
+                    added_lines: None,
+                    csv_header: None,
+                }]),
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut initial_rep,
+                &ScanConfig::default(),
+            )
+            .unwrap();
+
+        let mut tracker = BaselineFingerprintTracker::default();
+        let (fp, path) = tracker.fingerprint_for(&initial_rep.0[0]);
+        let baseline = Arc::new(Baseline::from_file(&crate::baseline::BaselineFile::new(
+            vec![crate::baseline::BaselineEntry {
+                fingerprint: fp,
+                rule_id: "contact.email".to_string(),
+                path,
+            }],
+        )));
+
+        let verifier = CountingVerifier(AtomicUsize::new(0));
+        let cfg = ScanConfig {
+            ai_enabled: true,
+            baseline: Some(baseline),
+            ..ScanConfig::default()
+        };
+        let mut rep = VecReporter::default();
+        let sum = engine
+            .run(
+                &VecSource(vec![unit]),
+                &verifier,
+                &SilentProgressSink,
+                &mut rep,
+                &cfg,
+            )
+            .unwrap();
+
+        assert_eq!(verifier.0.load(Ordering::SeqCst), 0);
+        assert_eq!(sum.ai_checked, 0);
+        assert_eq!(sum.baseline_ignored, 1);
+        assert_eq!(sum.warns, 0);
+        assert_eq!(sum.blocks, 0);
     }
 }

@@ -47,6 +47,8 @@ struct SarifRunProperties<'a> {
     path_ignored: usize,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     path_ignored_by_reason: &'a BTreeMap<String, usize>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    baseline_ignored: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     base_image: Option<SarifBaseImage>,
     /// Findings counted but not listed: over `--max-findings-per-file`,
@@ -421,6 +423,7 @@ impl<W: Write> Reporter for SarifReporter<W> {
 
         let run_properties = if summary.commit_trailers_skipped > 0
             || summary.path_ignored > 0
+            || summary.baseline_ignored > 0
             || summary.base_image.is_some()
             || summary.omitted_findings > 0
             || omitted_results > 0
@@ -429,6 +432,7 @@ impl<W: Write> Reporter for SarifReporter<W> {
                 commit_trailers_skipped: summary.commit_trailers_skipped,
                 path_ignored: summary.path_ignored,
                 path_ignored_by_reason: &summary.path_ignored_by_reason,
+                baseline_ignored: summary.baseline_ignored,
                 base_image: summary.base_image.map(|b| SarifBaseImage {
                     layers: b.layers,
                     skipped_layers: b.skipped_layers,

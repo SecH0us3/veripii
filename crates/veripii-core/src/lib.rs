@@ -1,10 +1,16 @@
 #![forbid(unsafe_code)]
 
+pub mod baseline;
 pub mod category;
 pub mod model;
 pub mod pipeline;
 pub mod sensitive;
 pub mod traits;
+
+pub use baseline::{
+    BASELINE_VERSION, Baseline, BaselineEntry, BaselineError, BaselineFile,
+    BaselineFingerprintTracker, normalize_baseline_path,
+};
 
 pub use category::{CategoryId, CategoryMeta, CategoryRegistry, DefaultCategoryRegistry};
 pub use model::{

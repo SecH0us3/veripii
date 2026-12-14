@@ -76,6 +76,8 @@ pub struct ScanSection {
     pub scan_filenames: Option<bool>,
     /// Findings of one rule and verdict listed per file (default: 100; 0: all).
     pub max_findings_per_file: Option<usize>,
+    /// Path to baseline JSON file for suppressing known findings.
+    pub baseline: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -373,5 +375,12 @@ pattern = "abc"
         apply_config(&cfg_inh, &mut cats, &mut rules).unwrap();
         let r = rules.iter().find(|r| r.id == "custom.one").unwrap();
         assert_eq!(r.base_verdict, BaseVerdict::HardBlockIfValid);
+    }
+
+    #[test]
+    fn scan_baseline_option_parses() {
+        let raw = "[scan]\nbaseline = \".veripii-baseline.json\"\n";
+        let cfg = VeripiiConfig::from_toml_str(raw).unwrap();
+        assert_eq!(cfg.scan.baseline.as_deref(), Some(".veripii-baseline.json"));
     }
 }

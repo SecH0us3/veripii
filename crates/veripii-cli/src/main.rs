@@ -187,7 +187,9 @@ fn run_scan_with_reports(
     staged_reports: &mut [StagedReport],
     hook_state: Option<&Arc<HookState>>,
 ) -> i32 {
-    let (file_cfg, cats, all_rules) = match load_effective_rules(cli.global.config.as_deref()) {
+    let resolved_cfg_path = resolve_effective_config_path(cli.global.config.as_deref());
+    let (file_cfg, cats, all_rules) = match load_effective_rules_exact(resolved_cfg_path.as_deref())
+    {
         Ok(res) => res,
         Err(msg) => {
             eprintln!("config error: {msg}");
@@ -279,13 +281,43 @@ fn run_scan_with_reports(
     } else {
         String::new()
     };
+    let effective_baseline_path: Option<PathBuf> =
+        if cli.global.write_baseline.is_some() || cli.global.no_baseline {
+            None
+        } else if let Some(ref p) = cli.global.baseline {
+            Some(p.clone())
+        } else {
+            file_cfg
+                .scan
+                .baseline
+                .as_deref()
+                .map(|raw| resolve_config_relative_path(resolved_cfg_path.as_deref(), raw))
+        };
+    let loaded_baseline: Option<Arc<veripii_core::Baseline>> = match effective_baseline_path {
+        Some(ref path) => match veripii_core::Baseline::load(path) {
+            Ok(b) => Some(Arc::new(b)),
+            Err(err) => {
+                eprintln!("baseline error ({}): {err}", path.display());
+                return 2;
+            }
+        },
+        None => None,
+    };
+
     let only_label = if cli.global.only.is_empty() {
         "all".to_string()
     } else {
         cli.global.only.join(",")
     };
+    let baseline_label = if let Some(ref p) = cli.global.write_baseline {
+        format!(" baseline=write:{}", p.display())
+    } else if let Some(ref p) = effective_baseline_path {
+        format!(" baseline={}", p.display())
+    } else {
+        String::new()
+    };
     let effective_flags_summary = format!(
-        "format={format_label} only={only_label} ai={}{} base64={} warn_exit_code={} fail_on_inline_allow={} redacted={} config={config_label}",
+        "format={format_label} only={only_label} ai={}{} base64={} warn_exit_code={} fail_on_inline_allow={} redacted={} config={config_label}{baseline_label}",
         if ai_enabled { "on" } else { "off" },
         ai_budget_label,
         if decode_base64 { "on" } else { "off" },
@@ -346,12 +378,18 @@ fn run_scan_with_reports(
         path_ignores,
         name_email_line,
         effective_flags_summary: Some(effective_flags_summary),
-        max_findings_per_file: cli
-            .global
-            .max_findings_per_file
-            .or(file_cfg.scan.max_findings_per_file)
-            .unwrap_or(veripii_core::DEFAULT_MAX_FINDINGS_PER_FILE),
+        max_findings_per_file: if cli.global.write_baseline.is_some()
+            && cli.global.max_findings_per_file.is_none()
+        {
+            0
+        } else {
+            cli.global
+                .max_findings_per_file
+                .or(file_cfg.scan.max_findings_per_file)
+                .unwrap_or(veripii_core::DEFAULT_MAX_FINDINGS_PER_FILE)
+        },
         scan_filenames,
+        baseline: loaded_baseline,
         ..ScanConfig::default()
     };
 
@@ -392,6 +430,12 @@ fn run_scan_with_reports(
         },
     };
 
+    let collected_baseline_entries: Option<Arc<Mutex<Vec<veripii_core::BaselineEntry>>>> = cli
+        .global
+        .write_baseline
+        .as_ref()
+        .map(|_| Arc::new(Mutex::new(Vec::new())));
+
     if staged_reports.is_empty() {
         let reporter =
             match reporter_registry.create(format_label, Box::new(stdout.lock()), &reporter_opts) {
@@ -401,6 +445,15 @@ fn run_scan_with_reports(
                     return 2;
                 }
             };
+        let reporter: Box<dyn Reporter + '_> = if let Some(ref entries) = collected_baseline_entries
+        {
+            Box::new(BaselineCollectorReporter::new(
+                reporter,
+                Arc::clone(entries),
+            ))
+        } else {
+            reporter
+        };
         let mut reporter = track_hook(reporter, hook_state, &reporter_opts);
         return match engine.run(
             source.as_ref(),
@@ -409,11 +462,25 @@ fn run_scan_with_reports(
             reporter.as_mut(),
             &scan_cfg,
         ) {
-            Ok(summary) => summary.effective_exit_code(
-                warn_exit_code,
-                fail_on_inline_allow,
-                cli.global.fail_on_skipped,
-            ),
+            Ok(summary) => {
+                if let Some(ref write_path) = cli.global.write_baseline {
+                    if summary.scan_errors > 0
+                        || (cli.global.fail_on_skipped && summary.skipped > 0)
+                    {
+                        return 2;
+                    }
+                    return finalize_write_baseline(
+                        write_path,
+                        collected_baseline_entries.as_ref(),
+                        cli.global.quiet,
+                    );
+                }
+                summary.effective_exit_code(
+                    warn_exit_code,
+                    fail_on_inline_allow,
+                    cli.global.fail_on_skipped,
+                )
+            }
             Err(e) => {
                 eprintln!("scan error: {e}");
                 2
@@ -442,11 +509,13 @@ fn run_scan_with_reports(
                 .map_err(|e| format!("reporter error: {e}"))?;
             reporters.push(r);
         }
-        let mut multi = track_hook(
-            Box::new(MultiReporter::new(reporters)),
-            hook_state,
-            &reporter_opts,
-        );
+        let multi: Box<dyn Reporter + '_> = Box::new(MultiReporter::new(reporters));
+        let multi: Box<dyn Reporter + '_> = if let Some(ref entries) = collected_baseline_entries {
+            Box::new(BaselineCollectorReporter::new(multi, Arc::clone(entries)))
+        } else {
+            multi
+        };
+        let mut multi = track_hook(multi, hook_state, &reporter_opts);
         Ok(engine.run(
             source.as_ref(),
             verifier.as_ref(),
@@ -458,6 +527,20 @@ fn run_scan_with_reports(
 
     match scan_result {
         Ok(Ok(summary)) => {
+            if let Some(ref write_path) = cli.global.write_baseline {
+                if summary.scan_errors > 0 || (cli.global.fail_on_skipped && summary.skipped > 0) {
+                    return 2;
+                }
+                if let Err(msg) = commit_staged_reports(staged_reports) {
+                    eprintln!("report error: {msg}");
+                    return 2;
+                }
+                return finalize_write_baseline(
+                    write_path,
+                    collected_baseline_entries.as_ref(),
+                    cli.global.quiet,
+                );
+            }
             if let Err(msg) = commit_staged_reports(staged_reports) {
                 eprintln!("report error: {msg}");
                 return 2;
@@ -477,4 +560,34 @@ fn run_scan_with_reports(
             2
         }
     }
+}
+
+fn finalize_write_baseline(
+    write_path: &Path,
+    collected: Option<&Arc<Mutex<Vec<veripii_core::BaselineEntry>>>>,
+    quiet: bool,
+) -> i32 {
+    let entries = match collected {
+        Some(arc) => match arc.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => {
+                eprintln!("baseline error: collector lock poisoned");
+                return 2;
+            }
+        },
+        None => Vec::new(),
+    };
+    let baseline_file = veripii_core::BaselineFile::new(entries);
+    if let Err(err) = baseline_file.save(write_path) {
+        eprintln!("baseline error ({}): {err}", write_path.display());
+        return 2;
+    }
+    if !quiet {
+        eprintln!(
+            "Baseline written: {} ({} entries)",
+            write_path.display(),
+            baseline_file.entries.len()
+        );
+    }
+    0
 }

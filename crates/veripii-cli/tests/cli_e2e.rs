@@ -7343,6 +7343,346 @@ mod filename_scanning {
     }
 }
 
+#[test]
+fn baseline_write_apply_line_shift_new_finding_config_and_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let pay_file = dir.path().join("pay.txt");
+    std::fs::write(&pay_file, "card=4532015112830366\n").unwrap();
+    let baseline_path = dir.path().join(".veripii-baseline.json");
+
+    // 1. --write-baseline creates a zero-leak v1 baseline and exits 0; --unsafe-unredacted conflicts.
+    let unsafe_conflict = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--unsafe-unredacted",
+            "--write-baseline",
+            ".veripii-baseline.json",
+            "scan",
+            "fs",
+            ".",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(unsafe_conflict.status.code(), Some(2));
+
+    let write_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--write-baseline",
+            ".veripii-baseline.json",
+            "scan",
+            "fs",
+            ".",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(write_out.status.code(), Some(0), "{write_out:?}");
+    let baseline_raw = std::fs::read_to_string(&baseline_path).unwrap();
+    assert!(!baseline_raw.contains("4532015112830366"));
+    let parsed_baseline: serde_json::Value = serde_json::from_str(&baseline_raw).unwrap();
+    assert_eq!(parsed_baseline["version"], 1);
+    assert_eq!(parsed_baseline["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed_baseline["entries"][0]["rule_id"], "pci.pan");
+    assert_eq!(parsed_baseline["entries"][0]["path"], "pay.txt");
+
+    // 2. --baseline suppresses the known finding -> exit 0, human summary shows baseline_ignored=1.
+    let human_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["--baseline", ".veripii-baseline.json", "scan", "fs", "."])
+        .output()
+        .unwrap();
+    assert_eq!(human_out.status.code(), Some(0), "{human_out:?}");
+    let human_stdout = String::from_utf8_lossy(&human_out.stdout);
+    assert!(
+        human_stdout.contains("baseline_ignored=1"),
+        "{human_stdout}"
+    );
+
+    // JSON output marks the finding as Ignored with suppression_reason = "baseline".
+    let json_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--format",
+            "json",
+            "--baseline",
+            ".veripii-baseline.json",
+            "scan",
+            "fs",
+            ".",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(json_out.status.code(), Some(0), "{json_out:?}");
+    let json_val: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(json_val["summary"]["baseline_ignored"], 1);
+    assert_eq!(json_val["findings"][0]["verdict"], "Ignored");
+    assert_eq!(json_val["findings"][0]["suppression_reason"], "baseline");
+
+    // SARIF output emits suppression justification="baseline" and baselineIgnored=1.
+    let sarif_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--format",
+            "sarif",
+            "--baseline",
+            ".veripii-baseline.json",
+            "scan",
+            "fs",
+            ".",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(sarif_out.status.code(), Some(0), "{sarif_out:?}");
+    let sarif_val: serde_json::Value = serde_json::from_slice(&sarif_out.stdout).unwrap();
+    assert_eq!(sarif_val["runs"][0]["properties"]["baselineIgnored"], 1);
+    assert_eq!(
+        sarif_val["runs"][0]["results"][0]["suppressions"][0]["justification"],
+        "baseline"
+    );
+
+    // 3. Shifting the line down keeps it suppressed.
+    std::fs::write(&pay_file, "\n\n// comment\ncard=4532015112830366\n").unwrap();
+    let shifted_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["--baseline", ".veripii-baseline.json", "scan", "fs", "."])
+        .output()
+        .unwrap();
+    assert_eq!(shifted_out.status.code(), Some(0), "{shifted_out:?}");
+
+    // 4. Adding a new finding triggers exit 1 while keeping the baselined one suppressed.
+    let other_file = dir.path().join("other.txt");
+    std::fs::write(&other_file, "backup=4532015112830366\n").unwrap();
+    let new_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--format",
+            "json",
+            "--baseline",
+            ".veripii-baseline.json",
+            "scan",
+            "fs",
+            ".",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(new_out.status.code(), Some(1), "{new_out:?}");
+    let new_json: serde_json::Value = serde_json::from_slice(&new_out.stdout).unwrap();
+    assert_eq!(new_json["summary"]["baseline_ignored"], 1);
+    assert_eq!(new_json["summary"]["hard_blocks"], 1);
+
+    // 5. veripii.toml scan.baseline auto-loads, --no-baseline disables it, --write-baseline refreshes it,
+    // and config check validates it.
+    let cfg_path = dir.path().join("veripii.toml");
+    std::fs::write(&cfg_path, "[scan]\nbaseline = \".veripii-baseline.json\"\n").unwrap();
+
+    let refresh_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--write-baseline",
+            ".veripii-baseline.json",
+            "scan",
+            "fs",
+            ".",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(refresh_out.status.code(), Some(0), "{refresh_out:?}");
+    let refreshed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&baseline_path).unwrap()).unwrap();
+    assert_eq!(refreshed["entries"].as_array().unwrap().len(), 2);
+
+    std::fs::remove_file(&other_file).unwrap();
+    let write_again = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--write-baseline",
+            ".veripii-baseline.json",
+            "scan",
+            "fs",
+            ".",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(write_again.status.code(), Some(0));
+
+    let cfg_check = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["config", "check"])
+        .output()
+        .unwrap();
+    assert_eq!(cfg_check.status.code(), Some(0), "{cfg_check:?}");
+
+    let auto_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["scan", "fs", "."])
+        .output()
+        .unwrap();
+    assert_eq!(auto_out.status.code(), Some(0), "{auto_out:?}");
+
+    let no_base_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["--no-baseline", "scan", "fs", "."])
+        .output()
+        .unwrap();
+    assert_eq!(no_base_out.status.code(), Some(1), "{no_base_out:?}");
+
+    // 6. Missing or corrupt baseline fails with exit 2 (both in scan and config check).
+    let missing_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["--baseline", "does-not-exist.json", "scan", "fs", "."])
+        .output()
+        .unwrap();
+    assert_eq!(missing_out.status.code(), Some(2));
+
+    let corrupt_path = dir.path().join("corrupt.json");
+    std::fs::write(&corrupt_path, r#"{"version": 99, "entries": []}"#).unwrap();
+    let corrupt_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["--baseline", "corrupt.json", "scan", "fs", "."])
+        .output()
+        .unwrap();
+    assert_eq!(corrupt_out.status.code(), Some(2));
+
+    std::fs::write(&cfg_path, "[scan]\nbaseline = \"corrupt.json\"\n").unwrap();
+    let bad_cfg_check = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["config", "check"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_cfg_check.status.code(), Some(2));
+
+    std::fs::write(&cfg_path, "[scan]\nbaseline = \"does-not-exist.json\"\n").unwrap();
+    let missing_cfg_check = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["config", "check"])
+        .output()
+        .unwrap();
+    assert_eq!(missing_cfg_check.status.code(), Some(2));
+
+    // 7. --baseline and --write-baseline conflict -> exit 2.
+    let conflict_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--baseline",
+            ".veripii-baseline.json",
+            "--write-baseline",
+            "out.json",
+            "scan",
+            "fs",
+            ".",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(conflict_out.status.code(), Some(2));
+}
+
+#[test]
+fn baseline_handles_over_100_findings_and_cross_source_git() {
+    // 1. >100 HardBlock findings and >100 Warn findings in single files.
+    let dir = tempfile::tempdir().unwrap();
+    let mut pan_lines = String::new();
+    let mut email_lines = String::new();
+    for i in 0..120 {
+        pan_lines.push_str(&format!("row_{i}=4532015112830366\n"));
+        email_lines.push_str(&format!("user_{i}=person{i}@acme-corp.io\n"));
+    }
+    std::fs::write(dir.path().join("pans.txt"), pan_lines).unwrap();
+    std::fs::write(dir.path().join("emails.txt"), email_lines).unwrap();
+
+    let write_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--write-baseline",
+            ".veripii-baseline.json",
+            "scan",
+            "fs",
+            ".",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(write_out.status.code(), Some(0), "{write_out:?}");
+
+    let apply_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--format",
+            "json",
+            "--warn-exit-code",
+            "--baseline",
+            ".veripii-baseline.json",
+            "scan",
+            "fs",
+            ".",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(apply_out.status.code(), Some(0), "{apply_out:?}");
+    let apply_json: serde_json::Value = serde_json::from_slice(&apply_out.stdout).unwrap();
+    assert_eq!(apply_json["summary"]["hard_blocks"], 0);
+    assert_eq!(apply_json["summary"]["warns"], 0);
+    assert_eq!(apply_json["summary"]["baseline_ignored"], 240);
+    assert!(apply_json["summary"].get("omitted_findings").is_none());
+
+    // 2. Cross-source compatibility: baseline written via `scan fs .` suppresses `scan git`.
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init"]);
+    git(&["config", "user.name", "Test User"]);
+    git(&["config", "user.email", "test@example.com"]);
+    std::fs::write(repo.path().join("README.md"), "# init\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-m", "initial"]);
+    let base_oid = git(&["rev-parse", "HEAD"]);
+
+    std::fs::write(repo.path().join("leak.txt"), "card=4532015112830366\n").unwrap();
+    let fs_write = veripii_cmd()
+        .current_dir(repo.path())
+        .args([
+            "--write-baseline",
+            ".veripii-baseline.json",
+            "scan",
+            "fs",
+            ".",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(fs_write.status.code(), Some(0), "{fs_write:?}");
+
+    git(&["add", "leak.txt"]);
+    git(&["commit", "-m", "add leak"]);
+
+    let git_out = veripii_cmd()
+        .current_dir(repo.path())
+        .args([
+            "--format",
+            "json",
+            "--baseline",
+            ".veripii-baseline.json",
+            "scan",
+            "git",
+            "--mode",
+            "commits",
+            "--base",
+            &base_oid,
+            "--head",
+            "HEAD",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(git_out.status.code(), Some(0), "{git_out:?}");
+    let git_json: serde_json::Value = serde_json::from_slice(&git_out.stdout).unwrap();
+    assert_eq!(git_json["summary"]["hard_blocks"], 0);
+    assert_eq!(git_json["summary"]["baseline_ignored"], 1);
+}
+
 #[cfg(feature = "net")]
 #[path = "../../veripii-net/tests/support/mock.rs"]
 mod registry_mock;

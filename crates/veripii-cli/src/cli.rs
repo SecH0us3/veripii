@@ -130,6 +130,18 @@ pub(crate) struct GlobalOpts {
     /// Disable PII/PCI scanning of file and directory names
     #[arg(long, global = true)]
     pub(crate) no_scan_filenames: bool,
+
+    /// Path to a baseline JSON file to suppress known findings (overrides scan.baseline in veripii.toml)
+    #[arg(long, value_name = "PATH", global = true, conflicts_with_all = ["write_baseline", "no_baseline"])]
+    pub(crate) baseline: Option<PathBuf>,
+
+    /// Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
+    #[arg(long, value_name = "PATH", global = true, conflicts_with_all = ["baseline", "unsafe_unredacted"])]
+    pub(crate) write_baseline: Option<PathBuf>,
+
+    /// Ignore scan.baseline configured in veripii.toml for this run
+    #[arg(long, global = true, conflicts_with = "baseline")]
+    pub(crate) no_baseline: bool,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]

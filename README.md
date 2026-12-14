@@ -708,6 +708,7 @@ max_findings_per_file = 100  # findings of one rule listed per file; 0 lists all
 warn_exit_code = false
 fail_on_inline_allow = false
 exclude_paths = ["tests/fixtures/**", "docs/*.md"]
+# baseline = ".veripii-baseline.json"
 
 [allowlist]
 synthetic_values = ["4111-1111-1111-1111"]
@@ -762,6 +763,22 @@ let card = "4111111111111111";
 * `rule_id` is optional: omitting it suppresses any rule on that line; specifying it scopes suppression to that rule only.
 * `reason="..."` is optional, truncated to 64 bytes, and automatically scanned/redacted if it accidentally contains PII/PCI.
 * Pass `--fail-on-inline-allow` in CI to fail with exit code `1` whenever any `veripii:allow` is present.
+
+### Baseline File (`--baseline`)
+
+When adopting `veripii` on an existing repository, generate a zero-leak baseline of current findings and fail CI only on new leaks:
+
+```bash
+# 1. Record existing active findings (stores only deterministic fingerprints, rule IDs, and paths — never raw PII)
+veripii --write-baseline .veripii-baseline.json scan fs .
+
+# 2. Suppress baselined findings on subsequent runs (even if lines shift)
+veripii --baseline .veripii-baseline.json scan fs .
+```
+
+* You can also configure `baseline = ".veripii-baseline.json"` under `[scan]` in `veripii.toml` (validated by `veripii config check`, and ignored when `--no-baseline` or `--write-baseline` is passed).
+* Matched findings are reported as `IGNORED` with `suppression_reason = "baseline"` and counted in `baseline_ignored`.
+* `veripii hook` and `veripii mcp` intentionally ignore `scan.baseline` so baselined PII/PCI is never exposed to AI coding agents.
 
 ## Output Formats
 
@@ -855,6 +872,12 @@ Options:
           Disable offline OCR on images and scanned PDF pages
       --no-scan-filenames
           Disable PII/PCI scanning of file and directory names
+      --baseline <PATH>
+          Path to a baseline JSON file to suppress known findings (overrides scan.baseline in veripii.toml)
+      --write-baseline <PATH>
+          Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
+      --no-baseline
+          Ignore scan.baseline configured in veripii.toml for this run
   -h, --help
           Print help
   -V, --version
@@ -944,6 +967,12 @@ Options:
           Disable offline OCR on images and scanned PDF pages
       --no-scan-filenames
           Disable PII/PCI scanning of file and directory names
+      --baseline <PATH>
+          Path to a baseline JSON file to suppress known findings (overrides scan.baseline in veripii.toml)
+      --write-baseline <PATH>
+          Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
+      --no-baseline
+          Ignore scan.baseline configured in veripii.toml for this run
   -h, --help
           Print help
 ```
@@ -1021,6 +1050,12 @@ Options:
           Disable offline OCR on images and scanned PDF pages
       --no-scan-filenames
           Disable PII/PCI scanning of file and directory names
+      --baseline <PATH>
+          Path to a baseline JSON file to suppress known findings (overrides scan.baseline in veripii.toml)
+      --write-baseline <PATH>
+          Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
+      --no-baseline
+          Ignore scan.baseline configured in veripii.toml for this run
   -h, --help
           Print help
 ```
@@ -1093,6 +1128,12 @@ Options:
           Disable offline OCR on images and scanned PDF pages
       --no-scan-filenames
           Disable PII/PCI scanning of file and directory names
+      --baseline <PATH>
+          Path to a baseline JSON file to suppress known findings (overrides scan.baseline in veripii.toml)
+      --write-baseline <PATH>
+          Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
+      --no-baseline
+          Ignore scan.baseline configured in veripii.toml for this run
   -h, --help
           Print help
 ```
@@ -1165,6 +1206,12 @@ Options:
           Disable offline OCR on images and scanned PDF pages
       --no-scan-filenames
           Disable PII/PCI scanning of file and directory names
+      --baseline <PATH>
+          Path to a baseline JSON file to suppress known findings (overrides scan.baseline in veripii.toml)
+      --write-baseline <PATH>
+          Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
+      --no-baseline
+          Ignore scan.baseline configured in veripii.toml for this run
   -h, --help
           Print help
 ```
@@ -1238,6 +1285,12 @@ Options:
           Disable offline OCR on images and scanned PDF pages
       --no-scan-filenames
           Disable PII/PCI scanning of file and directory names
+      --baseline <PATH>
+          Path to a baseline JSON file to suppress known findings (overrides scan.baseline in veripii.toml)
+      --write-baseline <PATH>
+          Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
+      --no-baseline
+          Ignore scan.baseline configured in veripii.toml for this run
   -h, --help
           Print help
 ```
@@ -1307,6 +1360,12 @@ Options:
           Disable offline OCR on images and scanned PDF pages
       --no-scan-filenames
           Disable PII/PCI scanning of file and directory names
+      --baseline <PATH>
+          Path to a baseline JSON file to suppress known findings (overrides scan.baseline in veripii.toml)
+      --write-baseline <PATH>
+          Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
+      --no-baseline
+          Ignore scan.baseline configured in veripii.toml for this run
   -h, --help
           Print help
 ```
@@ -1377,6 +1436,12 @@ Options:
           Disable offline OCR on images and scanned PDF pages
       --no-scan-filenames
           Disable PII/PCI scanning of file and directory names
+      --baseline <PATH>
+          Path to a baseline JSON file to suppress known findings (overrides scan.baseline in veripii.toml)
+      --write-baseline <PATH>
+          Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
+      --no-baseline
+          Ignore scan.baseline configured in veripii.toml for this run
   -h, --help
           Print help
 ```
@@ -1448,6 +1513,12 @@ Options:
           Disable offline OCR on images and scanned PDF pages
       --no-scan-filenames
           Disable PII/PCI scanning of file and directory names
+      --baseline <PATH>
+          Path to a baseline JSON file to suppress known findings (overrides scan.baseline in veripii.toml)
+      --write-baseline <PATH>
+          Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
+      --no-baseline
+          Ignore scan.baseline configured in veripii.toml for this run
   -h, --help
           Print help
 ```
@@ -1517,6 +1588,12 @@ Options:
           Disable offline OCR on images and scanned PDF pages
       --no-scan-filenames
           Disable PII/PCI scanning of file and directory names
+      --baseline <PATH>
+          Path to a baseline JSON file to suppress known findings (overrides scan.baseline in veripii.toml)
+      --write-baseline <PATH>
+          Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
+      --no-baseline
+          Ignore scan.baseline configured in veripii.toml for this run
   -h, --help
           Print help
 ```
@@ -1586,6 +1663,12 @@ Options:
           Disable offline OCR on images and scanned PDF pages
       --no-scan-filenames
           Disable PII/PCI scanning of file and directory names
+      --baseline <PATH>
+          Path to a baseline JSON file to suppress known findings (overrides scan.baseline in veripii.toml)
+      --write-baseline <PATH>
+          Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
+      --no-baseline
+          Ignore scan.baseline configured in veripii.toml for this run
   -h, --help
           Print help
 ```
@@ -1657,6 +1740,12 @@ Options:
           Disable offline OCR on images and scanned PDF pages
       --no-scan-filenames
           Disable PII/PCI scanning of file and directory names
+      --baseline <PATH>
+          Path to a baseline JSON file to suppress known findings (overrides scan.baseline in veripii.toml)
+      --write-baseline <PATH>
+          Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
+      --no-baseline
+          Ignore scan.baseline configured in veripii.toml for this run
   -h, --help
           Print help
 ```

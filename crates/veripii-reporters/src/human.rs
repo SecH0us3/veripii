@@ -195,6 +195,11 @@ impl<W: Write> Reporter for HumanReporter<W> {
         } else {
             String::new()
         };
+        let baseline_note = if summary.baseline_ignored > 0 {
+            format!(" baseline_ignored={}", summary.baseline_ignored)
+        } else {
+            String::new()
+        };
 
         let (_, omitted) = crate::omitted_lines(summary);
         if !omitted.is_empty() {
@@ -218,7 +223,7 @@ impl<W: Write> Reporter for HumanReporter<W> {
         }
         writeln!(
             self.writer,
-            "Summary: units={} bytes={} hard_block={} block={} warn={} ai_checked={} ai_confirmed={} suppressed_ai={} ignored={} inline_allow={}{}{}{}{}{} duration={}ms",
+            "Summary: units={} bytes={} hard_block={} block={} warn={} ai_checked={} ai_confirmed={} suppressed_ai={} ignored={} inline_allow={}{}{}{}{}{}{} duration={}ms",
             summary.units_scanned,
             summary.bytes_scanned,
             summary.hard_blocks,
@@ -232,6 +237,7 @@ impl<W: Write> Reporter for HumanReporter<W> {
             skipped_note,
             trailers_note,
             path_ignored_note,
+            baseline_note,
             errors_note,
             budget_note,
             summary.duration_ms
