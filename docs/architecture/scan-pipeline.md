@@ -66,7 +66,7 @@ Progress (`ProgressEvent`) goes to stderr all along: units scanned, findings by 
 flowchart TD
     LINE["One line of a unit"] --> PRE{"Keyword prefilter<br/>(Aho-Corasick)<br/>any rule worth running?"}
     PRE -->|"no"| NONE["Nothing to do"]
-    LINE -.->|"--decode-base64"| DECODE["Base64 tokens decoded once,<br/>the decoded text goes<br/>through the same checks"]
+    LINE -.->|"always on / --decode-base64"| DECODE["Decoded tokens go through<br/>the same checks:<br/>JWT payloads, URL/form query<br/>(%XX, %25XX, +), JSON \\uXXXX,<br/>and opt-in Base64"]
     PRE -->|"yes"| REGEX["Regular expressions<br/>of the candidate rules only"]
     REGEX --> VALID["Validator<br/>Luhn, IBAN, national ID checksums,<br/>known test values"]
     VALID --> CONTEXT["Context words<br/>on the line, in the CSV header,<br/>on the line before"]
