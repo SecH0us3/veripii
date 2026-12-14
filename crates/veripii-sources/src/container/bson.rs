@@ -6,9 +6,8 @@
 
 use std::path::Path;
 
-use zeroize::Zeroizing;
-
-use super::{CHUNK_BYTES, Walker, join};
+use super::dump_sink::DumpSink;
+use super::{Reason, Walker};
 
 /// Maximum nesting depth for embedded BSON documents and arrays.
 const MAX_BSON_DEPTH: usize = 64;
@@ -43,100 +42,84 @@ fn is_valid_bson_type(t: u8) -> bool {
 }
 
 pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8]) {
+    let mut sink = DumpSink::new(walker, path, "documents", bytes.len());
+    let problem = read_documents(bytes, &mut sink);
+    sink.finish(problem);
+}
+
+/// Reads every document it can and returns why something was left out.
+fn read_documents(bytes: &[u8], sink: &mut DumpSink<'_>) -> Option<Reason> {
+    let mut problem = None;
     let mut pos = 0usize;
-    let mut lines = Zeroizing::new(Vec::<u8>::new());
-    let mut chunk_idx = 0usize;
     let mut docs_read = 0usize;
-    let mut had_corrupt = false;
-
-    while pos < bytes.len() && docs_read < MAX_BSON_DOCS {
-        let Some(len_bytes) = bytes.get(pos..pos + 4) else {
-            had_corrupt = true;
-            break;
+    while pos < bytes.len() {
+        if docs_read == MAX_BSON_DOCS {
+            return Some("limit_entries");
+        }
+        let Some(doc) = document_at(bytes, pos) else {
+            return Some("corrupt");
         };
-        let doc_len = i32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]);
-        if doc_len < 5 {
-            had_corrupt = true;
-            break;
+        let mut first = true;
+        let parsed = parse_doc_body(&doc[4..doc.len() - 1], 0, "", false, &mut first, sink);
+        sink.end_line();
+        match parsed {
+            Ok(()) => {}
+            // The length is intact, so the next document can still be read.
+            Err(reason @ ("corrupt" | "limit_depth")) => problem = Some(reason),
+            Err(reason) => return Some(reason),
         }
-        let doc_len = doc_len as usize;
-        let Some(doc_end) = pos.checked_add(doc_len) else {
-            had_corrupt = true;
-            break;
-        };
-        let Some(doc) = bytes.get(pos..doc_end) else {
-            had_corrupt = true;
-            break;
-        };
-        if doc[doc.len() - 1] != 0 {
-            had_corrupt = true;
-            break;
-        }
-
-        let line_start = lines.len();
-        if !parse_doc_body(&doc[4..doc.len() - 1], 0, &mut lines) {
-            had_corrupt = true;
-            lines.truncate(line_start);
-            break;
-        }
-        if lines.len() > line_start {
-            lines.push(b'\n');
-        }
-
-        pos = doc_end;
+        pos += doc.len();
         docs_read += 1;
-
-        if lines.len() >= CHUNK_BYTES && !flush_chunk(walker, path, &mut lines, &mut chunk_idx) {
-            return;
-        }
     }
-
-    if !lines.is_empty() {
-        let _ = flush_chunk(walker, path, &mut lines, &mut chunk_idx);
-    }
-    if had_corrupt && docs_read == 0 {
-        walker.skip(path, "corrupt");
-    }
+    problem
 }
 
-fn flush_chunk(
-    walker: &mut Walker,
-    path: &Path,
-    lines: &mut Zeroizing<Vec<u8>>,
-    chunk_idx: &mut usize,
-) -> bool {
-    if lines.is_empty() {
-        return true;
-    }
-    if let Err(reason) = walker.charge(lines.len()) {
-        walker.skip(path, reason);
-        lines.clear();
-        return false;
-    }
-    let name = if *chunk_idx == 0 {
-        "documents".to_string()
+/// The document or array that starts at `pos`: its declared length, ending in NUL.
+fn document_at(bytes: &[u8], pos: usize) -> Option<&[u8]> {
+    let len = bytes.get(pos..pos.checked_add(4)?)?;
+    let len = usize::try_from(i32::from_le_bytes([len[0], len[1], len[2], len[3]])).ok()?;
+    let doc = bytes.get(pos..pos.checked_add(len)?)?;
+    (len >= 5 && doc[len - 1] == 0).then_some(doc)
+}
+
+/// `1985-07-09` for a BSON UTC datetime in milliseconds (proleptic Gregorian).
+fn date_of(millis: i64) -> String {
+    let days = millis.div_euclid(86_400_000) + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted + 2) / 5 + 1;
+    let month = if shifted < 10 {
+        shifted + 3
     } else {
-        format!("documents-{}", *chunk_idx + 1)
+        shifted - 9
     };
-    *chunk_idx += 1;
-    let addr = join(path, &name);
-    let text = String::from_utf8_lossy(lines).into_owned();
-    lines.clear();
-    walker.rows(addr, text, None, 1);
-    true
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
-fn parse_doc_body(body: &[u8], depth: usize, out: &mut Vec<u8>) -> bool {
+/// `parent` is the dotted name of the enclosing field. Elements of an array
+/// take the array's name, so `dob: [date]` reads as `dob=…`.
+fn parse_doc_body(
+    body: &[u8],
+    depth: usize,
+    parent: &str,
+    in_array: bool,
+    first: &mut bool,
+    out: &mut DumpSink<'_>,
+) -> Result<(), Reason> {
     if depth > MAX_BSON_DEPTH {
-        return false;
+        return Err("limit_depth");
     }
     let mut pos = 0usize;
-    let mut first = true;
     while pos < body.len() {
         let elem_type = body[pos];
         pos += 1;
         let Some(nul_rel) = body[pos..].iter().position(|&b| b == 0) else {
-            return false;
+            return Err("corrupt");
         };
         let key = &body[pos..pos + nul_rel];
         pos += nul_rel + 1;
@@ -145,64 +128,56 @@ fn parse_doc_body(body: &[u8], depth: usize, out: &mut Vec<u8>) -> bool {
             // Double (8 bytes)
             0x01 => {
                 let Some(b) = body.get(pos..pos + 8) else {
-                    return false;
+                    return Err("corrupt");
                 };
                 pos += 8;
                 let v = f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-                push_kv(out, &mut first, key, v.to_string().as_bytes());
+                push_kv(out, first, parent, in_array, key, v.to_string().as_bytes())?;
             }
             // UTF-8 String (0x02), JS Code (0x0D), Symbol (0x0E)
             0x02 | 0x0D | 0x0E => {
                 let Some(s) = read_bson_string(body, &mut pos) else {
-                    return false;
+                    return Err("corrupt");
                 };
-                push_kv(out, &mut first, key, s);
+                push_kv(out, first, parent, in_array, key, s)?;
             }
             // Embedded Document (0x03) or Array (0x04)
             0x03 | 0x04 => {
-                let Some(len_b) = body.get(pos..pos + 4) else {
-                    return false;
+                let sub = document_at(body, pos).ok_or("corrupt")?;
+                let name = if in_array {
+                    parent.to_string()
+                } else if parent.is_empty() {
+                    String::from_utf8_lossy(key).into_owned()
+                } else {
+                    format!("{parent}.{}", String::from_utf8_lossy(key))
                 };
-                let sub_len = i32::from_le_bytes([len_b[0], len_b[1], len_b[2], len_b[3]]);
-                if sub_len < 5 {
-                    return false;
-                }
-                let sub_len = sub_len as usize;
-                let Some(sub_end) = pos.checked_add(sub_len) else {
-                    return false;
-                };
-                let Some(sub) = body.get(pos..sub_end) else {
-                    return false;
-                };
-                if sub[sub.len() - 1] != 0 {
-                    return false;
-                }
-                if !first {
-                    out.push(b' ');
-                }
-                first = false;
-                if !parse_doc_body(&sub[4..sub.len() - 1], depth + 1, out) {
-                    return false;
-                }
-                pos = sub_end;
+                parse_doc_body(
+                    &sub[4..sub.len() - 1],
+                    depth + 1,
+                    &name,
+                    elem_type == 0x04,
+                    first,
+                    out,
+                )?;
+                pos += sub.len();
             }
             // Binary (int32 len + 1 subtype byte + len bytes)
             0x05 => {
                 let Some(len_b) = body.get(pos..pos + 4) else {
-                    return false;
+                    return Err("corrupt");
                 };
                 let bin_len = i32::from_le_bytes([len_b[0], len_b[1], len_b[2], len_b[3]]);
                 if bin_len < 0 {
-                    return false;
+                    return Err("corrupt");
                 }
                 let Some(end) = pos
                     .checked_add(5)
                     .and_then(|p| p.checked_add(bin_len as usize))
                 else {
-                    return false;
+                    return Err("corrupt");
                 };
                 if end > body.len() {
-                    return false;
+                    return Err("corrupt");
                 }
                 pos = end;
             }
@@ -211,33 +186,44 @@ fn parse_doc_body(body: &[u8], depth: usize, out: &mut Vec<u8>) -> bool {
             // ObjectId (12 bytes)
             0x07 => {
                 let Some(end) = pos.checked_add(12) else {
-                    return false;
+                    return Err("corrupt");
                 };
                 if end > body.len() {
-                    return false;
+                    return Err("corrupt");
                 }
                 pos = end;
             }
             // Boolean (1 byte)
             0x08 => {
                 let Some(&b) = body.get(pos) else {
-                    return false;
+                    return Err("corrupt");
                 };
                 pos += 1;
                 push_kv(
                     out,
-                    &mut first,
+                    first,
+                    parent,
+                    in_array,
                     key,
                     if b != 0 { b"true" } else { b"false" },
-                );
+                )?;
             }
-            // UTC DateTime (8 bytes) / Timestamp (8 bytes)
-            0x09 | 0x11 => {
+            // UTC datetime: how a date of birth is usually stored
+            0x09 => {
+                let Some(b) = body.get(pos..pos + 8) else {
+                    return Err("corrupt");
+                };
+                pos += 8;
+                let v = i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                push_kv(out, first, parent, in_array, key, date_of(v).as_bytes())?;
+            }
+            // Timestamp (8 bytes, internal to MongoDB)
+            0x11 => {
                 let Some(end) = pos.checked_add(8) else {
-                    return false;
+                    return Err("corrupt");
                 };
                 if end > body.len() {
-                    return false;
+                    return Err("corrupt");
                 }
                 pos = end;
             }
@@ -245,7 +231,7 @@ fn parse_doc_body(body: &[u8], depth: usize, out: &mut Vec<u8>) -> bool {
             0x0B => {
                 for _ in 0..2 {
                     let Some(rel) = body[pos..].iter().position(|&b| b == 0) else {
-                        return false;
+                        return Err("corrupt");
                     };
                     pos += rel + 1;
                 }
@@ -253,65 +239,65 @@ fn parse_doc_body(body: &[u8], depth: usize, out: &mut Vec<u8>) -> bool {
             // DBPointer (string + 12 bytes)
             0x0C => {
                 if read_bson_string(body, &mut pos).is_none() {
-                    return false;
+                    return Err("corrupt");
                 }
                 let Some(end) = pos.checked_add(12) else {
-                    return false;
+                    return Err("corrupt");
                 };
                 if end > body.len() {
-                    return false;
+                    return Err("corrupt");
                 }
                 pos = end;
             }
             // JS Code with Scope (int32 total_len)
             0x0F => {
                 let Some(len_b) = body.get(pos..pos + 4) else {
-                    return false;
+                    return Err("corrupt");
                 };
                 let total_len = i32::from_le_bytes([len_b[0], len_b[1], len_b[2], len_b[3]]);
                 if total_len < 5 {
-                    return false;
+                    return Err("corrupt");
                 }
                 let Some(end) = pos.checked_add(total_len as usize) else {
-                    return false;
+                    return Err("corrupt");
                 };
                 if end > body.len() {
-                    return false;
+                    return Err("corrupt");
                 }
                 pos = end;
             }
             // Int32 (4 bytes)
             0x10 => {
                 let Some(b) = body.get(pos..pos + 4) else {
-                    return false;
+                    return Err("corrupt");
                 };
                 pos += 4;
                 let v = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                push_kv(out, &mut first, key, v.to_string().as_bytes());
+                push_kv(out, first, parent, in_array, key, v.to_string().as_bytes())?;
             }
             // Int64 (8 bytes)
             0x12 => {
                 let Some(b) = body.get(pos..pos + 8) else {
-                    return false;
+                    return Err("corrupt");
                 };
                 pos += 8;
                 let v = i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-                push_kv(out, &mut first, key, v.to_string().as_bytes());
+                push_kv(out, first, parent, in_array, key, v.to_string().as_bytes())?;
             }
             // Decimal128 (16 bytes)
             0x13 => {
                 let Some(end) = pos.checked_add(16) else {
-                    return false;
+                    return Err("corrupt");
                 };
                 if end > body.len() {
-                    return false;
+                    return Err("corrupt");
                 }
                 pos = end;
             }
-            _ => return false,
+            _ => return Err("corrupt"),
         }
     }
-    true
+    Ok(())
 }
 
 fn read_bson_string<'a>(body: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
@@ -331,24 +317,29 @@ fn read_bson_string<'a>(body: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     Some(&slice[..slice.len() - 1])
 }
 
-fn push_kv(out: &mut Vec<u8>, first: &mut bool, key: &[u8], val: &[u8]) {
+fn push_kv(
+    out: &mut DumpSink<'_>,
+    first: &mut bool,
+    parent: &str,
+    in_array: bool,
+    key: &[u8],
+    val: &[u8],
+) -> Result<(), Reason> {
     if !*first {
-        out.push(b' ');
+        out.push(b" ")?;
     }
     *first = false;
-    append_sanitized(out, key);
-    out.push(b'=');
-    append_sanitized(out, val);
-}
-
-fn append_sanitized(out: &mut Vec<u8>, raw: &[u8]) {
-    for &b in raw {
-        if b == b'\n' || b == b'\r' || b == 0 {
-            out.push(b' ');
-        } else {
-            out.push(b);
+    if in_array {
+        out.push(parent.as_bytes())?;
+    } else {
+        if !parent.is_empty() {
+            out.push(parent.as_bytes())?;
+            out.push(b".")?;
         }
+        out.push(key)?;
     }
+    out.push(b"=")?;
+    out.push(val)
 }
 
 #[cfg(test)]
@@ -400,6 +391,52 @@ mod tests {
         assert!(first_line.contains("email=ivan.petrov@nordic-corp.io"));
         assert!(first_line.contains("phone=+491701234567"));
         assert!(combined.contains("name=Anna Smirnova"));
+    }
+
+    fn doc_of(body: &[u8]) -> Vec<u8> {
+        let mut doc = ((body.len() + 5) as i32).to_le_bytes().to_vec();
+        doc.extend_from_slice(body);
+        doc.push(0);
+        doc
+    }
+
+    fn read_back(dump: &[u8]) -> (String, Vec<String>) {
+        let mut text = String::new();
+        let mut skipped = Vec::new();
+        for unit in crate::container::expand(Path::new("users.bson"), None, dump) {
+            match &unit {
+                veripii_core::ScanUnit::Text { content, .. } => {
+                    text.push_str(&String::from_utf8_lossy(content));
+                }
+                veripii_core::ScanUnit::Skipped { reason, .. } => skipped.push(reason.clone()),
+                _ => {}
+            }
+        }
+        (text, skipped)
+    }
+
+    #[test]
+    fn keeps_parent_names_and_dates() {
+        let mut date = b"\x090\x00".to_vec();
+        date.extend_from_slice(&489_715_200_000_i64.to_le_bytes());
+        let mut body = b"\x04dob\x00".to_vec();
+        body.extend_from_slice(&doc_of(&date));
+        body.extend_from_slice(b"\x03passport\x00");
+        body.extend_from_slice(&doc_of(b"\x02number\x00\x02\x00\x00\x00X\x00"));
+
+        let (text, skipped) = read_back(&doc_of(&body));
+        assert_eq!(text, "dob=1985-07-09 passport.number=X\n");
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn reads_past_a_bad_document_and_reports_it() {
+        let mut dump = bson_doc(&[("a", "one")]);
+        dump.extend_from_slice(&doc_of(b"\x60bad\x00"));
+        dump.extend_from_slice(&bson_doc(&[("b", "two")]));
+        let (text, skipped) = read_back(&dump);
+        assert_eq!(text, "a=one\nb=two\n");
+        assert_eq!(skipped, ["corrupt"]);
     }
 
     #[test]

@@ -12,8 +12,13 @@ const HDF5_MAGIC: &[u8] = b"\x89HDF\r\n\x1a\n";
 const RAR4_MAGIC: &[u8] = b"Rar!\x1A\x07\x00";
 const RAR5_MAGIC: &[u8] = b"Rar!\x1A\x07\x01\x00";
 
-fn is_redis_rdb_head(head: &[u8]) -> bool {
-    head.len() >= 9 && head.starts_with(b"REDIS") && head[5..9].iter().all(|b| b.is_ascii_digit())
+/// `REDIS`, four version digits, then an opcode or a value type: a text file
+/// that happens to start with `REDIS2024` is not a snapshot.
+pub(crate) fn is_redis_rdb_head(head: &[u8]) -> bool {
+    head.len() > 9
+        && head.starts_with(b"REDIS")
+        && head[5..9].iter().all(|b| b.is_ascii_digit())
+        && matches!(head[9], 0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x15 | 0xF4..=0xFF)
 }
 
 pub fn detect_dangerous_binary(path: &Path, head: &[u8]) -> Option<BinaryKind> {
@@ -29,7 +34,7 @@ pub fn detect_dangerous_binary(path: &Path, head: &[u8]) -> Option<BinaryKind> {
     if head.get(8..12) == Some(DUCKDB_MAGIC)
         || is_redis_rdb_head(head)
         || head.starts_with(ARROW_MAGIC)
-        || head.starts_with(FEATHER_V1_MAGIC)
+        || (head.starts_with(FEATHER_V1_MAGIC) && head.contains(&0))
         || head.starts_with(HDF5_MAGIC)
     {
         return Some(BinaryKind::DatabaseBackup);
@@ -348,7 +353,7 @@ mod tests {
             Some(BinaryKind::DatabaseBackup)
         );
         assert_eq!(
-            detect_dangerous_binary(Path::new("frame.feather"), b"FEA1rest"),
+            detect_dangerous_binary(Path::new("frame.feather"), b"FEA1\0\0\0\0"),
             Some(BinaryKind::DatabaseBackup)
         );
         assert_eq!(
@@ -367,6 +372,9 @@ mod tests {
             detect_dangerous_binary(Path::new("00002.sst"), b"\x00\x01rocksdb\x00"),
             Some(BinaryKind::DatabaseBackup)
         );
+        for text in [b"FEA1: follow up".as_slice(), b"REDIS2024 notes"] {
+            assert_eq!(detect_dangerous_binary(Path::new("notes.txt"), text), None);
+        }
         // Plain-text files with these extensions should not trigger binary detection.
         assert_eq!(
             detect_dangerous_binary(Path::new("notes.pkl"), b"plain text notes\n"),

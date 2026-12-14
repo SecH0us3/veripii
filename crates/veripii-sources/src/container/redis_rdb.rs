@@ -1,24 +1,25 @@
 //! Pure-Rust, zero-dependency Redis RDB (`REDIS00xx`) reader.
 //!
-//! Walks standard RDB opcodes (strings, lists, sets, sorted sets, hashes, and
-//! LZF-compressed strings) and falls back to bounded printable UTF-8 extraction
-//! for compact encodings (ziplist/listpack/stream) so PII stored in Redis
-//! snapshots is surfaced without writing anything to disk.
+//! Walks the RDB opcodes and decodes strings (LZF too), lists, sets, sorted
+//! sets and hashes, including their compact forms (listpack, ziplist,
+//! quicklist, intset). From the first value it cannot decode (streams, modules,
+//! newer types) it takes the printable runs of the rest and reports the file as
+//! `unsupported`; a damaged or cut file is reported as `corrupt`.
 
 use std::path::Path;
 
 use zeroize::Zeroizing;
 
-use super::{CHUNK_BYTES, Walker, join};
+use super::dump_sink::DumpSink;
+use super::{Reason, Walker};
 
 /// Maximum decompressed size for a single LZF-compressed RDB string (16 MiB).
 const MAX_LZF_STRING_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum number of elements read from a single collection value to prevent DoS.
-const MAX_COLLECTION_ITEMS: usize = 100_000;
 
-/// Returns `true` when `head` begins with a valid Redis RDB magic (`REDIS` + 4 ASCII digits).
+/// Returns `true` for a Redis RDB magic (`REDIS` + 4 digits) followed by an
+/// opcode or value type, so that a text file that starts this way stays text.
 pub(super) fn is_redis_rdb(head: &[u8]) -> bool {
-    head.len() >= 9 && head.starts_with(b"REDIS") && head[5..9].iter().all(|b| b.is_ascii_digit())
+    crate::binary::is_redis_rdb_head(head)
 }
 
 pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8]) {
@@ -26,264 +27,327 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8]) {
         walker.skip(path, "corrupt");
         return;
     }
-
     let mut parser = RdbParser { bytes, pos: 9 };
-    let mut lines = Zeroizing::new(Vec::<u8>::new());
-    let mut chunk_idx = 0usize;
-    let mut emitted_any = false;
-    let mut hit_unknown_opcode = false;
+    let mut sink = DumpSink::new(walker, path, "entries", bytes.len());
+    let problem = match read_records(&mut parser, &mut sink) {
+        Ok(()) => None,
+        Err(Stop::Unsupported(start)) => Some(
+            push_printable_runs(&bytes[start..], &mut sink)
+                .err()
+                .unwrap_or("unsupported"),
+        ),
+        Err(Stop::Failed(reason)) => Some(reason),
+    };
+    sink.finish(problem);
+}
 
-    while parser.pos < bytes.len() {
-        let Some(opcode) = parser.read_u8() else {
-            break;
-        };
+enum Stop {
+    /// A record this reader does not decode, starting at this offset.
+    Unsupported(usize),
+    Failed(Reason),
+}
+
+impl From<Reason> for Stop {
+    fn from(reason: Reason) -> Self {
+        Stop::Failed(reason)
+    }
+}
+
+fn read_records(parser: &mut RdbParser<'_>, sink: &mut DumpSink<'_>) -> Result<(), Stop> {
+    const CUT: Stop = Stop::Failed("corrupt");
+    loop {
+        let start = parser.pos;
+        let opcode = parser.read_u8().ok_or(CUT)?;
         match opcode {
-            // EOF (followed by optional 8-byte CRC64 checksum)
-            0xFF => break,
-            // AUX metadata field: key string, value string
+            // EOF (followed by an optional 8-byte checksum)
+            0xFF => return Ok(()),
+            // AUX: key, value
             0xFA => {
-                let Some(_k) = parser.read_string(walker.bytes_left) else {
-                    hit_unknown_opcode = true;
-                    break;
-                };
-                let Some(_v) = parser.read_string(walker.bytes_left) else {
-                    hit_unknown_opcode = true;
-                    break;
-                };
+                parser.string(sink)?;
+                parser.string(sink)?;
             }
             // SELECTDB
             0xFE => {
-                if parser.read_length().is_none() {
-                    hit_unknown_opcode = true;
-                    break;
-                }
+                parser.read_length().ok_or(CUT)?;
             }
-            // RESIZEDB: db_hash_table_size, expires_hash_table_size
+            // RESIZEDB
             0xFB => {
-                if parser.read_length().is_none() || parser.read_length().is_none() {
-                    hit_unknown_opcode = true;
-                    break;
+                parser.read_length().ok_or(CUT)?;
+                parser.read_length().ok_or(CUT)?;
+            }
+            // SLOT_INFO
+            0xF4 => {
+                for _ in 0..3 {
+                    parser.read_length().ok_or(CUT)?;
                 }
             }
-            // EXPIRETIME (seconds, 4 bytes)
+            // FUNCTION2: library source
+            0xF5 => {
+                let code = parser.string(sink)?;
+                sink.push(&code)?;
+                sink.end_line();
+            }
+            // IDLE (LRU) and FREQ (LFU), written before a key
+            0xF8 => {
+                parser.read_length().ok_or(CUT)?;
+            }
+            0xF9 => {
+                parser.read_u8().ok_or(CUT)?;
+            }
+            // EXPIRETIME, EXPIRETIME_MS
             0xFD => {
-                if !parser.skip_bytes(4) {
-                    break;
-                }
+                parser.read_exact(4).ok_or(CUT)?;
             }
-            // EXPIRETIME_MS (milliseconds, 8 bytes)
             0xFC => {
-                if !parser.skip_bytes(8) {
-                    break;
-                }
+                parser.read_exact(8).ok_or(CUT)?;
             }
-            // String value: key, value
-            0x00 => {
-                let (Some(key), Some(val)) = (
-                    parser.read_string(walker.bytes_left),
-                    parser.read_string(walker.bytes_left),
-                ) else {
-                    hit_unknown_opcode = true;
-                    break;
-                };
-                append_sanitized(&mut lines, &key);
-                lines.push(b'=');
-                append_sanitized(&mut lines, &val);
-                lines.push(b'\n');
-            }
-            // List (0x01) or Set (0x02): key, len, elements...
-            0x01 | 0x02 => {
-                let (Some(key), Some(count)) = (
-                    parser.read_string(walker.bytes_left),
-                    parser.read_length_plain(),
-                ) else {
-                    hit_unknown_opcode = true;
-                    break;
-                };
-                append_sanitized(&mut lines, &key);
-                lines.push(b'=');
-                let mut ok = true;
-                for i in 0..count.min(MAX_COLLECTION_ITEMS) {
-                    let Some(item) = parser.read_string(walker.bytes_left) else {
-                        ok = false;
-                        break;
-                    };
-                    if i > 0 {
-                        lines.push(b' ');
-                    }
-                    append_sanitized(&mut lines, &item);
-                }
-                lines.push(b'\n');
-                if !ok || count > MAX_COLLECTION_ITEMS {
-                    hit_unknown_opcode = true;
-                    break;
-                }
-            }
-            // Sorted Set (0x03: string score, 0x05: 8-byte double score)
-            0x03 | 0x05 => {
-                let (Some(key), Some(count)) = (
-                    parser.read_string(walker.bytes_left),
-                    parser.read_length_plain(),
-                ) else {
-                    hit_unknown_opcode = true;
-                    break;
-                };
-                append_sanitized(&mut lines, &key);
-                lines.push(b'=');
-                let mut ok = true;
-                for i in 0..count.min(MAX_COLLECTION_ITEMS) {
-                    let Some(member) = parser.read_string(walker.bytes_left) else {
-                        ok = false;
-                        break;
-                    };
-                    if opcode == 0x03 {
-                        let Some(score_len) = parser.read_u8() else {
-                            ok = false;
-                            break;
-                        };
-                        if score_len < 253 && !parser.skip_bytes(usize::from(score_len)) {
-                            ok = false;
-                            break;
-                        }
-                    } else if !parser.skip_bytes(8) {
-                        ok = false;
-                        break;
-                    }
-                    if i > 0 {
-                        lines.push(b' ');
-                    }
-                    append_sanitized(&mut lines, &member);
-                }
-                lines.push(b'\n');
-                if !ok || count > MAX_COLLECTION_ITEMS {
-                    hit_unknown_opcode = true;
-                    break;
-                }
-            }
-            // Hash (0x04): key, len, (field, value)...
-            0x04 => {
-                let (Some(key), Some(count)) = (
-                    parser.read_string(walker.bytes_left),
-                    parser.read_length_plain(),
-                ) else {
-                    hit_unknown_opcode = true;
-                    break;
-                };
-                append_sanitized(&mut lines, &key);
-                lines.extend_from_slice(b": ");
-                let mut ok = true;
-                for i in 0..count.min(MAX_COLLECTION_ITEMS) {
-                    let (Some(field), Some(val)) = (
-                        parser.read_string(walker.bytes_left),
-                        parser.read_string(walker.bytes_left),
-                    ) else {
-                        ok = false;
-                        break;
-                    };
-                    if i > 0 {
-                        lines.push(b' ');
-                    }
-                    append_sanitized(&mut lines, &field);
-                    lines.push(b'=');
-                    append_sanitized(&mut lines, &val);
-                }
-                lines.push(b'\n');
-                if !ok || count > MAX_COLLECTION_ITEMS {
-                    hit_unknown_opcode = true;
-                    break;
-                }
-            }
-            // Compact/newer RDB encodings (ziplist, listpack, quicklist, stream, module, etc.):
-            // fall back to bounded printable UTF-8 extraction on the remaining bytes.
-            _ => {
-                hit_unknown_opcode = true;
-                break;
-            }
+            kind => read_value(parser, sink, kind, start)?,
         }
-
-        if lines.len() >= CHUNK_BYTES
-            && !flush_chunk(walker, path, &mut lines, &mut chunk_idx, &mut emitted_any)
-        {
-            return;
-        }
-    }
-
-    if hit_unknown_opcode && parser.pos < bytes.len() {
-        let start = parser.pos.saturating_sub(1);
-        extract_printable_runs(&bytes[start..], &mut lines, CHUNK_BYTES);
-    }
-
-    if !lines.is_empty() {
-        let _ = flush_chunk(walker, path, &mut lines, &mut chunk_idx, &mut emitted_any);
     }
 }
 
-fn flush_chunk(
-    walker: &mut Walker,
-    path: &Path,
-    lines: &mut Zeroizing<Vec<u8>>,
-    chunk_idx: &mut usize,
-    emitted_any: &mut bool,
-) -> bool {
-    if lines.is_empty() {
-        return true;
+fn read_value(
+    parser: &mut RdbParser<'_>,
+    sink: &mut DumpSink<'_>,
+    kind: u8,
+    start: usize,
+) -> Result<(), Stop> {
+    const CUT: Stop = Stop::Failed("corrupt");
+    if !matches!(kind, 0x00..=0x05 | 0x0A..=0x0E | 0x10..=0x12 | 0x14) {
+        return Err(Stop::Unsupported(start));
     }
-    if let Err(reason) = walker.charge(lines.len()) {
-        walker.skip(path, reason);
-        lines.clear();
-        return false;
-    }
-    let name = if *chunk_idx == 0 {
-        "entries".to_string()
-    } else {
-        format!("entries-{}", *chunk_idx + 1)
+    let key = parser.string(sink)?;
+    sink.push(&key)?;
+    let hash = matches!(kind, 0x04 | 0x0D | 0x10);
+    sink.push(if hash { b": " } else { b"=" })?;
+    let mut items = Items {
+        sink,
+        hash,
+        count: 0,
     };
-    *chunk_idx += 1;
-    let addr = join(path, &name);
-    let text = String::from_utf8_lossy(lines).into_owned();
-    lines.clear();
-    walker.rows(addr, text, None, 1);
-    *emitted_any = true;
-    true
+    match kind {
+        // string
+        0x00 => {
+            let value = parser.string(items.sink)?;
+            items.add(&value)?;
+        }
+        // list, set
+        0x01 | 0x02 => {
+            for _ in 0..parser.read_length_plain().ok_or(CUT)? {
+                let item = parser.string(items.sink)?;
+                items.add(&item)?;
+            }
+        }
+        // sorted set with a text or a binary score
+        0x03 | 0x05 => {
+            for _ in 0..parser.read_length_plain().ok_or(CUT)? {
+                let member = parser.string(items.sink)?;
+                items.add(&member)?;
+                if kind == 0x03 {
+                    let len = parser.read_u8().ok_or(CUT)?;
+                    if len < 253 {
+                        parser.read_exact(usize::from(len)).ok_or(CUT)?;
+                    }
+                } else {
+                    parser.read_exact(8).ok_or(CUT)?;
+                }
+            }
+        }
+        // hash
+        0x04 => {
+            for _ in 0..parser.read_length_plain().ok_or(CUT)? {
+                let field = parser.string(items.sink)?;
+                items.add(&field)?;
+                let value = parser.string(items.sink)?;
+                items.add(&value)?;
+            }
+        }
+        // list or set as one blob
+        0x0A => {
+            let blob = parser.string(items.sink)?;
+            ziplist(&blob, &mut items)?;
+        }
+        0x0B => {
+            let blob = parser.string(items.sink)?;
+            intset(&blob, &mut items)?;
+        }
+        // sorted set and hash as ziplist
+        0x0C | 0x0D => {
+            let blob = parser.string(items.sink)?;
+            ziplist(&blob, &mut items)?;
+        }
+        // quicklist of ziplists
+        0x0E => {
+            for _ in 0..parser.read_length_plain().ok_or(CUT)? {
+                let blob = parser.string(items.sink)?;
+                ziplist(&blob, &mut items)?;
+            }
+        }
+        // hash, sorted set, set as listpack
+        0x10 | 0x11 | 0x14 => {
+            let blob = parser.string(items.sink)?;
+            listpack(&blob, &mut items)?;
+        }
+        // quicklist of listpacks and plain nodes
+        _ => {
+            for _ in 0..parser.read_length_plain().ok_or(CUT)? {
+                let container = parser.read_length_plain().ok_or(CUT)?;
+                let blob = parser.string(items.sink)?;
+                if container == 1 {
+                    items.add(&blob)?;
+                } else {
+                    listpack(&blob, &mut items)?;
+                }
+            }
+        }
+    }
+    items.sink.end_line();
+    Ok(())
 }
 
-fn append_sanitized(out: &mut Vec<u8>, raw: &[u8]) {
-    for &b in raw {
-        if b == b'\n' || b == b'\r' || b == 0 {
-            out.push(b' ');
-        } else {
-            out.push(b);
+/// Writes the elements of one value on its line: `a b c`, or `f=v g=w` for a hash.
+struct Items<'a, 'w> {
+    sink: &'a mut DumpSink<'w>,
+    hash: bool,
+    count: usize,
+}
+
+impl Items<'_, '_> {
+    fn add(&mut self, item: &[u8]) -> Result<(), Reason> {
+        if self.count > 0 {
+            let value_of_field = self.hash && self.count % 2 == 1;
+            self.sink.push(if value_of_field { b"=" } else { b" " })?;
+        }
+        self.count += 1;
+        self.sink.push(item)
+    }
+}
+
+fn le_int(bytes: &[u8]) -> i64 {
+    let negative = bytes.last().is_some_and(|b| b & 0x80 != 0);
+    let mut full = [if negative { 0xFF } else { 0 }; 8];
+    full[..bytes.len()].copy_from_slice(bytes);
+    i64::from_le_bytes(full)
+}
+
+fn listpack(blob: &[u8], items: &mut Items<'_, '_>) -> Result<(), Reason> {
+    let mut at = RdbParser {
+        bytes: blob,
+        pos: 6,
+    };
+    loop {
+        let start = at.pos;
+        let first = at.read_u8().ok_or("corrupt")?;
+        let mut take = |len: usize| at.read_exact(len).ok_or("corrupt");
+        match first {
+            0xFF => return Ok(()),
+            0x00..=0x7F => items.add(first.to_string().as_bytes())?,
+            0x80..=0xBF => items.add(take(usize::from(first & 0x3F))?)?,
+            0xC0..=0xDF => {
+                let low = take(1)?[0];
+                let raw = (i64::from(first & 0x1F) << 8) | i64::from(low);
+                let value = if raw >= 4096 { raw - 8192 } else { raw };
+                items.add(value.to_string().as_bytes())?;
+            }
+            0xE0..=0xEF => {
+                let low = take(1)?[0];
+                let len = (usize::from(first & 0x0F) << 8) | usize::from(low);
+                items.add(take(len)?)?;
+            }
+            0xF0 => {
+                let len = take(4)?;
+                let len = u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize;
+                items.add(take(len)?)?;
+            }
+            0xF1..=0xF4 => {
+                let width = match first {
+                    0xF1 => 2,
+                    0xF2 => 3,
+                    0xF3 => 4,
+                    _ => 8,
+                };
+                items.add(le_int(take(width)?).to_string().as_bytes())?;
+            }
+            _ => return Err("corrupt"),
+        }
+        // Each entry ends with its own length, to walk the list backwards.
+        let back = match at.pos - start {
+            0..=127 => 1,
+            128..=16_383 => 2,
+            16_384..=2_097_151 => 3,
+            2_097_152..=268_435_455 => 4,
+            _ => 5,
+        };
+        at.read_exact(back).ok_or("corrupt")?;
+    }
+}
+
+fn ziplist(blob: &[u8], items: &mut Items<'_, '_>) -> Result<(), Reason> {
+    let mut at = RdbParser {
+        bytes: blob,
+        pos: 10,
+    };
+    loop {
+        let previous = at.read_u8().ok_or("corrupt")?;
+        if previous == 0xFF {
+            return Ok(());
+        }
+        if previous == 0xFE {
+            at.read_exact(4).ok_or("corrupt")?;
+        }
+        let first = at.read_u8().ok_or("corrupt")?;
+        let mut take = |len: usize| at.read_exact(len).ok_or("corrupt");
+        match first {
+            0x00..=0x3F => items.add(take(usize::from(first))?)?,
+            0x40..=0x7F => {
+                let low = take(1)?[0];
+                let len = (usize::from(first & 0x3F) << 8) | usize::from(low);
+                items.add(take(len)?)?;
+            }
+            0x80 => {
+                let len = take(4)?;
+                let len = u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize;
+                items.add(take(len)?)?;
+            }
+            0xC0 | 0xD0 | 0xE0 | 0xF0 | 0xFE => {
+                let width = match first {
+                    0xC0 => 2,
+                    0xD0 => 4,
+                    0xE0 => 8,
+                    0xF0 => 3,
+                    _ => 1,
+                };
+                items.add(le_int(take(width)?).to_string().as_bytes())?;
+            }
+            0xF1..=0xFD => items.add(((first & 0x0F) - 1).to_string().as_bytes())?,
+            _ => return Err("corrupt"),
         }
     }
 }
 
-/// Extracts printable ASCII/UTF-8 runs (length >= 4) from opaque RDB encodings
-/// such as listpack/ziplist/stream payloads.
-fn extract_printable_runs(data: &[u8], out: &mut Vec<u8>, max_out: usize) {
-    let mut run_start: Option<usize> = None;
-    for (idx, &b) in data.iter().enumerate() {
-        let printable = (0x20..=0x7E).contains(&b) || b >= 0x80;
-        if printable {
-            if run_start.is_none() {
-                run_start = Some(idx);
-            }
-        } else if let Some(start) = run_start.take()
-            && idx - start >= 4
-        {
-            if out.len() + (idx - start) + 1 > max_out {
-                return;
-            }
-            out.extend_from_slice(&data[start..idx]);
-            out.push(b'\n');
+fn intset(blob: &[u8], items: &mut Items<'_, '_>) -> Result<(), Reason> {
+    let width = match blob.get(..4) {
+        Some([2, 0, 0, 0]) => 2,
+        Some([4, 0, 0, 0]) => 4,
+        Some([8, 0, 0, 0]) => 8,
+        _ => return Err("corrupt"),
+    };
+    let values = blob.get(8..).ok_or("corrupt")?;
+    for value in values.chunks_exact(width) {
+        items.add(le_int(value).to_string().as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Printable runs (4 bytes or more) of data this reader does not decode.
+fn push_printable_runs(data: &[u8], sink: &mut DumpSink<'_>) -> Result<(), Reason> {
+    for run in data.split(|&b| b < 0x20 || b == 0x7F) {
+        if run.len() >= 4 {
+            sink.push(run)?;
+            sink.end_line();
         }
     }
-    if let Some(start) = run_start
-        && data.len() - start >= 4
-        && out.len() + (data.len() - start) < max_out
-    {
-        out.extend_from_slice(&data[start..]);
-        out.push(b'\n');
-    }
+    Ok(())
 }
 
 enum RdbLength {
@@ -310,8 +374,9 @@ impl<'a> RdbParser<'a> {
         Some(slice)
     }
 
-    fn skip_bytes(&mut self, len: usize) -> bool {
-        self.read_exact(len).is_some()
+    fn string(&mut self, sink: &DumpSink<'_>) -> Result<Zeroizing<Vec<u8>>, Stop> {
+        self.read_string(sink.bytes_left())
+            .ok_or(Stop::Failed("corrupt"))
     }
 
     fn read_length(&mut self) -> Option<RdbLength> {
@@ -448,6 +513,97 @@ mod tests {
         assert!(is_redis_rdb(b"REDIS0009\xfe\x00"));
         assert!(!is_redis_rdb(b"REDISabcd"));
         assert!(!is_redis_rdb(b"REDIS00"));
+    }
+
+    fn texts(rdb: &[u8]) -> (String, Vec<String>) {
+        let mut text = String::new();
+        let mut skipped = Vec::new();
+        for unit in crate::container::expand(Path::new("dump.rdb"), None, rdb) {
+            match &unit {
+                veripii_core::ScanUnit::Text { content, .. } => {
+                    text.push_str(&String::from_utf8_lossy(content));
+                }
+                veripii_core::ScanUnit::Skipped { reason, .. } => skipped.push(reason.clone()),
+                _ => {}
+            }
+        }
+        (text, skipped)
+    }
+
+    fn listpack_of(entries: &[&[u8]]) -> Vec<u8> {
+        let mut blob = vec![0; 6];
+        for entry in entries {
+            blob.extend_from_slice(entry);
+            blob.push(entry.len() as u8);
+        }
+        blob.push(0xFF);
+        blob
+    }
+
+    #[test]
+    fn decodes_compact_values_after_lfu_and_lru_opcodes() {
+        let blob = listpack_of(&[
+            b"\x84name",
+            b"\x84Anna",
+            b"\x83dob",
+            b"\xF3\x15\xCD\x5B\x07",
+        ]);
+        let mut rdb = b"REDIS0011\xfe\x00\xf9\x05\xf8\x01\x10".to_vec();
+        push_rdb_str(&mut rdb, "user:1");
+        rdb.push(blob.len() as u8);
+        rdb.extend_from_slice(&blob);
+        rdb.push(0xFF);
+
+        let (text, skipped) = texts(&rdb);
+        assert_eq!(text, "user:1: name=Anna dob=123456789\n");
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn a_cut_or_undecoded_file_is_reported_as_skipped() {
+        let mut cut = b"REDIS0011\x00".to_vec();
+        push_rdb_str(&mut cut, "key");
+        assert_eq!(texts(&cut).1, ["corrupt"]);
+
+        let mut stream = b"REDIS0011\x15".to_vec();
+        stream.extend_from_slice(b"\x01note from a stream\x00");
+        let (text, skipped) = texts(&stream);
+        assert!(text.contains("note from a stream"), "{text}");
+        assert_eq!(skipped, ["unsupported"]);
+    }
+
+    #[test]
+    fn a_long_collection_is_handed_over_in_chunks() {
+        // One 1 MiB LZF string (a byte, then back-references), repeated in a list.
+        let mut lzf = vec![0x00, b'a'];
+        for _ in 0..3971 {
+            lzf.extend_from_slice(&[0xE0, 0xFF, 0x00]);
+        }
+        let len = 1 + 3971 * 264_u32;
+        let mut rdb = b"REDIS0011\x01\x01k\x14".to_vec();
+        for _ in 0..20 {
+            rdb.push(0xC3);
+            rdb.push(0x80);
+            rdb.extend_from_slice(&(lzf.len() as u32).to_be_bytes());
+            rdb.push(0x80);
+            rdb.extend_from_slice(&len.to_be_bytes());
+            rdb.extend_from_slice(&lzf);
+        }
+        rdb.push(0xFF);
+
+        let units = crate::container::expand(Path::new("dump.rdb"), None, &rdb);
+        let sizes: Vec<usize> = units
+            .iter()
+            .filter_map(|unit| match unit {
+                veripii_core::ScanUnit::Text { content, .. } => Some(content.len()),
+                _ => None,
+            })
+            .collect();
+        assert!(sizes.len() > 1, "{sizes:?}");
+        assert!(
+            sizes.iter().all(|&size| size < 10 * 1024 * 1024),
+            "{sizes:?}"
+        );
     }
 
     #[test]

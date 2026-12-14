@@ -5,6 +5,7 @@
 //! archive headers are not trusted. Whatever cannot be read becomes `Skipped`.
 
 mod bson;
+mod dump_sink;
 mod har;
 mod image_meta;
 mod mail;
