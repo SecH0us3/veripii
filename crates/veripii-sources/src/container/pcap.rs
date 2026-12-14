@@ -61,6 +61,7 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8]) {
         chunks: 0,
         packets: 0,
         links: Vec::new(),
+        compressed: false,
     };
     let problem = match kind {
         PcapKind::ClassicLe => capture.classic(bytes, true),
@@ -68,7 +69,14 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8]) {
         PcapKind::PcapNg => capture.blocks(bytes),
     };
     let flushed = capture.flush();
-    let mut problem = problem.and(flushed).err();
+    // The shared budget running out matters more than what stopped the parser.
+    let mut problem = match (problem, flushed) {
+        (_, Err("limit_size")) => Some("limit_size"),
+        (parsed, flushed) => parsed.and(flushed).err(),
+    };
+    if problem.is_none() && capture.compressed {
+        problem = Some("unsupported");
+    }
     // Packets that held no text at all were not inspected.
     if problem.is_none() && capture.packets > 0 && capture.chunks == 0 {
         problem = Some("binary");
@@ -89,6 +97,8 @@ struct Capture<'a> {
     packets: usize,
     /// Link type of each interface, in order.
     links: Vec<u16>,
+    /// An HTTP body in an encoding that is not undone here was seen.
+    compressed: bool,
 }
 
 impl Capture<'_> {
@@ -100,6 +110,7 @@ impl Capture<'_> {
         // Header bytes that happen to be printable must not stick to the text.
         let link = self.links.get(interface).copied();
         let data = link.and_then(|link| payload_of(data, link)).unwrap_or(data);
+        self.compressed |= has_encoded_body(data);
         extract_text_runs(data, &mut self.out);
         if self.out.len() >= CHUNK_BYTES {
             self.flush()?;
@@ -173,15 +184,20 @@ impl Capture<'_> {
                     });
                     match data {
                         Some(data) => {
-                            // Both block kinds start with the interface number.
-                            let id = body.get(8..10).map_or(0, |b| {
-                                let b = [b[0], b[1]];
-                                usize::from(if le {
-                                    u16::from_le_bytes(b)
-                                } else {
-                                    u16::from_be_bytes(b)
+                            // The interface number: 32 bits in the enhanced
+                            // block, 16 in the obsolete one.
+                            let id = if read_u32(&header[0..4], le) == 6 {
+                                body.get(8..12).map_or(0, |b| read_u32(b, le) as usize)
+                            } else {
+                                body.get(8..10).map_or(0, |b| {
+                                    let b = [b[0], b[1]];
+                                    usize::from(if le {
+                                        u16::from_le_bytes(b)
+                                    } else {
+                                        u16::from_be_bytes(b)
+                                    })
                                 })
-                            });
+                            };
                             self.packet(data, id)?;
                         }
                         None => unreadable = true,
@@ -230,6 +246,18 @@ fn read_u32(b: &[u8], le: bool) -> u32 {
     } else {
         u32::from_be_bytes(arr)
     }
+}
+
+/// Whether a payload has an HTTP header naming a compressed body.
+fn has_encoded_body(payload: &[u8]) -> bool {
+    const HEADER: &[u8] = b"content-encoding:";
+    payload.split(|&b| b == b'\n').any(|line| {
+        line.get(..HEADER.len())
+            .is_some_and(|name| name.eq_ignore_ascii_case(HEADER))
+            && !line[HEADER.len()..]
+                .trim_ascii()
+                .eq_ignore_ascii_case(b"identity")
+    })
 }
 
 /// The TCP or UDP payload of a frame, for the usual link types.
@@ -428,5 +456,13 @@ mod tests {
         let (text, skipped) = read_back(&make_classic_pcap(&[&frame]));
         assert_eq!(text, "first line of payload\n");
         assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn a_compressed_http_body_is_reported() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n\x1f\x8b\x08\x00";
+        let (text, skipped) = read_back(&make_classic_pcap(&[response]));
+        assert!(text.contains("HTTP/1.1 200 OK"), "{text}");
+        assert_eq!(skipped, ["unsupported"]);
     }
 }

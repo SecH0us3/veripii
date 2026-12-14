@@ -243,7 +243,7 @@ veripii models pack --binary target/release/veripii --weights weights.onnx --out
 | Embedded objects (`oleObject1.bin` in DOCX, XLSX, PPTX) | the file inserted as an object, or the whole document inside it | line of the inner file |
 | SQLite | rows of every table (also `WITHOUT ROWID`), text blobs, archives stored in blobs, the schema, deleted rows still in the file | 1 for the column names, then one per row |
 | SQLite `-wal`, `-journal` | rows in the old and recent page versions these files keep | one per row |
-| Packet captures (`.pcap`, `.pcapng`) | the text in each packet (HTTP requests, JSON, form bodies); encrypted traffic is not read | one per line of text |
+| Packet captures (`.pcap`, `.pcapng`) | the text in each packet (HTTP requests, JSON, form bodies); each packet is read on its own, so a value split between two is missed; encrypted traffic is not read, and compressed HTTP bodies are reported as `unsupported` | one per line of text |
 | `.DS_Store` | the file names it keeps, deleted files too | one per name |
 | HAR (`.har`) | URLs, headers, query strings, cookies and bodies, also base64 and gzip+base64 text | line in the entry |
 | Redis RDB (`.rdb`) | keys and values of strings, lists, sets, sorted sets and hashes, compact encodings too; from a stream or module value on, printable text only (reported as `unsupported`) | one per key |

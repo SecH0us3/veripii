@@ -40,14 +40,15 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8]) {
         scan_utf16_records(bytes, &mut names);
     }
 
-    if !names.list.is_empty() {
+    if !names.list.is_empty() || !names.comments.is_empty() {
         let mut out = Zeroizing::new(Vec::<u8>::new());
         for name in &names.list {
-            // Original names of trashed files are paths.
-            for component in name.split('/').filter(|c| !c.is_empty()) {
-                out.extend_from_slice(&normalize_component_for_scan(component));
-                out.push(b'\n');
-            }
+            out.extend_from_slice(&normalize_component_for_scan(name));
+            out.push(b'\n');
+        }
+        for comment in &names.comments {
+            out.extend_from_slice(comment.as_bytes());
+            out.push(b'\n');
         }
         match walker.charge(out.len()) {
             Ok(()) => {
@@ -67,6 +68,8 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8]) {
 #[derive(Default)]
 struct Names {
     list: Vec<Zeroizing<String>>,
+    /// Finder comments: prose, so scanned as written and not as file names.
+    comments: Vec<Zeroizing<String>>,
     seen: HashSet<[u8; 32]>,
 }
 
@@ -234,7 +237,8 @@ fn get_buddy_block<'a>(
     base.get(off..end)
 }
 
-fn add_utf16(bytes: &[u8], names: &mut Names) {
+/// UTF-16BE text on one line.
+fn decode_utf16be(bytes: &[u8]) -> Option<Zeroizing<String>> {
     let units = Zeroizing::new(
         bytes
             .as_chunks::<2>()
@@ -243,9 +247,13 @@ fn add_utf16(bytes: &[u8], names: &mut Names) {
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect::<Vec<u16>>(),
     );
-    if let Ok(decoded) = String::from_utf16(&units) {
-        let decoded = Zeroizing::new(decoded);
-        names.add(&Zeroizing::new(decoded.replace(['\r', '\n', '\0'], " ")));
+    let decoded = Zeroizing::new(String::from_utf16(&units).ok()?);
+    Some(Zeroizing::new(decoded.replace(['\r', '\n', '\0'], " ")))
+}
+
+fn add_utf16(bytes: &[u8], names: &mut Names) {
+    if let Some(decoded) = decode_utf16be(bytes) {
+        names.add(&decoded);
     }
 }
 
@@ -315,8 +323,20 @@ fn parse_record(node: &[u8], pos: &mut usize, names: &mut Names) -> bool {
             else {
                 return false;
             };
-            if matches!(&id, b"cmmt" | b"ptbN" | b"ptbL") {
-                add_utf16(value, names);
+            match &id {
+                b"cmmt" => {
+                    if let Some(comment) = decode_utf16be(value) {
+                        names.comments.push(comment);
+                    }
+                }
+                b"ptbN" => add_utf16(value, names),
+                // The folder a trashed file came from.
+                b"ptbL" => {
+                    if let Some(path) = decode_utf16be(value) {
+                        path.split('/').for_each(|part| names.add(part));
+                    }
+                }
+                _ => {}
             }
             *pos += 4 + value.len();
         }
@@ -500,5 +520,21 @@ mod tests {
         let (text, skipped) = read_back(&ds);
         assert_eq!(text, "kept.txt\n");
         assert_eq!(skipped, ["corrupt"]);
+    }
+
+    #[test]
+    fn a_finder_comment_stays_as_written() {
+        let utf16 =
+            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_be_bytes).collect() };
+        let comment = "born 04/12/1981 a_b";
+        let mut node = 1u32.to_be_bytes().to_vec();
+        node.extend_from_slice(&utf16("f"));
+        node.extend_from_slice(b"cmmtustr");
+        node.extend_from_slice(&(comment.len() as u32).to_be_bytes());
+        node.extend_from_slice(&utf16(comment));
+
+        let mut names = Names::default();
+        assert!(parse_record(&node, &mut 0, &mut names));
+        assert_eq!(names.comments[0].as_str(), comment);
     }
 }

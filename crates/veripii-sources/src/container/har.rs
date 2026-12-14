@@ -277,8 +277,14 @@ impl Walker {
                         } else {
                             Err("binary")
                         };
-                        // Spent whether or not the body turns out to be text.
-                        self.bytes_left = self.bytes_left.saturating_sub(unpacked);
+                        // Unpacked bytes count even when nothing of them is scanned;
+                        // a body that is kept is charged with its entry.
+                        let kept = decoded
+                            .as_ref()
+                            .is_ok_and(|body| !body.iter().all(u8::is_ascii_whitespace));
+                        if !kept {
+                            self.bytes_left = self.bytes_left.saturating_sub(unpacked);
+                        }
                         match decoded {
                             Ok(decoded) => {
                                 let _ = writeln!(resp_buf, "{}", String::from_utf8_lossy(&decoded));
