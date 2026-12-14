@@ -9,7 +9,7 @@ use serde_json::Value;
 use veripii_core::ScanUnit;
 use zeroize::Zeroizing;
 
-use super::{Reason, Walker, join};
+use super::{MAX_RATIO, RATIO_FLOOR_BYTES, Reason, Walker, join};
 use crate::binary::{decode_utf16_bytes, detect_utf16};
 
 fn b64_val(b: u8) -> Option<u8> {
@@ -23,7 +23,8 @@ fn b64_val(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_base64_text(input: &str, limit: u64) -> Option<Zeroizing<Vec<u8>>> {
+/// Text of a base64 body, which may be gzipped, or why it cannot be read.
+fn decode_base64_text(input: &str, limit: u64) -> Result<Zeroizing<Vec<u8>>, Reason> {
     let mut out = Zeroizing::new(Vec::with_capacity(input.len() * 3 / 4));
     let mut group = [0u8; 4];
     let mut glen = 0usize;
@@ -33,14 +34,14 @@ fn decode_base64_text(input: &str, limit: u64) -> Option<Zeroizing<Vec<u8>>> {
             continue;
         }
         if pad > 0 && b != b'=' {
-            return None;
+            return Err("binary");
         }
         if b == b'=' {
             group[glen] = 0;
             glen += 1;
             pad += 1;
         } else {
-            group[glen] = b64_val(b)?;
+            group[glen] = b64_val(b).ok_or("binary")?;
             glen += 1;
         }
         if glen == 4 {
@@ -48,7 +49,7 @@ fn decode_base64_text(input: &str, limit: u64) -> Option<Zeroizing<Vec<u8>>> {
                 0 => 3,
                 1 => 2,
                 2 => 1,
-                _ => return None,
+                _ => return Err("binary"),
             };
             let v = (u32::from(group[0]) << 18)
                 | (u32::from(group[1]) << 12)
@@ -57,7 +58,7 @@ fn decode_base64_text(input: &str, limit: u64) -> Option<Zeroizing<Vec<u8>>> {
             let bytes = [(v >> 16) as u8, (v >> 8) as u8, v as u8];
             for &byte in &bytes[..n] {
                 if (out.len() as u64) >= limit {
-                    return None;
+                    return Err("limit_size");
                 }
                 out.push(byte);
             }
@@ -68,28 +69,37 @@ fn decode_base64_text(input: &str, limit: u64) -> Option<Zeroizing<Vec<u8>>> {
         }
     }
     if glen != 0 {
-        return None;
+        return Err("binary");
     }
     if out.starts_with(&[0x1F, 0x8B]) {
+        // The same compression limit as for a `.gz` file.
+        let by_ratio = (out.len() as u64)
+            .saturating_mul(MAX_RATIO)
+            .max(RATIO_FLOOR_BYTES);
+        let allowed = by_ratio.min(limit);
         let mut gunzip = Zeroizing::new(Vec::new());
         flate2::read::MultiGzDecoder::new(out.as_slice())
-            .take(limit.saturating_add(1))
+            .take(allowed.saturating_add(1))
             .read_to_end(&mut gunzip)
-            .ok()?;
-        if (gunzip.len() as u64) > limit {
-            return None;
+            .map_err(|_| "corrupt")?;
+        if (gunzip.len() as u64) > allowed {
+            return Err(if allowed == limit {
+                "limit_size"
+            } else {
+                "limit_ratio"
+            });
         }
         out = gunzip;
     }
     if out.contains(&0) {
-        let enc = detect_utf16(&out)?;
-        let utf8 = Zeroizing::new(decode_utf16_bytes(&out, enc)?);
+        let enc = detect_utf16(&out).ok_or("binary")?;
+        let utf8 = Zeroizing::new(decode_utf16_bytes(&out, enc).ok_or("binary")?);
         if utf8.contains(&0) || (utf8.len() as u64) > limit {
-            return None;
+            return Err("binary");
         }
-        return Some(utf8);
+        return Ok(utf8);
     }
-    Some(out)
+    Ok(out)
 }
 
 fn is_text_mime(mime: &str) -> bool {
@@ -256,12 +266,20 @@ impl Walker {
                             .get("mimeType")
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        if is_text_mime(mime)
-                            && let Some(decoded) = decode_base64_text(text, self.bytes_left)
-                        {
-                            let _ = writeln!(resp_buf, "{}", String::from_utf8_lossy(&decoded));
+                        let decoded = if is_text_mime(mime) {
+                            decode_base64_text(text, self.bytes_left)
                         } else {
-                            skipped_binary_body = true;
+                            Err("binary")
+                        };
+                        match decoded {
+                            Ok(decoded) => {
+                                let _ = writeln!(resp_buf, "{}", String::from_utf8_lossy(&decoded));
+                            }
+                            Err("binary") => skipped_binary_body = true,
+                            Err(reason) => self.note_skipped(
+                                &join(path, &format!("entry-{idx}/response")),
+                                reason,
+                            ),
                         }
                     } else {
                         let _ = writeln!(resp_buf, "{text}");

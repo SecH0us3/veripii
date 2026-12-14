@@ -8,7 +8,7 @@ use std::path::Path;
 
 use zeroize::Zeroizing;
 
-use super::{CHUNK_BYTES, Walker, join};
+use super::{CHUNK_BYTES, Reason, Walker, join};
 
 const PCAP_LE_USEC: [u8; 4] = [0xD4, 0xC3, 0xB2, 0xA1];
 const PCAP_BE_USEC: [u8; 4] = [0xA1, 0xB2, 0xC3, 0xD4];
@@ -54,121 +54,133 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8]) {
         walker.skip(path, "corrupt");
         return;
     };
+    let mut capture = Capture {
+        walker,
+        path,
+        out: Zeroizing::new(Vec::new()),
+        chunks: 0,
+        packets: 0,
+    };
+    let problem = match kind {
+        PcapKind::ClassicLe => capture.classic(bytes, true),
+        PcapKind::ClassicBe => capture.classic(bytes, false),
+        PcapKind::PcapNg => capture.blocks(bytes),
+    };
+    let flushed = capture.flush();
+    let mut problem = problem.and(flushed).err();
+    // Packets that held no text at all were not inspected.
+    if problem.is_none() && capture.packets > 0 && capture.chunks == 0 {
+        problem = Some("binary");
+    }
+    if let Some(reason) = problem {
+        capture.walker.skip(path, reason);
+    }
+}
 
-    let mut out = Zeroizing::new(Vec::<u8>::new());
-    let mut chunk_idx = 0usize;
-    let mut packets_read = 0usize;
-    let mut had_corrupt = false;
+struct Capture<'a> {
+    walker: &'a mut Walker,
+    path: &'a Path,
+    out: Zeroizing<Vec<u8>>,
+    chunks: usize,
+    packets: usize,
+}
 
-    match kind {
-        PcapKind::ClassicLe | PcapKind::ClassicBe => {
-            if bytes.len() < 24 {
-                walker.skip(path, "corrupt");
-                return;
-            }
-            let le = kind == PcapKind::ClassicLe;
-            let mut pos = 24usize;
-            while pos < bytes.len() && packets_read < MAX_PCAP_PACKETS {
-                let Some(hdr) = bytes.get(pos..pos + 16) else {
-                    had_corrupt = true;
-                    break;
-                };
-                let incl_len = read_u32(&hdr[8..12], le) as usize;
-                let Some(data_start) = pos.checked_add(16) else {
-                    had_corrupt = true;
-                    break;
-                };
-                let Some(data_end) = data_start.checked_add(incl_len) else {
-                    had_corrupt = true;
-                    break;
-                };
-                let Some(pkt) = bytes.get(data_start..data_end) else {
-                    had_corrupt = true;
-                    break;
-                };
-                extract_text_runs(pkt, &mut out);
-                pos = data_end;
-                packets_read += 1;
-                if out.len() >= CHUNK_BYTES && !flush_chunk(walker, path, &mut out, &mut chunk_idx)
-                {
-                    return;
-                }
-            }
+impl Capture<'_> {
+    fn packet(&mut self, data: &[u8]) -> Result<(), Reason> {
+        if self.packets == MAX_PCAP_PACKETS {
+            return Err("limit_entries");
         }
-        PcapKind::PcapNg => {
-            let mut pos = 0usize;
-            let mut le = true;
-            while pos < bytes.len() && packets_read < MAX_PCAP_PACKETS {
-                let Some(hdr) = bytes.get(pos..pos + 8) else {
-                    had_corrupt = true;
-                    break;
-                };
-                let raw_type = &hdr[0..4];
-                if raw_type == PCAPNG_SHB {
-                    let Some(bom) = bytes.get(pos + 8..pos + 12) else {
-                        had_corrupt = true;
-                        break;
-                    };
-                    if bom == PCAPNG_BOM_LE {
-                        le = true;
-                    } else if bom == PCAPNG_BOM_BE {
-                        le = false;
-                    } else {
-                        had_corrupt = true;
-                        break;
-                    }
-                }
-                let block_type = read_u32(raw_type, le);
-                let block_len = read_u32(&hdr[4..8], le) as usize;
-                if block_len < 12 || !block_len.is_multiple_of(4) {
-                    had_corrupt = true;
-                    break;
-                }
-                let Some(block_end) = pos.checked_add(block_len) else {
-                    had_corrupt = true;
-                    break;
-                };
-                let Some(block) = bytes.get(pos..block_end) else {
-                    had_corrupt = true;
-                    break;
-                };
-
-                match block_type {
-                    // Enhanced Packet Block (EPB)
-                    0x0000_0006 => {
-                        if block.len() >= 32 {
-                            let cap_len = read_u32(&block[20..24], le) as usize;
-                            if let Some(end) = 28usize.checked_add(cap_len)
-                                && end <= block.len() - 4
-                            {
-                                extract_text_runs(&block[28..end], &mut out);
-                                packets_read += 1;
-                            }
-                        }
-                    }
-                    // Simple Packet Block (SPB)
-                    0x0000_0003 if block.len() >= 16 => {
-                        let pkt_end = block.len() - 4;
-                        extract_text_runs(&block[12..pkt_end], &mut out);
-                        packets_read += 1;
-                    }
-                    _ => {}
-                }
-
-                pos = block_end;
-                if out.len() >= CHUNK_BYTES && !flush_chunk(walker, path, &mut out, &mut chunk_idx)
-                {
-                    return;
-                }
-            }
+        self.packets += 1;
+        extract_text_runs(data, &mut self.out);
+        if self.out.len() >= CHUNK_BYTES {
+            self.flush()?;
         }
+        Ok(())
     }
 
-    if !out.is_empty() {
-        let _ = flush_chunk(walker, path, &mut out, &mut chunk_idx);
+    fn classic(&mut self, bytes: &[u8], le: bool) -> Result<(), Reason> {
+        if bytes.len() < 24 {
+            return Err("corrupt");
+        }
+        let mut pos = 24usize;
+        while pos < bytes.len() {
+            let header = bytes.get(pos..pos + 16).ok_or("corrupt")?;
+            let start = pos + 16;
+            let end = start
+                .checked_add(read_u32(&header[8..12], le) as usize)
+                .ok_or("corrupt")?;
+            self.packet(bytes.get(start..end).ok_or("corrupt")?)?;
+            pos = end;
+        }
+        Ok(())
     }
-    if had_corrupt && packets_read == 0 {
-        walker.skip(path, "corrupt");
+
+    fn blocks(&mut self, bytes: &[u8]) -> Result<(), Reason> {
+        let mut pos = 0usize;
+        let mut le = true;
+        let mut unreadable = false;
+        while pos < bytes.len() {
+            let header = bytes.get(pos..pos + 8).ok_or("corrupt")?;
+            if header[0..4] == PCAPNG_SHB {
+                le = match bytes.get(pos + 8..pos + 12) {
+                    Some(bom) if bom == PCAPNG_BOM_LE => true,
+                    Some(bom) if bom == PCAPNG_BOM_BE => false,
+                    _ => return Err("corrupt"),
+                };
+            }
+            let block_len = read_u32(&header[4..8], le) as usize;
+            if block_len < 12 || !block_len.is_multiple_of(4) {
+                return Err("corrupt");
+            }
+            let end = pos.checked_add(block_len).ok_or("corrupt")?;
+            let block = bytes.get(pos..end).ok_or("corrupt")?;
+            let body = &block[..block.len() - 4];
+            match read_u32(&header[0..4], le) {
+                // Enhanced Packet Block, and the obsolete Packet Block it replaced
+                0x0000_0006 | 0x0000_0002 => {
+                    let data = body.get(20..24).and_then(|len| {
+                        28usize
+                            .checked_add(read_u32(len, le) as usize)
+                            .and_then(|end| body.get(28..end))
+                    });
+                    match data {
+                        Some(data) => self.packet(data)?,
+                        None => unreadable = true,
+                    }
+                }
+                // Simple Packet Block
+                0x0000_0003 => match body.get(12..) {
+                    Some(data) => self.packet(data)?,
+                    None => unreadable = true,
+                },
+                _ => {}
+            }
+            pos = end;
+        }
+        if unreadable {
+            return Err("corrupt");
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Reason> {
+        if self.out.is_empty() {
+            return Ok(());
+        }
+        if let Err(reason) = self.walker.charge(self.out.len()) {
+            self.out.clear();
+            return Err(reason);
+        }
+        self.chunks += 1;
+        let name = if self.chunks == 1 {
+            "packets".to_string()
+        } else {
+            format!("packets-{}", self.chunks)
+        };
+        let text = String::from_utf8_lossy(&self.out).into_owned();
+        self.out.clear();
+        self.walker.rows(join(self.path, &name), text, None, 1);
+        Ok(())
     }
 }
 
@@ -181,58 +193,17 @@ fn read_u32(b: &[u8], le: bool) -> u32 {
     }
 }
 
-fn flush_chunk(
-    walker: &mut Walker,
-    path: &Path,
-    out: &mut Zeroizing<Vec<u8>>,
-    chunk_idx: &mut usize,
-) -> bool {
-    if out.is_empty() {
-        return true;
-    }
-    if let Err(reason) = walker.charge(out.len()) {
-        walker.skip(path, reason);
-        out.clear();
-        return false;
-    }
-    let name = if *chunk_idx == 0 {
-        "packets".to_string()
-    } else {
-        format!("packets-{}", *chunk_idx + 1)
-    };
-    *chunk_idx += 1;
-    let addr = join(path, &name);
-    let text = String::from_utf8_lossy(out).into_owned();
-    out.clear();
-    walker.rows(addr, text, None, 1);
-    true
-}
-
-/// Extracts printable text lines (HTTP requests, JSON bodies, form payloads)
-/// from a raw packet frame, preserving line breaks inside multi-line HTTP/JSON.
+/// Extracts text lines (HTTP requests, JSON bodies, form payloads) from a raw
+/// packet frame. A run ends at a control character or at a byte that is not
+/// valid UTF-8, so text in any language stays in one piece.
 fn extract_text_runs(pkt: &[u8], out: &mut Vec<u8>) {
-    let mut run_start: Option<usize> = None;
-    for (idx, &b) in pkt.iter().enumerate() {
-        let ok = (0x20..=0x7E).contains(&b) || b == b'\t' || b == b'\n' || b == b'\r';
-        if ok {
-            if run_start.is_none() {
-                run_start = Some(idx);
+    for chunk in pkt.utf8_chunks() {
+        for line in chunk.valid().split(|c: char| c.is_control() && c != '\t') {
+            let trimmed = line.trim_ascii();
+            if trimmed.len() >= MIN_TEXT_RUN {
+                out.extend_from_slice(trimmed.as_bytes());
+                out.push(b'\n');
             }
-        } else if let Some(start) = run_start.take() {
-            emit_run(&pkt[start..idx], out);
-        }
-    }
-    if let Some(start) = run_start {
-        emit_run(&pkt[start..], out);
-    }
-}
-
-fn emit_run(run: &[u8], out: &mut Vec<u8>) {
-    for raw_line in run.split(|&b| b == b'\n' || b == b'\r') {
-        let trimmed = raw_line.trim_ascii();
-        if trimmed.len() >= MIN_TEXT_RUN {
-            out.extend_from_slice(trimmed);
-            out.push(b'\n');
         }
     }
 }
@@ -322,5 +293,40 @@ mod tests {
             })
             .collect();
         assert!(text.contains("X-User: bob@nordic-corp.io"));
+    }
+
+    fn read_back(pcap: &[u8]) -> (String, Vec<String>) {
+        let mut text = String::new();
+        let mut skipped = Vec::new();
+        for unit in crate::container::expand(Path::new("trace.pcap"), None, pcap) {
+            match &unit {
+                veripii_core::ScanUnit::Text { content, .. } => {
+                    text.push_str(&String::from_utf8_lossy(content));
+                }
+                veripii_core::ScanUnit::Skipped { reason, .. } => skipped.push(reason.clone()),
+                _ => {}
+            }
+        }
+        (text, skipped)
+    }
+
+    #[test]
+    fn keeps_non_ascii_text_in_one_piece() {
+        let payload = "\u{0}\u{0}ИНН получателя: j\u{fc}rgen".as_bytes();
+        let (text, skipped) = read_back(&make_classic_pcap(&[payload]));
+        assert_eq!(text, "ИНН получателя: j\u{fc}rgen\n");
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn a_cut_or_textless_capture_is_reported_as_skipped() {
+        let mut cut = make_classic_pcap(&[b"hello from one packet", b"the second packet"]);
+        cut.truncate(cut.len() - 3);
+        let (text, skipped) = read_back(&cut);
+        assert_eq!(text, "hello from one packet\n");
+        assert_eq!(skipped, ["corrupt"]);
+
+        assert_eq!(read_back(&make_classic_pcap(&[&[0u8; 40]])).1, ["binary"]);
+        assert!(read_back(&make_classic_pcap(&[])).1.is_empty());
     }
 }

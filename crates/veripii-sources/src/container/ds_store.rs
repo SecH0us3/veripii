@@ -7,9 +7,10 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::{Walker, join};
+use super::{Reason, Walker, join};
 
 /// Alignment header (`0x00000001`) followed by `Bud1` magic.
 pub(super) const MAGIC: &[u8] = b"\x00\x00\x00\x01Bud1";
@@ -30,32 +31,47 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8]) {
         return;
     }
 
-    let mut names: Vec<Zeroizing<String>> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-
-    // Try structured buddy-allocator + B-tree traversal first.
-    let parsed_btree = parse_buddy_btree(bytes, &mut names, &mut seen);
-    if !parsed_btree && names.is_empty() {
-        // Fallback: scan for length-prefixed UTF-16BE filename + known 4-char record type.
-        scan_utf16_records(bytes, &mut names, &mut seen);
+    let mut names = Names::default();
+    // Try the buddy allocator and its B-tree first; a damaged file may still
+    // give names to a plain search.
+    let mut problem = parse_buddy_btree(bytes, &mut names);
+    if problem == Some("corrupt") && names.list.is_empty() {
+        scan_utf16_records(bytes, &mut names);
     }
 
-    if names.is_empty() {
-        return;
+    if !names.list.is_empty() {
+        let mut out = Zeroizing::new(Vec::<u8>::new());
+        for name in &names.list {
+            out.extend_from_slice(name.as_bytes());
+            out.push(b'\n');
+        }
+        match walker.charge(out.len()) {
+            Ok(()) => {
+                let text = String::from_utf8_lossy(&out).into_owned();
+                walker.rows(join(path, "entries"), text, None, 1);
+            }
+            Err(reason) => problem = Some(reason),
+        }
     }
-
-    let mut out = Zeroizing::new(Vec::<u8>::new());
-    for name in &names {
-        out.extend_from_slice(name.as_bytes());
-        out.push(b'\n');
-    }
-    if let Err(reason) = walker.charge(out.len()) {
+    if let Some(reason) = problem {
         walker.skip(path, reason);
-        return;
     }
-    let addr = join(path, "entries");
-    let text = String::from_utf8_lossy(&out).into_owned();
-    walker.rows(addr, text, None, 1);
+}
+
+/// Distinct filenames in the order found. Only their hashes are kept besides
+/// the zeroized names.
+#[derive(Default)]
+struct Names {
+    list: Vec<Zeroizing<String>>,
+    seen: HashSet<[u8; 32]>,
+}
+
+impl Names {
+    fn add(&mut self, name: &str) {
+        if !name.is_empty() && self.seen.insert(Sha256::digest(name.as_bytes()).into()) {
+            self.list.push(Zeroizing::new(name.to_string()));
+        }
+    }
 }
 
 fn read_be_u32(data: &[u8], off: usize) -> Option<u32> {
@@ -64,61 +80,58 @@ fn read_be_u32(data: &[u8], off: usize) -> Option<u32> {
 }
 
 /// Parses the buddy allocator root block and traverses the `DSDB` B-tree.
-fn parse_buddy_btree(
-    bytes: &[u8],
-    names: &mut Vec<Zeroizing<String>>,
-    seen: &mut HashSet<String>,
-) -> bool {
+/// Returns why part of the tree was left unread.
+fn parse_buddy_btree(bytes: &[u8], names: &mut Names) -> Option<Reason> {
     // All allocator offsets are relative to byte 4 (immediately after the 4-byte alignment header).
     let base = match bytes.get(4..) {
         Some(b) => b,
-        None => return false,
+        None => return Some("corrupt"),
     };
     let Some(root_off) = read_be_u32(base, 4).map(|v| v as usize) else {
-        return false;
+        return Some("corrupt");
     };
     let Some(root_size) = read_be_u32(base, 8).map(|v| v as usize) else {
-        return false;
+        return Some("corrupt");
     };
     let Some(root_end) = root_off.checked_add(root_size) else {
-        return false;
+        return Some("corrupt");
     };
     let Some(root) = base.get(root_off..root_end) else {
-        return false;
+        return Some("corrupt");
     };
 
     // Root block: u32 block_count, u32 unknown, then `block_count` u32 block addresses
     // padded to a multiple of 256 entries, then directory entries.
     let Some(block_count) = read_be_u32(root, 0).map(|v| v as usize) else {
-        return false;
+        return Some("corrupt");
     };
     if block_count == 0 || block_count > 65_536 {
-        return false;
+        return Some("corrupt");
     }
     let padded_count = block_count.div_ceil(256) * 256;
     let Some(dir_off) = 8usize.checked_add(padded_count.saturating_mul(4)) else {
-        return false;
+        return Some("corrupt");
     };
     let Some(dir_count) = read_be_u32(root, dir_off).map(|v| v as usize) else {
-        return false;
+        return Some("corrupt");
     };
 
     let mut pos = dir_off + 4;
     let mut dsdb_block: Option<usize> = None;
     for _ in 0..dir_count.min(256) {
         let Some(&name_len) = root.get(pos) else {
-            return false;
+            return Some("corrupt");
         };
         pos += 1;
         let Some(name_end) = pos.checked_add(usize::from(name_len)) else {
-            return false;
+            return Some("corrupt");
         };
         let Some(entry_name) = root.get(pos..name_end) else {
-            return false;
+            return Some("corrupt");
         };
         pos = name_end;
         let Some(block_id) = read_be_u32(root, pos).map(|v| v as usize) else {
-            return false;
+            return Some("corrupt");
         };
         pos += 4;
         if entry_name == b"DSDB" {
@@ -128,54 +141,73 @@ fn parse_buddy_btree(
     }
 
     let Some(dsdb_id) = dsdb_block else {
-        return false;
+        return Some("corrupt");
     };
     let Some(dsdb_slice) = get_buddy_block(base, root, block_count, dsdb_id) else {
-        return false;
+        return Some("corrupt");
     };
     let Some(btree_root_id) = read_be_u32(dsdb_slice, 0).map(|v| v as usize) else {
-        return false;
+        return Some("corrupt");
     };
 
-    let mut stack = vec![btree_root_id];
-    let mut visited = HashSet::new();
-    while let Some(node_id) = stack.pop() {
-        if visited.len() >= MAX_BTREE_NODES || !visited.insert(node_id) {
-            continue;
+    // A block is read once: ids that alias an address would otherwise make a
+    // small file be parsed thousands of times.
+    let mut stack = Vec::new();
+    let mut queued = HashSet::new();
+    let mut records = 0usize;
+    let mut problem = None;
+    let push = |id: usize, stack: &mut Vec<usize>, queued: &mut HashSet<u32>| {
+        if id >= block_count {
+            return Some("corrupt");
         }
+        let Some(address) = read_be_u32(root, 8 + id * 4) else {
+            return Some("corrupt");
+        };
+        if queued.len() == MAX_BTREE_NODES {
+            return Some("limit_entries");
+        }
+        if queued.insert(address) {
+            stack.push(id);
+        }
+        None
+    };
+    problem = push(btree_root_id, &mut stack, &mut queued).or(problem);
+
+    while let Some(node_id) = stack.pop() {
         let Some(node) = get_buddy_block(base, root, block_count, node_id) else {
+            problem = Some("corrupt");
             continue;
         };
-        let Some(p_flag) = read_be_u32(node, 0) else {
+        // A leaf has 0 here; an internal node has the id of its rightmost child.
+        let (Some(rightmost), Some(count)) = (read_be_u32(node, 0), read_be_u32(node, 4)) else {
+            problem = Some("corrupt");
             continue;
         };
-        let Some(rec_count) = read_be_u32(node, 4).map(|v| v as usize) else {
-            continue;
-        };
-        let mut npos = 8usize;
-        for _ in 0..rec_count.min(MAX_FILENAMES) {
-            if p_flag != 0 {
-                let Some(child_id) = read_be_u32(node, npos).map(|v| v as usize) else {
+        if rightmost != 0 {
+            problem = push(rightmost as usize, &mut stack, &mut queued).or(problem);
+        }
+        let mut pos = 8usize;
+        for _ in 0..count {
+            if records == MAX_FILENAMES {
+                return Some("limit_entries");
+            }
+            records += 1;
+            if rightmost != 0 {
+                let Some(child) = read_be_u32(node, pos) else {
+                    problem = Some("corrupt");
                     break;
                 };
-                npos += 4;
-                stack.push(child_id);
+                pos += 4;
+                problem = push(child as usize, &mut stack, &mut queued).or(problem);
             }
-            if !parse_record(node, &mut npos, names, seen) {
+            if !parse_record(node, &mut pos, names) {
+                problem = Some("corrupt");
                 break;
             }
-            if names.len() >= MAX_FILENAMES {
-                return true;
-            }
-        }
-        if p_flag != 0
-            && let Some(right_child) = read_be_u32(node, npos).map(|v| v as usize)
-        {
-            stack.push(right_child);
         }
     }
 
-    true
+    problem
 }
 
 fn get_buddy_block<'a>(
@@ -198,12 +230,7 @@ fn get_buddy_block<'a>(
     base.get(off..end)
 }
 
-fn parse_record(
-    node: &[u8],
-    pos: &mut usize,
-    names: &mut Vec<Zeroizing<String>>,
-    seen: &mut HashSet<String>,
-) -> bool {
+fn parse_record(node: &[u8], pos: &mut usize, names: &mut Names) -> bool {
     let Some(char_len) = read_be_u32(node, *pos).map(|v| v as usize) else {
         return false;
     };
@@ -221,17 +248,17 @@ fn parse_record(
     *pos = str_end;
 
     // Decode UTF-16BE filename
-    let units: Vec<u16> = utf16_bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| u16::from_be_bytes([c[0], c[1]]))
-        .collect();
+    let units = Zeroizing::new(
+        utf16_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect::<Vec<u16>>(),
+    );
     if let Ok(decoded) = String::from_utf16(&units) {
-        let clean = decoded.replace(['\r', '\n', '\0'], " ");
-        if !clean.is_empty() && seen.insert(clean.clone()) {
-            names.push(Zeroizing::new(clean));
-        }
+        let decoded = Zeroizing::new(decoded);
+        names.add(&Zeroizing::new(decoded.replace(['\r', '\n', '\0'], " ")));
     }
 
     // Skip 4-byte structure ID + 4-byte data type + value payload
@@ -292,17 +319,13 @@ fn parse_record(
 
 /// Fallback scanner for truncated `.DS_Store` files: locates length-prefixed
 /// UTF-16BE filenames immediately preceding known `.DS_Store` FourCC record types.
-fn scan_utf16_records(
-    bytes: &[u8],
-    names: &mut Vec<Zeroizing<String>>,
-    seen: &mut HashSet<String>,
-) {
+fn scan_utf16_records(bytes: &[u8], names: &mut Names) {
     const RECORD_TYPES: &[&[u8; 4]] = &[
         b"Iloc", b"bwsp", b"lsvp", b"lsvP", b"cmmt", b"icvl", b"vSrn", b"fwi0", b"BKGD", b"dilc",
         b"logS", b"lg1S", b"modD", b"moDD", b"phyS", b"ph1S",
     ];
     let mut i = 36usize;
-    while i + 12 < bytes.len() && names.len() < MAX_FILENAMES {
+    while i + 12 < bytes.len() && names.list.len() < MAX_FILENAMES {
         let len = u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
         if (3..=255).contains(&len)
             && let Some(end) = (i + 4).checked_add(len * 2)
@@ -319,9 +342,7 @@ fn scan_utf16_records(
                 if let Ok(decoded) = String::from_utf16(&units)
                     && decoded.chars().all(|c| !c.is_control())
                 {
-                    if seen.insert(decoded.clone()) {
-                        names.push(Zeroizing::new(decoded));
-                    }
+                    names.add(&Zeroizing::new(decoded));
                     i = end + 4;
                     continue;
                 }
@@ -411,5 +432,57 @@ mod tests {
             .collect();
         assert!(text.contains("passport_ivan_petrov.pdf"));
         assert!(text.contains("alice@nordic-corp.io_statement.xlsx"));
+    }
+
+    fn read_back(ds: &[u8]) -> (String, Vec<String>) {
+        let mut text = String::new();
+        let mut skipped = Vec::new();
+        for unit in crate::container::expand(Path::new(".DS_Store"), None, ds) {
+            match &unit {
+                veripii_core::ScanUnit::Text { content, .. } => {
+                    text.push_str(&String::from_utf8_lossy(content));
+                }
+                veripii_core::ScanUnit::Skipped { reason, .. } => skipped.push(reason.clone()),
+                _ => {}
+            }
+        }
+        (text, skipped)
+    }
+
+    /// Turns the leaf of `make_ds_store` into an internal node whose rightmost
+    /// child is a second leaf.
+    #[test]
+    fn reads_the_rightmost_child_of_an_internal_node() {
+        let mut ds = make_ds_store(&["in_the_root.txt"]);
+        let base = 4;
+        // Four blocks: DSDB, the root node, the leaf added below, an empty leaf.
+        let root_block = base + 0x0800;
+        ds[root_block..root_block + 4].copy_from_slice(&4u32.to_be_bytes());
+        ds[root_block + 20..root_block + 24].copy_from_slice(&(0x0500u32 | 5).to_be_bytes());
+        ds[root_block + 16..root_block + 20].copy_from_slice(&(0x0600u32 | 9).to_be_bytes());
+        // The root node: rightmost child 2, and its record moved after a child id.
+        let node = base + 0x0040;
+        let record = ds[node + 8..node + 8 + 46].to_vec();
+        ds[node..node + 4].copy_from_slice(&2u32.to_be_bytes());
+        ds[node + 8..node + 12].copy_from_slice(&3u32.to_be_bytes());
+        ds[node + 12..node + 12 + record.len()].copy_from_slice(&record);
+        let leaf = base + 0x0600;
+        let other = make_ds_store(&["in_the_right_child.txt"]);
+        ds[leaf..leaf + 128].copy_from_slice(&other[node..node + 128]);
+
+        let (text, skipped) = read_back(&ds);
+        assert!(text.contains("in_the_root.txt"), "{text}");
+        assert!(text.contains("in_the_right_child.txt"), "{text}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn a_damaged_tree_is_reported_as_skipped() {
+        let mut ds = make_ds_store(&["kept.txt"]);
+        // Claim one record more than the node holds.
+        ds[4 + 0x0044..4 + 0x0048].copy_from_slice(&2u32.to_be_bytes());
+        let (text, skipped) = read_back(&ds);
+        assert_eq!(text, "kept.txt\n");
+        assert_eq!(skipped, ["corrupt"]);
     }
 }

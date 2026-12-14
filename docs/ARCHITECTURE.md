@@ -17,7 +17,7 @@ flowchart TD
     SERVER --> READ
     CI --> READ
     AGENT --> READ
-    READ --> OPEN["2 Open containers & OCR<br/>ZIP, 7z, RAR, TAR, GZ, zstd, xz, bzip2,<br/>Office, SQLite, Parquet, PDF (+attachments),<br/>e-mail, image/video metadata, offline OCR"]
+    READ --> OPEN["2 Open containers & OCR<br/>ZIP, 7z, RAR, TAR, GZ, zstd, xz, bzip2,<br/>Office, SQLite, Parquet, PDF (+attachments),<br/>PCAP, .DS_Store, HAR,<br/>e-mail, image/video metadata, offline OCR"]
     OPEN --> FIND["3 Find candidates<br/>keyword prefilter, then regex<br/>on content, metadata, OCR & filenames"]
     FIND --> CHECK["4 Check each candidate<br/>checksums, context words, allowlists"]
     CHECK -->|"certain"| BLOCK["HARD_BLOCK or BLOCK"]
