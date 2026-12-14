@@ -476,11 +476,11 @@ impl Walker {
             Format::Har => self.har(path, bytes),
             Format::PgDump => self.pg_dump(path, bytes),
             Format::RedisRdb => {
-                redis_rdb::read(self, path, bytes);
+                redis_rdb::read(self, path, bytes, depth);
                 Ok(())
             }
             Format::Bson => {
-                bson::read(self, path, bytes);
+                bson::read(self, path, bytes, depth);
                 Ok(())
             }
             Format::Image => self.image_meta(path, bytes),

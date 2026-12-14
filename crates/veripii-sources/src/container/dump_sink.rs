@@ -16,8 +16,16 @@ pub(super) struct DumpSink<'a> {
     name: &'static str,
     lines: Zeroizing<Vec<u8>>,
     chunks: usize,
+    /// Line number of the first line in `lines`.
+    next_line: u32,
     /// What the compression limit still allows this file to produce.
     ratio_left: u64,
+    depth: usize,
+    values: usize,
+    /// Something left out while the rest was still read.
+    omitted: Option<Reason>,
+    /// The unpacked-size budget shared with the rest of the scan ran out.
+    spent: bool,
 }
 
 impl<'a> DumpSink<'a> {
@@ -26,6 +34,7 @@ impl<'a> DumpSink<'a> {
         path: &Path,
         name: &'static str,
         packed: usize,
+        depth: usize,
     ) -> Self {
         let ratio_left = (packed as u64)
             .saturating_mul(MAX_RATIO)
@@ -36,13 +45,23 @@ impl<'a> DumpSink<'a> {
             name,
             lines: Zeroizing::new(Vec::new()),
             chunks: 0,
+            next_line: 1,
             ratio_left,
+            depth,
+            values: 0,
+            omitted: None,
+            spent: false,
         }
     }
 
     /// Bytes one more value may take.
     pub(super) fn bytes_left(&self) -> u64 {
         self.walker.bytes_left.min(self.ratio_left)
+    }
+
+    /// Remembers that part of the file was not read; the first reason is kept.
+    pub(super) fn omit(&mut self, reason: Reason) {
+        self.omitted.get_or_insert(reason);
     }
 
     /// Appends text to the current line; line breaks and NULs become spaces.
@@ -56,17 +75,31 @@ impl<'a> DumpSink<'a> {
             b'\n' | b'\r' | 0 => b' ',
             other => other,
         }));
-        if self.lines.len() >= CHUNK_BYTES {
+        // Only a line too long for one chunk is cut.
+        if self.lines.len() >= 2 * CHUNK_BYTES {
             self.flush()?;
         }
         Ok(())
     }
 
     /// Ends the current line, if it has any text.
-    pub(super) fn end_line(&mut self) {
+    pub(super) fn end_line(&mut self) -> Result<(), Reason> {
         if self.lines.last().is_some_and(|&b| b != b'\n') {
             self.lines.push(b'\n');
         }
+        if self.lines.len() >= CHUNK_BYTES {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Opens a stored value that is a file or compressed data of its own.
+    pub(super) fn attach(&mut self, data: &[u8]) {
+        self.values += 1;
+        let address = join(&self.path, &format!("value-{}", self.values));
+        let data = Zeroizing::new(data.to_vec());
+        self.walker
+            .open_attachment(&self.path, address, data, self.depth);
     }
 
     pub(super) fn flush(&mut self) -> Result<(), Reason> {
@@ -75,6 +108,7 @@ impl<'a> DumpSink<'a> {
         }
         if let Err(reason) = self.walker.charge(self.lines.len()) {
             self.lines.clear();
+            self.spent = true;
             return Err(reason);
         }
         self.chunks += 1;
@@ -84,16 +118,25 @@ impl<'a> DumpSink<'a> {
             format!("{}-{}", self.name, self.chunks)
         };
         let text = String::from_utf8_lossy(&self.lines).into_owned();
+        let first = self.next_line;
+        let ended = self.lines.iter().filter(|&&b| b == b'\n').count();
+        self.next_line = first.saturating_add(u32::try_from(ended).unwrap_or(u32::MAX));
         self.lines.clear();
-        self.walker.rows(join(&self.path, &name), text, None, 1);
+        self.walker.rows(join(&self.path, &name), text, None, first);
         Ok(())
     }
 
     /// Hands over what is left and reports what stopped the reader, if anything.
     pub(super) fn finish(mut self, problem: Option<Reason>) {
         let flushed = self.flush();
-        if let Some(reason) = problem.or(flushed.err()) {
+        let Some(reason) = problem.or(self.omitted).or(flushed.err()) else {
+            return;
+        };
+        // A limit of this one file must not end the walk over the archive it is in.
+        if self.spent {
             self.walker.skip(&self.path, reason);
+        } else {
+            self.walker.note_skipped(&self.path, reason);
         }
     }
 }

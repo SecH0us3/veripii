@@ -11,7 +11,7 @@ use std::path::Path;
 use zeroize::Zeroizing;
 
 use super::dump_sink::DumpSink;
-use super::{Reason, Walker};
+use super::{Reason, Walker, is_container};
 
 /// Maximum decompressed size for a single LZF-compressed RDB string (16 MiB).
 const MAX_LZF_STRING_BYTES: usize = 16 * 1024 * 1024;
@@ -22,15 +22,15 @@ pub(super) fn is_redis_rdb(head: &[u8]) -> bool {
     crate::binary::is_redis_rdb_head(head)
 }
 
-pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8]) {
+pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize) {
     if !is_redis_rdb(bytes) {
         walker.skip(path, "corrupt");
         return;
     }
     let mut parser = RdbParser { bytes, pos: 9 };
-    let mut sink = DumpSink::new(walker, path, "entries", bytes.len());
+    let mut sink = DumpSink::new(walker, path, "entries", bytes.len(), depth);
     let problem = match read_records(&mut parser, &mut sink) {
-        Ok(()) => None,
+        Ok(()) => read_tail(parser.pos, bytes, &mut sink),
         Err(Stop::Unsupported(start)) => Some(
             push_printable_runs(&bytes[start..], &mut sink)
                 .err()
@@ -39,6 +39,21 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8]) {
         Err(Stop::Failed(reason)) => Some(reason),
     };
     sink.finish(problem);
+}
+
+/// What follows the end marker: the checksum, then nothing, except in an
+/// append-only file, where the commands written since the snapshot follow.
+fn read_tail(end: usize, bytes: &[u8], sink: &mut DumpSink<'_>) -> Option<Reason> {
+    let checksum = if &bytes[5..9] >= b"0005".as_slice() {
+        8
+    } else {
+        0
+    };
+    let tail = bytes
+        .get(end + checksum..)
+        .filter(|tail| !tail.is_empty())?;
+    let failed = push_printable_runs(tail, sink).err();
+    failed.or_else(|| tail.contains(&0).then_some("unsupported"))
 }
 
 enum Stop {
@@ -85,7 +100,7 @@ fn read_records(parser: &mut RdbParser<'_>, sink: &mut DumpSink<'_>) -> Result<(
             0xF5 => {
                 let code = parser.string(sink)?;
                 sink.push(&code)?;
-                sink.end_line();
+                sink.end_line()?;
             }
             // IDLE (LRU) and FREQ (LFU), written before a key
             0xF8 => {
@@ -201,7 +216,7 @@ fn read_value(
             }
         }
     }
-    items.sink.end_line();
+    items.sink.end_line()?;
     Ok(())
 }
 
@@ -219,6 +234,11 @@ impl Items<'_, '_> {
             self.sink.push(if value_of_field { b"=" } else { b" " })?;
         }
         self.count += 1;
+        // Compressed values are not text; anything else goes on the line.
+        if std::str::from_utf8(item).is_err() && is_container(Path::new("value"), item) {
+            self.sink.attach(item);
+            return Ok(());
+        }
         self.sink.push(item)
     }
 }
@@ -231,6 +251,9 @@ fn le_int(bytes: &[u8]) -> i64 {
 }
 
 fn listpack(blob: &[u8], items: &mut Items<'_, '_>) -> Result<(), Reason> {
+    if blob.is_empty() {
+        return Ok(());
+    }
     let mut at = RdbParser {
         bytes: blob,
         pos: 6,
@@ -273,9 +296,10 @@ fn listpack(blob: &[u8], items: &mut Items<'_, '_>) -> Result<(), Reason> {
         // Each entry ends with its own length, to walk the list backwards.
         let back = match at.pos - start {
             0..=127 => 1,
-            128..=16_383 => 2,
-            16_384..=2_097_151 => 3,
-            2_097_152..=268_435_455 => 4,
+            // As `lpEncodeBacklen` does, whose upper bounds are exclusive.
+            128..=16_382 => 2,
+            16_383..=2_097_150 => 3,
+            2_097_151..=268_435_454 => 4,
             _ => 5,
         };
         at.read_exact(back).ok_or("corrupt")?;
@@ -283,6 +307,9 @@ fn listpack(blob: &[u8], items: &mut Items<'_, '_>) -> Result<(), Reason> {
 }
 
 fn ziplist(blob: &[u8], items: &mut Items<'_, '_>) -> Result<(), Reason> {
+    if blob.is_empty() {
+        return Ok(());
+    }
     let mut at = RdbParser {
         bytes: blob,
         pos: 10,
@@ -326,6 +353,9 @@ fn ziplist(blob: &[u8], items: &mut Items<'_, '_>) -> Result<(), Reason> {
 }
 
 fn intset(blob: &[u8], items: &mut Items<'_, '_>) -> Result<(), Reason> {
+    if blob.is_empty() {
+        return Ok(());
+    }
     let width = match blob.get(..4) {
         Some([2, 0, 0, 0]) => 2,
         Some([4, 0, 0, 0]) => 4,
@@ -344,7 +374,7 @@ fn push_printable_runs(data: &[u8], sink: &mut DumpSink<'_>) -> Result<(), Reaso
     for run in data.split(|&b| b < 0x20 || b == 0x7F) {
         if run.len() >= 4 {
             sink.push(run)?;
-            sink.end_line();
+            sink.end_line()?;
         }
     }
     Ok(())
@@ -374,9 +404,17 @@ impl<'a> RdbParser<'a> {
         Some(slice)
     }
 
-    fn string(&mut self, sink: &DumpSink<'_>) -> Result<Zeroizing<Vec<u8>>, Stop> {
-        self.read_string(sink.bytes_left())
-            .ok_or(Stop::Failed("corrupt"))
+    /// The next string. One that is too large is passed over and remembered,
+    /// so that the records after it are still read.
+    fn string(&mut self, sink: &mut DumpSink<'_>) -> Result<Zeroizing<Vec<u8>>, Stop> {
+        match self.read_string(sink.bytes_left()) {
+            Some(Ok(value)) => Ok(value),
+            Some(Err(reason)) => {
+                sink.omit(reason);
+                Ok(Zeroizing::new(Vec::new()))
+            }
+            None => Err(Stop::Failed("corrupt")),
+        }
     }
 
     fn read_length(&mut self) -> Option<RdbLength> {
@@ -414,40 +452,46 @@ impl<'a> RdbParser<'a> {
         }
     }
 
-    fn read_string(&mut self, max_bytes: u64) -> Option<Zeroizing<Vec<u8>>> {
+    /// `None` for damaged data, `Some(Err)` for a string over a limit.
+    fn read_string(&mut self, max_bytes: u64) -> Option<Result<Zeroizing<Vec<u8>>, Reason>> {
         match self.read_length()? {
             RdbLength::Plain(len) => {
                 let slice = self.read_exact(len)?;
-                Some(Zeroizing::new(slice.to_vec()))
+                if len as u64 > max_bytes {
+                    return Some(Err("limit_size"));
+                }
+                Some(Ok(Zeroizing::new(slice.to_vec())))
             }
             RdbLength::Encoded(enc) => match enc {
                 // 8-bit signed integer
                 0 => {
                     let v = self.read_u8()? as i8;
-                    Some(Zeroizing::new(v.to_string().into_bytes()))
+                    Some(Ok(Zeroizing::new(v.to_string().into_bytes())))
                 }
                 // 16-bit little-endian signed integer
                 1 => {
                     let b = self.read_exact(2)?;
                     let v = i16::from_le_bytes([b[0], b[1]]);
-                    Some(Zeroizing::new(v.to_string().into_bytes()))
+                    Some(Ok(Zeroizing::new(v.to_string().into_bytes())))
                 }
                 // 32-bit little-endian signed integer
                 2 => {
                     let b = self.read_exact(4)?;
                     let v = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                    Some(Zeroizing::new(v.to_string().into_bytes()))
+                    Some(Ok(Zeroizing::new(v.to_string().into_bytes())))
                 }
                 // LZF-compressed string
                 3 => {
                     let compressed_len = self.read_length_plain()?;
                     let uncompressed_len = self.read_length_plain()?;
-                    let cap = (max_bytes as usize).min(MAX_LZF_STRING_BYTES);
-                    if uncompressed_len > cap {
-                        return None;
-                    }
                     let compressed = self.read_exact(compressed_len)?;
-                    decompress_lzf(compressed, uncompressed_len)
+                    if uncompressed_len > MAX_LZF_STRING_BYTES {
+                        return Some(Err("limit_size"));
+                    }
+                    if uncompressed_len as u64 > max_bytes {
+                        return Some(Err("limit_ratio"));
+                    }
+                    decompress_lzf(compressed, uncompressed_len).map(Ok)
                 }
                 _ => None,
             },
@@ -601,9 +645,22 @@ mod tests {
             .collect();
         assert!(sizes.len() > 1, "{sizes:?}");
         assert!(
-            sizes.iter().all(|&size| size < 10 * 1024 * 1024),
+            sizes.iter().all(|&size| size < 18 * 1024 * 1024),
             "{sizes:?}"
         );
+    }
+
+    #[test]
+    fn reads_past_a_huge_string_and_the_commands_after_the_end() {
+        let mut rdb = b"REDIS0011\x00\x03big\xC3\x01\x80".to_vec();
+        rdb.extend_from_slice(&(32 * 1024 * 1024_u32).to_be_bytes());
+        rdb.extend_from_slice(b"\x00\x00\x05after\x05value\xff12345678");
+        rdb.extend_from_slice(b"*3\r\n$3\r\nSET\r\n$5\r\nlater\r\n$8\r\nappended\r\n");
+
+        let (text, skipped) = texts(&rdb);
+        assert!(text.contains("after=value"), "{text}");
+        assert!(text.contains("appended"), "{text}");
+        assert_eq!(skipped, ["limit_size"]);
     }
 
     #[test]

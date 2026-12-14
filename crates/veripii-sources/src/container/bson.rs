@@ -7,11 +7,14 @@
 use std::path::Path;
 
 use super::dump_sink::DumpSink;
-use super::{Reason, Walker};
+use super::{Reason, Walker, is_container};
 
 /// Maximum nesting depth for embedded BSON documents and arrays.
 const MAX_BSON_DEPTH: usize = 64;
 /// Maximum documents emitted per file to guard against crafted floods.
+const MAX_NAME_BYTES: usize = 1024;
+/// Binary values up to this size are keys, hashes and the like.
+const MAX_IDENTIFIER_BYTES: usize = 64;
 const MAX_BSON_DOCS: usize = 500_000;
 
 /// Returns `true` when `path` has a `.bson` extension and `head` begins with a
@@ -41,8 +44,8 @@ fn is_valid_bson_type(t: u8) -> bool {
     matches!(t, 0x01..=0x13 | 0x7F | 0xFF)
 }
 
-pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8]) {
-    let mut sink = DumpSink::new(walker, path, "documents", bytes.len());
+pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize) {
+    let mut sink = DumpSink::new(walker, path, "documents", bytes.len(), depth);
     let problem = read_documents(bytes, &mut sink);
     sink.finish(problem);
 }
@@ -61,7 +64,9 @@ fn read_documents(bytes: &[u8], sink: &mut DumpSink<'_>) -> Option<Reason> {
         };
         let mut first = true;
         let parsed = parse_doc_body(&doc[4..doc.len() - 1], 0, "", false, &mut first, sink);
-        sink.end_line();
+        if let Err(reason) = sink.end_line() {
+            return Some(reason);
+        }
         match parsed {
             Ok(()) => {}
             // The length is intact, so the next document can still be read.
@@ -99,6 +104,29 @@ fn date_of(millis: i64) -> String {
     };
     let year = year_of_era + era * 400 + i64::from(month <= 2);
     format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// The digits of a finite decimal128 in its usual form; NaN, infinity and the
+/// values too large for that form hold no number to report.
+fn decimal_of(raw: u128) -> Option<String> {
+    if (raw >> 125) & 0b11 == 0b11 {
+        return None;
+    }
+    let exponent = i32::try_from((raw >> 113) & 0x3FFF).ok()? - 6176;
+    let mut digits = (raw & ((1 << 113) - 1)).to_string();
+    let places = usize::try_from(exponent.unsigned_abs()).ok()?;
+    if places > 40 {
+        digits = format!("{digits}E{exponent}");
+    } else if exponent >= 0 {
+        digits.push_str(&"0".repeat(places));
+    } else {
+        if digits.len() <= places {
+            digits = "0".repeat(places + 1 - digits.len()) + &digits;
+        }
+        digits.insert(digits.len() - places, '.');
+    }
+    let sign = if raw >> 127 == 1 { "-" } else { "" };
+    Some(format!("{sign}{digits}"))
 }
 
 /// `parent` is the dotted name of the enclosing field. Elements of an array
@@ -151,6 +179,10 @@ fn parse_doc_body(
                 } else {
                     format!("{parent}.{}", String::from_utf8_lossy(key))
                 };
+                // Every nested document copies the name, so it stays short.
+                if name.len() > MAX_NAME_BYTES {
+                    return Err("limit_depth");
+                }
                 parse_doc_body(
                     &sub[4..sub.len() - 1],
                     depth + 1,
@@ -176,12 +208,23 @@ fn parse_doc_body(
                 else {
                     return Err("corrupt");
                 };
-                if end > body.len() {
+                let Some(data) = body.get(pos + 5..end) else {
                     return Err("corrupt");
+                };
+                let subtype = body[pos + 4];
+                if let Ok(text) = std::str::from_utf8(data) {
+                    // UUIDs and hashes are never text.
+                    if !matches!(subtype, 0x03..=0x05) {
+                        push_kv(out, first, parent, in_array, key, text.as_bytes())?;
+                    }
+                } else if is_container(Path::new("value"), data) {
+                    out.attach(data);
+                } else if data.len() > MAX_IDENTIFIER_BYTES {
+                    out.omit("binary");
                 }
                 pos = end;
             }
-            // Undefined (0x06), Null (0x0A), MinKey (0xFF), MaxKey (0x7F)
+            // Undefined (0x06)
             0x06 | 0x0A | 0x7F | 0xFF => {}
             // ObjectId (12 bytes)
             0x07 => {
@@ -227,12 +270,15 @@ fn parse_doc_body(
                 }
                 pos = end;
             }
-            // Regex (two cstrings)
+            // Regex (two cstrings: pattern, options)
             0x0B => {
-                for _ in 0..2 {
+                for part in 0..2 {
                     let Some(rel) = body[pos..].iter().position(|&b| b == 0) else {
                         return Err("corrupt");
                     };
+                    if part == 0 {
+                        push_kv(out, first, parent, in_array, key, &body[pos..pos + rel])?;
+                    }
                     pos += rel + 1;
                 }
             }
@@ -249,21 +295,29 @@ fn parse_doc_body(
                 }
                 pos = end;
             }
-            // JS Code with Scope (int32 total_len)
+            // JS Code with Scope (int32 total_len, string, document)
             0x0F => {
                 let Some(len_b) = body.get(pos..pos + 4) else {
                     return Err("corrupt");
                 };
                 let total_len = i32::from_le_bytes([len_b[0], len_b[1], len_b[2], len_b[3]]);
-                if total_len < 5 {
-                    return Err("corrupt");
-                }
-                let Some(end) = pos.checked_add(total_len as usize) else {
-                    return Err("corrupt");
-                };
-                if end > body.len() {
-                    return Err("corrupt");
-                }
+                let end = usize::try_from(total_len)
+                    .ok()
+                    .and_then(|len| pos.checked_add(len))
+                    .filter(|&end| end >= pos + 4 && end <= body.len())
+                    .ok_or("corrupt")?;
+                let mut at = pos + 4;
+                let code = read_bson_string(body, &mut at).ok_or("corrupt")?;
+                push_kv(out, first, parent, in_array, key, code)?;
+                let scope = document_at(body, at).ok_or("corrupt")?;
+                parse_doc_body(
+                    &scope[4..scope.len() - 1],
+                    depth + 1,
+                    parent,
+                    false,
+                    first,
+                    out,
+                )?;
                 pos = end;
             }
             // Int32 (4 bytes)
@@ -286,13 +340,15 @@ fn parse_doc_body(
             }
             // Decimal128 (16 bytes)
             0x13 => {
-                let Some(end) = pos.checked_add(16) else {
+                let Some(b) = body.get(pos..pos + 16) else {
                     return Err("corrupt");
                 };
-                if end > body.len() {
-                    return Err("corrupt");
+                pos += 16;
+                let mut raw = [0; 16];
+                raw.copy_from_slice(b);
+                if let Some(value) = decimal_of(u128::from_le_bytes(raw)) {
+                    push_kv(out, first, parent, in_array, key, value.as_bytes())?;
                 }
-                pos = end;
             }
             _ => return Err("corrupt"),
         }
@@ -443,5 +499,26 @@ mod tests {
     fn rejects_corrupt_bson_gracefully() {
         let bad = b"\x09\x00\x00\x00\x02abc\x01"; // missing trailing NUL
         assert!(!is_bson(Path::new("bad.bson"), bad));
+    }
+
+    #[test]
+    fn reads_decimals_regexes_and_compressed_binary_values() {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, b"inside=the-attachment").unwrap();
+        let gz = gz.finish().unwrap();
+
+        let mut body = b"\x13balance\x00".to_vec();
+        let cents: u128 = (6174_u128 << 113) | 12_345;
+        body.extend_from_slice(&cents.to_le_bytes());
+        body.extend_from_slice(b"\x0Bmatch\x00pattern-text\x00i\x00");
+        body.extend_from_slice(b"\x05blob\x00");
+        body.extend_from_slice(&(gz.len() as i32).to_le_bytes());
+        body.push(0);
+        body.extend_from_slice(&gz);
+
+        let (text, skipped) = read_back(&doc_of(&body));
+        assert!(text.contains("balance=123.45 match=pattern-text"), "{text}");
+        assert!(text.contains("inside=the-attachment"), "{text}");
+        assert!(skipped.is_empty(), "{skipped:?}");
     }
 }
