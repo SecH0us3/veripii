@@ -2243,7 +2243,9 @@ fn strip_synthetic_container_suffix(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn normalize_component_for_scan(component: &str) -> zeroize::Zeroizing<Vec<u8>> {
+/// A file name as it is scanned: `_` separates words, and a file extension is
+/// set apart from an e-mail address it follows.
+pub fn normalize_component_for_scan(component: &str) -> zeroize::Zeroizing<Vec<u8>> {
     let mut out = component.as_bytes().to_vec();
     for b in &mut out {
         if *b == b'_' {

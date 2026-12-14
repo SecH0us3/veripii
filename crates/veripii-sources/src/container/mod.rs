@@ -4,6 +4,9 @@
 //! (`report.zip!/data.xlsx!/Sheet1`). Every limit counts bytes actually read,
 //! archive headers are not trusted. Whatever cannot be read becomes `Skipped`.
 
+mod bson;
+mod ds_store;
+mod dump_sink;
 mod har;
 mod image_meta;
 mod mail;
@@ -13,10 +16,12 @@ mod office;
 mod ole;
 #[cfg(feature = "parquet")]
 mod parquet;
+mod pcap;
 #[cfg(feature = "pdf")]
 pub(crate) mod pdf;
 mod pg_dump;
 mod rar;
+mod redis_rdb;
 mod sevenz;
 mod sqlite;
 mod sqlite_pages;
@@ -91,10 +96,18 @@ enum Format {
     TfState,
     /// A PostgreSQL custom-format dump (`PGDMP`).
     PgDump,
+    /// A Redis RDB snapshot (`REDIS00xx`).
+    RedisRdb,
+    /// A MongoDB BSON dump (`.bson`).
+    Bson,
     /// An image with optional EXIF/XMP/IPTC/PNG/GIF metadata (`JPEG`, `PNG`, `WebP`, `TIFF`, `GIF`, `HEIC`, `AVIF`).
     Image,
     /// A video or audio container with metadata atoms (`MP4`, `MOV`, `M4V`, `M4A`).
     Video,
+    /// A network packet capture (`.pcap`, `.pcapng`).
+    Pcap,
+    /// A macOS `.DS_Store` directory metadata file.
+    DsStore,
 }
 
 fn is_json_object_head(extension: &str, expected_ext: &str, head: &[u8]) -> bool {
@@ -111,6 +124,10 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+    // A BSON document length can read as a short magic such as gzip's.
+    if bson::is_bson(path, head) {
+        return Some(Format::Bson);
+    }
     if CODE_PACKAGES.contains(&extension.as_str()) {
         return None;
     }
@@ -144,6 +161,8 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
         Some(Format::SqliteJournal)
     } else if head.starts_with(b"PGDMP") {
         Some(Format::PgDump)
+    } else if redis_rdb::is_redis_rdb(head) {
+        Some(Format::RedisRdb)
     } else if head.get(8..12) == Some(b"DUCK".as_slice())
         || (matches!(extension.as_str(), "db" | "sqlite" | "sqlite3" | "duckdb")
             && head.contains(&0))
@@ -165,6 +184,10 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
         Some(Format::Image)
     } else if video_meta::is_video(path, head) {
         Some(Format::Video)
+    } else if pcap::is_pcap(head) {
+        Some(Format::Pcap)
+    } else if ds_store::is_ds_store(head) {
+        Some(Format::DsStore)
     } else if mail::is_mbox(head) || (extension == "mbox" && head.starts_with(b"From ")) {
         Some(Format::Mailbox)
     } else if extension == "eml" && !head.contains(&0) {
@@ -474,8 +497,24 @@ impl Walker {
                 Ok(())
             }
             Format::PgDump => self.pg_dump(path, bytes),
+            Format::RedisRdb => {
+                redis_rdb::read(self, path, bytes, depth);
+                Ok(())
+            }
+            Format::Bson => {
+                bson::read(self, path, bytes, depth);
+                Ok(())
+            }
             Format::Image => self.image_meta(path, bytes),
             Format::Video => self.video_meta(path, bytes),
+            Format::Pcap => {
+                pcap::read(self, path, bytes);
+                Ok(())
+            }
+            Format::DsStore => {
+                ds_store::read(self, path, bytes);
+                Ok(())
+            }
         }));
         match parsed {
             Ok(Ok(())) => {}
