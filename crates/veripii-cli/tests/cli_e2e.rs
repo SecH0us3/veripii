@@ -6833,6 +6833,119 @@ mod filename_scanning {
             "expected contact.email on double-encoded redirect line 2"
         );
     }
+
+    #[test]
+    fn redis_rdb_bson_and_ml_dumps_are_blocked_and_redacted() {
+        let dir = tempdir().unwrap();
+
+        // 1. Redis RDB with hash containing name + email + phone
+        let mut rdb = b"REDIS0011\xfe\x00\x04".to_vec();
+        let push_s = |buf: &mut Vec<u8>, s: &str| {
+            buf.push(s.len() as u8);
+            buf.extend_from_slice(s.as_bytes());
+        };
+        push_s(&mut rdb, "session:42");
+        rdb.push(3);
+        push_s(&mut rdb, "name");
+        push_s(&mut rdb, "Ivan Petrov");
+        push_s(&mut rdb, "email");
+        push_s(&mut rdb, "ivan.petrov@nordic-corp.io");
+        push_s(&mut rdb, "phone");
+        push_s(&mut rdb, "+491701234567");
+        rdb.push(0xFF);
+        std::fs::write(dir.path().join("dump.rdb"), &rdb).unwrap();
+
+        // 2. MongoDB BSON with document containing name + email + phone
+        let mut body = Vec::new();
+        for (k, v) in [
+            ("name", "Elena Smirnova"),
+            ("email", "elena.smirnova@nordic-corp.io"),
+            ("phone", "+491709876543"),
+        ] {
+            body.push(0x02);
+            body.extend_from_slice(k.as_bytes());
+            body.push(0);
+            body.extend_from_slice(&((v.len() + 1) as i32).to_le_bytes());
+            body.extend_from_slice(v.as_bytes());
+            body.push(0);
+        }
+        let mut bson = ((4 + body.len() + 1) as i32).to_le_bytes().to_vec();
+        bson.extend_from_slice(&body);
+        bson.push(0);
+        std::fs::write(dir.path().join("users.bson"), &bson).unwrap();
+
+        // 3. ML / embedded DB binary artifacts
+        std::fs::write(
+            dir.path().join("sample.pkl"),
+            b"\x80\x04\x95\x05\x00\x00\x00",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("features.arrow"), b"ARROW1\0\0payload").unwrap();
+        std::fs::write(dir.path().join("dataset.h5"), b"\x89HDF\r\n\x1a\npayload").unwrap();
+        std::fs::write(dir.path().join("00001.ldb"), b"\x00\x01leveldb\x00").unwrap();
+
+        let out = veripii_cmd()
+            .args(["--format", "json", "scan", "fs"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected BLOCK: {stdout}\n{stderr}"
+        );
+        for raw in [
+            "Ivan Petrov",
+            "ivan.petrov@nordic-corp.io",
+            "+491701234567",
+            "Elena Smirnova",
+            "elena.smirnova@nordic-corp.io",
+            "+491709876543",
+        ] {
+            assert!(!stdout.contains(raw), "raw PII leaked in stdout: {raw}");
+            assert!(!stderr.contains(raw), "raw PII leaked in stderr: {raw}");
+        }
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        assert!(
+            findings.iter().any(|f| {
+                f["rule_id"] == "composite.multi_pii_line"
+                    && f["location"]["path"]
+                        .as_str()
+                        .is_some_and(|p| p.ends_with("dump.rdb!/entries"))
+            }),
+            "expected composite.multi_pii_line inside dump.rdb!/entries"
+        );
+        assert!(
+            findings.iter().any(|f| {
+                f["rule_id"] == "composite.multi_pii_line"
+                    && f["location"]["path"]
+                        .as_str()
+                        .is_some_and(|p| p.ends_with("users.bson!/documents"))
+            }),
+            "expected composite.multi_pii_line inside users.bson!/documents"
+        );
+        for fname in [
+            "dump.rdb",
+            "users.bson",
+            "sample.pkl",
+            "features.arrow",
+            "dataset.h5",
+            "00001.ldb",
+        ] {
+            assert!(
+                findings.iter().any(|f| {
+                    f["rule_id"] == "binary.database_backup"
+                        && f["location"]["path"]
+                            .as_str()
+                            .is_some_and(|p| p.ends_with(fname))
+                }),
+                "expected binary.database_backup for {fname}"
+            );
+        }
+    }
 }
 
 #[cfg(feature = "net")]

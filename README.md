@@ -243,6 +243,8 @@ veripii models pack --binary target/release/veripii --weights weights.onnx --out
 | Embedded objects (`oleObject1.bin` in DOCX, XLSX, PPTX) | the file inserted as an object, or the whole document inside it | line of the inner file |
 | SQLite | rows of every table (also `WITHOUT ROWID`), text blobs, archives stored in blobs, the schema, deleted rows still in the file | 1 for the column names, then one per row |
 | SQLite `-wal`, `-journal` | rows in the old and recent page versions these files keep | one per row |
+| Redis RDB (`.rdb`) | keys and values of strings, lists, sets, sorted sets and hashes, compact encodings too; from a stream or module value on, printable text only (reported as `unsupported`) | one per key |
+| MongoDB BSON (`.bson`) | every document as `field=value`, nested names and dates included | one per document |
 | Parquet | rows of every row group, nested lists, structs and maps, text binary values, archives stored in values | 1 for the column names, then one per row |
 | PDF | text of every page, text inside forms (XObjects), form field values, invisible text (the OCR layer of scans), embedded files (`/EmbeddedFiles` and `/FileAttachment`), document properties, and offline OCR on image-only pages | line on the page |
 | Images: JPEG, PNG, WebP, TIFF, GIF, HEIC/HEIF, AVIF | EXIF, IPTC, XMP, PNG/GIF comments & text chunks, and offline OCR on pixel text (enabled by default; `--no-ocr` to disable) | metadata line or OCR line |
@@ -684,7 +686,7 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 | `composite.multi_pii_line` | `contact` | *(auto)* | Escalation when >= 2 distinct non-overlapping uncertain PII rules match on the same line (configurable via `name_email_line` when only name + email) | `BLOCK` |
 | `composite.pii_table_dump` | `contact` | *(auto)* | CSV/TSV dump with >= 3 PII header columns and >= 3 data rows | `BLOCK` |
 | `composite.bulk_emails` | `contact` | *(auto)* | > 50 distinct email addresses in a built-in path-ignored metadata file (except `AUTHORS`, `CONTRIBUTORS`, `MAINTAINERS`, `.mailmap`) | `WARN` |
-| `binary.sqlite_db`, `binary.pg_dump`, `binary.parquet`, `binary.excel`, `binary.archive`, `binary.database_backup` | `binary_dump` | `binary`, `binary.dump` | Magic-bytes binary DB/dump detection (`.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`) | `HARD_BLOCK` |
+| `binary.sqlite_db`, `binary.pg_dump`, `binary.parquet`, `binary.excel`, `binary.archive`, `binary.database_backup` | `binary_dump` | `binary`, `binary.dump` | Magic-bytes binary DB/dump detection (`.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`, Redis `.rdb`, `.bson`, LevelDB/RocksDB, pickle, Arrow/Feather, HDF5) | `HARD_BLOCK` |
 
 ## Configuration (`veripii.toml`) & Inline Suppressions (`veripii:allow`)
 

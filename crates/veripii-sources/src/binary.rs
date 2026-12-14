@@ -6,8 +6,20 @@ const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
 const PGDUMP_MAGIC: &[u8] = b"PGDMP";
 const PARQUET_MAGIC: &[u8] = b"PAR1";
 const DUCKDB_MAGIC: &[u8] = b"DUCK";
+const ARROW_MAGIC: &[u8] = b"ARROW1\0\0";
+const FEATHER_V1_MAGIC: &[u8] = b"FEA1";
+const HDF5_MAGIC: &[u8] = b"\x89HDF\r\n\x1a\n";
 const RAR4_MAGIC: &[u8] = b"Rar!\x1A\x07\x00";
 const RAR5_MAGIC: &[u8] = b"Rar!\x1A\x07\x01\x00";
+
+/// `REDIS`, four version digits, then an opcode or a value type: a text file
+/// that happens to start with `REDIS2024` is not a snapshot.
+pub(crate) fn is_redis_rdb_head(head: &[u8]) -> bool {
+    head.len() > 9
+        && head.starts_with(b"REDIS")
+        && head[5..9].iter().all(|b| b.is_ascii_digit())
+        && matches!(head[9], 0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x15 | 0xF4..=0xFF)
+}
 
 pub fn detect_dangerous_binary(path: &Path, head: &[u8]) -> Option<BinaryKind> {
     if head.starts_with(SQLITE_MAGIC) {
@@ -19,7 +31,12 @@ pub fn detect_dangerous_binary(path: &Path, head: &[u8]) -> Option<BinaryKind> {
     if head.starts_with(PARQUET_MAGIC) {
         return Some(BinaryKind::Parquet);
     }
-    if head.get(8..12) == Some(DUCKDB_MAGIC) {
+    if head.get(8..12) == Some(DUCKDB_MAGIC)
+        || is_redis_rdb_head(head)
+        || head.starts_with(ARROW_MAGIC)
+        || (head.starts_with(FEATHER_V1_MAGIC) && head.contains(&0))
+        || head.starts_with(HDF5_MAGIC)
+    {
         return Some(BinaryKind::DatabaseBackup);
     }
     if head.starts_with(RAR4_MAGIC) || head.starts_with(RAR5_MAGIC) {
@@ -54,6 +71,14 @@ pub fn detect_dangerous_binary(path: &Path, head: &[u8]) -> Option<BinaryKind> {
         }
     }
 
+    if matches!(ext.as_deref(), Some("pkl" | "pickle"))
+        && head.len() >= 2
+        && head[0] == 0x80
+        && (2..=5).contains(&head[1])
+    {
+        return Some(BinaryKind::DatabaseBackup);
+    }
+
     if !is_probably_binary(head) {
         return None;
     }
@@ -61,7 +86,10 @@ pub fn detect_dangerous_binary(path: &Path, head: &[u8]) -> Option<BinaryKind> {
     match ext.as_deref() {
         Some("sqlite" | "sqlite3" | "db") => Some(BinaryKind::SqliteDb),
         Some("dump" | "dmp") => Some(BinaryKind::PgDump),
-        Some("bak" | "duckdb") => Some(BinaryKind::DatabaseBackup),
+        Some(
+            "bak" | "duckdb" | "rdb" | "bson" | "ldb" | "sst" | "pkl" | "pickle" | "arrow"
+            | "feather" | "h5" | "hdf5",
+        ) => Some(BinaryKind::DatabaseBackup),
         Some("xlsx" | "xls") => Some(BinaryKind::Excel),
         Some("parquet") => Some(BinaryKind::Parquet),
         _ => None,
@@ -311,6 +339,46 @@ mod tests {
         assert_eq!(
             detect_dangerous_binary(Path::new("analytics.bin"), &buf),
             Some(BinaryKind::DatabaseBackup)
+        );
+    }
+
+    #[test]
+    fn detects_dev_db_cache_and_ml_dumps() {
+        assert_eq!(
+            detect_dangerous_binary(Path::new("dump.rdb"), b"REDIS0011\xff"),
+            Some(BinaryKind::DatabaseBackup)
+        );
+        assert_eq!(
+            detect_dangerous_binary(Path::new("features.arrow"), b"ARROW1\0\0rest"),
+            Some(BinaryKind::DatabaseBackup)
+        );
+        assert_eq!(
+            detect_dangerous_binary(Path::new("frame.feather"), b"FEA1\0\0\0\0"),
+            Some(BinaryKind::DatabaseBackup)
+        );
+        assert_eq!(
+            detect_dangerous_binary(Path::new("weights.h5"), b"\x89HDF\r\n\x1a\nrest"),
+            Some(BinaryKind::DatabaseBackup)
+        );
+        assert_eq!(
+            detect_dangerous_binary(Path::new("sample.pkl"), b"\x80\x04\x95\x05\x00"),
+            Some(BinaryKind::DatabaseBackup)
+        );
+        assert_eq!(
+            detect_dangerous_binary(Path::new("00001.ldb"), b"\x00\x01leveldb\x00"),
+            Some(BinaryKind::DatabaseBackup)
+        );
+        assert_eq!(
+            detect_dangerous_binary(Path::new("00002.sst"), b"\x00\x01rocksdb\x00"),
+            Some(BinaryKind::DatabaseBackup)
+        );
+        for text in [b"FEA1: follow up".as_slice(), b"REDIS2024 notes"] {
+            assert_eq!(detect_dangerous_binary(Path::new("notes.txt"), text), None);
+        }
+        // Plain-text files with these extensions should not trigger binary detection.
+        assert_eq!(
+            detect_dangerous_binary(Path::new("notes.pkl"), b"plain text notes\n"),
+            None
         );
     }
 }
