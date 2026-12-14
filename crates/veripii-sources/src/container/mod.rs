@@ -236,6 +236,12 @@ pub(crate) fn is_container(path: &Path, head: &[u8]) -> bool {
     format_of(path, head).is_some()
 }
 
+/// Whether a container is also plain text, so that it is still scanned as such
+/// when it is not opened (containers off, or over the size limit).
+pub(crate) fn reads_as_text(path: &Path, head: &[u8]) -> bool {
+    tfstate::is_tfstate(path, head)
+}
+
 /// Units for a whole file held in memory: the `binary.*` artifact when it
 /// applies, then everything inside. Call only when `is_container` is true.
 pub(crate) fn expand(path: &Path, commit_oid: Option<&str>, bytes: &[u8]) -> Vec<ScanUnit> {

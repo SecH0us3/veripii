@@ -10,7 +10,7 @@ use crate::binary::{
     Utf16Encoding, decode_utf16_bytes, detect_dangerous_binary, detect_utf16,
     extract_csv_header_if_applicable, is_probably_binary,
 };
-use crate::container::{MAX_CONTAINER_BYTES, expand, is_container};
+use crate::container::{MAX_CONTAINER_BYTES, expand, is_container, reads_as_text};
 
 const DEFAULT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -402,7 +402,10 @@ fn read_path_units(
     let n = file.read(&mut head)?;
     let head_slice = &head[..n];
 
-    if extract_containers && is_container(path, head_slice) {
+    if extract_containers
+        && is_container(path, head_slice)
+        && (size <= MAX_CONTAINER_BYTES || !reads_as_text(path, head_slice))
+    {
         if size <= MAX_CONTAINER_BYTES {
             let mut bytes = zeroize::Zeroizing::new(head_slice.to_vec());
             (&mut file)

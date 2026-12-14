@@ -24,7 +24,7 @@ use veripii_core::{BaseImageSummary, Location, ScanSummary, ScanUnit, Source, So
 use zeroize::Zeroizing;
 
 use crate::binary::{classify_plain_blob, detect_utf16, is_probably_binary};
-use crate::container::{expand, is_container, join};
+use crate::container::{expand, is_container, join, reads_as_text};
 
 /// Larger files are not read, as for `scan fs` in the hook.
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -1046,7 +1046,8 @@ impl Reader {
             return vec![self.skip(display_address, "corrupt")];
         }
         let head = &head[..head_len];
-        let container = is_container(&classify_address, head);
+        let container = is_container(&classify_address, head)
+            && (self.extract_containers || !reads_as_text(&classify_address, head));
         let text = container || !is_probably_binary(head) || detect_utf16(head).is_some();
         if !text {
             return vec![self.skip(display_address, "binary")];

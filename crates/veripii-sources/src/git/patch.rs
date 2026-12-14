@@ -376,7 +376,6 @@ pub(super) fn parse_unified_diff_with_bins(
                 None,
                 extract_containers,
             );
-            // Only a plain text file can be narrowed to its added lines.
             // A diff reports what changed; a view of the whole file would not.
             found.retain(|unit| !matches!(unit, ScanUnit::Correlation { .. }));
             // Only a plain text file can be narrowed to its added lines.

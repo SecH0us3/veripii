@@ -7164,7 +7164,24 @@ mod filename_scanning {
             .map(|f| f["location"]["path"].as_str().unwrap())
             .collect();
         paths.sort_unstable();
-        assert_eq!(paths, ["kept.txt", "stash@{1}/notes.txt"]);
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert_eq!(paths[0], "kept.txt");
+        let stashed = paths[1].to_string();
+        assert!(
+            stashed.starts_with("stash:") && stashed.ends_with("/notes.txt"),
+            "{stashed}"
+        );
+
+        // Another stash moves this one down the list but keeps its name.
+        std::fs::write(dir.path().join("notes.txt"), "third\n").unwrap();
+        git(&["stash", "push", "-q", "-m", "third"]);
+        let again = veripii_cmd()
+            .args(["--format", "json", "scan", "git", "--repo"])
+            .arg(dir.path())
+            .args(["--all-history", "--include-stashes"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&again.stdout).contains(&stashed));
     }
 
     #[test]
@@ -7311,9 +7328,9 @@ mod filename_scanning {
                 f["rule_id"] == "pci.pan"
                     && f["location"]["path"]
                         .as_str()
-                        .is_some_and(|p| p.contains("stash@{1}/README.md"))
+                        .is_some_and(|p| p.starts_with("stash:") && p.ends_with("/README.md"))
             }),
-            "expected pci.pan inside stash@{{1}}/README.md"
+            "expected pci.pan inside stash:<commit>/README.md"
         );
         assert!(
             findings.iter().any(|f| {

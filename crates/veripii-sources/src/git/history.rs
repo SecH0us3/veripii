@@ -559,7 +559,7 @@ fn tagger_of(raw: &[u8]) -> Option<&[u8]> {
     Some(&line[..=end])
 }
 
-/// A file of an older stash is shown as `stash@{N}/path`. Excludes, path
+/// A file of a stash is shown as `stash:<commit>/path`. Excludes, path
 /// ignores and reports that need the file itself take it from `container`.
 fn name_the_stashed_file(unit: &mut ScanUnit) {
     let (ScanUnit::Text { location, .. }
@@ -571,8 +571,8 @@ fn name_the_stashed_file(unit: &mut ScanUnit) {
     let file = location.container.as_deref().unwrap_or(&location.path);
     let rel = file
         .to_str()
-        .and_then(|p| p.strip_prefix("stash@{"))
-        .and_then(|p| p.split_once("}/"))
+        .and_then(|p| p.strip_prefix("stash:"))
+        .and_then(|p| p.split_once('/'))
         .map(|(_, rel)| PathBuf::from(rel));
     if rel.is_some() {
         location.container = rel;
@@ -633,8 +633,33 @@ impl Source for GitHistorySource {
         }
         let mut msg_units: Vec<(Option<[u8; 10]>, ScanUnit)> = Vec::new();
 
+        // With stashes, every entry is read by the stash step and named there.
+        // The history walk leaves `refs/stash` out, but keeps the commits the
+        // entries were made on.
+        let stashes = if self.include_stashes
+            && self
+                .run_git(&["rev-parse", "--verify", "--quiet", "refs/stash"])
+                .is_ok()
+        {
+            let raw = self.run_git(&["reflog", "--format=%H%x00%cs%x00%B%x00", "refs/stash"])?;
+            parse_nul_commit_log_with_dates(&raw)
+        } else {
+            Vec::new()
+        };
+        let bases: Vec<String> = stashes
+            .iter()
+            .map(|(oid, _, _)| format!("{oid}^1"))
+            .collect();
+        let mut revs = Vec::new();
+        if !stashes.is_empty() {
+            revs.push("--exclude=refs/stash");
+        }
+        revs.push("--all");
+        revs.extend(bases.iter().map(String::as_str));
+
         // 1. Сканируем commit messages всех коммитов (разделитель NUL)
-        let log_raw = self.run_git(&["log", "--all", "--format=%H%x00%cs%x00%B%x00"])?;
+        let log_raw =
+            self.run_git(&[["log", "--format=%H%x00%cs%x00%B%x00"].as_slice(), &revs].concat())?;
         for (oid, date, msg) in parse_nul_commit_log_with_dates(&log_raw) {
             let msg_trimmed = trim_ascii_whitespace(&msg);
             if !msg_trimmed.is_empty() {
@@ -656,14 +681,16 @@ impl Source for GitHistorySource {
         }
 
         // 1а. Опционально сканируем авторов и коммиттеров: каждое имя с адресом один
-        // раз, чтобы лимит находок на путь не вытеснил редкие адреса.
+        // раз. Лимит находок на путь действует и здесь.
         let mut identities: HashSet<Vec<u8>> = HashSet::new();
         if self.scan_authors {
-            let authors_raw = self.run_git(&[
-                "log",
-                "--all",
-                "--format=%H%x00%cs%x00%an <%ae>%n%cn <%ce>%x00",
-            ])?;
+            let authors_raw = self.run_git(
+                &[
+                    ["log", "--format=%H%x00%cs%x00%an <%ae>%n%cn <%ce>%x00"].as_slice(),
+                    &revs,
+                ]
+                .concat(),
+            )?;
             for (oid, date, meta) in parse_nul_commit_log_with_dates(&authors_raw) {
                 for identity in meta.split(|&b| b == b'\n') {
                     let identity = trim_ascii_whitespace(identity);
@@ -742,9 +769,8 @@ impl Source for GitHistorySource {
         let mut oid_to_date: HashMap<String, [u8; 10]> = HashMap::new();
         let mut current_commit_date: Option<[u8; 10]> = None;
 
-        let raw_log = self.run_git(&[
+        let log_options = [
             "log",
-            "--all",
             "--root",
             "-m",
             "--raw",
@@ -752,7 +778,8 @@ impl Source for GitHistorySource {
             "--no-renames",
             "--format=@%cs",
             "-z",
-        ])?;
+        ];
+        let raw_log = self.run_git(&[log_options.as_slice(), &revs].concat())?;
         let mut tokens = raw_log.split(|&b| b == 0).peekable();
         while let Some(tok) = tokens.next() {
             let mut meta = tok;
@@ -802,7 +829,7 @@ impl Source for GitHistorySource {
         }
 
         // Дополняем объектами из rev-list --objects (например, блобы в тегах вне коммитов)
-        let rev_raw = self.run_git(&["rev-list", "--all", "--objects"])?;
+        let rev_raw = self.run_git(&[["rev-list", "--objects"].as_slice(), &revs].concat())?;
         for raw_line in rev_raw.split(|&b| b == b'\n') {
             let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
             let Some(space_idx) = line.iter().position(|&b| b == b' ') else {
@@ -821,30 +848,14 @@ impl Source for GitHistorySource {
             }
         }
 
-        // 2б. Опционально сканируем записи `refs/stash`. `git log --all` уже прочитал
-        // последнюю, поэтому берутся только новые сообщения и блобы.
-        if self.include_stashes
-            && self
-                .run_git(&["rev-parse", "--verify", "--quiet", "refs/stash"])
-                .is_ok()
-        {
-            let logged: HashSet<String> = msg_units
-                .iter()
-                .filter_map(|(_, unit)| match unit {
-                    ScanUnit::GitMessage { location, .. } => location.commit_oid.clone(),
-                    _ => None,
-                })
-                .collect();
+        // 2б. Опционально сканируем записи `refs/stash`. Запись называется по своему
+        // коммиту, а не по месту в списке: новый stash ничего не переименовывает.
+        if !stashes.is_empty() {
             let mut listed: HashSet<(String, PathBuf)> = HashSet::new();
-            let stash_raw =
-                self.run_git(&["reflog", "--format=%H%x00%cs%x00%B%x00", "refs/stash"])?;
-            for (stash_idx, (stash_oid, date, msg)) in parse_nul_commit_log_with_dates(&stash_raw)
-                .into_iter()
-                .enumerate()
-            {
-                let stash_label = format!("stash@{{{stash_idx}}}");
+            for (stash_oid, date, msg) in stashes {
+                let stash_label = format!("stash:{}", &stash_oid[..stash_oid.len().min(12)]);
                 let msg_trimmed = trim_ascii_whitespace(&msg);
-                if !msg_trimmed.is_empty() && !logged.contains(&stash_oid) {
+                if !msg_trimmed.is_empty() {
                     msg_units.push((
                         date,
                         ScanUnit::GitMessage {

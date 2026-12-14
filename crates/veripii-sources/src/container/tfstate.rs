@@ -117,6 +117,12 @@ impl View<'_> {
             .into_iter()
             .flatten()
         {
+            if let Some(outputs) = module.get("outputs").and_then(Value::as_object) {
+                for (name, obj) in outputs {
+                    self.flatten(name, obj.get("value").unwrap_or(obj), 0)?;
+                    self.end_line()?;
+                }
+            }
             let resources = module.get("resources").and_then(Value::as_object);
             for (key, res) in resources.into_iter().flatten() {
                 self.push_kv("resource", key)?;
