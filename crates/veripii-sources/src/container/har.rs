@@ -2,6 +2,7 @@
 //! query strings, cookies, POST bodies, and response headers/cookies/text bodies.
 
 use std::fmt::Write;
+use std::io::Read as _;
 use std::path::Path;
 
 use serde_json::Value;
@@ -68,6 +69,17 @@ fn decode_base64_text(input: &str, limit: u64) -> Option<Zeroizing<Vec<u8>>> {
     }
     if glen != 0 {
         return None;
+    }
+    if out.starts_with(&[0x1F, 0x8B]) {
+        let mut gunzip = Zeroizing::new(Vec::new());
+        flate2::read::MultiGzDecoder::new(out.as_slice())
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut gunzip)
+            .ok()?;
+        if (gunzip.len() as u64) > limit {
+            return None;
+        }
+        out = gunzip;
     }
     if out.contains(&0) {
         let enc = detect_utf16(&out)?;

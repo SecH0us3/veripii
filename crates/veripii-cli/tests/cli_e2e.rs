@@ -6703,6 +6703,126 @@ mod filename_scanning {
             "expected empty stdout (allow) with --no-scan-filenames: {allowed:?}"
         );
     }
+
+    #[test]
+    fn debug_and_e2e_artifacts_pcap_ds_store_har_gzip_and_crash_dumps_are_scanned() {
+        use std::io::Write as _;
+
+        let dir = tempdir().unwrap();
+
+        // 1. Classic PCAP containing an HTTP line with email + phone
+        let mut pcap = Vec::new();
+        pcap.extend_from_slice(&[0xD4, 0xC3, 0xB2, 0xA1]);
+        pcap.extend_from_slice(&2u16.to_le_bytes());
+        pcap.extend_from_slice(&4u16.to_le_bytes());
+        pcap.extend_from_slice(&[0u8; 8]);
+        pcap.extend_from_slice(&65535u32.to_le_bytes());
+        pcap.extend_from_slice(&1u32.to_le_bytes());
+        let payload = concat!(
+            "POST /v1/users HTTP/1.1\r\n",
+            "{\"email\":\"",
+            "pcap.user",
+            "@nordic-corp.io\",\"phone\":\"",
+            "+491701112233",
+            "\"}\r\n"
+        );
+        let pkt = payload.as_bytes();
+        pcap.extend_from_slice(&0u32.to_le_bytes());
+        pcap.extend_from_slice(&0u32.to_le_bytes());
+        pcap.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+        pcap.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+        pcap.extend_from_slice(pkt);
+        std::fs::write(dir.path().join("capture.pcap"), &pcap).unwrap();
+
+        // 2. HAR with gzip+base64 response body
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let har_body = format!(
+            "{{\"email\":\"{}@nordic-corp.io\",\"phone\":\"{}\"}}",
+            "har.gz", "+491704445566"
+        );
+        gz.write_all(har_body.as_bytes()).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        use base64::Engine as _;
+        let b64_gz = base64::engine::general_purpose::STANDARD.encode(&gz_bytes);
+        let har = serde_json::json!({
+            "log": {
+                "entries": [{
+                    "request": { "url": "https://api.nordic-corp.internal/profile" },
+                    "response": {
+                        "content": {
+                            "mimeType": "application/json",
+                            "encoding": "base64",
+                            "text": b64_gz
+                        }
+                    }
+                }]
+            }
+        });
+        std::fs::write(dir.path().join("session.har"), har.to_string()).unwrap();
+
+        // 3. Crash / heap dumps (.hprof, Windows MDMP, ELF core)
+        std::fs::write(dir.path().join("heap.hprof"), b"JAVA PROFILE 1.0.2\0dump").unwrap();
+        std::fs::write(dir.path().join("crash.mdmp"), b"MDMP\x93\xa7\x00\x00dump").unwrap();
+        let mut elf_core = [0u8; 24];
+        elf_core[0..4].copy_from_slice(b"\x7fELF");
+        elf_core[4] = 2;
+        elf_core[5] = 1;
+        elf_core[16..18].copy_from_slice(&4u16.to_le_bytes());
+        std::fs::write(dir.path().join("core.9999"), elf_core).unwrap();
+
+        let out = veripii_cmd()
+            .args(["--format", "json", "scan", "fs"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected BLOCK: {stdout}\n{stderr}"
+        );
+        for raw in [
+            "pcap.user@nordic-corp.io",
+            "+491701112233",
+            "har.gz@nordic-corp.io",
+            "+491704445566",
+        ] {
+            assert!(!stdout.contains(raw), "raw PII leaked in stdout: {raw}");
+            assert!(!stderr.contains(raw), "raw PII leaked in stderr: {raw}");
+        }
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        assert!(
+            findings.iter().any(|f| {
+                f["rule_id"] == "composite.multi_pii_line"
+                    && f["location"]["path"]
+                        .as_str()
+                        .is_some_and(|p| p.ends_with("capture.pcap!/packets"))
+            }),
+            "expected composite.multi_pii_line inside capture.pcap!/packets"
+        );
+        assert!(
+            findings.iter().any(|f| {
+                f["rule_id"] == "composite.multi_pii_line"
+                    && f["location"]["path"]
+                        .as_str()
+                        .is_some_and(|p| p.contains("session.har!/"))
+            }),
+            "expected composite.multi_pii_line inside gzip+base64 session.har"
+        );
+        for fname in ["heap.hprof", "crash.mdmp", "core.9999"] {
+            assert!(
+                findings.iter().any(|f| {
+                    f["rule_id"] == "binary.database_backup"
+                        && f["location"]["path"]
+                            .as_str()
+                            .is_some_and(|p| p.ends_with(fname))
+                }),
+                "expected binary.database_backup for {fname}"
+            );
+        }
+    }
 }
 
 #[cfg(feature = "net")]
