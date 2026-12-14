@@ -768,8 +768,10 @@ let card = "4111111111111111";
 
 When adopting `veripii` on an existing repository, generate a zero-leak baseline of current findings and fail CI only on new leaks:
 
+The baseline file is committed, so each fingerprint is keyed over the matched value: without the key nobody can guess which email or card it stands for.
+
 ```bash
-# 1. Record existing active findings (stores only deterministic fingerprints, rule IDs, and paths — never raw PII)
+# 1. Record existing active findings (stores keyed fingerprints, rule IDs, and paths, never raw PII)
 veripii --write-baseline .veripii-baseline.json scan fs .
 
 # 2. Suppress baselined findings on subsequent runs (even if lines shift)
@@ -777,6 +779,11 @@ veripii --baseline .veripii-baseline.json scan fs .
 ```
 
 * You can also configure `baseline = ".veripii-baseline.json"` under `[scan]` in `veripii.toml` (validated by `veripii config check`, and ignored when `--no-baseline` or `--write-baseline` is passed).
+* A changed or replaced value is a new finding. A further copy of a baselined value on an identical line can still pass a staged or diff scan.
+* **Key:** writing a new baseline uses `VERIPII_FINGERPRINT_KEY` (at least 32 characters) if it is set. Otherwise veripii generates a random key and stores it in `~/.config/veripii/keys/<key id>.key` (`$XDG_CONFIG_HOME`, or `%APPDATA%` on Windows), readable by you only, and finds it there on later runs.
+* **CI and other machines:** put the contents of that file in the `VERIPII_FINGERPRINT_KEY` secret, or copy the file. Do not commit it.
+* Without the matching key the scan stops with exit code `2`, and an existing baseline is not overwritten; `--no-baseline` scans without one. If the key is lost, delete the baseline file and write it again.
+* GitHub Actions does not give secrets to pull requests from forks, so such a run cannot use the baseline.
 * Matched findings are reported as `IGNORED` with `suppression_reason = "baseline"` and counted in `baseline_ignored`.
 * `veripii hook` and `veripii mcp` intentionally ignore `scan.baseline` so baselined PII/PCI is never exposed to AI coding agents.
 

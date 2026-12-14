@@ -8,8 +8,8 @@ pub mod sensitive;
 pub mod traits;
 
 pub use baseline::{
-    BASELINE_VERSION, Baseline, BaselineEntry, BaselineError, BaselineFile,
-    BaselineFingerprintTracker, normalize_baseline_path,
+    BASELINE_KEY_MIN_LEN, BASELINE_VERSION, Baseline, BaselineEntry, BaselineError, BaselineFile,
+    BaselineFingerprintTracker, BaselineKey, generate_baseline_secret, normalize_baseline_path,
 };
 
 pub use category::{CategoryId, CategoryMeta, CategoryRegistry, DefaultCategoryRegistry};

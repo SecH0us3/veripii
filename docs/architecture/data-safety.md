@@ -43,6 +43,7 @@ flowchart TD
 | :--- | :--- |
 | A raw match is a `SensitiveText`: it cannot be printed, serialized or cloned, and its memory is wiped when it is dropped | `crates/veripii-core/src/sensitive.rs` |
 | Reports get `length` and `fingerprint` only. The fingerprint key is random per process, so a fingerprint cannot be looked up in a table of known cards; set `VERIPII_FINGERPRINT_KEY` to compare fingerprints across runs | `RedactedMatch::from_raw` |
+| A baseline file is committed, so its fingerprints are keyed over the matched value with a secret from `VERIPII_FINGERPRINT_KEY` or a random one kept in the user's config directory (mode `0600`); without it the values cannot be guessed, and a scan that needs it stops | `BaselineKey`, `baseline_key.rs` |
 | SARIF fingerprints are built from the rule, the path, the occurrence and the line with matches replaced, never from the value | `stable_sarif_fingerprint` |
 | Data read from containers sits in buffers that are wiped (`Zeroizing`), the PDF reply included | `crates/veripii-sources/src/container/` |
 | The panic hook prints only the place in the code, not the message, which could hold data | `crates/veripii-cli/src/main.rs` |

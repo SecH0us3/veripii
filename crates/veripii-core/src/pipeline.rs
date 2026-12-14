@@ -474,8 +474,10 @@ impl ScanEngine {
         let exclude_set = build_exclude_globset(&config.exclude_paths)?;
         let compiled_path_ignores = build_compiled_path_ignores(&config.path_ignores)?;
         let allowlist = PreparedAllowlist::new(&config.custom_synthetic_values);
-        let mut baseline_tracker = BaselineFingerprintTracker::default();
-        let baseline = config.baseline.as_deref();
+        let mut baseline = config
+            .baseline
+            .as_deref()
+            .map(|b| (b, BaselineFingerprintTracker::new(b.key().clone())));
 
         let effective_flags = config.effective_flags_summary.clone().unwrap_or_else(|| {
             format!(
@@ -570,13 +572,8 @@ impl ScanEngine {
                                 summary.record_path_ignored(&reason, count);
                             }
                             for mut finding in fn_out.findings {
-                                let baselined = Self::apply_baseline_if_matched(
-                                    &mut finding,
-                                    baseline,
-                                    &mut baseline_tracker,
-                                    &mut summary,
-                                );
-                                if !baselined && !file_caps.admit(&fn_path, &finding) {
+                                Self::apply_baseline(&mut finding, baseline.as_mut(), &mut summary);
+                                if !file_caps.admit(&fn_path, &finding) {
                                     continue;
                                 }
                                 if finding.verdict == Verdict::HardBlock {
@@ -591,10 +588,17 @@ impl ScanEngine {
                             for ((rule_id, verdict), (category, count)) in fn_out.omitted {
                                 file_caps.add(&fn_path, rule_id, verdict, category, count);
                             }
-                            for item in fn_out.uncertain {
-                                if baseline.is_some()
-                                    || file_caps.admit_undecided(&fn_path, &item.finding)
-                                {
+                            for mut item in fn_out.uncertain {
+                                if Self::apply_baseline(
+                                    &mut item.finding,
+                                    baseline.as_mut(),
+                                    &mut summary,
+                                ) {
+                                    if file_caps.admit(&fn_path, &item.finding) {
+                                        summary.record_finding(&item.finding);
+                                        reporter.write_finding(&item.finding)?;
+                                    }
+                                } else if file_caps.admit_undecided(&fn_path, &item.finding) {
                                     uncertain_buffer.push(item);
                                 }
                             }
@@ -664,13 +668,8 @@ impl ScanEngine {
                     progress_label: batch_label.clone(),
                 });
                 for mut finding in out.findings {
-                    let baselined = Self::apply_baseline_if_matched(
-                        &mut finding,
-                        baseline,
-                        &mut baseline_tracker,
-                        &mut summary,
-                    );
-                    if !baselined && !file_caps.admit(&path, &finding) {
+                    Self::apply_baseline(&mut finding, baseline.as_mut(), &mut summary);
+                    if !file_caps.admit(&path, &finding) {
                         continue;
                     }
                     if finding.verdict == Verdict::HardBlock {
@@ -685,8 +684,13 @@ impl ScanEngine {
                 for ((rule_id, verdict), (category, count)) in out.omitted {
                     file_caps.add(&path, rule_id, verdict, category, count);
                 }
-                for item in out.uncertain {
-                    if baseline.is_some() || file_caps.admit_undecided(&path, &item.finding) {
+                for mut item in out.uncertain {
+                    if Self::apply_baseline(&mut item.finding, baseline.as_mut(), &mut summary) {
+                        if file_caps.admit(&path, &item.finding) {
+                            summary.record_finding(&item.finding);
+                            reporter.write_finding(&item.finding)?;
+                        }
+                    } else if file_caps.admit_undecided(&path, &item.finding) {
                         uncertain_buffer.push(item);
                     }
                 }
@@ -701,22 +705,6 @@ impl ScanEngine {
             });
 
             for (idx, mut item) in uncertain_buffer.into_iter().enumerate() {
-                if Self::apply_baseline_if_matched(
-                    &mut item.finding,
-                    baseline,
-                    &mut baseline_tracker,
-                    &mut summary,
-                ) {
-                    summary.record_finding(&item.finding);
-                    reporter.write_finding(&item.finding)?;
-                    continue;
-                }
-                if baseline.is_some() {
-                    let path = item.finding.location.path.display().to_string();
-                    if !file_caps.admit_undecided(&path, &item.finding) {
-                        continue;
-                    }
-                }
                 summary.ai_checked += 1;
                 let file_path_str = item.finding.location.path.to_string_lossy().to_string();
                 let req = VerificationRequest {
@@ -762,22 +750,6 @@ impl ScanEngine {
             }
         } else {
             for mut item in uncertain_buffer {
-                if Self::apply_baseline_if_matched(
-                    &mut item.finding,
-                    baseline,
-                    &mut baseline_tracker,
-                    &mut summary,
-                ) {
-                    summary.record_finding(&item.finding);
-                    reporter.write_finding(&item.finding)?;
-                    continue;
-                }
-                if baseline.is_some() {
-                    let path = item.finding.location.path.display().to_string();
-                    if !file_caps.admit_undecided(&path, &item.finding) {
-                        continue;
-                    }
-                }
                 item.finding.verdict = Verdict::Warn;
                 progress.emit(ProgressEvent::FindingDetected {
                     category: item.finding.category.clone(),
@@ -796,16 +768,15 @@ impl ScanEngine {
         Ok(summary)
     }
 
-    fn apply_baseline_if_matched(
+    fn apply_baseline(
         finding: &mut Finding,
-        baseline: Option<&Baseline>,
-        tracker: &mut BaselineFingerprintTracker,
+        baseline: Option<&mut (&Baseline, BaselineFingerprintTracker)>,
         summary: &mut ScanSummary,
     ) -> bool {
         if finding.verdict == Verdict::Ignored {
             return false;
         }
-        let Some(baseline) = baseline else {
+        let Some((baseline, tracker)) = baseline else {
             return false;
         };
         let (fp, _) = tracker.fingerprint_for(finding);
@@ -1111,7 +1082,8 @@ impl ScanEngine {
                         "composite.pii_table_dump",
                         &meta,
                         config.unsafe_unredacted,
-                    ),
+                    )
+                    .with_value(content),
                     ai_decision: None,
                     suppression_reason: None,
                     inline_allowed: None,
@@ -1852,7 +1824,8 @@ impl ScanEngine {
                         "composite.multi_pii_line",
                         &meta,
                         config.unsafe_unredacted,
-                    ),
+                    )
+                    .with_value(line_bytes),
                     ai_decision: None,
                     suppression_reason: None,
                     inline_allowed: None,
@@ -3653,6 +3626,12 @@ fn match_path_ignore<'a>(
     None
 }
 
+fn sorted_hashes(hashes: &HashSet<[u8; 32]>) -> Vec<u8> {
+    let mut sorted: Vec<&[u8; 32]> = hashes.iter().collect();
+    sorted.sort_unstable();
+    sorted.into_iter().flatten().copied().collect()
+}
+
 fn emit_bulk_emails_if_needed(
     location: &Location,
     ignored_email_hashes: &HashSet<[u8; 32]>,
@@ -3670,7 +3649,8 @@ fn emit_bulk_emails_if_needed(
         category: CategoryId::CONTACT,
         verdict: Verdict::Warn,
         location: make_location(location, 1, 1),
-        redacted: RedactedMatch::from_raw("composite.bulk_emails", &meta, config.unsafe_unredacted),
+        redacted: RedactedMatch::from_raw("composite.bulk_emails", &meta, config.unsafe_unredacted)
+            .with_value(&sorted_hashes(ignored_email_hashes)),
         ai_decision: None,
         suppression_reason: None,
         inline_allowed: None,
@@ -5491,7 +5471,7 @@ mod tests {
             .unwrap();
         assert_eq!(initial_sum.hard_blocks, 1);
 
-        let mut tracker = BaselineFingerprintTracker::default();
+        let mut tracker = BaselineFingerprintTracker::new(test_key());
         let entries = initial_rep
             .0
             .iter()
@@ -5504,9 +5484,7 @@ mod tests {
                 }
             })
             .collect();
-        let baseline = Arc::new(Baseline::from_file(&crate::baseline::BaselineFile::new(
-            entries,
-        )));
+        let baseline = Arc::new(test_baseline(entries));
         let cfg = ScanConfig {
             baseline: Some(baseline),
             ..ScanConfig::default()
@@ -5549,6 +5527,30 @@ mod tests {
         assert_eq!(added_sum.baseline_ignored, 1);
         assert_eq!(added_sum.hard_blocks, 1);
         assert_eq!(added_sum.exit_code(false, false), 1);
+
+        // Another value on an identical line is not the baselined one.
+        let mut replaced_rep = VecReporter::default();
+        let replaced_sum = engine
+            .run(
+                &VecSource(vec![make_unit("owner=carol@example.org\n")]),
+                &NoopVerifier,
+                &SilentProgressSink,
+                &mut replaced_rep,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(replaced_sum.baseline_ignored, 0);
+        assert_eq!(replaced_sum.hard_blocks, 1);
+    }
+
+    fn test_key() -> crate::baseline::BaselineKey {
+        crate::baseline::BaselineKey::from_secret("0123456789abcdef0123456789abcdef").unwrap()
+    }
+
+    fn test_baseline(entries: Vec<crate::baseline::BaselineEntry>) -> Baseline {
+        let key = test_key();
+        let file = crate::baseline::BaselineFile::new(key.key_id(), entries);
+        Baseline::from_file(&file, key).unwrap()
     }
 
     #[test]
@@ -5626,15 +5628,13 @@ mod tests {
             )
             .unwrap();
 
-        let mut tracker = BaselineFingerprintTracker::default();
+        let mut tracker = BaselineFingerprintTracker::new(test_key());
         let (fp, path) = tracker.fingerprint_for(&initial_rep.0[0]);
-        let baseline = Arc::new(Baseline::from_file(&crate::baseline::BaselineFile::new(
-            vec![crate::baseline::BaselineEntry {
-                fingerprint: fp,
-                rule_id: "contact.email".to_string(),
-                path,
-            }],
-        )));
+        let baseline = Arc::new(test_baseline(vec![crate::baseline::BaselineEntry {
+            fingerprint: fp,
+            rule_id: "contact.email".to_string(),
+            path,
+        }]));
 
         let verifier = CountingVerifier(AtomicUsize::new(0));
         let cfg = ScanConfig {

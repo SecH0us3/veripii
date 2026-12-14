@@ -312,10 +312,11 @@ impl<'a> BaselineCollectorReporter<'a> {
     pub(crate) fn new(
         inner: Box<dyn Reporter + 'a>,
         entries: Arc<Mutex<Vec<veripii_core::BaselineEntry>>>,
+        key: veripii_core::BaselineKey,
     ) -> Self {
         Self {
             inner,
-            tracker: veripii_core::BaselineFingerprintTracker::default(),
+            tracker: veripii_core::BaselineFingerprintTracker::new(key),
             entries,
         }
     }

@@ -7,9 +7,49 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::model::Finding;
-use crate::sensitive::{hash_redacted_line, stable_sarif_fingerprint};
+use crate::sensitive::hash_redacted_line;
 
 pub const BASELINE_VERSION: u32 = 1;
+
+/// Shortest secret accepted as a baseline key. The key id stored in the file
+/// lets anyone test guesses offline, so a password is not enough.
+pub const BASELINE_KEY_MIN_LEN: usize = 32;
+
+/// A new random secret for a baseline key: 32 bytes as hex.
+pub fn generate_baseline_secret() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("OS CSPRNG failure generating baseline key");
+    blake3::Hash::from(bytes).to_hex().to_string()
+}
+
+/// Key for baseline fingerprints, derived from a secret that is not committed.
+/// Without it a fingerprint of an email or a card number could be guessed.
+#[derive(Clone)]
+pub struct BaselineKey([u8; 32]);
+
+impl BaselineKey {
+    pub fn from_secret(secret: &str) -> Result<Self, BaselineError> {
+        if secret.len() < BASELINE_KEY_MIN_LEN {
+            return Err(BaselineError::KeyTooShort);
+        }
+        Ok(Self(blake3::derive_key(
+            "veripii-baseline-key-v1",
+            secret.as_bytes(),
+        )))
+    }
+
+    /// Public identifier that tells a wrong key from a changed finding.
+    pub fn key_id(&self) -> String {
+        let hash = blake3::keyed_hash(&self.0, b"veripii:baseline:key-id");
+        hash.to_hex()[..16].to_string()
+    }
+}
+
+impl std::fmt::Debug for BaselineKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BaselineKey([REDACTED])")
+    }
+}
 
 /// A single zero-leak finding entry stored in a baseline JSON file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +65,7 @@ pub struct BaselineEntry {
 #[serde(deny_unknown_fields)]
 pub struct BaselineFile {
     pub version: u32,
+    pub key_id: String,
     pub entries: Vec<BaselineEntry>,
 }
 
@@ -39,14 +80,21 @@ pub enum BaselineError {
     UnsupportedVersion(u32),
     #[error("invalid baseline entry: {0}")]
     InvalidEntry(String),
+    #[error("the baseline key must be at least {BASELINE_KEY_MIN_LEN} characters")]
+    KeyTooShort,
+    #[error("the baseline was written with a different key")]
+    KeyMismatch,
+    #[error("invalid baseline key_id")]
+    InvalidKeyId,
 }
 
 impl BaselineFile {
     /// Creates a normalized, sorted, deduplicated baseline file at [`BASELINE_VERSION`].
-    pub fn new(mut entries: Vec<BaselineEntry>) -> Self {
+    pub fn new(key_id: String, mut entries: Vec<BaselineEntry>) -> Self {
         normalize_entries(&mut entries);
         Self {
             version: BASELINE_VERSION,
+            key_id,
             entries,
         }
     }
@@ -56,6 +104,10 @@ impl BaselineFile {
         let file: Self = serde_json::from_str(s)?;
         if file.version != BASELINE_VERSION {
             return Err(BaselineError::UnsupportedVersion(file.version));
+        }
+        let is_hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+        if file.key_id.len() != 16 || !file.key_id.bytes().all(is_hex) {
+            return Err(BaselineError::InvalidKeyId);
         }
         for (idx, entry) in file.entries.iter().enumerate() {
             if entry.fingerprint.trim().is_empty() {
@@ -85,14 +137,15 @@ impl BaselineFile {
 
     /// Serializes a sorted, deduplicated copy of the baseline to pretty JSON with trailing newline.
     pub fn to_json_pretty(&self) -> Result<String, BaselineError> {
-        let normalized = Self::new(self.entries.clone());
+        let normalized = Self::new(self.key_id.clone(), self.entries.clone());
         let mut out = serde_json::to_string_pretty(&normalized)?;
         out.push('\n');
         Ok(out)
     }
 
-    /// Atomically writes the baseline JSON file via a temporary file in the target directory.
-    pub fn save(&self, path: &Path) -> Result<(), BaselineError> {
+    /// Refuses a symlink or a directory as the baseline to write. Callers check
+    /// this before a scan too, so that a long run does not fail at its end.
+    pub fn check_target(path: &Path) -> Result<(), BaselineError> {
         if let Ok(meta) = std::fs::symlink_metadata(path) {
             if meta.file_type().is_symlink() {
                 return Err(std::io::Error::new(
@@ -109,6 +162,12 @@ impl BaselineFile {
                 .into());
             }
         }
+        Ok(())
+    }
+
+    /// Atomically writes the baseline JSON file via a temporary file in the target directory.
+    pub fn save(&self, path: &Path) -> Result<(), BaselineError> {
+        Self::check_target(path)?;
         let content = self.to_json_pretty()?;
         let parent = path
             .parent()
@@ -181,22 +240,29 @@ fn normalize_entries(entries: &mut Vec<BaselineEntry>) {
 }
 
 /// Fast runtime lookup table of baselined finding fingerprints.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Baseline {
     fingerprints: HashSet<String>,
+    key: BaselineKey,
 }
 
 impl Baseline {
-    /// Builds a runtime [`Baseline`] from a parsed [`BaselineFile`].
-    pub fn from_file(file: &BaselineFile) -> Self {
+    /// Builds a runtime [`Baseline`], refusing a file written with another key.
+    pub fn from_file(file: &BaselineFile, key: BaselineKey) -> Result<Self, BaselineError> {
+        if file.key_id != key.key_id() {
+            return Err(BaselineError::KeyMismatch);
+        }
         let fingerprints = file.entries.iter().map(|e| e.fingerprint.clone()).collect();
-        Self { fingerprints }
+        Ok(Self { fingerprints, key })
     }
 
     /// Loads a baseline JSON file from disk into a runtime [`Baseline`].
-    pub fn load(path: &Path) -> Result<Self, BaselineError> {
-        let file = BaselineFile::load(path)?;
-        Ok(Self::from_file(&file))
+    pub fn load(path: &Path, key: BaselineKey) -> Result<Self, BaselineError> {
+        Self::from_file(&BaselineFile::load(path)?, key)
+    }
+
+    pub fn key(&self) -> &BaselineKey {
+        &self.key
     }
 
     /// Returns `true` if `fingerprint` is present in the baseline.
@@ -261,33 +327,42 @@ pub fn normalize_baseline_path(path: &Path) -> String {
     normalize_baseline_path_str(&stripped, cfg!(windows))
 }
 
-/// Computes deterministic, line-number-independent baseline fingerprints for findings in stream order.
-#[derive(Debug, Default)]
+/// Computes line-number-independent baseline fingerprints, keyed over the
+/// matched value and the redacted line.
+#[derive(Debug)]
 pub struct BaselineFingerprintTracker {
-    occ_counts: HashMap<(String, String, String), usize>,
+    key: BaselineKey,
+    occ_counts: HashMap<[u8; 32], usize>,
 }
 
 impl BaselineFingerprintTracker {
-    /// Returns `(fingerprint, normalized_path)` for `finding`, incrementing the occurrence index
-    /// for `(rule_id, normalized_path, redacted_line_hash)`.
+    pub fn new(key: BaselineKey) -> Self {
+        Self {
+            key,
+            occ_counts: HashMap::new(),
+        }
+    }
+
+    /// Returns `(fingerprint, normalized_path)` for `finding`. Identical
+    /// findings (same rule, path, line and value) are numbered in turn.
     pub fn fingerprint_for(&mut self, finding: &Finding) -> (String, String) {
         let norm_path = normalize_baseline_path(&finding.location.path);
         let line_hash = finding
             .redacted_line_hash
             .clone()
             .unwrap_or_else(|| hash_redacted_line(&finding.rule_id));
-        let occ_entry = self
-            .occ_counts
-            .entry((
-                finding.rule_id.clone(),
-                norm_path.clone(),
-                line_hash.clone(),
-            ))
-            .or_insert(0);
-        let occ_idx = *occ_entry;
-        *occ_entry += 1;
-        let fp = stable_sarif_fingerprint(&finding.rule_id, &norm_path, occ_idx, &line_hash);
-        (fp, norm_path)
+        let mut hasher = blake3::Hasher::new_keyed(&self.key.0);
+        hasher.update(b"veripii:baseline:fp:v1\0");
+        for part in [&finding.rule_id, &norm_path, &line_hash] {
+            hasher.update(part.as_bytes());
+            hasher.update(b"\0");
+        }
+        hasher.update(finding.redacted.value_digest());
+        let identity = *hasher.finalize().as_bytes();
+        let occurrence = self.occ_counts.entry(identity).or_insert(0);
+        hasher.update(occurrence.to_string().as_bytes());
+        *occurrence += 1;
+        (hasher.finalize().to_hex()[..32].to_string(), norm_path)
     }
 }
 
@@ -325,25 +400,41 @@ mod tests {
         }
     }
 
+    fn test_key() -> BaselineKey {
+        BaselineKey::from_secret("0123456789abcdef0123456789abcdef").unwrap()
+    }
+
+    #[test]
+    fn baseline_key_rejects_short_secrets_and_never_prints_itself() {
+        assert!(matches!(
+            BaselineKey::from_secret("hunter2"),
+            Err(BaselineError::KeyTooShort)
+        ));
+        assert_eq!(format!("{:?}", test_key()), "BaselineKey([REDACTED])");
+    }
+
     #[test]
     fn baseline_file_roundtrip_sorts_and_deduplicates() {
-        let file = BaselineFile::new(vec![
-            BaselineEntry {
-                fingerprint: "fp2".to_string(),
-                rule_id: "pci.pan".to_string(),
-                path: "src/b.rs".to_string(),
-            },
-            BaselineEntry {
-                fingerprint: "fp1".to_string(),
-                rule_id: "contact.email".to_string(),
-                path: "src/a.rs".to_string(),
-            },
-            BaselineEntry {
-                fingerprint: "fp1".to_string(),
-                rule_id: "contact.email".to_string(),
-                path: "src/a.rs".to_string(),
-            },
-        ]);
+        let file = BaselineFile::new(
+            test_key().key_id(),
+            vec![
+                BaselineEntry {
+                    fingerprint: "fp2".to_string(),
+                    rule_id: "pci.pan".to_string(),
+                    path: "src/b.rs".to_string(),
+                },
+                BaselineEntry {
+                    fingerprint: "fp1".to_string(),
+                    rule_id: "contact.email".to_string(),
+                    path: "src/a.rs".to_string(),
+                },
+                BaselineEntry {
+                    fingerprint: "fp1".to_string(),
+                    rule_id: "contact.email".to_string(),
+                    path: "src/a.rs".to_string(),
+                },
+            ],
+        );
         assert_eq!(file.version, BASELINE_VERSION);
         assert_eq!(file.entries.len(), 2);
         assert_eq!(file.entries[0].path, "src/a.rs");
@@ -353,7 +444,12 @@ mod tests {
         let parsed = BaselineFile::from_json_str(&json).unwrap();
         assert_eq!(parsed, file);
 
-        let runtime = Baseline::from_file(&parsed);
+        let other = BaselineKey::from_secret(&"x".repeat(BASELINE_KEY_MIN_LEN)).unwrap();
+        assert!(matches!(
+            Baseline::from_file(&parsed, other),
+            Err(BaselineError::KeyMismatch)
+        ));
+        let runtime = Baseline::from_file(&parsed, test_key()).unwrap();
         assert_eq!(runtime.len(), 2);
         assert!(runtime.contains("fp1"));
         assert!(runtime.contains("fp2"));
@@ -362,34 +458,38 @@ mod tests {
 
     #[test]
     fn baseline_file_rejects_bad_version_empty_fields_and_unknown_fields() {
-        let bad_ver = r#"{"version": 99, "entries": []}"#;
+        let bad_ver = r#"{"version": 99, "key_id": "0123456789abcdef", "entries": []}"#;
         assert!(matches!(
             BaselineFile::from_json_str(bad_ver),
             Err(BaselineError::UnsupportedVersion(99))
         ));
 
-        let empty_fp =
-            r#"{"version": 1, "entries": [{"fingerprint": "", "rule_id": "a", "path": "b"}]}"#;
+        let empty_fp = r#"{"version": 1, "key_id": "0123456789abcdef", "entries": [{"fingerprint": "", "rule_id": "a", "path": "b"}]}"#;
         assert!(matches!(
             BaselineFile::from_json_str(empty_fp),
             Err(BaselineError::InvalidEntry(_))
         ));
 
-        let empty_rule =
-            r#"{"version": 1, "entries": [{"fingerprint": "abc", "rule_id": "  ", "path": "b"}]}"#;
+        let empty_rule = r#"{"version": 1, "key_id": "0123456789abcdef", "entries": [{"fingerprint": "abc", "rule_id": "  ", "path": "b"}]}"#;
         assert!(matches!(
             BaselineFile::from_json_str(empty_rule),
             Err(BaselineError::InvalidEntry(_))
         ));
 
-        let empty_path =
-            r#"{"version": 1, "entries": [{"fingerprint": "abc", "rule_id": "a", "path": ""}]}"#;
+        let empty_path = r#"{"version": 1, "key_id": "0123456789abcdef", "entries": [{"fingerprint": "abc", "rule_id": "a", "path": ""}]}"#;
         assert!(matches!(
             BaselineFile::from_json_str(empty_path),
             Err(BaselineError::InvalidEntry(_))
         ));
 
-        let unknown = r#"{"version": 1, "entries": [], "extra": true}"#;
+        let path_as_key_id = r#"{"version": 1, "key_id": "../../etc/passwd", "entries": []}"#;
+        assert!(matches!(
+            BaselineFile::from_json_str(path_as_key_id),
+            Err(BaselineError::InvalidKeyId)
+        ));
+
+        let unknown =
+            r#"{"version": 1, "key_id": "0123456789abcdef", "entries": [], "extra": true}"#;
         assert!(matches!(
             BaselineFile::from_json_str(unknown),
             Err(BaselineError::Json(_))
@@ -411,7 +511,7 @@ mod tests {
 
     #[test]
     fn fingerprint_tracker_increments_occurrence_index_and_ignores_line_number() {
-        let mut tracker = BaselineFingerprintTracker::default();
+        let mut tracker = BaselineFingerprintTracker::new(test_key());
         let f1 = sample_finding("./src/pay.rs", "pci.pan", "card=<REDACTED>");
         let mut f2 = sample_finding("src/pay.rs", "pci.pan", "card=<REDACTED>");
         f2.location.line = Some(42);
@@ -422,7 +522,7 @@ mod tests {
         assert_eq!(p2, "src/pay.rs");
         assert_ne!(fp1, fp2);
 
-        let mut tracker_again = BaselineFingerprintTracker::default();
+        let mut tracker_again = BaselineFingerprintTracker::new(test_key());
         let (fp1_moved, _) = tracker_again.fingerprint_for(&f2);
         assert_eq!(fp1, fp1_moved);
     }
@@ -442,7 +542,7 @@ mod tests {
         let link_path = base.join("baseline-link.json");
         std::os::unix::fs::symlink(&real_target, &link_path).unwrap();
 
-        let file = BaselineFile::new(vec![]);
+        let file = BaselineFile::new(test_key().key_id(), vec![]);
         let err = file.save(&link_path).unwrap_err();
         assert!(matches!(err, BaselineError::Io(_)));
         assert_eq!(std::fs::read_to_string(&real_target).unwrap(), "keep-me");
