@@ -129,7 +129,7 @@ pub(crate) fn run_rules_list(explicit_config: Option<&std::path::Path>) -> i32 {
             ),
             (
                 "binary.database_backup",
-                "Binary database/backup file (.sqlite/.db/.dump/.bak/.rdb/.ldb/.pkl/.arrow/.h5)",
+                "Binary database/backup file (.sqlite/.db/.dump/.bak/.rdb/.ldb/.pkl/.arrow/.h5/.hprof/.mdmp, core dumps)",
             ),
         ] {
             writeln!(out, "  {:<26} [binary_dump] {}", id, desc)?;

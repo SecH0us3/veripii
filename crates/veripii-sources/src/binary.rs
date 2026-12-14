@@ -6,11 +6,28 @@ const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
 const PGDUMP_MAGIC: &[u8] = b"PGDMP";
 const PARQUET_MAGIC: &[u8] = b"PAR1";
 const DUCKDB_MAGIC: &[u8] = b"DUCK";
+const HPROF_MAGIC: &[u8] = b"JAVA PROFILE 1.0.";
+const MINIDUMP_MAGIC: &[u8] = b"MDMP";
 const ARROW_MAGIC: &[u8] = b"ARROW1\0\0";
 const FEATHER_V1_MAGIC: &[u8] = b"FEA1";
 const HDF5_MAGIC: &[u8] = b"\x89HDF\r\n\x1a\n";
 const RAR4_MAGIC: &[u8] = b"Rar!\x1A\x07\x00";
 const RAR5_MAGIC: &[u8] = b"Rar!\x1A\x07\x01\x00";
+
+fn is_elf_core_dump(head: &[u8]) -> bool {
+    if head.len() < 18 || !head.starts_with(b"\x7fELF") {
+        return false;
+    }
+    if !matches!(head[4], 1 | 2) {
+        return false;
+    }
+    let e_type = match head[5] {
+        1 => u16::from_le_bytes([head[16], head[17]]),
+        2 => u16::from_be_bytes([head[16], head[17]]),
+        _ => return false,
+    };
+    e_type == 4 // ET_CORE
+}
 
 /// `REDIS`, four version digits, then an opcode or a value type: a text file
 /// that happens to start with `REDIS2024` is not a snapshot.
@@ -32,6 +49,9 @@ pub fn detect_dangerous_binary(path: &Path, head: &[u8]) -> Option<BinaryKind> {
         return Some(BinaryKind::Parquet);
     }
     if head.get(8..12) == Some(DUCKDB_MAGIC)
+        || head.starts_with(HPROF_MAGIC)
+        || (head.starts_with(MINIDUMP_MAGIC) && head.get(4..6) == Some(&[0x93, 0xA7]))
+        || is_elf_core_dump(head)
         || is_redis_rdb_head(head)
         || head.starts_with(ARROW_MAGIC)
         || (head.starts_with(FEATHER_V1_MAGIC) && head.contains(&0))
@@ -88,7 +108,7 @@ pub fn detect_dangerous_binary(path: &Path, head: &[u8]) -> Option<BinaryKind> {
         Some("dump" | "dmp") => Some(BinaryKind::PgDump),
         Some(
             "bak" | "duckdb" | "rdb" | "bson" | "ldb" | "sst" | "pkl" | "pickle" | "arrow"
-            | "feather" | "h5" | "hdf5",
+            | "feather" | "h5" | "hdf5" | "hprof" | "mdmp",
         ) => Some(BinaryKind::DatabaseBackup),
         Some("xlsx" | "xls") => Some(BinaryKind::Excel),
         Some("parquet") => Some(BinaryKind::Parquet),
@@ -340,6 +360,32 @@ mod tests {
             detect_dangerous_binary(Path::new("analytics.bin"), &buf),
             Some(BinaryKind::DatabaseBackup)
         );
+    }
+
+    #[test]
+    fn detects_crash_and_heap_dumps_without_flagging_elf_binaries() {
+        assert_eq!(
+            detect_dangerous_binary(Path::new("heap.hprof"), b"JAVA PROFILE 1.0.2\0rest"),
+            Some(BinaryKind::DatabaseBackup)
+        );
+        assert_eq!(
+            detect_dangerous_binary(Path::new("crash.dmp"), b"MDMP\x93\xa7\x00\x00rest"),
+            Some(BinaryKind::DatabaseBackup)
+        );
+        // 64-bit little-endian ELF core dump (e_type = 4)
+        let mut elf_core = [0u8; 24];
+        elf_core[0..4].copy_from_slice(b"\x7fELF");
+        elf_core[4] = 2; // 64-bit
+        elf_core[5] = 1; // little-endian
+        elf_core[16..18].copy_from_slice(&4u16.to_le_bytes()); // ET_CORE
+        assert_eq!(
+            detect_dangerous_binary(Path::new("core.12345"), &elf_core),
+            Some(BinaryKind::DatabaseBackup)
+        );
+        // Regular ELF executable (e_type = 2) must NOT be flagged as a dump
+        let mut elf_exec = elf_core;
+        elf_exec[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        assert_eq!(detect_dangerous_binary(Path::new("app"), &elf_exec), None);
     }
 
     #[test]

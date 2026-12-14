@@ -243,6 +243,9 @@ veripii models pack --binary target/release/veripii --weights weights.onnx --out
 | Embedded objects (`oleObject1.bin` in DOCX, XLSX, PPTX) | the file inserted as an object, or the whole document inside it | line of the inner file |
 | SQLite | rows of every table (also `WITHOUT ROWID`), text blobs, archives stored in blobs, the schema, deleted rows still in the file | 1 for the column names, then one per row |
 | SQLite `-wal`, `-journal` | rows in the old and recent page versions these files keep | one per row |
+| Packet captures (`.pcap`, `.pcapng`) | the text in each packet (HTTP requests, JSON, form bodies); each packet is read on its own, so a value split between two is missed; encrypted traffic is not read, and compressed HTTP bodies are reported as `unsupported` | one per line of text |
+| `.DS_Store` | the file names it keeps, deleted files too | one per name |
+| HAR (`.har`) | URLs, headers, query strings, cookies and bodies, also base64 and gzip+base64 text | line in the entry |
 | Redis RDB (`.rdb`) | keys and values of strings, lists, sets, sorted sets and hashes, compact encodings too; from a stream or module value on, printable text only (reported as `unsupported`) | one per key |
 | MongoDB BSON (`.bson`) | every document as `field=value`, nested names and dates included | one per document |
 | Parquet | rows of every row group, nested lists, structs and maps, text binary values, archives stored in values | 1 for the column names, then one per row |
@@ -686,7 +689,7 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 | `composite.multi_pii_line` | `contact` | *(auto)* | Escalation when >= 2 distinct non-overlapping uncertain PII rules match on the same line (configurable via `name_email_line` when only name + email) | `BLOCK` |
 | `composite.pii_table_dump` | `contact` | *(auto)* | CSV/TSV dump with >= 3 PII header columns and >= 3 data rows | `BLOCK` |
 | `composite.bulk_emails` | `contact` | *(auto)* | > 50 distinct email addresses in a built-in path-ignored metadata file (except `AUTHORS`, `CONTRIBUTORS`, `MAINTAINERS`, `.mailmap`) | `WARN` |
-| `binary.sqlite_db`, `binary.pg_dump`, `binary.parquet`, `binary.excel`, `binary.archive`, `binary.database_backup` | `binary_dump` | `binary`, `binary.dump` | Magic-bytes binary DB/dump detection (`.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`, Redis `.rdb`, `.bson`, LevelDB/RocksDB, pickle, Arrow/Feather, HDF5) | `HARD_BLOCK` |
+| `binary.sqlite_db`, `binary.pg_dump`, `binary.parquet`, `binary.excel`, `binary.archive`, `binary.database_backup` | `binary_dump` | `binary`, `binary.dump` | Magic-bytes binary DB/dump detection (`.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`, Redis `.rdb`, `.bson`, LevelDB/RocksDB, pickle, Arrow/Feather, HDF5, Java `.hprof`, Windows minidumps, ELF core dumps) | `HARD_BLOCK` |
 
 ## Configuration (`veripii.toml`) & Inline Suppressions (`veripii:allow`)
 

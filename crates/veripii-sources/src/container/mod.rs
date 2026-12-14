@@ -5,6 +5,7 @@
 //! archive headers are not trusted. Whatever cannot be read becomes `Skipped`.
 
 mod bson;
+mod ds_store;
 mod dump_sink;
 mod har;
 mod image_meta;
@@ -15,6 +16,7 @@ mod office;
 mod ole;
 #[cfg(feature = "parquet")]
 mod parquet;
+mod pcap;
 #[cfg(feature = "pdf")]
 pub(crate) mod pdf;
 mod pg_dump;
@@ -99,6 +101,10 @@ enum Format {
     Image,
     /// A video or audio container with metadata atoms (`MP4`, `MOV`, `M4V`, `M4A`).
     Video,
+    /// A network packet capture (`.pcap`, `.pcapng`).
+    Pcap,
+    /// A macOS `.DS_Store` directory metadata file.
+    DsStore,
 }
 
 fn is_json_object_head(extension: &str, expected_ext: &str, head: &[u8]) -> bool {
@@ -173,6 +179,10 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
         Some(Format::Image)
     } else if video_meta::is_video(path, head) {
         Some(Format::Video)
+    } else if pcap::is_pcap(head) {
+        Some(Format::Pcap)
+    } else if ds_store::is_ds_store(head) {
+        Some(Format::DsStore)
     } else if mail::is_mbox(head) || (extension == "mbox" && head.starts_with(b"From ")) {
         Some(Format::Mailbox)
     } else if extension == "eml" && !head.contains(&0) {
@@ -487,6 +497,14 @@ impl Walker {
             }
             Format::Image => self.image_meta(path, bytes),
             Format::Video => self.video_meta(path, bytes),
+            Format::Pcap => {
+                pcap::read(self, path, bytes);
+                Ok(())
+            }
+            Format::DsStore => {
+                ds_store::read(self, path, bytes);
+                Ok(())
+            }
         }));
         match parsed {
             Ok(Ok(())) => {}
