@@ -7066,6 +7066,281 @@ mod filename_scanning {
             );
         }
     }
+
+    #[test]
+    fn terraform_tfstate_multiline_resources_trigger_composite_block() {
+        let dir = tempdir().unwrap();
+        let state = serde_json::json!({
+            "version": 4,
+            "resources": [{
+                "mode": "managed",
+                "type": "aws_iam_user",
+                "name": "billing_admin",
+                "instances": [{
+                    "attributes": {
+                        "name": "Ivan Petrov",
+                        "tags": {
+                            "owner_email": format!("{}@nordic-corp.io", "tf.admin"),
+                            "owner_phone": "+491701234567"
+                        }
+                    }
+                }]
+            }]
+        });
+        std::fs::write(
+            dir.path().join("terraform.tfstate"),
+            serde_json::to_string_pretty(&state).unwrap(),
+        )
+        .unwrap();
+
+        let out = veripii_cmd()
+            .args(["--format", "json", "scan", "fs"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected BLOCK: {stdout}\n{stderr}"
+        );
+        for raw in ["Ivan Petrov", "tf.admin@nordic-corp.io", "+491701234567"] {
+            assert!(!stdout.contains(raw), "raw PII leaked in stdout: {raw}");
+            assert!(!stderr.contains(raw), "raw PII leaked in stderr: {raw}");
+        }
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        assert!(
+            findings.iter().any(|f| {
+                f["rule_id"] == "composite.multi_pii_line"
+                    && f["location"]["path"]
+                        .as_str()
+                        .is_some_and(|p| p.ends_with("terraform.tfstate!/resources"))
+            }),
+            "expected composite.multi_pii_line inside terraform.tfstate!/resources"
+        );
+    }
+
+    #[test]
+    fn older_stashes_report_the_index_once_and_unchanged_files_not_at_all() {
+        let dir = tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "commit.gpgsign=false", "-c", "user.name=t"])
+                .args(["-c", "user.email=t@example.com"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join("kept.txt"), format!("card {PAN}\n")).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "nothing\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "initial"]);
+        // Staged, then edited away: only the index of the stash still holds it.
+        std::fs::write(dir.path().join("notes.txt"), format!("pay {PAN}\n")).unwrap();
+        git(&["add", "notes.txt"]);
+        std::fs::write(dir.path().join("notes.txt"), "cleaned\n").unwrap();
+        git(&["stash", "push", "-q", "-m", "older"]);
+        std::fs::write(dir.path().join("notes.txt"), "newer\n").unwrap();
+        git(&["stash", "push", "-q", "-m", "latest"]);
+
+        let out = veripii_cmd()
+            .args(["--format", "json", "scan", "git", "--repo"])
+            .arg(dir.path())
+            .args(["--all-history", "--include-stashes"])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut paths: Vec<&str> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["rule_id"] == "pci.pan")
+            .map(|f| f["location"]["path"].as_str().unwrap())
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert_eq!(paths[0], "kept.txt");
+        let stashed = paths[1].to_string();
+        assert!(
+            stashed.starts_with("stash:") && stashed.ends_with("/notes.txt"),
+            "{stashed}"
+        );
+
+        // Another stash moves this one down the list but keeps its name.
+        std::fs::write(dir.path().join("notes.txt"), "third\n").unwrap();
+        git(&["stash", "push", "-q", "-m", "third"]);
+        let again = veripii_cmd()
+            .args(["--format", "json", "scan", "git", "--repo"])
+            .arg(dir.path())
+            .args(["--all-history", "--include-stashes"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&again.stdout).contains(&stashed));
+    }
+
+    #[test]
+    fn a_new_zip_with_only_folders_does_not_stop_a_diff_scan() {
+        let dir = tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "commit.gpgsign=false", "-c", "user.name=t"])
+                .args(["-c", "user.email=t@example.com"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "initial"]);
+        // An empty ZIP: only the end record.
+        let mut zip = b"PK\x05\x06".to_vec();
+        zip.extend_from_slice(&[0; 18]);
+        std::fs::write(dir.path().join("empty.zip"), zip).unwrap();
+        git(&["add", "empty.zip"]);
+        git(&["commit", "-q", "-m", "add zip"]);
+
+        let out = veripii_cmd()
+            .args([
+                "scan", "git", "--base", "HEAD~1", "--head", "HEAD", "--repo",
+            ])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        // The archive itself is a finding; a panic would exit with 101.
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn a_tfstate_value_is_reported_once() {
+        let dir = tempdir().unwrap();
+        let state = serde_json::json!({
+            "version": 4,
+            "resources": [{"type": "aws_iam_user", "name": "a", "instances": [
+                {"attributes": {"card": PAN}}
+            ]}]
+        });
+        std::fs::write(
+            dir.path().join("terraform.tfstate"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+        let out = veripii_cmd()
+            .args(["--format", "json", "scan", "fs"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let cards: Vec<&Value> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["rule_id"] == "pci.pan")
+            .collect();
+        assert_eq!(cards.len(), 1, "{cards:?}");
+        assert!(
+            cards[0]["location"]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("terraform.tfstate")
+        );
+    }
+
+    #[test]
+    fn git_all_history_include_stashes_and_scan_authors_flags() {
+        let dir = tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Ivan Petrov")
+                .env("GIT_AUTHOR_EMAIL", "author.leak@nordic-corp.io")
+                .env("GIT_COMMITTER_NAME", "Ivan Petrov")
+                .env("GIT_COMMITTER_EMAIL", "author.leak@nordic-corp.io")
+                .output()
+                .unwrap();
+            assert!(
+                status.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&status.stderr)
+            );
+        };
+
+        git(&["init", "-b", "main"]);
+        std::fs::write(dir.path().join("README.md"), "clean repo\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-m", "initial commit"]);
+
+        // First stash (becomes stash@{1} in reflog after a second stash): contains a PAN
+        std::fs::write(dir.path().join("README.md"), format!("card {PAN}\n")).unwrap();
+        git(&["stash", "push", "-m", "old stash with pan"]);
+
+        // Second stash (becomes refs/stash tip stash@{0}): clean change
+        std::fs::write(dir.path().join("README.md"), "clean wip\n").unwrap();
+        git(&["stash", "push", "-m", "latest clean stash"]);
+
+        // 1. Default --all-history: clean (misses older stash@{1} in reflog and commit author metadata)
+        let plain = veripii_cmd()
+            .args(["--format", "json", "scan", "git", "--repo"])
+            .arg(dir.path())
+            .arg("--all-history")
+            .output()
+            .unwrap();
+        assert_eq!(plain.status.code(), Some(0), "expected clean without flags");
+
+        // 2. With --include-stashes --scan-authors: blocks on stashed PAN and reports author metadata
+        let audited = veripii_cmd()
+            .args(["--format", "json", "scan", "git", "--repo"])
+            .arg(dir.path())
+            .args(["--all-history", "--include-stashes", "--scan-authors"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&audited.stdout);
+        assert_eq!(
+            audited.status.code(),
+            Some(1),
+            "expected BLOCK with stashes: {stdout}"
+        );
+        assert!(!stdout.contains(PAN), "PAN leaked in output");
+        assert!(
+            !stdout.contains("author.leak@nordic-corp.io"),
+            "author email leaked in output"
+        );
+        let report: Value = serde_json::from_slice(&audited.stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        assert!(
+            findings.iter().any(|f| {
+                f["rule_id"] == "pci.pan"
+                    && f["location"]["path"]
+                        .as_str()
+                        .is_some_and(|p| p.starts_with("stash:") && p.ends_with("/README.md"))
+            }),
+            "expected pci.pan inside stash:<commit>/README.md"
+        );
+        assert!(
+            findings.iter().any(|f| {
+                f["location"]["path"]
+                    .as_str()
+                    .is_some_and(|p| p == "<commit-author>")
+            }),
+            "expected finding in <commit-author>"
+        );
+    }
 }
 
 #[cfg(feature = "net")]

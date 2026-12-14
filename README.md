@@ -248,6 +248,7 @@ veripii models pack --binary target/release/veripii --weights weights.onnx --out
 | HAR (`.har`) | URLs, headers, query strings, cookies and bodies, also base64 and gzip+base64 text | line in the entry |
 | Redis RDB (`.rdb`) | keys and values of strings, lists, sets, sorted sets and hashes, compact encodings too; from a stream or module value on, printable text only (reported as `unsupported`) | one per key |
 | MongoDB BSON (`.bson`) | every document as `field=value`, nested names and dates included | one per document |
+| Terraform state (`.tfstate`, `.tfstate.backup`) | the file as it is, plus each resource and output joined onto one line to find fields that belong together (not in diff scans) | line in the file; resource for the joined view |
 | Parquet | rows of every row group, nested lists, structs and maps, text binary values, archives stored in values | 1 for the column names, then one per row |
 | PDF | text of every page, text inside forms (XObjects), form field values, invisible text (the OCR layer of scans), embedded files (`/EmbeddedFiles` and `/FileAttachment`), document properties, and offline OCR on image-only pages | line on the page |
 | Images: JPEG, PNG, WebP, TIFF, GIF, HEIC/HEIF, AVIF | EXIF, IPTC, XMP, PNG/GIF comments & text chunks, and offline OCR on pixel text (enabled by default; `--no-ocr` to disable) | metadata line or OCR line |
@@ -978,8 +979,12 @@ Options:
           Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
       --all-history
           Scan all reachable commits and blobs across full Git history
+      --include-stashes
+          Also scan `git stash` entries (requires --all-history)
       --no-ai
           Force-disable heuristic verification even if enabled in veripii.toml
+      --scan-authors
+          Also scan commit author/committer names and emails (requires --all-history)
       --warn-exit-code
           Exit with code 3 instead of 0 when WARN findings remain
       --fail-on-inline-allow

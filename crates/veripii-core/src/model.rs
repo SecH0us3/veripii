@@ -56,6 +56,12 @@ pub enum GitDiffMode {
 }
 
 pub enum ScanUnit {
+    /// Lines put together from fields that are also scanned where they stand:
+    /// only rules that need a whole line report from this unit.
+    Correlation {
+        location: Location,
+        content: Vec<u8>,
+    },
     Text {
         location: Location,
         /// Сырые байты (может быть невалидный UTF-8)
@@ -98,7 +104,7 @@ impl Drop for ScanUnit {
                     zeroize::Zeroize::zeroize(h);
                 }
             }
-            ScanUnit::GitMessage { content, .. } => {
+            ScanUnit::GitMessage { content, .. } | ScanUnit::Correlation { content, .. } => {
                 zeroize::Zeroize::zeroize(content);
             }
             ScanUnit::DiffLines { lines, .. } => {

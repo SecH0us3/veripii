@@ -361,6 +361,12 @@ pub(crate) enum ScanTarget {
         /// Scan all reachable commits and blobs across full Git history
         #[arg(long, conflicts_with_all = ["base", "head", "mode"])]
         all_history: bool,
+        /// Also scan `git stash` entries (requires --all-history)
+        #[arg(long, requires = "all_history")]
+        include_stashes: bool,
+        /// Also scan commit author/committer names and emails (requires --all-history)
+        #[arg(long, requires = "all_history")]
+        scan_authors: bool,
     },
     /// Scan a container image: every layer, files deleted or replaced by later layers, and the image settings
     Image {

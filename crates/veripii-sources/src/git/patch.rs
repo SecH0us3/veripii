@@ -376,6 +376,8 @@ pub(super) fn parse_unified_diff_with_bins(
                 None,
                 extract_containers,
             );
+            // A diff reports what changed; a view of the whole file would not.
+            found.retain(|unit| !matches!(unit, ScanUnit::Correlation { .. }));
             // Only a plain text file can be narrowed to its added lines.
             if let [unit] = found.as_mut_slice()
                 && let ScanUnit::Text {

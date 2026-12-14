@@ -57,7 +57,7 @@ flowchart LR
 | `veripii scan image --input <file or folder>` | `ImageSource`: a container image saved by `docker save`, `podman save` or `skopeo copy`, every layer and the image settings; see [Containers](containers.md#container-images) | Local checks, GitHub Action (`image` input), `templates/gitlab/veripii-image.gitlab-ci.yml` |
 | `veripii-net scan image <reference>` | `NetImageSource` (`veripii-net` build only): downloads one platform of the image into a temporary OCI layout, then `ImageSource`; `--base-image` may be a reference too; see [Containers](containers.md#images-from-a-registry) | CI after the image is pushed, without Docker |
 | `veripii scan git --base A --head B` | `GitDiffSource`: every commit in `A..B` (`--mode commits`), the net diff (`--mode net-diff`) or the index (`--mode staged`) | CI, pre-commit |
-| `veripii scan git --all-history` | `GitHistorySource`: every reachable blob once, commit and tag messages | Audits |
+| `veripii scan git --all-history` | `GitHistorySource`: every reachable blob once, commit and tag messages; `--include-stashes` adds what older stash entries hold, `--scan-authors` adds author and committer names | Audits |
 | `veripii scan ci` | `CiAutoSource`: reads the PR or MR range from GitHub Actions or GitLab CI, stops with exit code `2` on a shallow clone | GitHub Action, GitLab template |
 | `veripii scan pre-push` | `GitPushSource` with the refs Git passes on stdin | `templates/hooks/pre-push`, pre-commit framework |
 | `veripii scan pre-receive` | `GitPushSource` for incoming refs on the server | `templates/hooks/pre-receive` |

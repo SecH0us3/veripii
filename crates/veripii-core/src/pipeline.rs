@@ -520,6 +520,7 @@ impl ScanEngine {
                     ScanUnit::BinaryArtifact { location, .. }
                     | ScanUnit::Text { location, .. }
                     | ScanUnit::GitMessage { location, .. }
+                    | ScanUnit::Correlation { location, .. }
                     | ScanUnit::DiffLines { location, .. }
                     | ScanUnit::Skipped { location, .. } => location,
                 };
@@ -590,7 +591,9 @@ impl ScanEngine {
                     summary.record_skipped(reason);
                     continue;
                 }
-                if let ScanUnit::Text { content, .. } = &unit {
+                if let ScanUnit::Text { content, .. } | ScanUnit::Correlation { content, .. } =
+                    &unit
+                {
                     batch_bytes += content.len();
                 }
                 batch.push(unit);
@@ -834,6 +837,33 @@ impl ScanEngine {
         path_ignores: &[CompiledPathIgnore],
         candidate_mask: &mut [bool],
     ) -> Result<UnitScanOutput, String> {
+        let ScanUnit::Correlation { location, content } = unit else {
+            return self.scan_unit(unit, config, allowlist, path_ignores, candidate_mask);
+        };
+        const LINE_RULE: &str = "composite.multi_pii_line";
+        let text = ScanUnit::Text {
+            location: location.clone(),
+            content: content.clone(),
+            added_lines: None,
+            csv_header: None,
+        };
+        let mut out = self.scan_unit(&text, config, allowlist, path_ignores, candidate_mask)?;
+        out.findings.retain(|f| f.rule_id == LINE_RULE);
+        out.uncertain.clear();
+        out.omitted.retain(|(rule_id, _), _| rule_id == LINE_RULE);
+        // Already counted where the values stand on their own.
+        out.path_ignored_by_reason.clear();
+        Ok(out)
+    }
+
+    fn scan_unit(
+        &self,
+        unit: &ScanUnit,
+        config: &ScanConfig,
+        allowlist: &PreparedAllowlist,
+        path_ignores: &[CompiledPathIgnore],
+        candidate_mask: &mut [bool],
+    ) -> Result<UnitScanOutput, String> {
         let mut out = UnitScanOutput::with_cap(config.max_findings_per_file);
         match unit {
             ScanUnit::BinaryArtifact {
@@ -889,6 +919,7 @@ impl ScanEngine {
                     &mut out,
                 )?;
             }
+            ScanUnit::Correlation { .. } => unreachable!("handled by scan_single_unit"),
             ScanUnit::GitMessage { location, content } => {
                 out.unit_path = location.path.clone();
                 out.bytes_scanned = content.len() as u64;
@@ -3642,6 +3673,10 @@ mod tests {
                         content: content.clone(),
                         added_lines: added_lines.clone(),
                         csv_header: csv_header.clone(),
+                    }),
+                    ScanUnit::Correlation { location, content } => Ok(ScanUnit::Correlation {
+                        location: location.clone(),
+                        content: content.clone(),
                     }),
                     ScanUnit::GitMessage { location, content } => Ok(ScanUnit::GitMessage {
                         location: location.clone(),

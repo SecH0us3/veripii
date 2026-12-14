@@ -86,6 +86,7 @@ fn hidden_addresses(units: &[ScanUnit]) -> Vec<String> {
         .map(|u| match u {
             ScanUnit::Text { location, .. }
             | ScanUnit::GitMessage { location, .. }
+            | ScanUnit::Correlation { location, .. }
             | ScanUnit::DiffLines { location, .. }
             | ScanUnit::BinaryArtifact { location, .. }
             | ScanUnit::Skipped { location, .. } => location.path.display().to_string(),
