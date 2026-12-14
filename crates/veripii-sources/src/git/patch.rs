@@ -369,6 +369,7 @@ pub(super) fn parse_unified_diff_with_bins(
                 }
                 Err(error) => return Err(error),
             };
+            let file = p.clone();
             let mut found = classify_in_memory_blob(
                 p,
                 commit_oid.map(String::from),
@@ -377,7 +378,11 @@ pub(super) fn parse_unified_diff_with_bins(
                 extract_containers,
             );
             // Only a plain text file can be narrowed to its added lines.
-            if let [unit] = found.as_mut_slice()
+            // A Terraform state file comes with a second, flattened view.
+            let narrowable = found.len() == 1
+                || matches!(&found[0], ScanUnit::Text { location, .. } if location.path == file);
+            if narrowable
+                && let Some(unit) = found.first_mut()
                 && let ScanUnit::Text {
                     content: new_bytes,
                     added_lines: added_out,

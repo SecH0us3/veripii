@@ -6890,6 +6890,86 @@ mod filename_scanning {
     }
 
     #[test]
+    fn older_stashes_report_the_index_once_and_unchanged_files_not_at_all() {
+        let dir = tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "commit.gpgsign=false", "-c", "user.name=t"])
+                .args(["-c", "user.email=t@example.com"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join("kept.txt"), format!("card {PAN}\n")).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "nothing\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "initial"]);
+        // Staged, then edited away: only the index of the stash still holds it.
+        std::fs::write(dir.path().join("notes.txt"), format!("pay {PAN}\n")).unwrap();
+        git(&["add", "notes.txt"]);
+        std::fs::write(dir.path().join("notes.txt"), "cleaned\n").unwrap();
+        git(&["stash", "push", "-q", "-m", "older"]);
+        std::fs::write(dir.path().join("notes.txt"), "newer\n").unwrap();
+        git(&["stash", "push", "-q", "-m", "latest"]);
+
+        let out = veripii_cmd()
+            .args(["--format", "json", "scan", "git", "--repo"])
+            .arg(dir.path())
+            .args(["--all-history", "--include-stashes"])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut paths: Vec<&str> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["rule_id"] == "pci.pan")
+            .map(|f| f["location"]["path"].as_str().unwrap())
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["kept.txt", "stash@{1}/notes.txt"]);
+    }
+
+    #[test]
+    fn a_tfstate_value_is_reported_once() {
+        let dir = tempdir().unwrap();
+        let state = serde_json::json!({
+            "version": 4,
+            "resources": [{"type": "aws_iam_user", "name": "a", "instances": [
+                {"attributes": {"card": PAN}}
+            ]}]
+        });
+        std::fs::write(
+            dir.path().join("terraform.tfstate"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+        let out = veripii_cmd()
+            .args(["--format", "json", "scan", "fs"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let cards: Vec<&Value> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["rule_id"] == "pci.pan")
+            .collect();
+        assert_eq!(cards.len(), 1, "{cards:?}");
+        assert!(
+            cards[0]["location"]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("terraform.tfstate")
+        );
+    }
+
+    #[test]
     fn git_all_history_include_stashes_and_scan_authors_flags() {
         let dir = tempdir().unwrap();
         let git = |args: &[&str]| {

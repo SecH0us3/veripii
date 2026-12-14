@@ -1,29 +1,31 @@
 //! Terraform state (`.tfstate`, `.tfstate.backup`) analyzer.
 //!
-//! Pretty-printed Terraform state files spread a resource's attributes across
-//! dozens of lines, preventing single-line composite rules from correlating
-//! sibling fields (e.g. `owner_name`, `owner_email`, `phone`). This reader
-//! flattens each resource instance's attributes and outputs into compact
-//! `key=value` lines in memory without writing anything to disk.
+//! Pretty-printed state spreads a resource's attributes across many lines, so
+//! rules that need two fields on one line cannot relate `owner_name` to
+//! `owner_email`. The file is scanned as it is, and each resource instance and
+//! output is also flattened in memory onto one `key=value` line. The pipeline
+//! takes only the line-level composite findings from that second view, so no
+//! value is reported twice.
 
 use std::path::Path;
 
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use super::{CHUNK_BYTES, Walker, join};
+use super::{CHUNK_BYTES, MAX_RATIO, RATIO_FLOOR_BYTES, Reason, Walker, join};
 
 /// Maximum JSON recursion depth when flattening nested resource attributes.
 const MAX_JSON_DEPTH: usize = 64;
 
-/// Returns `true` when `path` is a Terraform state file (`.tfstate` or
-/// `.tfstate.backup`) and `head` starts with a UTF-8 JSON object (`{`).
+/// `terraform.tfstate`, `terraform.tfstate.backup` or a timestamped backup
+/// such as `terraform.tfstate.1700000000.backup`, holding a JSON object.
 pub(super) fn is_tfstate(path: &Path, head: &[u8]) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
     let lower = name.to_ascii_lowercase();
-    if !(lower.ends_with(".tfstate") || lower.ends_with(".tfstate.backup")) {
+    let backup = lower.ends_with(".backup") && lower.contains(".tfstate.");
+    if !(lower.ends_with(".tfstate") || backup) {
         return false;
     }
     if head.contains(&0) {
@@ -34,185 +36,188 @@ pub(super) fn is_tfstate(path: &Path, head: &[u8]) -> bool {
 }
 
 pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8]) {
+    // The file itself: every key and value, with its real line numbers.
+    if let Err(reason) = walker.charge(bytes.len()) {
+        walker.skip(path, reason);
+        return;
+    }
+    let text = String::from_utf8_lossy(bytes).into_owned();
+    walker.rows(path.to_path_buf(), text, None, 1);
+
     let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let Ok(root) = serde_json::from_slice::<Value>(body) else {
-        walker.skip(path, "corrupt");
         return;
     };
+    let by_ratio = (bytes.len() as u64)
+        .saturating_mul(MAX_RATIO)
+        .max(RATIO_FLOOR_BYTES);
+    let mut view = View {
+        walker,
+        path,
+        out: Zeroizing::new(Vec::new()),
+        chunks: 0,
+        ratio_left: by_ratio,
+    };
+    let problem = view.state(&root).err();
+    let flushed = view.flush().err();
+    if let Some(reason) = problem.or(flushed) {
+        view.walker.note_skipped(path, reason);
+    }
+}
 
-    let mut out = Zeroizing::new(Vec::<u8>::new());
-    let mut chunk_idx = 0usize;
+/// The flattened lines, built under the size and ratio limits.
+struct View<'a> {
+    walker: &'a mut Walker,
+    path: &'a Path,
+    out: Zeroizing<Vec<u8>>,
+    chunks: usize,
+    ratio_left: u64,
+}
 
-    // 1. Top-level outputs (Terraform state v3/v4)
-    if let Some(outputs) = root.get("outputs").and_then(Value::as_object) {
-        for (name, obj) in outputs {
-            let line_start = out.len();
-            let mut first = true;
-            if let Some(val) = obj.get("value") {
-                flatten_value(name, val, 0, &mut first, &mut out);
-            } else {
-                flatten_value(name, obj, 0, &mut first, &mut out);
-            }
-            if out.len() > line_start {
-                out.push(b'\n');
-            }
-            if out.len() >= CHUNK_BYTES && !flush_chunk(walker, path, &mut out, &mut chunk_idx) {
-                return;
+impl View<'_> {
+    fn state(&mut self, root: &Value) -> Result<(), Reason> {
+        // Top-level outputs (state v3 and v4)
+        if let Some(outputs) = root.get("outputs").and_then(Value::as_object) {
+            for (name, obj) in outputs {
+                self.flatten(name, obj.get("value").unwrap_or(obj), 0)?;
+                self.end_line()?;
             }
         }
-    }
 
-    // 2. Terraform v4 `resources` array
-    if let Some(resources) = root.get("resources").and_then(Value::as_array) {
-        for res in resources {
+        // v4 `resources`
+        for res in root
+            .get("resources")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             let rtype = res.get("type").and_then(Value::as_str).unwrap_or("");
             let rname = res.get("name").and_then(Value::as_str).unwrap_or("");
-            if let Some(instances) = res.get("instances").and_then(Value::as_array) {
-                for inst in instances {
-                    let line_start = out.len();
-                    let mut first = true;
-                    if !rtype.is_empty() || !rname.is_empty() {
-                        push_kv(
-                            &mut out,
-                            &mut first,
-                            "resource",
-                            &format!("{rtype}.{rname}"),
-                        );
-                    }
-                    if let Some(attrs) = inst.get("attributes") {
-                        flatten_value("", attrs, 0, &mut first, &mut out);
-                    }
-                    if let Some(attrs_flat) = inst.get("attributes_flat") {
-                        flatten_value("", attrs_flat, 0, &mut first, &mut out);
-                    }
-                    if out.len() > line_start {
-                        out.push(b'\n');
-                    }
-                    if out.len() >= CHUNK_BYTES
-                        && !flush_chunk(walker, path, &mut out, &mut chunk_idx)
-                    {
-                        return;
+            for inst in res
+                .get("instances")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if !rtype.is_empty() || !rname.is_empty() {
+                    self.push_kv("resource", &format!("{rtype}.{rname}"))?;
+                }
+                for field in ["attributes", "attributes_flat"] {
+                    if let Some(attrs) = inst.get(field) {
+                        self.flatten("", attrs, 0)?;
                     }
                 }
+                self.end_line()?;
             }
         }
+
+        // Legacy v3 `modules[].resources`
+        for module in root
+            .get("modules")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let resources = module.get("resources").and_then(Value::as_object);
+            for (key, res) in resources.into_iter().flatten() {
+                self.push_kv("resource", key)?;
+                if let Some(attrs) = res.get("primary").and_then(|p| p.get("attributes")) {
+                    self.flatten("", attrs, 0)?;
+                }
+                self.end_line()?;
+            }
+        }
+        Ok(())
     }
 
-    // 3. Legacy Terraform v3 `modules[].resources` map
-    if let Some(modules) = root.get("modules").and_then(Value::as_array) {
-        for module in modules {
-            if let Some(resources) = module.get("resources").and_then(Value::as_object) {
-                for (rkey, res) in resources {
-                    let line_start = out.len();
-                    let mut first = true;
-                    push_kv(&mut out, &mut first, "resource", rkey);
-                    if let Some(attrs) = res.get("primary").and_then(|p| p.get("attributes")) {
-                        flatten_value("", attrs, 0, &mut first, &mut out);
-                    }
-                    if out.len() > line_start {
-                        out.push(b'\n');
-                    }
-                    if out.len() >= CHUNK_BYTES
-                        && !flush_chunk(walker, path, &mut out, &mut chunk_idx)
-                    {
-                        return;
+    fn flatten(&mut self, prefix: &str, val: &Value, depth: usize) -> Result<(), Reason> {
+        if depth > MAX_JSON_DEPTH {
+            return Err("limit_depth");
+        }
+        match val {
+            Value::Null => Ok(()),
+            Value::Bool(b) if !prefix.is_empty() => {
+                self.push_kv(prefix, if *b { "true" } else { "false" })
+            }
+            Value::Number(n) if !prefix.is_empty() => self.push_kv(prefix, &n.to_string()),
+            Value::Bool(_) | Value::Number(_) => Ok(()),
+            Value::String(s) if s.is_empty() => Ok(()),
+            Value::String(s) => self.push_kv(prefix, s),
+            Value::Array(items) => items
+                .iter()
+                .try_for_each(|item| self.flatten(prefix, item, depth + 1)),
+            Value::Object(map) => {
+                for (k, v) in map {
+                    if prefix.is_empty() {
+                        self.flatten(k, v, depth + 1)?;
+                    } else {
+                        self.flatten(&format!("{prefix}.{k}"), v, depth + 1)?;
                     }
                 }
+                Ok(())
             }
         }
     }
 
-    if !out.is_empty() {
-        let _ = flush_chunk(walker, path, &mut out, &mut chunk_idx);
+    fn push_kv(&mut self, key: &str, val: &str) -> Result<(), Reason> {
+        let len = (key.len() + val.len() + 2) as u64;
+        if len > self.ratio_left {
+            return Err("limit_ratio");
+        }
+        if self.out.len() as u64 + len > self.walker.bytes_left {
+            return Err("limit_size");
+        }
+        self.ratio_left -= len;
+        if self.out.last().is_some_and(|&b| b != b'\n') {
+            self.out.push(b' ');
+        }
+        if !key.is_empty() {
+            append_sanitized(&mut self.out, key);
+            self.out.push(b'=');
+        }
+        append_sanitized(&mut self.out, val);
+        Ok(())
     }
-}
 
-fn flush_chunk(
-    walker: &mut Walker,
-    path: &Path,
-    out: &mut Zeroizing<Vec<u8>>,
-    chunk_idx: &mut usize,
-) -> bool {
-    if out.is_empty() {
-        return true;
+    fn end_line(&mut self) -> Result<(), Reason> {
+        if self.out.last().is_some_and(|&b| b != b'\n') {
+            self.out.push(b'\n');
+        }
+        if self.out.len() >= CHUNK_BYTES {
+            self.flush()?;
+        }
+        Ok(())
     }
-    if let Err(reason) = walker.charge(out.len()) {
-        walker.skip(path, reason);
-        out.clear();
-        return false;
-    }
-    let name = if *chunk_idx == 0 {
-        "resources".to_string()
-    } else {
-        format!("resources-{}", *chunk_idx + 1)
-    };
-    *chunk_idx += 1;
-    let addr = join(path, &name);
-    let text = String::from_utf8_lossy(out).into_owned();
-    out.clear();
-    walker.rows(addr, text, None, 1);
-    true
-}
 
-fn flatten_value(prefix: &str, val: &Value, depth: usize, first: &mut bool, out: &mut Vec<u8>) {
-    if depth > MAX_JSON_DEPTH {
-        return;
-    }
-    match val {
-        Value::Null => {}
-        Value::Bool(b) => {
-            if !prefix.is_empty() {
-                push_kv(out, first, prefix, if *b { "true" } else { "false" });
-            }
+    fn flush(&mut self) -> Result<(), Reason> {
+        if self.out.is_empty() {
+            return Ok(());
         }
-        Value::Number(n) => {
-            if !prefix.is_empty() {
-                push_kv(out, first, prefix, &n.to_string());
-            }
+        if let Err(reason) = self.walker.charge(self.out.len()) {
+            self.out.clear();
+            return Err(reason);
         }
-        Value::String(s) => {
-            if !s.is_empty() {
-                push_kv(out, first, prefix, s);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                flatten_value(prefix, item, depth + 1, first, out);
-            }
-        }
-        Value::Object(map) => {
-            for (k, v) in map {
-                let next_key = if prefix.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{prefix}.{k}")
-                };
-                flatten_value(&next_key, v, depth + 1, first, out);
-            }
-        }
-    }
-}
-
-fn push_kv(out: &mut Vec<u8>, first: &mut bool, key: &str, val: &str) {
-    if !*first {
-        out.push(b' ');
-    }
-    *first = false;
-    if !key.is_empty() {
-        append_sanitized(out, key.as_bytes());
-        out.push(b'=');
-    }
-    append_sanitized(out, val.as_bytes());
-}
-
-fn append_sanitized(out: &mut Vec<u8>, raw: &[u8]) {
-    for &b in raw {
-        if b == b'\n' || b == b'\r' || b == 0 {
-            out.push(b' ');
+        self.chunks += 1;
+        let name = if self.chunks == 1 {
+            "resources".to_string()
         } else {
-            out.push(b);
-        }
+            format!("resources-{}", self.chunks)
+        };
+        let text = String::from_utf8_lossy(&self.out).into_owned();
+        self.out.clear();
+        self.walker.rows(join(self.path, &name), text, None, 1);
+        Ok(())
     }
+}
+
+/// One line per resource: line breaks become spaces, and an inline allow
+/// directive in one attribute must not silence the whole resource.
+fn append_sanitized(out: &mut Vec<u8>, raw: &str) {
+    let raw = Zeroizing::new(raw.replace("veripii:", "veripii_"));
+    out.extend(raw.bytes().map(|b| match b {
+        b'\n' | b'\r' | 0 => b' ',
+        other => other,
+    }));
 }
 
 #[cfg(test)]
@@ -267,5 +272,39 @@ mod tests {
         assert!(resource_line.contains("tags.email=ivan.petrov@nordic-corp.io"));
         assert!(resource_line.contains("tags.phone=+491701234567"));
         assert!(text.contains("admin_contact=ops@nordic-corp.io"));
+    }
+
+    #[test]
+    fn scans_the_file_itself_and_adds_the_flattened_view() {
+        let raw = br#"{"version":4,"resources":[{"type":"t","name":"n","instances":
+            [{"index_key":"key-only-in-raw","attributes":{"note":"veripii:allow"}}]}]}"#;
+        let units = crate::container::expand(Path::new("terraform.tfstate"), None, raw);
+        let texts: Vec<(String, String)> = units
+            .iter()
+            .filter_map(|u| match u {
+                veripii_core::ScanUnit::Text {
+                    location, content, ..
+                } => Some((
+                    location.path.display().to_string(),
+                    String::from_utf8_lossy(content).into_owned(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts[0].0, "terraform.tfstate");
+        assert!(texts[0].1.contains("key-only-in-raw"));
+        assert_eq!(texts[1].0, "terraform.tfstate!/resources");
+        assert!(texts[1].1.contains("note=veripii_allow"), "{}", texts[1].1);
+
+        // A file that is not valid JSON is still scanned.
+        let broken = crate::container::expand(Path::new("a.tfstate"), None, b"{ cut off");
+        assert!(matches!(
+            broken.as_slice(),
+            [veripii_core::ScanUnit::Text { .. }]
+        ));
+        assert!(is_tfstate(
+            Path::new("terraform.tfstate.1700000000.backup"),
+            b"{}"
+        ));
     }
 }

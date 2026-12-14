@@ -43,6 +43,59 @@ impl GitHistorySource {
         self
     }
 
+    /// Blobs a stash entry added or changed: the working tree and the index
+    /// against the commit it was made on, and every untracked file.
+    fn stash_blobs(&self, stash: &str) -> Result<Vec<(String, PathBuf)>, SourceError> {
+        let base = format!("{stash}^1");
+        let index = format!("{stash}^2");
+        let mut blobs = Vec::new();
+        for tree in [stash, index.as_str()] {
+            let raw = self.run_git(&["diff-tree", "-r", "-z", "--no-renames", &base, tree])?;
+            let mut tokens = raw.split(|&b| b == 0);
+            while let Some(meta) = tokens.next() {
+                let Some(meta) = meta.strip_prefix(b":") else {
+                    continue;
+                };
+                let Some(path) = tokens.next() else {
+                    break;
+                };
+                let meta = String::from_utf8_lossy(meta);
+                let cols: Vec<&str> = meta.split_whitespace().collect();
+                // Deleted files and submodules have no blob to read.
+                if cols.len() < 5 || cols[4] == "D" || cols[1] == "160000" {
+                    continue;
+                }
+                blobs.push((
+                    cols[3].to_string(),
+                    PathBuf::from(String::from_utf8_lossy(path).as_ref()),
+                ));
+            }
+        }
+
+        // Present only for `git stash -u` and `-a`.
+        let untracked = format!("{stash}^3");
+        if self
+            .run_git(&["rev-parse", "--verify", "--quiet", &untracked])
+            .is_ok()
+        {
+            let raw = self.run_git(&["ls-tree", "-r", "--full-tree", "-z", &untracked])?;
+            for entry in raw.split(|&b| b == 0) {
+                let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+                    continue;
+                };
+                let meta = String::from_utf8_lossy(&entry[..tab]);
+                let mut cols = meta.split_whitespace().skip(1);
+                if let (Some("blob"), Some(oid)) = (cols.next(), cols.next()) {
+                    blobs.push((
+                        oid.to_string(),
+                        PathBuf::from(String::from_utf8_lossy(&entry[tab + 1..]).as_ref()),
+                    ));
+                }
+            }
+        }
+        Ok(blobs)
+    }
+
     pub(super) fn run_git(&self, args: &[&str]) -> Result<Vec<u8>, SourceError> {
         let out = Command::new("git")
             .arg("-C")
@@ -717,18 +770,31 @@ impl Source for GitHistorySource {
             }
         }
 
-        // 2б. Опционально сканируем записи `refs/stash` (сообщения и блобы из дерева stash и untracked ^3)
+        // 2б. Опционально сканируем записи `refs/stash`. `git log --all` уже прочитал
+        // последнюю, поэтому берутся только новые сообщения и блобы.
         if self.include_stashes
-            && let Ok(stash_raw) =
-                self.run_git(&["reflog", "--format=%H%x00%cs%x00%B%x00", "refs/stash"])
+            && self
+                .run_git(&["rev-parse", "--verify", "--quiet", "refs/stash"])
+                .is_ok()
         {
+            let logged: HashSet<String> = msg_units
+                .iter()
+                .filter_map(|(_, unit)| match unit {
+                    ScanUnit::GitMessage { location, .. } => location.commit_oid.clone(),
+                    _ => None,
+                })
+                .collect();
+            let scanned = seen_oids.clone();
+            let mut listed: HashSet<(String, PathBuf)> = HashSet::new();
+            let stash_raw =
+                self.run_git(&["reflog", "--format=%H%x00%cs%x00%B%x00", "refs/stash"])?;
             for (stash_idx, (stash_oid, date, msg)) in parse_nul_commit_log_with_dates(&stash_raw)
                 .into_iter()
                 .enumerate()
             {
                 let stash_label = format!("stash@{{{stash_idx}}}");
                 let msg_trimmed = trim_ascii_whitespace(&msg);
-                if !msg_trimmed.is_empty() {
+                if !msg_trimmed.is_empty() && !logged.contains(&stash_oid) {
                     msg_units.push((
                         date,
                         ScanUnit::GitMessage {
@@ -744,52 +810,24 @@ impl Source for GitHistorySource {
                         },
                     ));
                 }
-                let mut tree_refs = vec![stash_oid.clone()];
-                let untracked_ref = format!("{stash_oid}^3");
-                if self
-                    .run_git(&["rev-parse", "--verify", "--quiet", &untracked_ref])
-                    .is_ok()
-                {
-                    tree_refs.push(untracked_ref);
-                }
-                for tree_ref in tree_refs {
-                    let Ok(tree_raw) =
-                        self.run_git(&["ls-tree", "-r", "--full-tree", "-z", &tree_ref])
-                    else {
+                for (oid, rel) in self.stash_blobs(&stash_oid)? {
+                    if scanned.contains(&oid)
+                        || rel.as_os_str().is_empty()
+                        || is_ignored_dir_or_file(&rel)
+                        || !listed.insert((oid.clone(), rel.clone()))
+                    {
                         continue;
-                    };
-                    for entry in tree_raw.split(|&b| b == 0) {
-                        let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
-                            continue;
-                        };
-                        let meta = String::from_utf8_lossy(&entry[..tab]);
-                        let mut parts = meta.split_whitespace();
-                        let _mode = parts.next();
-                        let obj_type = parts.next();
-                        let obj_oid = parts.next();
-                        if obj_type != Some("blob") {
-                            continue;
+                    }
+                    let display_path = PathBuf::from(format!("{stash_label}/{}", rel.display()));
+                    oid_to_paths
+                        .entry(oid.clone())
+                        .or_default()
+                        .push(display_path);
+                    if seen_oids.insert(oid.clone()) {
+                        if let Some(d) = date {
+                            oid_to_date.insert(oid.clone(), d);
                         }
-                        let Some(oid) = obj_oid.map(str::to_string) else {
-                            continue;
-                        };
-                        let rel =
-                            PathBuf::from(String::from_utf8_lossy(&entry[tab + 1..]).as_ref());
-                        if rel.as_os_str().is_empty() || is_ignored_dir_or_file(&rel) {
-                            continue;
-                        }
-                        let display_path =
-                            PathBuf::from(format!("{stash_label}/{}", rel.display()));
-                        let paths = oid_to_paths.entry(oid.clone()).or_default();
-                        if !paths.contains(&display_path) {
-                            paths.push(display_path);
-                        }
-                        if seen_oids.insert(oid.clone()) {
-                            if let Some(d) = date {
-                                oid_to_date.insert(oid.clone(), d);
-                            }
-                            unique_oids.push(oid);
-                        }
+                        unique_oids.push(oid);
                     }
                 }
             }
