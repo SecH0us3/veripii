@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
+use veripii_core::normalize_component_for_scan;
 use zeroize::Zeroizing;
 
 use super::{Reason, Walker, join};
@@ -34,7 +35,7 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8]) {
     let mut names = Names::default();
     // Try the buddy allocator and its B-tree first; a damaged file may still
     // give names to a plain search.
-    let mut problem = parse_buddy_btree(bytes, &mut names);
+    let problem = parse_buddy_btree(bytes, &mut names);
     if problem == Some("corrupt") && names.list.is_empty() {
         scan_utf16_records(bytes, &mut names);
     }
@@ -42,19 +43,22 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8]) {
     if !names.list.is_empty() {
         let mut out = Zeroizing::new(Vec::<u8>::new());
         for name in &names.list {
-            out.extend_from_slice(name.as_bytes());
-            out.push(b'\n');
+            // Original names of trashed files are paths.
+            for component in name.split('/').filter(|c| !c.is_empty()) {
+                out.extend_from_slice(&normalize_component_for_scan(component));
+                out.push(b'\n');
+            }
         }
         match walker.charge(out.len()) {
             Ok(()) => {
                 let text = String::from_utf8_lossy(&out).into_owned();
                 walker.rows(join(path, "entries"), text, None, 1);
             }
-            Err(reason) => problem = Some(reason),
+            Err(reason) => return walker.skip(path, reason),
         }
     }
     if let Some(reason) = problem {
-        walker.skip(path, reason);
+        walker.note_skipped(path, reason);
     }
 }
 
@@ -230,6 +234,21 @@ fn get_buddy_block<'a>(
     base.get(off..end)
 }
 
+fn add_utf16(bytes: &[u8], names: &mut Names) {
+    let units = Zeroizing::new(
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect::<Vec<u16>>(),
+    );
+    if let Ok(decoded) = String::from_utf16(&units) {
+        let decoded = Zeroizing::new(decoded);
+        names.add(&Zeroizing::new(decoded.replace(['\r', '\n', '\0'], " ")));
+    }
+}
+
 fn parse_record(node: &[u8], pos: &mut usize, names: &mut Names) -> bool {
     let Some(char_len) = read_be_u32(node, *pos).map(|v| v as usize) else {
         return false;
@@ -247,21 +266,13 @@ fn parse_record(node: &[u8], pos: &mut usize, names: &mut Names) -> bool {
     };
     *pos = str_end;
 
-    // Decode UTF-16BE filename
-    let units = Zeroizing::new(
-        utf16_bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect::<Vec<u16>>(),
-    );
-    if let Ok(decoded) = String::from_utf16(&units) {
-        let decoded = Zeroizing::new(decoded);
-        names.add(&Zeroizing::new(decoded.replace(['\r', '\n', '\0'], " ")));
-    }
+    add_utf16(utf16_bytes, names);
 
-    // Skip 4-byte structure ID + 4-byte data type + value payload
+    // 4-byte structure ID, 4-byte data type, value
+    let Some(id) = node.get(*pos..*pos + 4) else {
+        return false;
+    };
+    let id = [id[0], id[1], id[2], id[3]];
     let Some(dtype) = node.get(*pos + 4..*pos + 8) else {
         return false;
     };
@@ -298,13 +309,16 @@ fn parse_record(node: &[u8], pos: &mut usize, names: &mut Names) -> bool {
             let Some(ulen) = read_be_u32(node, *pos).map(|v| v as usize) else {
                 return false;
             };
-            *pos = match pos
-                .checked_add(4)
-                .and_then(|p| p.checked_add(ulen.checked_mul(2)?))
-            {
-                Some(p) if p <= node.len() => p,
-                _ => return false,
+            let Some(value) = ulen
+                .checked_mul(2)
+                .and_then(|len| node.get(*pos + 4..(*pos + 4).checked_add(len)?))
+            else {
+                return false;
             };
+            if matches!(&id, b"cmmt" | b"ptbN" | b"ptbL") {
+                add_utf16(value, names);
+            }
+            *pos += 4 + value.len();
         }
         b"type" => {
             *pos = match pos.checked_add(4) {
@@ -333,12 +347,14 @@ fn scan_utf16_records(bytes: &[u8], names: &mut Names) {
         {
             let fourcc = &bytes[end..end + 4];
             if RECORD_TYPES.iter().any(|t| *t == fourcc) {
-                let units: Vec<u16> = bytes[i + 4..end]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                    .collect();
+                let units: Zeroizing<Vec<u16>> = Zeroizing::new(
+                    bytes[i + 4..end]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .collect(),
+                );
                 if let Ok(decoded) = String::from_utf16(&units)
                     && decoded.chars().all(|c| !c.is_control())
                 {
@@ -430,8 +446,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(text.contains("passport_ivan_petrov.pdf"));
-        assert!(text.contains("alice@nordic-corp.io_statement.xlsx"));
+        assert!(text.contains("passport ivan petrov.pdf"));
+        assert!(text.contains("alice@nordic-corp.io statement"));
     }
 
     fn read_back(ds: &[u8]) -> (String, Vec<String>) {
@@ -471,8 +487,8 @@ mod tests {
         ds[leaf..leaf + 128].copy_from_slice(&other[node..node + 128]);
 
         let (text, skipped) = read_back(&ds);
-        assert!(text.contains("in_the_root.txt"), "{text}");
-        assert!(text.contains("in_the_right_child.txt"), "{text}");
+        assert!(text.contains("in the root.txt"), "{text}");
+        assert!(text.contains("in the right child.txt"), "{text}");
         assert!(skipped.is_empty(), "{skipped:?}");
     }
 

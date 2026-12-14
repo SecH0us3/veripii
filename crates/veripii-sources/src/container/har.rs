@@ -24,7 +24,11 @@ fn b64_val(b: u8) -> Option<u8> {
 }
 
 /// Text of a base64 body, which may be gzipped, or why it cannot be read.
-fn decode_base64_text(input: &str, limit: u64) -> Result<Zeroizing<Vec<u8>>, Reason> {
+fn decode_base64_text(
+    input: &str,
+    limit: u64,
+    unpacked: &mut u64,
+) -> Result<Zeroizing<Vec<u8>>, Reason> {
     let mut out = Zeroizing::new(Vec::with_capacity(input.len() * 3 / 4));
     let mut group = [0u8; 4];
     let mut glen = 0usize;
@@ -78,10 +82,11 @@ fn decode_base64_text(input: &str, limit: u64) -> Result<Zeroizing<Vec<u8>>, Rea
             .max(RATIO_FLOOR_BYTES);
         let allowed = by_ratio.min(limit);
         let mut gunzip = Zeroizing::new(Vec::new());
-        flate2::read::MultiGzDecoder::new(out.as_slice())
+        let read = flate2::read::MultiGzDecoder::new(out.as_slice())
             .take(allowed.saturating_add(1))
-            .read_to_end(&mut gunzip)
-            .map_err(|_| "corrupt")?;
+            .read_to_end(&mut gunzip);
+        *unpacked = gunzip.len() as u64;
+        read.map_err(|_| "corrupt")?;
         if (gunzip.len() as u64) > allowed {
             return Err(if allowed == limit {
                 "limit_size"
@@ -266,11 +271,14 @@ impl Walker {
                             .get("mimeType")
                             .and_then(Value::as_str)
                             .unwrap_or("");
+                        let mut unpacked = 0;
                         let decoded = if is_text_mime(mime) {
-                            decode_base64_text(text, self.bytes_left)
+                            decode_base64_text(text, self.bytes_left, &mut unpacked)
                         } else {
                             Err("binary")
                         };
+                        // Spent whether or not the body turns out to be text.
+                        self.bytes_left = self.bytes_left.saturating_sub(unpacked);
                         match decoded {
                             Ok(decoded) => {
                                 let _ = writeln!(resp_buf, "{}", String::from_utf8_lossy(&decoded));

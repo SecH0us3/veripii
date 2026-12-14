@@ -60,6 +60,7 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8]) {
         out: Zeroizing::new(Vec::new()),
         chunks: 0,
         packets: 0,
+        links: Vec::new(),
     };
     let problem = match kind {
         PcapKind::ClassicLe => capture.classic(bytes, true),
@@ -72,8 +73,11 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8]) {
     if problem.is_none() && capture.packets > 0 && capture.chunks == 0 {
         problem = Some("binary");
     }
-    if let Some(reason) = problem {
-        capture.walker.skip(path, reason);
+    match problem {
+        // The budget shared with the rest of the scan.
+        Some("limit_size") => capture.walker.skip(path, "limit_size"),
+        Some(reason) => capture.walker.note_skipped(path, reason),
+        None => {}
     }
 }
 
@@ -83,14 +87,19 @@ struct Capture<'a> {
     out: Zeroizing<Vec<u8>>,
     chunks: usize,
     packets: usize,
+    /// Link type of each interface, in order.
+    links: Vec<u16>,
 }
 
 impl Capture<'_> {
-    fn packet(&mut self, data: &[u8]) -> Result<(), Reason> {
+    fn packet(&mut self, data: &[u8], interface: usize) -> Result<(), Reason> {
         if self.packets == MAX_PCAP_PACKETS {
             return Err("limit_entries");
         }
         self.packets += 1;
+        // Header bytes that happen to be printable must not stick to the text.
+        let link = self.links.get(interface).copied();
+        let data = link.and_then(|link| payload_of(data, link)).unwrap_or(data);
         extract_text_runs(data, &mut self.out);
         if self.out.len() >= CHUNK_BYTES {
             self.flush()?;
@@ -102,6 +111,8 @@ impl Capture<'_> {
         if bytes.len() < 24 {
             return Err("corrupt");
         }
+        let link = read_u32(&bytes[20..24], le) & 0xFFFF;
+        self.links = vec![u16::try_from(link).unwrap_or(0)];
         let mut pos = 24usize;
         while pos < bytes.len() {
             let header = bytes.get(pos..pos + 16).ok_or("corrupt")?;
@@ -109,7 +120,7 @@ impl Capture<'_> {
             let end = start
                 .checked_add(read_u32(&header[8..12], le) as usize)
                 .ok_or("corrupt")?;
-            self.packet(bytes.get(start..end).ok_or("corrupt")?)?;
+            self.packet(bytes.get(start..end).ok_or("corrupt")?, 0)?;
             pos = end;
         }
         Ok(())
@@ -127,6 +138,8 @@ impl Capture<'_> {
                     Some(bom) if bom == PCAPNG_BOM_BE => false,
                     _ => return Err("corrupt"),
                 };
+                // Interfaces are numbered within a section.
+                self.links.clear();
             }
             let block_len = read_u32(&header[4..8], le) as usize;
             if block_len < 12 || !block_len.is_multiple_of(4) {
@@ -136,6 +149,21 @@ impl Capture<'_> {
             let block = bytes.get(pos..end).ok_or("corrupt")?;
             let body = &block[..block.len() - 4];
             match read_u32(&header[0..4], le) {
+                // Interface Description Block
+                0x0000_0001 => {
+                    let link = body.get(8..10).map_or(0, |b| {
+                        let b = [b[0], b[1]];
+                        if le {
+                            u16::from_le_bytes(b)
+                        } else {
+                            u16::from_be_bytes(b)
+                        }
+                    });
+                    // Enough for any real capture; later ones use the whole frame.
+                    if self.links.len() < 1024 {
+                        self.links.push(link);
+                    }
+                }
                 // Enhanced Packet Block, and the obsolete Packet Block it replaced
                 0x0000_0006 | 0x0000_0002 => {
                     let data = body.get(20..24).and_then(|len| {
@@ -144,13 +172,24 @@ impl Capture<'_> {
                             .and_then(|end| body.get(28..end))
                     });
                     match data {
-                        Some(data) => self.packet(data)?,
+                        Some(data) => {
+                            // Both block kinds start with the interface number.
+                            let id = body.get(8..10).map_or(0, |b| {
+                                let b = [b[0], b[1]];
+                                usize::from(if le {
+                                    u16::from_le_bytes(b)
+                                } else {
+                                    u16::from_be_bytes(b)
+                                })
+                            });
+                            self.packet(data, id)?;
+                        }
                         None => unreadable = true,
                     }
                 }
                 // Simple Packet Block
                 0x0000_0003 => match body.get(12..) {
-                    Some(data) => self.packet(data)?,
+                    Some(data) => self.packet(data, 0)?,
                     None => unreadable = true,
                 },
                 _ => {}
@@ -191,6 +230,50 @@ fn read_u32(b: &[u8], le: bool) -> u32 {
     } else {
         u32::from_be_bytes(arr)
     }
+}
+
+/// The TCP or UDP payload of a frame, for the usual link types.
+fn payload_of(frame: &[u8], link: u16) -> Option<&[u8]> {
+    let be16 = |at: usize| Some(u16::from_be_bytes([*frame.get(at)?, *frame.get(at + 1)?]));
+    let ip = match link {
+        // Null/loopback
+        0 => 4,
+        // Ethernet, with VLAN tags
+        1 => {
+            let mut at = 12;
+            while matches!(be16(at)?, 0x8100 | 0x88A8) {
+                at += 4;
+            }
+            matches!(be16(at)?, 0x0800 | 0x86DD).then_some(at + 2)?
+        }
+        // Raw IP
+        12 | 101 => 0,
+        // Linux cooked, version 1 and 2
+        113 => 16,
+        276 => 20,
+        _ => return None,
+    };
+    let (protocol, transport) = match *frame.get(ip)? >> 4 {
+        4 => {
+            let header = usize::from(*frame.get(ip)? & 0x0F) * 4;
+            // Later fragments have no transport header.
+            if header < 20 || be16(ip + 6)? & 0x1FFF != 0 {
+                return None;
+            }
+            (*frame.get(ip + 9)?, ip + header)
+        }
+        6 => (*frame.get(ip + 6)?, ip + 40),
+        _ => return None,
+    };
+    let data = match protocol {
+        6 => {
+            let header = usize::from(*frame.get(transport + 12)? >> 4) * 4;
+            (header >= 20).then_some(transport + header)?
+        }
+        17 => transport + 8,
+        _ => return None,
+    };
+    frame.get(data..)
 }
 
 /// Extracts text lines (HTTP requests, JSON bodies, form payloads) from a raw
@@ -328,5 +411,22 @@ mod tests {
 
         assert_eq!(read_back(&make_classic_pcap(&[&[0u8; 40]])).1, ["binary"]);
         assert!(read_back(&make_classic_pcap(&[])).1.is_empty());
+    }
+
+    #[test]
+    fn printable_header_bytes_do_not_stick_to_the_payload() {
+        let mut frame = vec![0; 12];
+        frame.extend_from_slice(&[0x08, 0x00]);
+        frame.extend_from_slice(&[0x45, 0, 0, 0, 0, 0, 0, 0, 64, 6, 0, 0]);
+        frame.extend_from_slice(&[10, 0, 0, 1, 10, 0, 0, 2]);
+        // TCP, data offset 32 bytes, options ending in a printable byte.
+        frame.extend_from_slice(&[0, 80, 0, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x18]);
+        frame.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        frame.extend_from_slice(&[1, 1, 8, 10, 0, 0, 0, 1, b'A', b'A', b'A', b'A']);
+        frame.extend_from_slice(b"first line of payload");
+
+        let (text, skipped) = read_back(&make_classic_pcap(&[&frame]));
+        assert_eq!(text, "first line of payload\n");
+        assert!(skipped.is_empty(), "{skipped:?}");
     }
 }
