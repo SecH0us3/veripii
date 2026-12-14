@@ -520,6 +520,7 @@ impl ScanEngine {
                     ScanUnit::BinaryArtifact { location, .. }
                     | ScanUnit::Text { location, .. }
                     | ScanUnit::GitMessage { location, .. }
+                    | ScanUnit::Correlation { location, .. }
                     | ScanUnit::DiffLines { location, .. }
                     | ScanUnit::Skipped { location, .. } => location,
                 };
@@ -590,7 +591,9 @@ impl ScanEngine {
                     summary.record_skipped(reason);
                     continue;
                 }
-                if let ScanUnit::Text { content, .. } = &unit {
+                if let ScanUnit::Text { content, .. } | ScanUnit::Correlation { content, .. } =
+                    &unit
+                {
                     batch_bytes += content.len();
                 }
                 batch.push(unit);
@@ -834,15 +837,22 @@ impl ScanEngine {
         path_ignores: &[CompiledPathIgnore],
         candidate_mask: &mut [bool],
     ) -> Result<UnitScanOutput, String> {
-        let mut out = self.scan_unit(unit, config, allowlist, path_ignores, candidate_mask)?;
-        if let ScanUnit::Text { location, .. } = unit
-            && is_tfstate_view(&location.path)
-        {
-            const LINE_RULE: &str = "composite.multi_pii_line";
-            out.findings.retain(|f| f.rule_id == LINE_RULE);
-            out.uncertain.clear();
-            out.omitted.retain(|(rule_id, _), _| rule_id == LINE_RULE);
-        }
+        let ScanUnit::Correlation { location, content } = unit else {
+            return self.scan_unit(unit, config, allowlist, path_ignores, candidate_mask);
+        };
+        const LINE_RULE: &str = "composite.multi_pii_line";
+        let text = ScanUnit::Text {
+            location: location.clone(),
+            content: content.clone(),
+            added_lines: None,
+            csv_header: None,
+        };
+        let mut out = self.scan_unit(&text, config, allowlist, path_ignores, candidate_mask)?;
+        out.findings.retain(|f| f.rule_id == LINE_RULE);
+        out.uncertain.clear();
+        out.omitted.retain(|(rule_id, _), _| rule_id == LINE_RULE);
+        // Already counted where the values stand on their own.
+        out.path_ignored_by_reason.clear();
         Ok(out)
     }
 
@@ -909,6 +919,7 @@ impl ScanEngine {
                     &mut out,
                 )?;
             }
+            ScanUnit::Correlation { .. } => unreachable!("handled by scan_single_unit"),
             ScanUnit::GitMessage { location, content } => {
                 out.unit_path = location.path.clone();
                 out.bytes_scanned = content.len() as u64;
@@ -2200,16 +2211,6 @@ fn tokenize_identifiers(s: &str) -> Vec<String> {
     tokens
 }
 
-/// The flattened lines of a Terraform state file. The file is scanned as well,
-/// so this view only adds what needs two fields on one line.
-fn is_tfstate_view(path: &Path) -> bool {
-    path.to_string_lossy()
-        .rsplit_once("!/")
-        .is_some_and(|(file, entry)| {
-            file.to_ascii_lowercase().contains(".tfstate") && entry.starts_with("resources")
-        })
-}
-
 fn strip_synthetic_container_suffix(path: &Path) -> PathBuf {
     let mut s = path.to_string_lossy().into_owned();
     for tag in [" (deleted)", " (hidden)", " (replaced)", " (ocr)"] {
@@ -2219,23 +2220,21 @@ fn strip_synthetic_container_suffix(path: &Path) -> PathBuf {
         }
     }
     if let Some((prefix, tail)) = s.rsplit_once("!/") {
-        let is_synth = is_tfstate_view(path)
-            || matches!(
-                tail,
-                "metadata"
-                    | "ocr"
-                    | "body"
-                    | "rows"
-                    | "(comments)"
-                    | "(outside entries)"
-                    | "(old versions)"
-                    | "(deleted)"
-                    | "config (env)"
-                    | "config (labels)"
-                    | "config (entrypoint)"
-                    | "config (history)"
-            )
-            || tail.starts_with("page-")
+        let is_synth = matches!(
+            tail,
+            "metadata"
+                | "ocr"
+                | "body"
+                | "rows"
+                | "(comments)"
+                | "(outside entries)"
+                | "(old versions)"
+                | "(deleted)"
+                | "config (env)"
+                | "config (labels)"
+                | "config (entrypoint)"
+                | "config (history)"
+        ) || tail.starts_with("page-")
             || tail.ends_with("#formulas");
         if is_synth {
             return PathBuf::from(prefix);
@@ -3672,6 +3671,10 @@ mod tests {
                         content: content.clone(),
                         added_lines: added_lines.clone(),
                         csv_header: csv_header.clone(),
+                    }),
+                    ScanUnit::Correlation { location, content } => Ok(ScanUnit::Correlation {
+                        location: location.clone(),
+                        content: content.clone(),
                     }),
                     ScanUnit::GitMessage { location, content } => Ok(ScanUnit::GitMessage {
                         location: location.clone(),

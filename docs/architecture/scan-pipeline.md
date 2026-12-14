@@ -17,7 +17,7 @@ flowchart TD
     UNITS -->|"Skipped"| SKIP["Counted by reason<br/>--fail-on-skipped makes it exit 2"]
     UNITS -->|"other kinds"| BATCH["Batches of 32 units or 64 MB<br/>checked in parallel (rayon)<br/>a text of 1 MB or more: by ranges of lines"]
     BATCH -->|"BinaryArtifact"| BIN["binary.* rule<br/>database, dump, spreadsheet, archive"]
-    BATCH -->|"Text, DiffLines, GitMessage"| LINES["Each line: see the next diagram<br/>Text: every line, CSV header kept as context<br/>DiffLines: added lines only<br/>GitMessage: commit and tag messages"]
+    BATCH -->|"Text, DiffLines,<br/>GitMessage, Correlation"| LINES["Each line: see the next diagram<br/>Text: every line, CSV header kept as context<br/>DiffLines: added lines only<br/>GitMessage: commit and tag messages<br/>Correlation: tfstate lines, composite rules only"]
 
     LINES --> CERTAIN["HARD_BLOCK, BLOCK, IGNORED"]
     LINES --> UNCERTAIN["UNCERTAIN<br/>kept with its context"]

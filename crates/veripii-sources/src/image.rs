@@ -1100,6 +1100,7 @@ fn unit_path(unit: &ScanUnit) -> &Path {
     match unit {
         ScanUnit::Text { location, .. }
         | ScanUnit::GitMessage { location, .. }
+        | ScanUnit::Correlation { location, .. }
         | ScanUnit::DiffLines { location, .. }
         | ScanUnit::BinaryArtifact { location, .. }
         | ScanUnit::Skipped { location, .. } => &location.path,
@@ -1110,6 +1111,7 @@ fn set_path(unit: &mut ScanUnit, path: PathBuf) {
     match unit {
         ScanUnit::Text { location, .. }
         | ScanUnit::GitMessage { location, .. }
+        | ScanUnit::Correlation { location, .. }
         | ScanUnit::DiffLines { location, .. }
         | ScanUnit::BinaryArtifact { location, .. }
         | ScanUnit::Skipped { location, .. } => location.path = path,
@@ -1127,6 +1129,7 @@ fn set_container(unit: &mut ScanUnit, top: &Path) {
     match unit {
         ScanUnit::Text { location, .. }
         | ScanUnit::GitMessage { location, .. }
+        | ScanUnit::Correlation { location, .. }
         | ScanUnit::DiffLines { location, .. }
         | ScanUnit::BinaryArtifact { location, .. }
         | ScanUnit::Skipped { location, .. } => location.container = Some(top.to_path_buf()),

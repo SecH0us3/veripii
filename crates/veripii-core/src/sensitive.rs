@@ -116,7 +116,19 @@ pub fn stable_sarif_fingerprint(
     hasher.update(b"veripii:fp:v1\0");
     hasher.update(rule_id.as_bytes());
     hasher.update(b"\0");
-    hasher.update(normalized_path.as_bytes());
+    // The position in the stash list changes with every new stash.
+    match normalized_path
+        .strip_prefix("stash@{")
+        .and_then(|p| p.split_once("}/"))
+    {
+        Some((_, rel)) => {
+            hasher.update(b"stash/");
+            hasher.update(rel.as_bytes());
+        }
+        None => {
+            hasher.update(normalized_path.as_bytes());
+        }
+    }
     hasher.update(b"\0");
     hasher.update(occurrence_index.to_string().as_bytes());
     hasher.update(b"\0");

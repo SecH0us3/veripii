@@ -425,6 +425,7 @@ impl Walker {
                 match &mut unit {
                     ScanUnit::Text { location, .. }
                     | ScanUnit::GitMessage { location, .. }
+                    | ScanUnit::Correlation { location, .. }
                     | ScanUnit::DiffLines { location, .. }
                     | ScanUnit::BinaryArtifact { location, .. }
                     | ScanUnit::Skipped { location, .. } => {

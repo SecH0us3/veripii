@@ -224,6 +224,16 @@ impl Iterator for GitCatFileIterator {
     type Item = Result<ScanUnit, SourceError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        let mut item = self.next_unit();
+        if let Some(Ok(unit)) = &mut item {
+            name_the_stashed_file(unit);
+        }
+        item
+    }
+}
+
+impl GitCatFileIterator {
+    fn next_unit(&mut self) -> Option<Result<ScanUnit, SourceError>> {
         if let Some((date, msg_unit)) = self.pending_messages.next() {
             self.set_current_date(date);
             return Some(Ok(msg_unit));
@@ -523,6 +533,52 @@ pub(super) fn parse_raw_tag_object(
     )
 }
 
+fn identity_unit(oid: String, identity: &[u8]) -> ScanUnit {
+    ScanUnit::Text {
+        location: Location {
+            path: PathBuf::from("<commit-author>"),
+            line: None,
+            column: None,
+            commit_oid: Some(oid),
+            is_binary: false,
+            container: None,
+        },
+        content: identity.to_vec(),
+        added_lines: None,
+        csv_header: None,
+    }
+}
+
+/// `Name <email>` of the `tagger` header of an annotated tag.
+fn tagger_of(raw: &[u8]) -> Option<&[u8]> {
+    let line = raw
+        .split(|&b| b == b'\n')
+        .take_while(|line| !line.is_empty())
+        .find_map(|line| line.strip_prefix(b"tagger "))?;
+    let end = line.iter().rposition(|&b| b == b'>')?;
+    Some(&line[..=end])
+}
+
+/// A file of an older stash is shown as `stash@{N}/path`. Excludes, path
+/// ignores and reports that need the file itself take it from `container`.
+fn name_the_stashed_file(unit: &mut ScanUnit) {
+    let (ScanUnit::Text { location, .. }
+    | ScanUnit::GitMessage { location, .. }
+    | ScanUnit::Correlation { location, .. }
+    | ScanUnit::DiffLines { location, .. }
+    | ScanUnit::BinaryArtifact { location, .. }
+    | ScanUnit::Skipped { location, .. }) = unit;
+    let file = location.container.as_deref().unwrap_or(&location.path);
+    let rel = file
+        .to_str()
+        .and_then(|p| p.strip_prefix("stash@{"))
+        .and_then(|p| p.split_once("}/"))
+        .map(|(_, rel)| PathBuf::from(rel));
+    if rel.is_some() {
+        location.container = rel;
+    }
+}
+
 fn parse_iso_date(bytes: &[u8]) -> Option<[u8; 10]> {
     let trimmed = trim_ascii_whitespace(bytes);
     if trimmed.len() != 10 {
@@ -599,7 +655,9 @@ impl Source for GitHistorySource {
             }
         }
 
-        // 1а. Опционально сканируем метаданные авторов/коммиттеров (например, перед публикацией репо)
+        // 1а. Опционально сканируем авторов и коммиттеров: каждое имя с адресом один
+        // раз, чтобы лимит находок на путь не вытеснил редкие адреса.
+        let mut identities: HashSet<Vec<u8>> = HashSet::new();
         if self.scan_authors {
             let authors_raw = self.run_git(&[
                 "log",
@@ -607,24 +665,11 @@ impl Source for GitHistorySource {
                 "--format=%H%x00%cs%x00%an <%ae>%n%cn <%ce>%x00",
             ])?;
             for (oid, date, meta) in parse_nul_commit_log_with_dates(&authors_raw) {
-                let trimmed = trim_ascii_whitespace(&meta);
-                if !trimmed.is_empty() {
-                    msg_units.push((
-                        date,
-                        ScanUnit::Text {
-                            location: Location {
-                                path: PathBuf::from("<commit-author>"),
-                                line: None,
-                                column: None,
-                                commit_oid: Some(oid),
-                                is_binary: false,
-                                container: None,
-                            },
-                            content: trimmed.to_vec(),
-                            added_lines: None,
-                            csv_header: None,
-                        },
-                    ));
+                for identity in meta.split(|&b| b == b'\n') {
+                    let identity = trim_ascii_whitespace(identity);
+                    if !identity.is_empty() && identities.insert(identity.to_vec()) {
+                        msg_units.push((date, identity_unit(oid.clone(), identity)));
+                    }
                 }
             }
         }
@@ -659,6 +704,12 @@ impl Source for GitHistorySource {
         while let Some((tag_oid, display_name)) = tag_queue.pop_front() {
             let raw_tag = self.run_git(&["cat-file", "tag", &tag_oid])?;
             let (target_oid, target_type, header_tag_name, body) = parse_raw_tag_object(&raw_tag);
+            if self.scan_authors
+                && let Some(identity) = tagger_of(&raw_tag)
+                && identities.insert(identity.to_vec())
+            {
+                msg_units.push((None, identity_unit(tag_oid.clone(), identity)));
+            }
             let name = header_tag_name.unwrap_or(display_name);
             if !body.is_empty() {
                 msg_units.push((
@@ -784,7 +835,6 @@ impl Source for GitHistorySource {
                     _ => None,
                 })
                 .collect();
-            let scanned = seen_oids.clone();
             let mut listed: HashSet<(String, PathBuf)> = HashSet::new();
             let stash_raw =
                 self.run_git(&["reflog", "--format=%H%x00%cs%x00%B%x00", "refs/stash"])?;
@@ -811,7 +861,8 @@ impl Source for GitHistorySource {
                     ));
                 }
                 for (oid, rel) in self.stash_blobs(&stash_oid)? {
-                    if scanned.contains(&oid)
+                    // A blob the history already lists under this path is not new.
+                    if oid_to_paths.get(&oid).is_some_and(|p| p.contains(&rel))
                         || rel.as_os_str().is_empty()
                         || is_ignored_dir_or_file(&rel)
                         || !listed.insert((oid.clone(), rel.clone()))

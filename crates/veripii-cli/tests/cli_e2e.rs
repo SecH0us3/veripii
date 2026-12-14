@@ -6935,6 +6935,45 @@ mod filename_scanning {
     }
 
     #[test]
+    fn a_new_zip_with_only_folders_does_not_stop_a_diff_scan() {
+        let dir = tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "commit.gpgsign=false", "-c", "user.name=t"])
+                .args(["-c", "user.email=t@example.com"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "initial"]);
+        // An empty ZIP: only the end record.
+        let mut zip = b"PK\x05\x06".to_vec();
+        zip.extend_from_slice(&[0; 18]);
+        std::fs::write(dir.path().join("empty.zip"), zip).unwrap();
+        git(&["add", "empty.zip"]);
+        git(&["commit", "-q", "-m", "add zip"]);
+
+        let out = veripii_cmd()
+            .args([
+                "scan", "git", "--base", "HEAD~1", "--head", "HEAD", "--repo",
+            ])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        // The archive itself is a finding; a panic would exit with 101.
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
     fn a_tfstate_value_is_reported_once() {
         let dir = tempdir().unwrap();
         let state = serde_json::json!({

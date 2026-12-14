@@ -10,6 +10,7 @@
 use std::path::Path;
 
 use serde_json::Value;
+use veripii_core::ScanUnit;
 use zeroize::Zeroizing;
 
 use super::{CHUNK_BYTES, MAX_RATIO, RATIO_FLOOR_BYTES, Reason, Walker, join};
@@ -37,10 +38,6 @@ pub(super) fn is_tfstate(path: &Path, head: &[u8]) -> bool {
 
 pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8]) {
     // The file itself: every key and value, with its real line numbers.
-    if let Err(reason) = walker.charge(bytes.len()) {
-        walker.skip(path, reason);
-        return;
-    }
     let text = String::from_utf8_lossy(bytes).into_owned();
     walker.rows(path.to_path_buf(), text, None, 1);
 
@@ -56,6 +53,7 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8]) {
         path,
         out: Zeroizing::new(Vec::new()),
         chunks: 0,
+        next_line: 1,
         ratio_left: by_ratio,
     };
     let problem = view.state(&root).err();
@@ -71,6 +69,7 @@ struct View<'a> {
     path: &'a Path,
     out: Zeroizing<Vec<u8>>,
     chunks: usize,
+    next_line: u32,
     ratio_left: u64,
 }
 
@@ -203,9 +202,15 @@ impl View<'_> {
         } else {
             format!("resources-{}", self.chunks)
         };
-        let text = String::from_utf8_lossy(&self.out).into_owned();
-        self.out.clear();
-        self.walker.rows(join(self.path, &name), text, None, 1);
+        let address = join(self.path, &name);
+        let mut location = self.walker.location(&address, false);
+        location.line = (self.next_line > 1).then_some(self.next_line);
+        let ended = self.out.iter().filter(|&&b| b == b'\n').count();
+        self.next_line += u32::try_from(ended).unwrap_or(0);
+        self.walker.units.push(ScanUnit::Correlation {
+            location,
+            content: std::mem::take(&mut *self.out),
+        });
         Ok(())
     }
 }
@@ -258,7 +263,7 @@ mod tests {
         let text: String = units
             .iter()
             .filter_map(|u| match u {
-                veripii_core::ScanUnit::Text { content, .. } => {
+                ScanUnit::Text { content, .. } | ScanUnit::Correlation { content, .. } => {
                     Some(String::from_utf8_lossy(content).into_owned())
                 }
                 _ => None,
@@ -282,9 +287,10 @@ mod tests {
         let texts: Vec<(String, String)> = units
             .iter()
             .filter_map(|u| match u {
-                veripii_core::ScanUnit::Text {
+                ScanUnit::Text {
                     location, content, ..
-                } => Some((
+                }
+                | ScanUnit::Correlation { location, content } => Some((
                     location.path.display().to_string(),
                     String::from_utf8_lossy(content).into_owned(),
                 )),
