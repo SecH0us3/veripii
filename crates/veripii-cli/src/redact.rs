@@ -1,9 +1,10 @@
 //! Text redaction shared by the MCP server (`redact_text`) and the `veripii redact` CLI command.
 
-use std::fs::{OpenOptions, Permissions};
+use std::fs::{File, Permissions};
 use std::io::{Read, Write};
 use std::path::Path;
 
+use tempfile::{Builder, PathPersistError, TempPath};
 use zeroize::Zeroizing;
 
 use crate::scanner::{Hit, Scan, Scanner, ScannerOverrides};
@@ -252,11 +253,15 @@ pub(crate) fn run(
         }
     }
 
-    if let Some(dest) = output
-        && let Err(msg) = check_write_target(dest)
-    {
-        eprintln!("error: {msg}");
-        return 2;
+    let mut output_perms: Option<Permissions> = None;
+    if let Some(dest) = output {
+        match check_write_target(dest) {
+            Ok(perms) => output_perms = perms,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return 2;
+            }
+        }
     }
 
     if !is_stdin && !in_place {
@@ -349,7 +354,7 @@ pub(crate) fn run(
             return 2;
         }
     } else if let Some(dest) = output {
-        if let Err(msg) = atomic_write(dest, result.text.as_bytes(), None) {
+        if let Err(msg) = atomic_write(dest, result.text.as_bytes(), output_perms) {
             eprintln!("error: {msg}");
             return 2;
         }
@@ -372,7 +377,7 @@ pub(crate) fn run(
     0
 }
 
-fn check_write_target(path: &Path) -> Result<(), String> {
+fn check_write_target(path: &Path) -> Result<Option<Permissions>, String> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -387,15 +392,40 @@ fn check_write_target(path: &Path) -> Result<(), String> {
                     path.display()
                 ));
             }
-            Ok(())
+            Ok(Some(meta.permissions()))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("cannot access '{}': {e}", path.display())),
     }
 }
 
 fn atomic_write(path: &Path, content: &[u8], perms: Option<Permissions>) -> Result<(), String> {
-    check_write_target(path)?;
+    atomic_write_with(
+        path,
+        content,
+        perms,
+        |file, bytes| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        },
+        |temp_path, dest| temp_path.persist(dest),
+    )
+}
+
+fn atomic_write_with<W, P>(
+    path: &Path,
+    content: &[u8],
+    perms: Option<Permissions>,
+    write_fn: W,
+    persist_fn: P,
+) -> Result<(), String>
+where
+    W: FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
+    P: FnOnce(TempPath, &Path) -> Result<(), PathPersistError>,
+{
+    let existing_perms = check_write_target(path)?;
+    let target_perms = perms.or(existing_perms);
+
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -404,75 +434,73 @@ fn atomic_write(path: &Path, content: &[u8], perms: Option<Permissions>) -> Resu
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create directory '{}': {e}", parent.display()))?;
     }
-    let pid = std::process::id();
-    for attempt in 0u32..1000 {
-        let tmp_path = parent.join(format!(".veripii-redact-{pid}-{attempt}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(mut file) => {
-                let write_res = (|| -> std::io::Result<()> {
-                    file.write_all(content)?;
-                    file.sync_all()?;
-                    Ok(())
-                })();
-                drop(file);
-                if let Err(err) = write_res {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(format!(
-                        "failed writing temporary file '{}': {err}",
-                        tmp_path.display()
-                    ));
-                }
-                if let Some(ref p) = perms
-                    && let Err(err) = std::fs::set_permissions(&tmp_path, p.clone())
-                {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(format!(
-                        "failed setting permissions on '{}': {err}",
-                        tmp_path.display()
-                    ));
-                }
-                if let Err(err) = std::fs::rename(&tmp_path, path) {
-                    #[cfg(windows)]
-                    {
-                        let is_regular_existing = std::fs::symlink_metadata(path)
-                            .map(|m| !m.file_type().is_symlink() && !m.is_dir())
-                            .unwrap_or(false);
-                        if is_regular_existing
-                            && std::fs::remove_file(path).is_ok()
-                            && std::fs::rename(&tmp_path, path).is_ok()
-                        {
-                            return Ok(());
-                        }
-                    }
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(format!("cannot write '{}': {err}", path.display()));
-                }
-                return Ok(());
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(format!(
-                    "cannot create temporary file in '{}': {err}",
-                    parent.display()
-                ));
-            }
-        }
+
+    let mut builder = Builder::new();
+    builder.prefix(".veripii-redact-").suffix(".tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(Permissions::from_mode(0o600));
     }
-    Err(format!(
-        "failed to allocate temporary file in '{}'",
-        parent.display()
-    ))
+
+    let mut tmp = builder.tempfile_in(parent).map_err(|err| {
+        format!(
+            "cannot create temporary file in '{}': {err}",
+            parent.display()
+        )
+    })?;
+
+    if let Err(err) = write_fn(tmp.as_file_mut(), content) {
+        let tmp_display = tmp.path().display().to_string();
+        drop(tmp);
+        return Err(format!(
+            "failed writing temporary file '{tmp_display}': {err}"
+        ));
+    }
+
+    #[cfg(unix)]
+    if let Some(ref p) = target_perms
+        && let Err(err) = tmp.as_file().set_permissions(p.clone())
+    {
+        let tmp_display = tmp.path().display().to_string();
+        drop(tmp);
+        return Err(format!(
+            "failed setting permissions on '{tmp_display}': {err}"
+        ));
+    }
+
+    // Close the open handle before persisting so Windows MoveFileExW replaces
+    // the destination atomically without deleting the original first.
+    let temp_path = tmp.into_temp_path();
+    if let Err(err) = persist_fn(temp_path, path) {
+        // Dropping `err.path` removes only the temporary file; any existing
+        // destination file stays intact.
+        return Err(format!("cannot write '{}': {}", path.display(), err.error));
+    }
+
+    #[cfg(not(unix))]
+    if let Some(ref p) = target_perms
+        && let Err(err) = std::fs::set_permissions(path, p.clone())
+    {
+        return Err(format!(
+            "failed setting permissions on '{}': {err}",
+            path.display()
+        ));
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use std::path::Path;
 
-    use super::{RedactOptions, redact_with_options, replace_spans};
+    use tempfile::PathPersistError;
+
+    use super::{
+        RedactOptions, atomic_write, atomic_write_with, redact_with_options, replace_spans,
+    };
     use crate::scanner::Scanner;
 
     #[test]
@@ -575,5 +603,126 @@ mod tests {
         );
         assert_eq!(block_only_res.text, email_text);
         assert_eq!(block_only_res.redacted_count, 0);
+    }
+
+    fn has_temp_files(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with(".veripii-redact-") && name.ends_with(".tmp")
+            })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_preserves_existing_permissions_and_defaults_new_to_0600() {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        let new_file = dir.path().join("new.txt");
+        atomic_write(&new_file, b"secret", None).unwrap();
+        let new_mode = std::fs::metadata(&new_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(new_mode, 0o600);
+        assert_eq!(std::fs::read(&new_file).unwrap(), b"secret");
+
+        let existing = dir.path().join("existing.txt");
+        std::fs::write(&existing, b"old").unwrap();
+        std::fs::set_permissions(&existing, Permissions::from_mode(0o640)).unwrap();
+
+        atomic_write(&existing, b"updated", None).unwrap();
+        let kept_mode = std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
+        assert_eq!(kept_mode, 0o640);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"updated");
+
+        atomic_write(&existing, b"explicit", Some(Permissions::from_mode(0o644))).unwrap();
+        let explicit_mode = std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
+        assert_eq!(explicit_mode, 0o644);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"explicit");
+        assert!(!has_temp_files(dir.path()));
+    }
+
+    #[test]
+    fn atomic_write_write_failure_cleans_temp_and_preserves_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest.txt");
+        std::fs::write(&dest, b"original content").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::fs::Permissions;
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dest, Permissions::from_mode(0o640)).unwrap();
+        }
+
+        let err = atomic_write_with(
+            &dest,
+            b"new content",
+            None,
+            |file, _bytes| {
+                file.write_all(b"partial")?;
+                Err(std::io::Error::other("simulated disk full"))
+            },
+            |temp_path, target| temp_path.persist(target),
+        )
+        .unwrap_err();
+        assert!(err.contains("simulated disk full"), "{err}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original content");
+        assert!(!has_temp_files(dir.path()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o640);
+        }
+    }
+
+    #[test]
+    fn atomic_write_persist_failure_cleans_temp_and_preserves_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest.txt");
+        std::fs::write(&dest, b"original content").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::fs::Permissions;
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dest, Permissions::from_mode(0o640)).unwrap();
+        }
+
+        let err = atomic_write_with(
+            &dest,
+            b"new content",
+            None,
+            |file, bytes| {
+                file.write_all(bytes)?;
+                file.sync_all()
+            },
+            |temp_path, _target| {
+                Err(PathPersistError {
+                    error: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated replace failure",
+                    ),
+                    path: temp_path,
+                })
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("simulated replace failure"), "{err}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original content");
+        assert!(!has_temp_files(dir.path()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o640);
+        }
     }
 }

@@ -8163,6 +8163,66 @@ mod redact_cli {
         assert!(!stdout.contains(&encoded), "{stdout}");
         assert!(stdout.contains("[veripii:"), "{stdout}");
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn redact_preserves_permissions_and_restricts_new_output() {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+
+        let in_place = dir.path().join("in_place.txt");
+        std::fs::write(&in_place, format!("card={PAN}\n")).unwrap();
+        std::fs::set_permissions(&in_place, Permissions::from_mode(0o640)).unwrap();
+        let res = veripii_cmd()
+            .args(["redact", "--in-place", in_place.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(res.status.code(), Some(0));
+        assert_eq!(
+            std::fs::metadata(&in_place).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        let existing_out = dir.path().join("existing_out.txt");
+        std::fs::write(&existing_out, "stale").unwrap();
+        std::fs::set_permissions(&existing_out, Permissions::from_mode(0o640)).unwrap();
+        let res = veripii_cmd()
+            .args([
+                "redact",
+                in_place.to_str().unwrap(),
+                "-o",
+                existing_out.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(res.status.code(), Some(0));
+        assert_eq!(
+            std::fs::metadata(&existing_out)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+
+        let new_out = dir.path().join("new_out.txt");
+        let res = veripii_cmd()
+            .args([
+                "redact",
+                in_place.to_str().unwrap(),
+                "-o",
+                new_out.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(res.status.code(), Some(0));
+        assert_eq!(
+            std::fs::metadata(&new_out).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 }
 
 #[cfg(feature = "net")]
