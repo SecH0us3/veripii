@@ -316,7 +316,7 @@ fn segment_invokes_veripii(segment: &str) -> bool {
     for tok in shell_words(segment) {
         if matches!(
             tok.as_str(),
-            "exec" | "then" | "do" | "else" | "elif" | "if" | "!"
+            "exec" | "env" | "then" | "do" | "else" | "elif" | "if" | "!"
         ) || is_env_assignment(&tok)
         {
             continue;
@@ -382,11 +382,9 @@ fn is_env_assignment(tok: &str) -> bool {
 }
 
 fn is_veripii_binary(tok: &str) -> bool {
-    matches!(tok, "veripii" | "veripii.exe")
-        || tok.ends_with("/veripii")
-        || tok.ends_with("/veripii.exe")
-        || tok.ends_with("\\veripii")
-        || tok.ends_with("\\veripii.exe")
+    const NAMES: &[&str] = &["veripii", "veripii.exe", "veripii-net", "veripii-net.exe"];
+    let file_name = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
+    NAMES.contains(&file_name)
 }
 
 fn strip_hash_comment(line: &str) -> &str {
@@ -792,6 +790,23 @@ mod tests {
             inspect_git_hook_for_veripii(&hook),
             HookState::ConfiguredVeripii
         );
+    }
+
+    #[test]
+    fn line_invokes_veripii_command_recognizes_veripii_net_and_env_prefix() {
+        assert!(line_invokes_veripii_command("veripii-net scan pre-push"));
+        assert!(line_invokes_veripii_command(
+            "'C:\\tools\\veripii-net.exe' scan pre-push"
+        ));
+        assert!(line_invokes_veripii_command("env veripii scan pre-push"));
+        assert!(line_invokes_veripii_command(
+            "env FOO=1 veripii-net scan pre-push"
+        ));
+        assert!(line_invokes_veripii_command(
+            "exec veripii-net scan pre-push"
+        ));
+        assert!(!line_invokes_veripii_command("env FOO=1 echo veripii-net"));
+        assert!(!line_invokes_veripii_command("other-veripii-net scan"));
     }
 
     #[test]
