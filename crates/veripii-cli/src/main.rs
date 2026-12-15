@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod agent_hook;
+mod baseline_key;
 mod cli;
 mod codex_cursor_hook;
 mod commands;
@@ -65,6 +66,10 @@ fn main() -> ExitCode {
     }));
 
     let cli = Cli::parse();
+    if let Some(msg) = baseline_flag_conflict(&cli.global) {
+        eprintln!("error: {msg}");
+        return ExitCode::from(2);
+    }
     let is_agent_hook = matches!(cli.command, Some(Commands::Hook { action: None, .. }));
     if is_agent_hook {
         veripii_sources::set_ocr_timeout(agent_hook::HOOK_OCR_TIMEOUT);
@@ -82,6 +87,21 @@ fn main() -> ExitCode {
     }
     let code = run(cli);
     ExitCode::from(code as u8)
+}
+
+/// clap checks `conflicts_with` only among global flags given on the same side
+/// of the subcommand, so these are checked again after parsing.
+fn baseline_flag_conflict(global: &cli::GlobalOpts) -> Option<&'static str> {
+    if global.write_baseline.is_some() {
+        if global.unsafe_unredacted {
+            return Some("--write-baseline cannot be used with --unsafe-unredacted");
+        }
+        if global.baseline.is_some() {
+            return Some("--write-baseline cannot be used with --baseline");
+        }
+    }
+    (global.baseline.is_some() && global.no_baseline)
+        .then_some("--baseline cannot be used with --no-baseline")
 }
 
 fn run(cli: Cli) -> i32 {
@@ -187,7 +207,9 @@ fn run_scan_with_reports(
     staged_reports: &mut [StagedReport],
     hook_state: Option<&Arc<HookState>>,
 ) -> i32 {
-    let (file_cfg, cats, all_rules) = match load_effective_rules(cli.global.config.as_deref()) {
+    let resolved_cfg_path = resolve_effective_config_path(cli.global.config.as_deref());
+    let (file_cfg, cats, all_rules) = match load_effective_rules_exact(resolved_cfg_path.as_deref())
+    {
         Ok(res) => res,
         Err(msg) => {
             eprintln!("config error: {msg}");
@@ -279,13 +301,56 @@ fn run_scan_with_reports(
     } else {
         String::new()
     };
+    let effective_baseline_path: Option<PathBuf> =
+        if cli.global.write_baseline.is_some() || cli.global.no_baseline {
+            None
+        } else if let Some(ref p) = cli.global.baseline {
+            Some(p.clone())
+        } else {
+            file_cfg
+                .scan
+                .baseline
+                .as_deref()
+                .map(|raw| resolve_config_relative_path(resolved_cfg_path.as_deref(), raw))
+        };
+    let write_key = match cli.global.write_baseline.as_deref() {
+        Some(path) => match baseline_key::key_for_writing(path) {
+            Ok(key) => Some(key),
+            Err(msg) => {
+                eprintln!("baseline error ({}): {msg}", path.display());
+                return 2;
+            }
+        },
+        None => None,
+    };
+    let loaded_baseline: Option<Arc<veripii_core::Baseline>> = match effective_baseline_path {
+        Some(ref path) => match load_baseline(path) {
+            Ok(b) => Some(Arc::new(b)),
+            Err(msg) => {
+                eprintln!(
+                    "baseline error ({}): {msg} (--no-baseline scans without one)",
+                    path.display()
+                );
+                return 2;
+            }
+        },
+        None => None,
+    };
+
     let only_label = if cli.global.only.is_empty() {
         "all".to_string()
     } else {
         cli.global.only.join(",")
     };
+    let baseline_label = if let Some(ref p) = cli.global.write_baseline {
+        format!(" baseline=write:{}", p.display())
+    } else if let Some(ref p) = effective_baseline_path {
+        format!(" baseline={}", p.display())
+    } else {
+        String::new()
+    };
     let effective_flags_summary = format!(
-        "format={format_label} only={only_label} ai={}{} base64={} warn_exit_code={} fail_on_inline_allow={} redacted={} config={config_label}",
+        "format={format_label} only={only_label} ai={}{} base64={} warn_exit_code={} fail_on_inline_allow={} redacted={} config={config_label}{baseline_label}",
         if ai_enabled { "on" } else { "off" },
         ai_budget_label,
         if decode_base64 { "on" } else { "off" },
@@ -346,12 +411,17 @@ fn run_scan_with_reports(
         path_ignores,
         name_email_line,
         effective_flags_summary: Some(effective_flags_summary),
-        max_findings_per_file: cli
-            .global
-            .max_findings_per_file
-            .or(file_cfg.scan.max_findings_per_file)
-            .unwrap_or(veripii_core::DEFAULT_MAX_FINDINGS_PER_FILE),
+        // A baseline records every finding, whatever the listing limit.
+        max_findings_per_file: if cli.global.write_baseline.is_some() {
+            0
+        } else {
+            cli.global
+                .max_findings_per_file
+                .or(file_cfg.scan.max_findings_per_file)
+                .unwrap_or(veripii_core::DEFAULT_MAX_FINDINGS_PER_FILE)
+        },
         scan_filenames,
+        baseline: loaded_baseline,
         ..ScanConfig::default()
     };
 
@@ -392,6 +462,12 @@ fn run_scan_with_reports(
         },
     };
 
+    let collected_baseline_entries: Option<Arc<Mutex<Vec<veripii_core::BaselineEntry>>>> = cli
+        .global
+        .write_baseline
+        .as_ref()
+        .map(|_| Arc::new(Mutex::new(Vec::new())));
+
     if staged_reports.is_empty() {
         let reporter =
             match reporter_registry.create(format_label, Box::new(stdout.lock()), &reporter_opts) {
@@ -401,6 +477,19 @@ fn run_scan_with_reports(
                     return 2;
                 }
             };
+        let reporter: Box<dyn Reporter + '_> = if let Some(ref entries) = collected_baseline_entries
+        {
+            match &write_key {
+                Some(key) => Box::new(BaselineCollectorReporter::new(
+                    reporter,
+                    Arc::clone(entries),
+                    key.key.clone(),
+                )),
+                None => reporter,
+            }
+        } else {
+            reporter
+        };
         let mut reporter = track_hook(reporter, hook_state, &reporter_opts);
         return match engine.run(
             source.as_ref(),
@@ -409,11 +498,26 @@ fn run_scan_with_reports(
             reporter.as_mut(),
             &scan_cfg,
         ) {
-            Ok(summary) => summary.effective_exit_code(
-                warn_exit_code,
-                fail_on_inline_allow,
-                cli.global.fail_on_skipped,
-            ),
+            Ok(summary) => {
+                if let Some(ref write_path) = cli.global.write_baseline {
+                    if summary.scan_errors > 0
+                        || (cli.global.fail_on_skipped && summary.skipped > 0)
+                    {
+                        return 2;
+                    }
+                    return finalize_write_baseline(
+                        write_path,
+                        collected_baseline_entries.as_ref(),
+                        write_key.as_ref(),
+                        cli.global.quiet,
+                    );
+                }
+                summary.effective_exit_code(
+                    warn_exit_code,
+                    fail_on_inline_allow,
+                    cli.global.fail_on_skipped,
+                )
+            }
             Err(e) => {
                 eprintln!("scan error: {e}");
                 2
@@ -442,11 +546,20 @@ fn run_scan_with_reports(
                 .map_err(|e| format!("reporter error: {e}"))?;
             reporters.push(r);
         }
-        let mut multi = track_hook(
-            Box::new(MultiReporter::new(reporters)),
-            hook_state,
-            &reporter_opts,
-        );
+        let multi: Box<dyn Reporter + '_> = Box::new(MultiReporter::new(reporters));
+        let multi: Box<dyn Reporter + '_> = if let Some(ref entries) = collected_baseline_entries {
+            match &write_key {
+                Some(key) => Box::new(BaselineCollectorReporter::new(
+                    multi,
+                    Arc::clone(entries),
+                    key.key.clone(),
+                )),
+                None => multi,
+            }
+        } else {
+            multi
+        };
+        let mut multi = track_hook(multi, hook_state, &reporter_opts);
         Ok(engine.run(
             source.as_ref(),
             verifier.as_ref(),
@@ -458,6 +571,21 @@ fn run_scan_with_reports(
 
     match scan_result {
         Ok(Ok(summary)) => {
+            if let Some(ref write_path) = cli.global.write_baseline {
+                if summary.scan_errors > 0 || (cli.global.fail_on_skipped && summary.skipped > 0) {
+                    return 2;
+                }
+                if let Err(msg) = commit_staged_reports(staged_reports) {
+                    eprintln!("report error: {msg}");
+                    return 2;
+                }
+                return finalize_write_baseline(
+                    write_path,
+                    collected_baseline_entries.as_ref(),
+                    write_key.as_ref(),
+                    cli.global.quiet,
+                );
+            }
             if let Err(msg) = commit_staged_reports(staged_reports) {
                 eprintln!("report error: {msg}");
                 return 2;
@@ -477,4 +605,62 @@ fn run_scan_with_reports(
             2
         }
     }
+}
+
+fn load_baseline(path: &Path) -> Result<veripii_core::Baseline, String> {
+    let file = veripii_core::BaselineFile::load(path).map_err(|e| e.to_string())?;
+    let key = baseline_key::find_key(&file.key_id)?;
+    veripii_core::Baseline::from_file(&file, key).map_err(|e| e.to_string())
+}
+
+fn finalize_write_baseline(
+    write_path: &Path,
+    collected: Option<&Arc<Mutex<Vec<veripii_core::BaselineEntry>>>>,
+    key: Option<&baseline_key::WriteKey>,
+    quiet: bool,
+) -> i32 {
+    let Some(key) = key else {
+        eprintln!("baseline error: no key");
+        return 2;
+    };
+    let entries = match collected {
+        Some(arc) => match arc.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => {
+                eprintln!("baseline error: collector lock poisoned");
+                return 2;
+            }
+        },
+        None => Vec::new(),
+    };
+    let baseline_file = veripii_core::BaselineFile::new(key.key.key_id(), entries);
+    // Before the baseline: a baseline without its key is useless.
+    let new_key_path = match baseline_key::store_new_key(key) {
+        Ok(path) => path,
+        Err(msg) => {
+            eprintln!("baseline error: {msg}");
+            return 2;
+        }
+    };
+    if let Err(err) = baseline_file.save(write_path) {
+        eprintln!("baseline error ({}): {err}", write_path.display());
+        return 2;
+    }
+    if !quiet {
+        eprintln!(
+            "Baseline written: {} ({} entries)",
+            write_path.display(),
+            baseline_file.entries.len()
+        );
+    }
+    // Shown even with --quiet: a secret was created.
+    if let Some(path) = new_key_path {
+        eprintln!(
+            "New baseline key: {}\nDo not commit it. To use the baseline in CI or on another machine, \
+             set {} to the contents of this file.",
+            path.display(),
+            baseline_key::BASELINE_KEY_VAR
+        );
+    }
+    0
 }

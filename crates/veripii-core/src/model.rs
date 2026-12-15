@@ -232,6 +232,8 @@ pub struct ScanSummary {
     pub path_ignored: usize,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub path_ignored_by_reason: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub baseline_ignored: usize,
     pub scan_errors: usize,
     pub by_category: BTreeMap<String, usize>,
     /// `scan image --base-image` only.
@@ -289,6 +291,10 @@ impl ScanSummary {
             .path_ignored_by_reason
             .entry(reason.to_string())
             .or_insert(0) += count;
+    }
+
+    pub fn record_baseline_ignored(&mut self) {
+        self.baseline_ignored += 1;
     }
 
     /// Counts findings that are not listed, as `record_finding` would.

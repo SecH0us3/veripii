@@ -44,6 +44,25 @@ pub struct RedactedMatch {
     pub fingerprint: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
+    #[serde(skip)]
+    value_digest: ValueDigest,
+}
+
+/// Digest of the matched value, kept in memory only so that a baseline can
+/// key it. Unkeyed, so it is never serialized, printed or written to disk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ValueDigest(pub(crate) [u8; 32]);
+
+impl ValueDigest {
+    fn of(value: &[u8]) -> Self {
+        Self(*blake3::hash(value).as_bytes())
+    }
+}
+
+impl std::fmt::Debug for ValueDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
 }
 
 static FINGERPRINT_KEY: OnceLock<[u8; 32]> = OnceLock::new();
@@ -90,7 +109,19 @@ impl RedactedMatch {
             length: raw.len(),
             fingerprint,
             preview,
+            value_digest: ValueDigest::of(raw.as_str().as_bytes()),
         }
+    }
+
+    /// For a composite finding, whose `raw` is only a description: names the
+    /// data the finding stands for, so that a baseline notices when it changes.
+    pub(crate) fn with_value(mut self, value: &[u8]) -> Self {
+        self.value_digest = ValueDigest::of(value);
+        self
+    }
+
+    pub(crate) fn value_digest(&self) -> &[u8; 32] {
+        &self.value_digest.0
     }
 }
 

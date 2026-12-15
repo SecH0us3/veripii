@@ -70,7 +70,7 @@ flowchart TD
     PRE -->|"yes"| REGEX["Regular expressions<br/>of the candidate rules only"]
     REGEX --> VALID["Validator<br/>Luhn, IBAN, national ID checksums,<br/>known test values"]
     VALID --> CONTEXT["Context words<br/>on the line, in the CSV header,<br/>on the line before"]
-    CONTEXT --> ALLOW{"Allowed?<br/>inline veripii:allow,<br/>[scan] allowlist, test value,<br/>path ignore for names and emails"}
+    CONTEXT --> ALLOW{"Allowed?<br/>inline veripii:allow,<br/>[scan] allowlist, test value,<br/>path ignore"}
     ALLOW -->|"yes"| IGN["IGNORED<br/>with the reason"]
     ALLOW -->|"no"| BASE{"Rule's base verdict<br/>and what the checks found"}
     BASE -->|"valid checksum"| HB["HARD_BLOCK"]
@@ -79,6 +79,9 @@ flowchart TD
     HB --> COMP["Composite rules<br/>several kinds of data on one line,<br/>a table header full of personal columns,<br/>many emails together,<br/>name next to email"]
     BL --> COMP
     UN --> COMP
+    COMP --> KNOWN{"In the baseline?<br/>--baseline, applied in ScanEngine::run<br/>before the per-file limit and AI"}
+    KNOWN -->|"yes"| IGN
+    KNOWN -->|"no"| REPORT["Listed up to the per-file limit,<br/>UNCERTAIN goes to the second pass"]
 
     classDef block stroke:#cf222e,stroke-width:2px
     classDef warn stroke:#bf8700,stroke-width:2px
@@ -96,6 +99,6 @@ flowchart TD
 | `BLOCK` | Strong match, or confirmed by the second pass | `1` |
 | `WARN` | Not sure, and the second pass is off, over budget, or undecided | `0`, or `3` with `--warn-exit-code` |
 | `SUPPRESSED_BY_AI` | The second pass scored it as not personal data; kept in machine-readable reports | `0` |
-| `IGNORED` | Test value, allowlist, inline `veripii:allow`, path ignore; counted for audit | `0` (`1` for `veripii:allow` with `--fail-on-inline-allow`) |
+| `IGNORED` | Test value, allowlist, inline `veripii:allow`, path ignore, `--baseline` (`baseline_ignored`); counted for audit | `0` (`1` for `veripii:allow` with `--fail-on-inline-allow`) |
 
 Exit code `2` means a configuration, Git or runtime error, or skipped files with `--fail-on-skipped`.

@@ -2,6 +2,32 @@
 
 use super::*;
 
+pub(crate) fn resolve_effective_config_path(
+    explicit_config: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    let default_path = std::path::Path::new("veripii.toml");
+    explicit_config
+        .map(Path::to_path_buf)
+        .or_else(|| default_path.exists().then(|| default_path.to_path_buf()))
+}
+
+pub(crate) fn resolve_config_relative_path(
+    config_path: Option<&std::path::Path>,
+    raw_path: &str,
+) -> PathBuf {
+    let p = Path::new(raw_path);
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    if let Some(cfg_path) = config_path
+        && let Some(parent) = cfg_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        return parent.join(p);
+    }
+    p.to_path_buf()
+}
+
 pub(crate) fn load_effective_rules(
     explicit_config: Option<&std::path::Path>,
 ) -> Result<
@@ -12,9 +38,8 @@ pub(crate) fn load_effective_rules(
     ),
     String,
 > {
-    let default_path = std::path::Path::new("veripii.toml");
-    let resolved = explicit_config.or_else(|| default_path.exists().then_some(default_path));
-    load_effective_rules_exact(resolved)
+    let resolved = resolve_effective_config_path(explicit_config);
+    load_effective_rules_exact(resolved.as_deref())
 }
 
 pub(crate) fn load_effective_rules_exact(
@@ -40,13 +65,21 @@ pub(crate) fn load_effective_rules_exact(
 }
 
 pub(crate) fn run_config_check(explicit_config: Option<&std::path::Path>) -> i32 {
-    let (_cfg, _cats, rules) = match load_effective_rules(explicit_config) {
+    let resolved_cfg = resolve_effective_config_path(explicit_config);
+    let (cfg, _cats, rules) = match load_effective_rules_exact(resolved_cfg.as_deref()) {
         Ok(res) => res,
         Err(msg) => {
             eprintln!("FAIL: {msg}");
             return 2;
         }
     };
+    if let Some(ref baseline_str) = cfg.scan.baseline {
+        let baseline_path = resolve_config_relative_path(resolved_cfg.as_deref(), baseline_str);
+        if let Err(err) = veripii_core::BaselineFile::load(&baseline_path) {
+            eprintln!("FAIL: baseline '{}' error: {err}", baseline_path.display());
+            return 2;
+        }
+    }
     let validators = veripii_validators::default_validators();
     match veripii_rules::verify_all_rules(&rules, &validators) {
         Ok(count) => {

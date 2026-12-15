@@ -301,3 +301,49 @@ pub(crate) fn cleanup_failed_reports(staged: &mut [StagedReport]) {
         let _ = std::fs::remove_file(&item.dest);
     }
 }
+
+pub(crate) struct BaselineCollectorReporter<'a> {
+    inner: Box<dyn Reporter + 'a>,
+    tracker: veripii_core::BaselineFingerprintTracker,
+    entries: Arc<Mutex<Vec<veripii_core::BaselineEntry>>>,
+}
+
+impl<'a> BaselineCollectorReporter<'a> {
+    pub(crate) fn new(
+        inner: Box<dyn Reporter + 'a>,
+        entries: Arc<Mutex<Vec<veripii_core::BaselineEntry>>>,
+        key: veripii_core::BaselineKey,
+    ) -> Self {
+        Self {
+            inner,
+            tracker: veripii_core::BaselineFingerprintTracker::new(key),
+            entries,
+        }
+    }
+}
+
+impl Reporter for BaselineCollectorReporter<'_> {
+    fn write_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
+        if finding.verdict != Verdict::Ignored {
+            let (fp, norm_path) = self.tracker.fingerprint_for(finding);
+            if matches!(
+                finding.verdict,
+                Verdict::HardBlock | Verdict::Block | Verdict::Warn
+            ) {
+                let mut guard = self.entries.lock().map_err(|_| {
+                    ReportError::Io(std::io::Error::other("baseline collector lock poisoned"))
+                })?;
+                guard.push(veripii_core::BaselineEntry {
+                    fingerprint: fp,
+                    rule_id: finding.rule_id.clone(),
+                    path: norm_path,
+                });
+            }
+        }
+        self.inner.write_finding(finding)
+    }
+
+    fn finish(&mut self, summary: &ScanSummary) -> Result<(), ReportError> {
+        self.inner.finish(summary)
+    }
+}
