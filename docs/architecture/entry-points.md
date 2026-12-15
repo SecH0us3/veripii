@@ -64,7 +64,7 @@ flowchart LR
 | `veripii hook` | Units built from the agent's event | Claude Code, Codex, Cursor (`veripii hook install --agent claude\|codex\|cursor`) |
 | `veripii mcp` | Units built from a tool call or a prompt: text (`StdinSource`), a file inside the chosen folders, or a patch (`units_from_patch`) | Any MCP client: Claude Code, Claude Desktop (also as the `veripii.mcpb` extension), Cursor, Codex |
 | `veripii mcp install` | none: adds the server to the configuration of Claude Desktop, Cursor or Codex | People |
-| `veripii rules`, `config`, `models`, `completions` | none: rule lists and self-tests, configuration check, verifier metadata, shell completion | People and CI setup |
+| `veripii rules`, `config`, `models`, `completions`, `doctor` | none: rule lists and self-tests, configuration init/check, verifier metadata, shell completion, environment diagnostics | People and CI setup |
 | `veripii Desktop` (`desktop/`) | Any of `scan fs`, `scan git`, `scan image --input` via the local `veripii` binary | People who prefer a desktop GUI over a terminal |
 
 Git is read through the `git` command (`CliGitBackend`), not a library: it handles shallow and partial clones, LFS and every pack format. Blobs are read with one `git cat-file --batch` process and each blob is scanned once.

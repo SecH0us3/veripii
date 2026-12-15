@@ -8013,6 +8013,123 @@ fn baseline_without_the_variable_keeps_a_generated_key_outside_the_repo() {
     assert!(!repo.path().join("new.json").exists());
 }
 
+#[test]
+fn config_init_generates_valid_config_and_respects_force_and_stdout() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\n",
+    )
+    .unwrap();
+
+    // --stdout prints generated config without writing a file
+    let stdout_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["config", "init", "--stdout"])
+        .output()
+        .unwrap();
+    assert_eq!(stdout_out.status.code(), Some(0), "{stdout_out:?}");
+    let stdout_str = String::from_utf8_lossy(&stdout_out.stdout);
+    assert!(stdout_str.contains("[scan]"), "{stdout_str}");
+    assert!(stdout_str.contains("\"target/**\""), "{stdout_str}");
+    assert!(!dir.path().join("veripii.toml").exists());
+
+    // --stdout conflicts with --output and --force
+    let conflict = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["config", "init", "--stdout", "--force"])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2), "{conflict:?}");
+
+    // Default `config init` writes veripii.toml and passes `config check`
+    let init_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["config", "init"])
+        .output()
+        .unwrap();
+    assert_eq!(init_out.status.code(), Some(0), "{init_out:?}");
+    assert!(dir.path().join("veripii.toml").is_file());
+
+    let check_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["config", "check"])
+        .output()
+        .unwrap();
+    assert_eq!(check_out.status.code(), Some(0), "{check_out:?}");
+
+    // Refuses overwrite without --force (exit 2)
+    let refuse_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["config", "init"])
+        .output()
+        .unwrap();
+    assert_eq!(refuse_out.status.code(), Some(2), "{refuse_out:?}");
+
+    // Overwrites with --force
+    let force_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["config", "init", "--force"])
+        .output()
+        .unwrap();
+    assert_eq!(force_out.status.code(), Some(0), "{force_out:?}");
+}
+
+#[test]
+fn doctor_reports_human_and_json_and_exits_2_on_invalid_config() {
+    let dir = tempdir().unwrap();
+
+    // Healthy in empty dir without veripii.toml
+    let human = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["doctor"])
+        .output()
+        .unwrap();
+    assert_eq!(human.status.code(), Some(0), "{human:?}");
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(human_stdout.contains("veripii doctor"), "{human_stdout}");
+    assert!(human_stdout.contains("status: healthy"), "{human_stdout}");
+
+    // --json output
+    let json_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(json_out.status.code(), Some(0), "{json_out:?}");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("doctor --json must emit valid JSON");
+    assert_eq!(parsed["healthy"], true);
+    assert_eq!(parsed["config"]["status"], "not_found");
+    assert!(parsed["version"].is_string());
+    assert!(parsed["ocr"]["backend"].is_string());
+
+    // Invalid veripii.toml -> exit 2 and healthy == false
+    std::fs::write(dir.path().join("veripii.toml"), "[scan\ninvalid").unwrap();
+    let bad_human = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["doctor"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_human.status.code(), Some(2), "{bad_human:?}");
+    let bad_human_stdout = String::from_utf8_lossy(&bad_human.stdout);
+    assert!(
+        bad_human_stdout.contains("status: unhealthy"),
+        "{bad_human_stdout}"
+    );
+
+    let bad_json = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_json.status.code(), Some(2), "{bad_json:?}");
+    let bad_parsed: serde_json::Value =
+        serde_json::from_slice(&bad_json.stdout).expect("doctor --json must emit valid JSON");
+    assert_eq!(bad_parsed["healthy"], false);
+    assert_eq!(bad_parsed["config"]["status"], "invalid");
+}
+
 #[cfg(feature = "net")]
 #[path = "../../veripii-net/tests/support/mock.rs"]
 mod registry_mock;
