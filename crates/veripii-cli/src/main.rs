@@ -5,6 +5,7 @@ mod baseline_key;
 mod cli;
 mod codex_cursor_hook;
 mod commands;
+mod doctor;
 mod mcp;
 mod mcp_install;
 mod push_hook;
@@ -115,11 +116,15 @@ fn run(cli: Cli) -> i32 {
         }
         return code;
     }
-    if let Some(Commands::Config {
-        action: ConfigAction::Check,
-    }) = cli.command
-    {
-        let code = run_config_check(cli.global.config.as_deref());
+    if let Some(Commands::Config { action }) = &cli.command {
+        let code = match action {
+            ConfigAction::Init {
+                output,
+                force,
+                stdout,
+            } => run_config_init(output.as_deref(), *force, *stdout),
+            ConfigAction::Check => run_config_check(cli.global.config.as_deref()),
+        };
         if code == 2 {
             cleanup_reports_on_early_exit2(&cli.global.reports);
         }
@@ -136,6 +141,13 @@ fn run(cli: Cli) -> i32 {
         let mut cmd = Cli::command();
         clap_complete::generate(shell, &mut cmd, "veripii", &mut std::io::stdout());
         return 0;
+    }
+    if let Some(Commands::Doctor { json }) = cli.command {
+        let code = doctor::run(cli.global.config.as_deref(), json);
+        if code == 2 {
+            cleanup_reports_on_early_exit2(&cli.global.reports);
+        }
+        return code;
     }
 
     let overrides = scanner::ScannerOverrides {
