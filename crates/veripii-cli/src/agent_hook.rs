@@ -25,15 +25,16 @@ const MIN_CLAUDE_VERSION: [u64; 3] = [2, 1, 295];
 /// Documents, archives and databases that often hold customer data but cannot be opened yet.
 /// Keynote files are not listed because `.key` is also a PEM key.
 pub(crate) const UNOPENED_EXTENSIONS: &[&str] = &[
-    "doc", "xls", "xlsb", "ppt", "pages", "numbers", "pst", "jar", "mdb", "accdb", "dump", "bak",
-    "avro", "orc",
+    "doc", "xls", "xlsb", "ppt", "pages", "numbers", "pst", "mdb", "accdb", "dump", "bak", "avro",
+    "orc",
 ];
 
 /// Opened when `extract_containers` is on; denied unread when it is off.
 pub(crate) const OPENED_EXTENSIONS: &[&str] = &[
     "pdf", "docx", "docm", "xlsx", "xlsm", "pptx", "odt", "ods", "odp", "zip", "7z", "rar", "tar",
     "gz", "tgz", "sqlite", "sqlite3", "db", "parquet", "zst", "zstd", "tzst", "xz", "txz", "bz2",
-    "tbz2", "tbz", "msg",
+    "tbz2", "tbz", "msg", "jar", "war", "ear", "aar", "apk", "aab", "ipa", "whl", "egg", "nupkg",
+    "vsix", "xpi", "jmod",
 ];
 /// `.eml` and `.mbox` are not listed: they are text and still checked as
 /// such when opening is turned off.
