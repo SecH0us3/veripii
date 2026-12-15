@@ -219,19 +219,29 @@ fn inspect_git_hook_for_veripii(path: &Path) -> HookState {
     inspect_file_with_exec_check(path, true)
 }
 
-fn inspect_file_with_exec_check(path: &Path, require_executable: bool) -> HookState {
+fn inspect_file_with_exec_check(path: &Path, is_git_hook: bool) -> HookState {
     let Ok(meta) = std::fs::metadata(path) else {
         return HookState::Absent;
     };
     if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
         return HookState::PresentOther;
     }
-    if require_executable && !is_executable(&meta) {
+    if is_git_hook && !is_executable(&meta) {
         return HookState::PresentOther;
     }
     match std::fs::read_to_string(path) {
-        Ok(text) if text.lines().any(line_has_active_veripii) => HookState::ConfiguredVeripii,
-        Ok(_) => HookState::PresentOther,
+        Ok(text) => {
+            let configured = if is_git_hook {
+                text.lines().any(line_invokes_veripii_command)
+            } else {
+                text.lines().any(line_has_active_veripii)
+            };
+            if configured {
+                HookState::ConfiguredVeripii
+            } else {
+                HookState::PresentOther
+            }
+        }
         Err(_) => HookState::PresentOther,
     }
 }
@@ -255,6 +265,128 @@ fn line_has_active_veripii(line: &str) -> bool {
         return false;
     }
     strip_hash_comment(trimmed).contains("veripii")
+}
+
+fn line_invokes_veripii_command(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+        return false;
+    }
+    let code = strip_hash_comment(trimmed);
+    split_shell_segments(code)
+        .into_iter()
+        .any(segment_invokes_veripii)
+}
+
+fn split_shell_segments(code: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' if !in_single => escaped = true,
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b';' | b'|' | b'&' | b'(' | b')' | b'{' | b'}' if !in_single && !in_double => {
+                segments.push(&code[start..i]);
+                if (b == b'|' || b == b'&') && bytes.get(i + 1) == Some(&b) {
+                    i += 1;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    segments.push(&code[start..]);
+    segments
+}
+
+fn segment_invokes_veripii(segment: &str) -> bool {
+    for tok in shell_words(segment) {
+        if matches!(
+            tok.as_str(),
+            "exec" | "then" | "do" | "else" | "elif" | "if" | "!"
+        ) || is_env_assignment(&tok)
+        {
+            continue;
+        }
+        return is_veripii_binary(&tok);
+    }
+    false
+}
+
+fn shell_words(segment: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for ch in segment.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            in_token = true;
+            continue;
+        }
+        match ch {
+            '\\' if !in_single => {
+                escaped = true;
+                in_token = true;
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                in_token = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                in_token = true;
+            }
+            c if c.is_ascii_whitespace() && !in_single && !in_double => {
+                if in_token {
+                    words.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                in_token = true;
+            }
+        }
+    }
+    if in_token {
+        words.push(current);
+    }
+    words
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((name, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !name.as_bytes()[0].is_ascii_digit()
+}
+
+fn is_veripii_binary(tok: &str) -> bool {
+    matches!(tok, "veripii" | "veripii.exe")
+        || tok.ends_with("/veripii")
+        || tok.ends_with("/veripii.exe")
+        || tok.ends_with("\\veripii")
+        || tok.ends_with("\\veripii.exe")
 }
 
 fn strip_hash_comment(line: &str) -> &str {
@@ -645,6 +777,21 @@ mod tests {
         // Executable but commented out -> PresentOther.
         std::fs::write(&hook, "#!/bin/sh\n# veripii disabled\n").unwrap();
         assert_eq!(inspect_git_hook_for_veripii(&hook), HookState::PresentOther);
+
+        // Executable with string literal containing veripii -> PresentOther.
+        std::fs::write(&hook, "#!/bin/sh\necho \"veripii disabled\"\n").unwrap();
+        assert_eq!(inspect_git_hook_for_veripii(&hook), HookState::PresentOther);
+
+        // Executable with quoted path invocation -> ConfiguredVeripii.
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\nexec \"/usr/local/bin/veripii\" scan git --pre-push\n",
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_git_hook_for_veripii(&hook),
+            HookState::ConfiguredVeripii
+        );
     }
 
     #[test]

@@ -135,7 +135,7 @@ fn write_bytes_with_hook(
     before_publish();
 
     match policy {
-        OverwritePolicy::RefuseExisting => publish_no_clobber(&tmp, dest, content),
+        OverwritePolicy::RefuseExisting => publish_no_clobber(&tmp, dest),
         OverwritePolicy::Force => publish_force(&tmp, dest, parent),
     }
 }
@@ -219,14 +219,13 @@ fn classify_already_exists(dest: &Path) -> AtomicWriteError {
     }
 }
 
-fn publish_no_clobber(tmp: &Path, dest: &Path, content: &[u8]) -> Result<(), AtomicWriteError> {
-    publish_no_clobber_with(tmp, dest, content, |src, dst| std::fs::hard_link(src, dst))
+fn publish_no_clobber(tmp: &Path, dest: &Path) -> Result<(), AtomicWriteError> {
+    publish_no_clobber_with(tmp, dest, |src, dst| std::fs::hard_link(src, dst))
 }
 
 fn publish_no_clobber_with(
     tmp: &Path,
     dest: &Path,
-    content: &[u8],
     link_fn: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), AtomicWriteError> {
     match link_fn(tmp, dest) {
@@ -238,15 +237,6 @@ fn publish_no_clobber_with(
             let _ = std::fs::remove_file(tmp);
             Err(classify_already_exists(dest))
         }
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
-            ) =>
-        {
-            let _ = std::fs::remove_file(tmp);
-            write_create_new_fallback(dest, content)
-        }
         Err(source) => {
             let _ = std::fs::remove_file(tmp);
             Err(AtomicWriteError::Io {
@@ -256,36 +246,6 @@ fn publish_no_clobber_with(
             })
         }
     }
-}
-
-/// Fallback for filesystems without hard-link support (e.g. FAT32/exFAT):
-/// `create_new(true)` (`O_CREAT | O_EXCL` / `CREATE_NEW`) still atomically
-/// refuses existing files and symlinks.
-fn write_create_new_fallback(dest: &Path, content: &[u8]) -> Result<(), AtomicWriteError> {
-    let mut file = match OpenOptions::new().write(true).create_new(true).open(dest) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(classify_already_exists(dest));
-        }
-        Err(source) => {
-            return Err(AtomicWriteError::Io {
-                path: dest.to_path_buf(),
-                context: "cannot write",
-                source,
-            });
-        }
-    };
-
-    if let Err(source) = file.write_all(content).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(dest);
-        return Err(AtomicWriteError::Io {
-            path: dest.to_path_buf(),
-            context: "cannot write",
-            source,
-        });
-    }
-    Ok(())
 }
 
 fn publish_force(tmp: &Path, dest: &Path, parent: &Path) -> Result<(), AtomicWriteError> {
@@ -538,29 +498,39 @@ mod tests {
     }
 
     #[test]
-    fn publish_no_clobber_falls_back_to_create_new_when_hard_link_unsupported() {
+    fn publish_no_clobber_returns_error_and_cleans_temp_when_hard_link_fails() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("veripii.toml");
-        let tmp_create = dir.path().join(".veripii-tmp-create");
-        std::fs::write(&tmp_create, b"from-fallback").unwrap();
 
-        publish_no_clobber_with(&tmp_create, &target, b"from-fallback", |_, _| {
-            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-        })
-        .unwrap();
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "from-fallback");
-        assert!(!tmp_create.exists());
+        for kind in [
+            std::io::ErrorKind::Unsupported,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let tmp = dir.path().join(".veripii-tmp-fail");
+            std::fs::write(&tmp, b"payload").unwrap();
 
-        // Fallback must still refuse existing target atomically.
-        let tmp_refuse = dir.path().join(".veripii-tmp-refuse");
-        std::fs::write(&tmp_refuse, b"overwrite").unwrap();
-        let err = publish_no_clobber_with(&tmp_refuse, &target, b"overwrite", |_, _| {
-            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+            let err =
+                publish_no_clobber_with(&tmp, &target, |_, _| Err(std::io::Error::from(kind)))
+                    .unwrap_err();
+            assert!(matches!(
+                err,
+                AtomicWriteError::Io { ref source, .. } if source.kind() == kind
+            ));
+            assert!(!target.exists());
+            assert!(!tmp.exists());
+        }
+
+        // An existing destination must remain untouched when hard_link fails.
+        std::fs::write(&target, b"existing").unwrap();
+        let tmp_existing = dir.path().join(".veripii-tmp-existing");
+        std::fs::write(&tmp_existing, b"overwrite").unwrap();
+        let err = publish_no_clobber_with(&tmp_existing, &target, |_, _| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
         })
         .unwrap_err();
-        assert!(matches!(err, AtomicWriteError::AlreadyExists(_)));
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "from-fallback");
-        assert!(!tmp_refuse.exists());
+        assert!(matches!(err, AtomicWriteError::Io { .. }));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "existing");
+        assert!(!tmp_existing.exists());
     }
 
     #[test]
