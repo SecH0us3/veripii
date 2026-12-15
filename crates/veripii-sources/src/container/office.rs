@@ -98,7 +98,7 @@ impl Walker {
                 };
                 first.push(index);
                 let text = if self.take_entry(path) {
-                    match self.zip_entry(archive, index, path) {
+                    match self.zip_entry(archive, index, path, false) {
                         Some((_, data)) => {
                             let decoded = utf8(data);
                             if decoded.is_none() && !self.exhausted {
@@ -143,7 +143,7 @@ impl Walker {
             if !self.take_entry(path) {
                 break;
             }
-            let Some((name, data)) = self.zip_entry(archive, index, path) else {
+            let Some((name, data)) = self.zip_entry(archive, index, path, false) else {
                 continue;
             };
             if name == "mimetype" {

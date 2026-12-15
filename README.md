@@ -236,6 +236,7 @@ veripii models pack --binary target/release/veripii --weights weights.onnx --out
 | :--- | :--- | :--- |
 | ZIP, 7z, RAR, TAR, GZ (`.tar.gz`) | every file inside, nested archives too; in ZIP also older copies, unlisted entries, bytes outside the entries and comments | line of the inner file |
 | zstd, xz, bzip2 (`.zst`, `.xz`, `.bz2`, `.tar.zst`, `.txz`, `.tbz2`) | the file inside, or every file of the TAR inside | line of the inner file |
+| Code packages (`.jar`, `.war`, `.ear`, `.aar`, `.apk`, `.aab`, `.ipa`, `.whl`, `.egg`, `.nupkg`, `.vsix`, `.xpi`, `.jmod`) | configs, `.env`, `.properties`, scripts, metadata and nested containers; compiled bytecode, native binaries and font assets (`.class`, `.dex`, `.so`, `.dylib`, `.dll`, `.pyc`, `.pyo`, `.o`, `.a`, `.wasm`, `.ttf`, `.otf`, `.woff`, `.woff2`) are silently skipped | line of the inner file |
 | E-mail: `.eml`, mailboxes (`.mbox`, Thunderbird `Inbox`), Outlook `.msg` | subject and body text (HTML turned into text), attachments (archives and documents opened in turn), attached messages; not the addresses in the header | line in the subject and body, or in the attachment |
 | XLSX | cells of every sheet (hidden ones too), shared strings, comments, pivot caches, defined names, external link caches, properties | spreadsheet row |
 | ODS | cells of every sheet, cell comments, properties | spreadsheet row |
@@ -290,7 +291,7 @@ Whatever cannot be read is counted as skipped, never reported as clean (`--fail-
 
 **E-mail:** a message is addressed as `order.eml!/body` and `order.eml!/people.csv` for an attachment; in a mailbox as `Inbox!/message-3/body`, and an attached message as `order.eml!/reply.eml/body`. From, To, Cc and the other header fields, and the recipients of an Outlook message, are not scanned: each message has them, so a sender's name and address would be a finding in every one. A mailbox is found by its name (`.mbox`) or by its first lines (a `From ` line, then a header field), as Thunderbird names its mailboxes `Inbox` or `Sent`. Messages are read with [`mail-parser`](https://crates.io/crates/mail-parser): UTF-8, UTF-7, UTF-16 and the single-byte character sets (ISO-8859, Windows, KOI8) are decoded; in multi-byte Asian sets (Shift_JIS, Big5, GB18030 and others) only the ASCII text, such as card numbers and addresses, comes through. Outlook `.pst` files are not opened.
 
-**Not opened yet:** old `.doc`/`.xls`/`.ppt`, Outlook `.pst`, and code packages (`.jar`, `.war`, `.apk`, `.whl`, `.nupkg` and similar).
+**Not opened yet:** old `.doc`/`.xls`/`.ppt` and Outlook `.pst`.
 
 **Filenames & directory paths:** file, directory, and archive entry names are also scanned by default (`scan_filenames = true`, disable with `--no-scan-filenames` or `scan.scan_filenames = false`), reporting matches with no line number (`line: None`).
 

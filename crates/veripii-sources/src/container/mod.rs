@@ -45,6 +45,8 @@ pub(crate) const MAX_CONTAINER_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_DEPTH: usize = 3;
 /// Entries per top-level file, nested ones included.
 const MAX_ENTRIES: usize = 10_000;
+/// Compiled binary/font entries skipped inside a single code package before giving up.
+const MAX_CODE_PACKAGE_SKIPPED: usize = 100_000;
 /// Bytes unpacked per top-level file, nested ones included.
 const MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_RATIO: u64 = 100;
@@ -60,9 +62,18 @@ const CODE_PACKAGES: &[&str] = &[
     "jar", "war", "ear", "aar", "apk", "aab", "ipa", "whl", "egg", "nupkg", "vsix", "xpi", "jmod",
 ];
 
+/// Compiled bytecode, native binaries, and font assets inside a `CodePackage`:
+/// silently skipped instead of emitting `Skipped("binary")`.
+const CODE_PACKAGE_BINARY_EXTENSIONS: &[&str] = &[
+    "class", "dex", "so", "dylib", "dll", "pyc", "pyo", "o", "a", "wasm", "ttf", "otf", "woff",
+    "woff2",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Format {
     Zip,
+    /// A ZIP-based code package (`.jar`, `.war`, `.ear`, `.aar`, `.apk`, `.aab`, `.ipa`, `.whl`, `.egg`, `.nupkg`, `.vsix`, `.xpi`, `.jmod`).
+    CodePackage,
     SevenZ,
     Rar,
     Gzip,
@@ -129,7 +140,9 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
         return Some(Format::Bson);
     }
     if CODE_PACKAGES.contains(&extension.as_str()) {
-        return None;
+        return head
+            .starts_with(b"PK\x03\x04")
+            .then_some(Format::CodePackage);
     }
     if head.starts_with(b"PK\x03\x04") {
         Some(Format::Zip)
@@ -473,7 +486,8 @@ impl Walker {
         }
         // A parser bug in one file must not stop the whole scan.
         let parsed = catch_unwind(AssertUnwindSafe(|| match format {
-            Format::Zip => self.zip(path, bytes, depth),
+            Format::Zip => self.zip(path, bytes, depth, false),
+            Format::CodePackage => self.zip(path, bytes, depth, true),
             Format::SevenZ => self.sevenz(path, bytes, depth),
             Format::Rar => self.rar(path, bytes, depth),
             Format::Gzip | Format::Zstd | Format::Xz | Format::Bzip2 => {
@@ -625,16 +639,45 @@ impl Walker {
         Ok(())
     }
 
-    fn zip(&mut self, path: &Path, bytes: &[u8], depth: usize) -> Result<(), Reason> {
+    fn zip(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+        depth: usize,
+        is_code_package: bool,
+    ) -> Result<(), Reason> {
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| "corrupt")?;
-        if let Some(kind) = office::Kind::of(&archive) {
+        if !is_code_package && let Some(kind) = office::Kind::of(&archive) {
             self.office(kind, &mut archive, path, depth);
         } else {
+            let mut code_pkg_skipped = 0usize;
             for index in 0..archive.len() {
+                if is_code_package {
+                    match archive.by_index_raw(index) {
+                        Ok(file) if file.is_dir() => continue,
+                        Ok(file) => {
+                            let name = file.name().unwrap_or_default();
+                            if is_code_package_binary_entry(&name) {
+                                code_pkg_skipped += 1;
+                                if code_pkg_skipped > MAX_CODE_PACKAGE_SKIPPED {
+                                    self.skip(path, "limit_entries");
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                        Err(_) => {
+                            self.skip(path, "corrupt");
+                            break;
+                        }
+                    }
+                }
                 if !self.take_entry(path) {
                     break;
                 }
-                if let Some((name, data)) = self.zip_entry(&mut archive, index, path) {
+                if let Some((name, data)) =
+                    self.zip_entry(&mut archive, index, path, is_code_package)
+                {
                     self.entry(join(path, &name), data, depth);
                 }
             }
@@ -650,6 +693,7 @@ impl Walker {
         archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
         index: usize,
         container: &Path,
+        is_code_package: bool,
     ) -> Option<(String, Zeroizing<Vec<u8>>)> {
         let (name, packed, encrypted) = match archive.by_index_raw(index) {
             Ok(file) if file.is_dir() => return None,
@@ -663,7 +707,7 @@ impl Walker {
                 return None;
             }
         };
-        if is_ignored_entry(&name) {
+        if is_ignored_entry(&name) || (is_code_package && is_code_package_binary_entry(&name)) {
             return None;
         }
         let inner = join(container, &name);
@@ -691,6 +735,17 @@ fn is_ignored_entry(name: &str) -> bool {
     Path::new(name)
         .file_name()
         .is_some_and(|file| is_ignored_dir_or_file(Path::new(file)))
+}
+
+fn is_code_package_binary_entry(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            CODE_PACKAGE_BINARY_EXTENSIONS
+                .iter()
+                .any(|b| ext.eq_ignore_ascii_case(b))
+        })
 }
 
 /// `outer!/inner`. Control characters from an archive never reach a terminal.

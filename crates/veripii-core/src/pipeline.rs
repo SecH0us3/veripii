@@ -3562,7 +3562,27 @@ fn is_builtin_system_path(path: &Path) -> bool {
         return false;
     };
     let inside = format!("/{inside}");
-    SYSTEM_FOLDERS.iter().any(|folder| inside.contains(folder))
+    if SYSTEM_FOLDERS.iter().any(|folder| inside.contains(folder)) {
+        return true;
+    }
+    let lower = inside.to_ascii_lowercase();
+    if lower.contains("/meta-inf/maven/") {
+        return true;
+    }
+    let Some((dir, file)) = lower.rsplit_once('/') else {
+        return false;
+    };
+    if file.ends_with(".nuspec") && file.len() > ".nuspec".len() {
+        return true;
+    }
+    if dir.ends_with("/meta-inf") {
+        return file == "manifest.mf"
+            || (file.ends_with(".sf") && file.len() > ".sf".len())
+            || (file.ends_with(".rsa") && file.len() > ".rsa".len())
+            || (file.ends_with(".dsa") && file.len() > ".dsa".len())
+            || (file.ends_with(".ec") && file.len() > ".ec".len());
+    }
+    false
 }
 
 fn build_compiled_path_ignores(
@@ -3700,6 +3720,21 @@ mod tests {
             "a.tar!/l/usr/lib/python3/site-packages/x-1.dist-info/METADATA"
         )));
         assert!(system(Path::new("a.tar!/usr/include/stdio.h")));
+        assert!(system(Path::new("app.jar!/META-INF/MANIFEST.MF")));
+        assert!(system(Path::new("app.jar!/META-INF/CERT.SF")));
+        assert!(system(Path::new("app.jar!/META-INF/CERT.RSA")));
+        assert!(system(Path::new("app.jar!/META-INF/CERT.DSA")));
+        assert!(system(Path::new("app.jar!/META-INF/CERT.EC")));
+        assert!(system(Path::new(
+            "app.jar!/META-INF/maven/com.example/app/pom.xml"
+        )));
+        assert!(system(Path::new("pkg.whl!/pkg-1.0.egg-info/PKG-INFO")));
+        assert!(system(Path::new("pkg.nupkg!/MyPkg.nuspec")));
+        assert!(!system(Path::new(
+            "app.jar!/META-INF/application.properties"
+        )));
+        assert!(!system(Path::new("META-INF/MANIFEST.MF")));
+        assert!(!system(Path::new("MyPkg.nuspec")));
         assert!(!system(Path::new("a.tar!/l/app/team.txt")));
         assert!(!system(Path::new("usr/share/doc/README")));
         assert!(!system(Path::new("docs/share/doc/README")));
