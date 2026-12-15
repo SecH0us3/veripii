@@ -4059,6 +4059,23 @@ mod agent_hooks {
         ));
         assert_eq!(read("freed.db", &freed), (0, Value::Null));
 
+        // Code packages (.jar, .whl, etc.) are opened and scanned by agent hooks.
+        let clean_jar = super::containers::zip_of(&[(
+            "com/example/Main.class",
+            b"\xCA\xFE\xBA\xBE\x00\x00\x00\x3D",
+        )]);
+        assert_eq!(read("clean.jar", &clean_jar), (0, Value::Null));
+        let dirty_jar = super::containers::zip_of(&[(
+            "application.properties",
+            format!("card={PAN}\n").as_bytes(),
+        )]);
+        let out = read("dirty.jar", &dirty_jar);
+        assert!(denied(&out), "{out:?}");
+        assert!(
+            reason(&out).contains("dirty.jar!/application.properties"),
+            "{out:?}"
+        );
+
         // A part that could not be checked denies the read.
         for (name, bytes) in [
             ("a.pdf", &b"%PDF-1.7\nhello"[..]),
@@ -4976,6 +4993,118 @@ mod containers {
 
         let gitlab: Value = serde_json::from_str(&scan("gitlab-codequality")).unwrap();
         assert_eq!(gitlab[0]["location"]["path"], "report.docx");
+    }
+
+    #[test]
+    fn code_packages_scan_configs_skip_bytecode_and_suppress_manifest_names() {
+        let dir = tempdir().unwrap();
+
+        // 1. Clean .jar with compiled bytecode, native libs, and manifest author names/emails:
+        //    bytecode is silently skipped (no --fail-on-skipped failure) and manifest names/emails
+        //    are suppressed by builtin_system_file.
+        let clean_jar = zip_of(&[
+            ("com/example/Main.class", b"\xCA\xFE\xBA\xBE\x00\x00\x00\x3D"),
+            ("lib/native.so", b"\x7FELF\x02\x01\x01\x00"),
+            (
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\nBuilt-By: Marcus Vance <marcus.vance@acme-corp.io>\n",
+            ),
+            (
+                "META-INF/maven/com.example/app/pom.xml",
+                b"<project><developer><name>Elena Rostova</name><email>elena@acme-corp.io</email></developer></project>\n",
+            ),
+        ]);
+        std::fs::write(dir.path().join("clean.jar"), clean_jar).unwrap();
+        let (out, stdout) = run(dir.path(), &["--fail-on-skipped", "scan", "fs", "."]);
+        assert_eq!(out.status.code(), Some(0), "{stdout}");
+
+        // 2. .whl with a real PAN in config.json and a PAN in .dist-info/METADATA:
+        //    both PANs must be caught, while bytecode .pyc is silently skipped.
+        let dirty_whl = zip_of(&[
+            ("pkg/mod.pyc", b"\x61\x0d\x0d\x0a\x00\x00\x00\x00"),
+            (
+                "pkg/config.json",
+                format!("{{\"card\":\"{PAN}\"}}\n").as_bytes(),
+            ),
+            (
+                "dirty-1.0.dist-info/METADATA",
+                format!("Author: Marcus Vance <marcus.vance@acme-corp.io>\nCard: {PAN}\n")
+                    .as_bytes(),
+            ),
+        ]);
+        std::fs::write(dir.path().join("dirty.whl"), dirty_whl).unwrap();
+        let (out, stdout) = run(
+            dir.path(),
+            &["--format", "json", "--fail-on-skipped", "scan", "fs", "."],
+        );
+        assert_eq!(out.status.code(), Some(1), "{stdout}");
+        let report: Value = serde_json::from_str(&stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        assert!(
+            findings.iter().any(|f| {
+                f["rule_id"] == "pci.pan"
+                    && f["location"]["path"]
+                        .as_str()
+                        .is_some_and(|p| p.ends_with("dirty.whl!/pkg/config.json"))
+            }),
+            "{findings:?}"
+        );
+        assert!(
+            findings.iter().any(|f| {
+                f["rule_id"] == "pci.pan"
+                    && f["location"]["path"]
+                        .as_str()
+                        .is_some_and(|p| p.ends_with("dirty.whl!/dirty-1.0.dist-info/METADATA"))
+            }),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn jmod_code_package_detects_pan_in_text_resource_and_skips_bytecode() {
+        let dir = tempdir().unwrap();
+
+        let mut clean_jmod = b"JM\x01\x00".to_vec();
+        clean_jmod.extend_from_slice(&zip_of(&[
+            (
+                "classes/module-info.class",
+                b"\xCA\xFE\xBA\xBE\x00\x00\x00\x3D",
+            ),
+            ("lib/libnative.so", b"\x7FELF\x02\x01\x01\x00"),
+            ("conf/logging.properties", b"level=INFO\n"),
+        ]));
+        std::fs::write(dir.path().join("clean.jmod"), clean_jmod).unwrap();
+        let (out, stdout) = run(dir.path(), &["--fail-on-skipped", "scan", "fs", "."]);
+        assert_eq!(out.status.code(), Some(0), "{stdout}");
+
+        let mut dirty_jmod = b"JM\x01\x00".to_vec();
+        dirty_jmod.extend_from_slice(&zip_of(&[
+            (
+                "classes/module-info.class",
+                b"\xCA\xFE\xBA\xBE\x00\x00\x00\x3D",
+            ),
+            (
+                "conf/application.properties",
+                format!("card={PAN}\n").as_bytes(),
+            ),
+        ]));
+        std::fs::write(dir.path().join("dirty.jmod"), dirty_jmod).unwrap();
+        let (out, stdout) = run(
+            dir.path(),
+            &["--format", "json", "--fail-on-skipped", "scan", "fs", "."],
+        );
+        assert_eq!(out.status.code(), Some(1), "{stdout}");
+        let report: Value = serde_json::from_str(&stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        assert!(
+            findings.iter().any(|f| {
+                f["rule_id"] == "pci.pan"
+                    && f["location"]["path"]
+                        .as_str()
+                        .is_some_and(|p| p.ends_with("dirty.jmod!/conf/application.properties"))
+            }),
+            "{findings:?}"
+        );
     }
 }
 
