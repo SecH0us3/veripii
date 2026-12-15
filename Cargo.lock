@@ -2116,6 +2116,7 @@ dependencies = [
  "veripii-rules",
  "veripii-sources",
  "veripii-validators",
+ "zeroize",
  "zip",
 ]
 

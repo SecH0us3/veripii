@@ -1,0 +1,579 @@
+//! Text redaction shared by the MCP server (`redact_text`) and the `veripii redact` CLI command.
+
+use std::fs::{OpenOptions, Permissions};
+use std::io::{Read, Write};
+use std::path::Path;
+
+use zeroize::Zeroizing;
+
+use crate::scanner::{Hit, Scan, Scanner, ScannerOverrides};
+
+pub(crate) const HIDDEN_TEXT: &str = "[veripii: text hidden, it could not be checked]";
+
+#[derive(Clone, Default)]
+pub(crate) struct RedactOptions<'a> {
+    pub(crate) placeholder: Option<&'a str>,
+    pub(crate) block_only: bool,
+}
+
+pub(crate) struct RedactResult {
+    pub(crate) text: String,
+    pub(crate) redacted_count: usize,
+}
+
+/// `text` with every finding replaced using default options.
+pub(crate) fn redact(scanner: &Scanner, text: &str, name: &Path, scan: &Scan) -> String {
+    redact_with_options(scanner, text, name, scan, &RedactOptions::default()).text
+}
+
+/// `text` with findings replaced according to `opts`. Matches are replaced where they are;
+/// what a second scan still finds is hidden by line, and if that is not enough, the whole text
+/// is hidden.
+pub(crate) fn redact_with_options(
+    scanner: &Scanner,
+    text: &str,
+    name: &Path,
+    scan: &Scan,
+    opts: &RedactOptions<'_>,
+) -> RedactResult {
+    if !scan.skipped.is_empty() {
+        return RedactResult {
+            text: opts.placeholder.unwrap_or(HIDDEN_TEXT).to_string(),
+            redacted_count: 0,
+        };
+    }
+
+    let relevant_hits: Vec<&Hit> = scan
+        .hits
+        .iter()
+        .filter(|h| !opts.block_only || h.blocks())
+        .collect();
+
+    if relevant_hits.is_empty() {
+        return RedactResult {
+            text: text.to_string(),
+            redacted_count: 0,
+        };
+    }
+
+    let redacted_count = relevant_hits.len();
+    let hidden_all = || {
+        opts.placeholder
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("[veripii: text hidden, {}]", rules_of(&relevant_hits)))
+    };
+
+    if relevant_hits.iter().any(|h| h.place.is_some()) {
+        return RedactResult {
+            text: hidden_all(),
+            redacted_count,
+        };
+    }
+
+    let mut lines: Vec<Zeroizing<String>> = text
+        .split('\n')
+        .map(|l| Zeroizing::new(l.to_string()))
+        .collect();
+    let mut spans: Vec<Vec<(usize, usize, &str)>> = vec![Vec::new(); lines.len()];
+    for hit in &relevant_hits {
+        if let (Some(line), Some(column)) = (hit.line, hit.column)
+            && let Some(slot) = (line as usize)
+                .checked_sub(1)
+                .and_then(|i| spans.get_mut(i))
+            && let Some(start) = (column as usize).checked_sub(1)
+            && hit.length > 0
+        {
+            slot.push((start, start + hit.length, &hit.rule_id));
+        }
+    }
+    for (line, spans) in lines.iter_mut().zip(spans) {
+        if !spans.is_empty() {
+            let replaced = replace_spans(line, spans, opts.placeholder).unwrap_or_else(|| {
+                opts.placeholder
+                    .unwrap_or("[veripii: line hidden]")
+                    .to_string()
+            });
+            *line = Zeroizing::new(replaced);
+        }
+    }
+
+    let mut cleaned = Zeroizing::new(
+        lines
+            .iter()
+            .map(|l| l.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    drop(lines);
+
+    for _ in 0..2 {
+        let Ok(again) = scanner.scan(cleaned.as_bytes(), name) else {
+            return RedactResult {
+                text: hidden_all(),
+                redacted_count,
+            };
+        };
+        let again_hits: Vec<&Hit> = again
+            .hits
+            .iter()
+            .filter(|h| !opts.block_only || h.blocks())
+            .collect();
+        if again_hits.is_empty() && again.skipped.is_empty() {
+            return RedactResult {
+                text: std::mem::take(&mut *cleaned),
+                redacted_count,
+            };
+        }
+        // Rules over several lines or a whole table: hide the lines.
+        let mut next_lines: Vec<Zeroizing<String>> = cleaned
+            .split('\n')
+            .map(|l| Zeroizing::new(l.to_string()))
+            .collect();
+        for hit in &again_hits {
+            match hit
+                .line
+                .and_then(|n| next_lines.get_mut((n as usize).checked_sub(1)?))
+            {
+                Some(slot) => {
+                    let replacement = opts
+                        .placeholder
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("[veripii: line hidden, {}]", hit.rule_id));
+                    *slot = Zeroizing::new(replacement);
+                }
+                None => {
+                    return RedactResult {
+                        text: hidden_all(),
+                        redacted_count,
+                    };
+                }
+            }
+        }
+        cleaned = Zeroizing::new(
+            next_lines
+                .iter()
+                .map(|l| l.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+
+    RedactResult {
+        text: hidden_all(),
+        redacted_count,
+    }
+}
+
+/// `line` with each byte range `start..end` replaced by `placeholder` (or `[veripii:<rule>]` when
+/// `None`); overlapping ranges become one marker. `None` when a range is not on character
+/// boundaries of the line.
+pub(crate) fn replace_spans(
+    line: &str,
+    mut spans: Vec<(usize, usize, &str)>,
+    placeholder: Option<&str>,
+) -> Option<String> {
+    spans.sort_by_key(|s| s.0);
+    let mut out = String::with_capacity(line.len());
+    let mut at = 0;
+    for (start, end, rule) in spans {
+        line.get(start..end)?;
+        if start < at {
+            // Overlaps a match that is already replaced: extend it.
+            at = at.max(end);
+            continue;
+        }
+        out.push_str(line.get(at..start)?);
+        match placeholder {
+            Some(text) => out.push_str(text),
+            None => out.push_str(&format!("[veripii:{rule}]")),
+        }
+        at = end;
+    }
+    out.push_str(line.get(at..)?);
+    Some(out)
+}
+
+fn rules_of(hits: &[&Hit]) -> String {
+    let mut rules: Vec<&str> = Vec::new();
+    for hit in hits {
+        if !rules.contains(&hit.rule_id.as_str()) {
+            rules.push(&hit.rule_id);
+        }
+    }
+    rules.join(", ")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run(
+    path: Option<&Path>,
+    output: Option<&Path>,
+    in_place: bool,
+    placeholder: Option<&str>,
+    block_only: bool,
+    quiet: bool,
+    explicit_config: Option<&Path>,
+    overrides: ScannerOverrides,
+) -> i32 {
+    let is_stdin = path.is_none_or(|p| p == Path::new("-"));
+
+    let mut in_place_perms: Option<Permissions> = None;
+    if in_place {
+        let Some(target) = path else {
+            eprintln!("error: --in-place requires a file path");
+            return 2;
+        };
+        if target == Path::new("-") {
+            eprintln!("error: --in-place cannot be used with stdin ('-')");
+            return 2;
+        }
+        match std::fs::symlink_metadata(target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    eprintln!(
+                        "error: refusing to redact symlink '{}' in place",
+                        target.display()
+                    );
+                    return 2;
+                }
+                if meta.is_dir() {
+                    eprintln!("error: '{}' is a directory", target.display());
+                    return 2;
+                }
+                if !meta.file_type().is_file() {
+                    eprintln!("error: '{}' is not a regular file", target.display());
+                    return 2;
+                }
+                in_place_perms = Some(meta.permissions());
+            }
+            Err(e) => {
+                eprintln!("error: cannot access '{}': {e}", target.display());
+                return 2;
+            }
+        }
+    }
+
+    if let Some(dest) = output
+        && let Err(msg) = check_write_target(dest)
+    {
+        eprintln!("error: {msg}");
+        return 2;
+    }
+
+    if !is_stdin && !in_place {
+        let input_path = path.expect("non-stdin must have path");
+        if let Ok(meta) = std::fs::symlink_metadata(input_path)
+            && meta.is_dir()
+        {
+            eprintln!("error: '{}' is a directory", input_path.display());
+            return 2;
+        }
+    }
+
+    let cwd = match std::env::current_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("error: cannot determine current directory: {e}");
+            return 2;
+        }
+    };
+
+    let scanner = match Scanner::new_with_overrides(&cwd, explicit_config, overrides) {
+        Ok(s) => s,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return 2;
+        }
+    };
+
+    let raw = if is_stdin {
+        let mut buf = Zeroizing::new(Vec::new());
+        if let Err(e) = std::io::stdin().read_to_end(&mut buf) {
+            eprintln!("error: cannot read stdin: {e}");
+            return 2;
+        }
+        buf
+    } else {
+        let input_path = path.expect("non-stdin must have path");
+        match std::fs::read(input_path) {
+            Ok(bytes) => Zeroizing::new(bytes),
+            Err(e) => {
+                eprintln!("error: cannot read '{}': {e}", input_path.display());
+                return 2;
+            }
+        }
+    };
+
+    if raw.contains(&0) {
+        eprintln!("error: binary input cannot be redacted (contains NUL bytes)");
+        return 2;
+    }
+
+    let text = match std::str::from_utf8(&raw) {
+        Ok(s) => s,
+        Err(_) => {
+            eprintln!("error: input is not valid UTF-8 text (binary input cannot be redacted)");
+            return 2;
+        }
+    };
+
+    let scan_name = if is_stdin {
+        Path::new("<stdin>")
+    } else {
+        path.expect("non-stdin must have path")
+    };
+
+    let scan = match scanner.scan(text.as_bytes(), scan_name) {
+        Ok(s) => s,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return 2;
+        }
+    };
+
+    if !scan.skipped.is_empty() {
+        eprintln!("error: input could not be scanned as text (binary or unsupported input)");
+        return 2;
+    }
+
+    let opts = RedactOptions {
+        placeholder,
+        block_only,
+    };
+    let result = redact_with_options(&scanner, text, scan_name, &scan, &opts);
+    drop(raw);
+
+    if in_place {
+        let target = path.expect("in_place requires path");
+        if let Err(msg) = atomic_write(target, result.text.as_bytes(), in_place_perms) {
+            eprintln!("error: {msg}");
+            return 2;
+        }
+    } else if let Some(dest) = output {
+        if let Err(msg) = atomic_write(dest, result.text.as_bytes(), None) {
+            eprintln!("error: {msg}");
+            return 2;
+        }
+    } else {
+        let stdout = std::io::stdout();
+        let mut handle = stdout.lock();
+        if let Err(e) = handle
+            .write_all(result.text.as_bytes())
+            .and_then(|()| handle.flush())
+        {
+            eprintln!("error: cannot write to stdout: {e}");
+            return 2;
+        }
+    }
+
+    if !quiet {
+        eprintln!("Redacted {} finding(s)", result.redacted_count);
+    }
+
+    0
+}
+
+fn check_write_target(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing to write to symlink '{}'", path.display()));
+            }
+            if meta.is_dir() {
+                return Err(format!("output path '{}' is a directory", path.display()));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "output path '{}' is not a regular file",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot access '{}': {e}", path.display())),
+    }
+}
+
+fn atomic_write(path: &Path, content: &[u8], perms: Option<Permissions>) -> Result<(), String> {
+    check_write_target(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create directory '{}': {e}", parent.display()))?;
+    }
+    let pid = std::process::id();
+    for attempt in 0u32..1000 {
+        let tmp_path = parent.join(format!(".veripii-redact-{pid}-{attempt}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(mut file) => {
+                let write_res = (|| -> std::io::Result<()> {
+                    file.write_all(content)?;
+                    file.sync_all()?;
+                    Ok(())
+                })();
+                drop(file);
+                if let Err(err) = write_res {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(format!(
+                        "failed writing temporary file '{}': {err}",
+                        tmp_path.display()
+                    ));
+                }
+                if let Some(ref p) = perms
+                    && let Err(err) = std::fs::set_permissions(&tmp_path, p.clone())
+                {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(format!(
+                        "failed setting permissions on '{}': {err}",
+                        tmp_path.display()
+                    ));
+                }
+                if let Err(err) = std::fs::rename(&tmp_path, path) {
+                    #[cfg(windows)]
+                    {
+                        let is_regular_existing = std::fs::symlink_metadata(path)
+                            .map(|m| !m.file_type().is_symlink() && !m.is_dir())
+                            .unwrap_or(false);
+                        if is_regular_existing
+                            && std::fs::remove_file(path).is_ok()
+                            && std::fs::rename(&tmp_path, path).is_ok()
+                        {
+                            return Ok(());
+                        }
+                    }
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(format!("cannot write '{}': {err}", path.display()));
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "cannot create temporary file in '{}': {err}",
+                    parent.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "failed to allocate temporary file in '{}'",
+        parent.display()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{RedactOptions, redact_with_options, replace_spans};
+    use crate::scanner::Scanner;
+
+    #[test]
+    fn spans_are_replaced_in_place() {
+        assert_eq!(
+            replace_spans("pay 1234 now", vec![(4, 8, "pci.pan")], None).as_deref(),
+            Some("pay [veripii:pci.pan] now")
+        );
+        // Two matches, given out of order.
+        assert_eq!(
+            replace_spans("a 12 b 34", vec![(7, 9, "y"), (2, 4, "x")], None).as_deref(),
+            Some("a [veripii:x] b [veripii:y]")
+        );
+        // Custom placeholder.
+        assert_eq!(
+            replace_spans("pay 1234 now", vec![(4, 8, "pci.pan")], Some("[REDACTED]")).as_deref(),
+            Some("pay [REDACTED] now")
+        );
+    }
+
+    #[test]
+    fn overlapping_spans_become_one_marker() {
+        assert_eq!(
+            replace_spans("x 123456 y", vec![(2, 6, "a"), (4, 8, "b")], None).as_deref(),
+            Some("x [veripii:a] y")
+        );
+        // The second ends inside a two-byte letter.
+        assert_eq!(
+            replace_spans("x 12é y", vec![(2, 4, "a"), (3, 5, "b")], None),
+            None
+        );
+    }
+
+    #[test]
+    fn ranges_off_the_line_or_inside_a_letter_are_refused() {
+        assert_eq!(replace_spans("short", vec![(2, 40, "a")], None), None);
+        assert_eq!(replace_spans("é1234", vec![(1, 3, "a")], None), None);
+        assert_eq!(
+            replace_spans("é1234", vec![(2, 6, "a")], None).as_deref(),
+            Some("é[veripii:a]")
+        );
+    }
+
+    #[test]
+    fn redact_with_options_handles_clean_custom_placeholder_and_block_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = Scanner::new(dir.path(), None).unwrap();
+        let name = Path::new("<text>");
+
+        let clean_text = "nothing sensitive here";
+        let clean_scan = scanner.scan(clean_text.as_bytes(), name).unwrap();
+        let clean_res = redact_with_options(
+            &scanner,
+            clean_text,
+            name,
+            &clean_scan,
+            &RedactOptions::default(),
+        );
+        assert_eq!(clean_res.text, clean_text);
+        assert_eq!(clean_res.redacted_count, 0);
+
+        let email_text = "contact: alice.smith@acme-corp.io";
+        let email_scan = scanner.scan(email_text.as_bytes(), name).unwrap();
+        assert!(!email_scan.hits.is_empty());
+
+        let default_res = redact_with_options(
+            &scanner,
+            email_text,
+            name,
+            &email_scan,
+            &RedactOptions::default(),
+        );
+        assert!(!default_res.text.contains("alice.smith@acme-corp.io"));
+        assert!(default_res.text.contains("[veripii:"));
+        assert_eq!(default_res.redacted_count, email_scan.hits.len());
+
+        let custom_res = redact_with_options(
+            &scanner,
+            email_text,
+            name,
+            &email_scan,
+            &RedactOptions {
+                placeholder: Some("***"),
+                block_only: false,
+            },
+        );
+        assert_eq!(custom_res.text, "contact: ***");
+        assert_eq!(custom_res.redacted_count, email_scan.hits.len());
+
+        // Email alone is WARN; --block-only leaves WARN findings untouched.
+        let block_only_res = redact_with_options(
+            &scanner,
+            email_text,
+            name,
+            &email_scan,
+            &RedactOptions {
+                placeholder: None,
+                block_only: true,
+            },
+        );
+        assert_eq!(block_only_res.text, email_text);
+        assert_eq!(block_only_res.redacted_count, 0);
+    }
+}

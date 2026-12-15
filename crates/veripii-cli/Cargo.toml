@@ -33,6 +33,7 @@ veripii-validators.workspace = true
 veripii-net = { workspace = true, optional = true }
 serde_json.workspace = true
 toml.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 ruzstd.workspace = true
