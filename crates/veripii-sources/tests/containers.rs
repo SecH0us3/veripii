@@ -21,6 +21,13 @@ fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
     writer.finish().unwrap().into_inner()
 }
 
+/// OpenJDK JMOD archive: 4-byte `JM\x01\x00` header followed by a standard ZIP stream.
+fn jmod_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = b"JM\x01\x00".to_vec();
+    out.extend_from_slice(&zip_of(entries));
+    out
+}
+
 fn tar_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut builder = tar::Builder::new(Vec::new());
     for (name, data) in entries {
@@ -123,9 +130,171 @@ fn fs_source_opens_containers_unless_turned_off() {
 }
 
 #[test]
-fn code_packages_are_not_opened() {
-    let found = units("lib.jar", &zip_of(&[("data.txt", b"hello")]));
-    assert!(texts(&found).is_empty());
+fn code_packages_are_opened_and_skip_compiled_binaries() {
+    let jar_card = format!("db.password=secret\ncard={PAN}\n");
+    let nested_cfg = zip_of(&[("prod.env", format!("PAN={PAN}\n").as_bytes())]);
+    let jar = zip_of(&[
+        ("com/example/App.class", b"\xCA\xFE\xBA\xBE\x00\x00\x00\x3D"),
+        ("lib/native.so", b"\x7FELF\x02\x01\x01\x00"),
+        ("assets/font.woff2", b"wOF2\x00\x01\x00\x00"),
+        (
+            "META-INF/MANIFEST.MF",
+            b"Manifest-Version: 1.0\nBuilt-By: Jane Doe\n",
+        ),
+        ("application.properties", jar_card.as_bytes()),
+        ("nested.zip", &nested_cfg),
+    ]);
+    let found = units("app.jar", &jar);
+    assert_eq!(text_at(&found, "app.jar!/application.properties"), jar_card);
+    assert_eq!(
+        text_at(&found, "app.jar!/nested.zip!/prod.env"),
+        format!("PAN={PAN}\n")
+    );
+    assert!(
+        text_at(&found, "app.jar!/META-INF/MANIFEST.MF").contains("Manifest-Version"),
+        "manifest metadata should still be emitted as text for card/secret scanning"
+    );
+    assert!(
+        skipped(&found).is_empty(),
+        "compiled bytecode, native libs, and fonts must be silently skipped: {:?}",
+        skipped(&found)
+    );
+
+    let whl = zip_of(&[
+        ("pkg/mod.pyc", b"\x61\x0d\x0d\x0a\x00\x00\x00\x00"),
+        (
+            "pkg/config.json",
+            format!("{{\"pan\":\"{PAN}\"}}").as_bytes(),
+        ),
+        (
+            "pkg-1.0.dist-info/METADATA",
+            b"Author-email: dev@example.com\n",
+        ),
+    ]);
+    let whl_units = units("pkg-1.0-py3-none-any.whl", &whl);
+    assert!(text_at(&whl_units, "pkg-1.0-py3-none-any.whl!/pkg/config.json").contains(PAN));
+    assert!(skipped(&whl_units).is_empty());
+
+    let apk = zip_of(&[
+        ("classes.dex", b"dex\n035\x00"),
+        ("lib/arm64-v8a/libfoo.so", b"\x7FELF\x02\x01\x01\x00"),
+        ("assets/config.yaml", format!("card: {PAN}\n").as_bytes()),
+    ]);
+    let apk_units = units("app.apk", &apk);
+    assert!(text_at(&apk_units, "app.apk!/assets/config.yaml").contains(PAN));
+    assert!(skipped(&apk_units).is_empty());
+}
+
+#[test]
+fn jmod_code_packages_strip_header_and_scan_text_resources() {
+    let props = format!("db.password=secret\ncard={PAN}\n");
+    let nested_cfg = zip_of(&[("prod.env", format!("PAN={PAN}\n").as_bytes())]);
+    let jmod = jmod_of(&[
+        (
+            "classes/module-info.class",
+            b"\xCA\xFE\xBA\xBE\x00\x00\x00\x3D",
+        ),
+        ("lib/libnative.so", b"\x7FELF\x02\x01\x01\x00"),
+        ("conf/application.properties", props.as_bytes()),
+        ("nested.zip", &nested_cfg),
+    ]);
+    assert!(jmod.starts_with(b"JM\x01\x00PK\x03\x04"));
+
+    let found = units("java.base.jmod", &jmod);
+    assert_eq!(
+        text_at(&found, "java.base.jmod!/conf/application.properties"),
+        props
+    );
+    assert_eq!(
+        text_at(&found, "java.base.jmod!/nested.zip!/prod.env"),
+        format!("PAN={PAN}\n")
+    );
+    assert!(
+        skipped(&found).is_empty(),
+        "compiled bytecode and native libs in JMOD must be silently skipped: {:?}",
+        skipped(&found)
+    );
+
+    // Uppercase extension is also handled.
+    let upper = units("APP.JMOD", &jmod);
+    assert_eq!(
+        text_at(&upper, "APP.JMOD!/conf/application.properties"),
+        props
+    );
+    assert!(skipped(&upper).is_empty());
+
+    // Empty real JMOD (`JM\x01\x00` followed by EOCD `PK\x05\x06`).
+    let empty_jmod = jmod_of(&[]);
+    assert!(empty_jmod.starts_with(b"JM\x01\x00PK\x05\x06"));
+    let empty = units("empty.jmod", &empty_jmod);
+    assert!(texts(&empty).is_empty());
+    assert!(skipped(&empty).is_empty());
+
+    // Corrupt JMOD starting with `JM\x01\x00` reports `corrupt` rather than opaque `binary`.
+    let corrupt = units("broken.jmod", b"JM\x01\x00not-a-valid-zip");
+    assert_eq!(
+        skipped(&corrupt),
+        vec![("broken.jmod".to_string(), "corrupt".to_string())]
+    );
+    assert!(texts(&corrupt).is_empty());
+
+    // Plain text named `.jmod` is still scanned as plain text.
+    let plain = units("notes.jmod", b"just plain text\n");
+    assert_eq!(text_at(&plain, "notes.jmod"), "just plain text\n");
+    assert!(skipped(&plain).is_empty());
+}
+
+#[test]
+fn code_packages_report_encrypted_and_corrupt_entries() {
+    let mut locked = zip_of(&[("config.properties", b"secret=123\n")]);
+    let central = locked.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    locked[6] |= 1;
+    locked[central + 8] |= 1;
+    let encrypted_units = units("locked.jar", &locked);
+    assert_eq!(
+        skipped(&encrypted_units),
+        vec![(
+            "locked.jar!/config.properties".to_string(),
+            "encrypted".to_string()
+        )]
+    );
+    assert!(texts(&encrypted_units).is_empty());
+
+    let corrupt_units = units("broken.whl", b"PK\x03\x04not-a-valid-zip");
+    assert_eq!(
+        skipped(&corrupt_units),
+        vec![("broken.whl".to_string(), "corrupt".to_string())]
+    );
+    assert!(texts(&corrupt_units).is_empty());
+
+    // Non-ZIP files with a code-package extension are not opened as CodePackage.
+    let plain_units = units("notes.jar", b"just plain text\n");
+    assert_eq!(text_at(&plain_units, "notes.jar"), "just plain text\n");
+    assert!(skipped(&plain_units).is_empty());
+}
+
+#[test]
+fn code_package_with_over_10k_class_files_still_scans_trailing_env() {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for i in 0..10_050 {
+        writer
+            .start_file(format!("com/example/Class{i}.class"), opts)
+            .unwrap();
+        writer.write_all(b"\xCA\xFE\xBA\xBE").unwrap();
+    }
+    let env_payload = format!("PAN={PAN}\n");
+    writer.start_file(".env", opts).unwrap();
+    writer.write_all(env_payload.as_bytes()).unwrap();
+    let jar = writer.finish().unwrap().into_inner();
+
+    let found = units("many-classes.jar", &jar);
+    assert_eq!(text_at(&found, "many-classes.jar!/.env"), env_payload);
+    assert!(
+        skipped(&found).is_empty(),
+        "expected no limit_entries skip: {:?}",
+        skipped(&found)
+    );
 }
 
 #[test]
