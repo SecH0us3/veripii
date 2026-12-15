@@ -192,10 +192,10 @@ fn check_git() -> GitStatus {
     }
 
     let pre_push_hook = run_git(&["rev-parse", "--git-path", "hooks/pre-push"])
-        .map(|p| inspect_file_for_veripii(Path::new(&p)))
+        .map(|p| inspect_git_hook_for_veripii(Path::new(&p)))
         .unwrap_or(HookState::Absent);
     let pre_commit_hook = run_git(&["rev-parse", "--git-path", "hooks/pre-commit"])
-        .map(|p| inspect_file_for_veripii(Path::new(&p)))
+        .map(|p| inspect_git_hook_for_veripii(Path::new(&p)))
         .unwrap_or(HookState::Absent);
     let pre_commit_config = toplevel
         .map(|root| inspect_file_for_veripii(&PathBuf::from(root).join(".pre-commit-config.yaml")))
@@ -212,17 +212,75 @@ fn check_git() -> GitStatus {
 }
 
 fn inspect_file_for_veripii(path: &Path) -> HookState {
+    inspect_file_with_exec_check(path, false)
+}
+
+fn inspect_git_hook_for_veripii(path: &Path) -> HookState {
+    inspect_file_with_exec_check(path, true)
+}
+
+fn inspect_file_with_exec_check(path: &Path, require_executable: bool) -> HookState {
     let Ok(meta) = std::fs::metadata(path) else {
         return HookState::Absent;
     };
     if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
         return HookState::PresentOther;
     }
+    if require_executable && !is_executable(&meta) {
+        return HookState::PresentOther;
+    }
     match std::fs::read_to_string(path) {
-        Ok(text) if text.contains("veripii") => HookState::ConfiguredVeripii,
+        Ok(text) if text.lines().any(line_has_active_veripii) => HookState::ConfiguredVeripii,
         Ok(_) => HookState::PresentOther,
         Err(_) => HookState::PresentOther,
     }
+}
+
+fn is_executable(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
+}
+
+fn line_has_active_veripii(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+        return false;
+    }
+    strip_hash_comment(trimmed).contains("veripii")
+}
+
+fn strip_hash_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if !in_single => escaped = true,
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'#' if !in_single
+                && !in_double
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b';') =>
+            {
+                return &line[..i];
+            }
+            _ => {}
+        }
+    }
+    line
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -535,6 +593,58 @@ mod tests {
             inspect_file_for_veripii(&configured),
             HookState::ConfiguredVeripii
         );
+    }
+
+    #[test]
+    fn inspect_file_for_veripii_ignores_commented_out_and_disabled_lines() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let commented = dir.path().join("commented.sh");
+        std::fs::write(
+            &commented,
+            "#!/bin/sh\n# veripii scan git --staged\n  # veripii disabled\necho ok # veripii disabled\n// veripii\n",
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_file_for_veripii(&commented),
+            HookState::PresentOther
+        );
+
+        let quoted_hash_before_cmd = dir.path().join("quoted.sh");
+        std::fs::write(
+            &quoted_hash_before_cmd,
+            "#!/bin/sh\necho \"note # not a comment\" && veripii scan git --staged\n",
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_file_for_veripii(&quoted_hash_before_cmd),
+            HookState::ConfiguredVeripii
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_git_hook_requires_executable_permission_on_unix() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hook = dir.path().join("pre-push");
+        std::fs::write(&hook, "#!/bin/sh\nveripii scan git --pre-push\n").unwrap();
+
+        // Not executable -> PresentOther even though veripii is invoked.
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(inspect_git_hook_for_veripii(&hook), HookState::PresentOther);
+
+        // Executable -> ConfiguredVeripii.
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            inspect_git_hook_for_veripii(&hook),
+            HookState::ConfiguredVeripii
+        );
+
+        // Executable but commented out -> PresentOther.
+        std::fs::write(&hook, "#!/bin/sh\n# veripii disabled\n").unwrap();
+        assert_eq!(inspect_git_hook_for_veripii(&hook), HookState::PresentOther);
     }
 
     #[test]

@@ -220,102 +220,18 @@ pub(crate) fn render_init_config(cwd: &Path) -> String {
 }
 
 fn write_config_atomic(dest: &Path, content: &str, force: bool) -> Result<(), String> {
-    use std::io::Write as _;
-
-    match std::fs::symlink_metadata(dest) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "'{}' is a symlink; refusing to overwrite",
-                    dest.display()
-                ));
-            }
-            if meta.is_dir() {
-                return Err(format!(
-                    "'{}' is a directory; refusing to write",
-                    dest.display()
-                ));
-            }
-            if !force {
-                return Err(format!(
-                    "'{}' already exists (use --force to overwrite)",
-                    dest.display()
-                ));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("cannot inspect '{}': {e}", dest.display())),
-    }
-
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if !parent.exists() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create parent directory '{}': {e}", parent.display()))?;
-    }
-
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let base = dest
-        .file_name()
-        .unwrap_or_else(|| std::ffi::OsStr::new("veripii.toml"));
-
-    let mut created = None;
-    for attempt in 0u32..32 {
-        let mut tmp_name = base.to_os_string();
-        tmp_name.push(format!(".veripii-tmp-{pid}-{nanos}-{attempt}"));
-        let candidate = parent.join(tmp_name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => {
-                created = Some((candidate, file));
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(format!("cannot create temporary file: {e}"));
-            }
-        }
-    }
-
-    let (tmp, mut file) = created.ok_or_else(|| {
-        format!(
-            "cannot write '{}': could not allocate temporary file",
-            dest.display()
-        )
-    })?;
-
-    if let Err(e) = file
-        .write_all(content.as_bytes())
-        .and_then(|()| file.flush())
-    {
-        drop(file);
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot write '{}': {e}", dest.display()));
-    }
-    drop(file);
-
-    if let Err(e) = std::fs::rename(&tmp, dest) {
-        #[cfg(windows)]
-        if force
-            && dest.exists()
-            && std::fs::remove_file(dest).is_ok()
-            && std::fs::rename(&tmp, dest).is_ok()
-        {
-            return Ok(());
-        }
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot write '{}': {e}", dest.display()));
-    }
-    Ok(())
+    let policy = if force {
+        crate::fs_atomic::OverwritePolicy::Force
+    } else {
+        crate::fs_atomic::OverwritePolicy::RefuseExisting
+    };
+    crate::fs_atomic::write_bytes(dest, content.as_bytes(), policy).map_err(|err| match err {
+        crate::fs_atomic::AtomicWriteError::AlreadyExists(path) => format!(
+            "'{}' already exists (use --force to overwrite)",
+            path.display()
+        ),
+        other => other.to_string(),
+    })
 }
 
 pub(crate) fn run_rules_list(explicit_config: Option<&std::path::Path>) -> i32 {

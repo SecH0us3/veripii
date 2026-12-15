@@ -6,6 +6,7 @@ mod cli;
 mod codex_cursor_hook;
 mod commands;
 mod doctor;
+mod fs_atomic;
 mod mcp;
 mod mcp_install;
 mod push_hook;
