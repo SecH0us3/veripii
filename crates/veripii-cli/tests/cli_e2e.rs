@@ -5059,6 +5059,53 @@ mod containers {
             "{findings:?}"
         );
     }
+
+    #[test]
+    fn jmod_code_package_detects_pan_in_text_resource_and_skips_bytecode() {
+        let dir = tempdir().unwrap();
+
+        let mut clean_jmod = b"JM\x01\x00".to_vec();
+        clean_jmod.extend_from_slice(&zip_of(&[
+            (
+                "classes/module-info.class",
+                b"\xCA\xFE\xBA\xBE\x00\x00\x00\x3D",
+            ),
+            ("lib/libnative.so", b"\x7FELF\x02\x01\x01\x00"),
+            ("conf/logging.properties", b"level=INFO\n"),
+        ]));
+        std::fs::write(dir.path().join("clean.jmod"), clean_jmod).unwrap();
+        let (out, stdout) = run(dir.path(), &["--fail-on-skipped", "scan", "fs", "."]);
+        assert_eq!(out.status.code(), Some(0), "{stdout}");
+
+        let mut dirty_jmod = b"JM\x01\x00".to_vec();
+        dirty_jmod.extend_from_slice(&zip_of(&[
+            (
+                "classes/module-info.class",
+                b"\xCA\xFE\xBA\xBE\x00\x00\x00\x3D",
+            ),
+            (
+                "conf/application.properties",
+                format!("card={PAN}\n").as_bytes(),
+            ),
+        ]));
+        std::fs::write(dir.path().join("dirty.jmod"), dirty_jmod).unwrap();
+        let (out, stdout) = run(
+            dir.path(),
+            &["--format", "json", "--fail-on-skipped", "scan", "fs", "."],
+        );
+        assert_eq!(out.status.code(), Some(1), "{stdout}");
+        let report: Value = serde_json::from_str(&stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        assert!(
+            findings.iter().any(|f| {
+                f["rule_id"] == "pci.pan"
+                    && f["location"]["path"]
+                        .as_str()
+                        .is_some_and(|p| p.ends_with("dirty.jmod!/conf/application.properties"))
+            }),
+            "{findings:?}"
+        );
+    }
 }
 
 mod mcp_server {

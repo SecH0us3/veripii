@@ -21,6 +21,13 @@ fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
     writer.finish().unwrap().into_inner()
 }
 
+/// OpenJDK JMOD archive: 4-byte `JM\x01\x00` header followed by a standard ZIP stream.
+fn jmod_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = b"JM\x01\x00".to_vec();
+    out.extend_from_slice(&zip_of(entries));
+    out
+}
+
 fn tar_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut builder = tar::Builder::new(Vec::new());
     for (name, data) in entries {
@@ -176,6 +183,65 @@ fn code_packages_are_opened_and_skip_compiled_binaries() {
     let apk_units = units("app.apk", &apk);
     assert!(text_at(&apk_units, "app.apk!/assets/config.yaml").contains(PAN));
     assert!(skipped(&apk_units).is_empty());
+}
+
+#[test]
+fn jmod_code_packages_strip_header_and_scan_text_resources() {
+    let props = format!("db.password=secret\ncard={PAN}\n");
+    let nested_cfg = zip_of(&[("prod.env", format!("PAN={PAN}\n").as_bytes())]);
+    let jmod = jmod_of(&[
+        (
+            "classes/module-info.class",
+            b"\xCA\xFE\xBA\xBE\x00\x00\x00\x3D",
+        ),
+        ("lib/libnative.so", b"\x7FELF\x02\x01\x01\x00"),
+        ("conf/application.properties", props.as_bytes()),
+        ("nested.zip", &nested_cfg),
+    ]);
+    assert!(jmod.starts_with(b"JM\x01\x00PK\x03\x04"));
+
+    let found = units("java.base.jmod", &jmod);
+    assert_eq!(
+        text_at(&found, "java.base.jmod!/conf/application.properties"),
+        props
+    );
+    assert_eq!(
+        text_at(&found, "java.base.jmod!/nested.zip!/prod.env"),
+        format!("PAN={PAN}\n")
+    );
+    assert!(
+        skipped(&found).is_empty(),
+        "compiled bytecode and native libs in JMOD must be silently skipped: {:?}",
+        skipped(&found)
+    );
+
+    // Uppercase extension is also handled.
+    let upper = units("APP.JMOD", &jmod);
+    assert_eq!(
+        text_at(&upper, "APP.JMOD!/conf/application.properties"),
+        props
+    );
+    assert!(skipped(&upper).is_empty());
+
+    // Empty real JMOD (`JM\x01\x00` followed by EOCD `PK\x05\x06`).
+    let empty_jmod = jmod_of(&[]);
+    assert!(empty_jmod.starts_with(b"JM\x01\x00PK\x05\x06"));
+    let empty = units("empty.jmod", &empty_jmod);
+    assert!(texts(&empty).is_empty());
+    assert!(skipped(&empty).is_empty());
+
+    // Corrupt JMOD starting with `JM\x01\x00` reports `corrupt` rather than opaque `binary`.
+    let corrupt = units("broken.jmod", b"JM\x01\x00not-a-valid-zip");
+    assert_eq!(
+        skipped(&corrupt),
+        vec![("broken.jmod".to_string(), "corrupt".to_string())]
+    );
+    assert!(texts(&corrupt).is_empty());
+
+    // Plain text named `.jmod` is still scanned as plain text.
+    let plain = units("notes.jmod", b"just plain text\n");
+    assert_eq!(text_at(&plain, "notes.jmod"), "just plain text\n");
+    assert!(skipped(&plain).is_empty());
 }
 
 #[test]

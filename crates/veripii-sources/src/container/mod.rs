@@ -62,6 +62,10 @@ const CODE_PACKAGES: &[&str] = &[
     "jar", "war", "ear", "aar", "apk", "aab", "ipa", "whl", "egg", "nupkg", "vsix", "xpi", "jmod",
 ];
 
+/// OpenJDK JMOD file header (`JM`, major version 1, minor version 0) written
+/// immediately before the ZIP stream (`jdk.internal.jmod.JmodFile`).
+const JMOD_MAGIC: &[u8] = b"JM\x01\x00";
+
 /// Compiled bytecode, native binaries, and font assets inside a `CodePackage`:
 /// silently skipped instead of emitting `Skipped("binary")`.
 const CODE_PACKAGE_BINARY_EXTENSIONS: &[&str] = &[
@@ -140,6 +144,9 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
         return Some(Format::Bson);
     }
     if CODE_PACKAGES.contains(&extension.as_str()) {
+        if extension == "jmod" && head.starts_with(JMOD_MAGIC) {
+            return Some(Format::CodePackage);
+        }
         return head
             .starts_with(b"PK\x03\x04")
             .then_some(Format::CodePackage);
@@ -646,6 +653,16 @@ impl Walker {
         depth: usize,
         is_code_package: bool,
     ) -> Result<(), Reason> {
+        let bytes = if is_code_package
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("jmod"))
+        {
+            bytes.strip_prefix(JMOD_MAGIC).unwrap_or(bytes)
+        } else {
+            bytes
+        };
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| "corrupt")?;
         if !is_code_package && let Some(kind) = office::Kind::of(&archive) {
             self.office(kind, &mut archive, path, depth);
