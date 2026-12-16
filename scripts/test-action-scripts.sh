@@ -1784,6 +1784,37 @@ set -e
 [ "${rc}" -ne 0 ] || fail "update-package-manifests: FETCH_HEAD != EXPECTED_HEAD_OID must fail"
 pass "update-package-manifests: rejects FETCH_HEAD mismatch against EXPECTED_HEAD_OID"
 
+PKG_GIT_FAIL_BIN="${WORK}/pkg-git-fail-bin"
+PKG_GH_CALLS="${WORK}/pkg-gh-calls"
+mkdir -p "${PKG_GIT_FAIL_BIN}"
+cat > "${PKG_GIT_FAIL_BIN}/git" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-} \${2:-} \${3:-}" = "diff --quiet --no-renames" ]; then
+  exit 128
+fi
+exec "$(command -v git)" "\$@"
+EOF
+cat > "${PKG_GIT_FAIL_BIN}/gh" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "${PKG_GH_CALLS}"
+exec "${PKG_MOCK_BIN}/gh" "\$@"
+EOF
+chmod +x "${PKG_GIT_FAIL_BIN}/git" "${PKG_GIT_FAIL_BIN}/gh"
+: > "${PKG_GH_CALLS}"
+set +e
+(
+  PKG_MOCK_BIN="${PKG_GIT_FAIL_BIN}:${PKG_MOCK_BIN}"
+  run_pkg_pr "${BRANCH_SHA}" "${BRANCH_SHA}" "true" "VALID"
+) >/dev/null 2>&1
+rc=$?
+set -e
+[ "${rc}" -ne 0 ] || fail "update-package-manifests: git diff error must fail"
+grep -q '^api repos/' "${PKG_GH_CALLS}" || fail "update-package-manifests: diff error test did not reach the branch check"
+if grep -qE '^(pr |api graphql)' "${PKG_GH_CALLS}"; then
+  fail "update-package-manifests: git diff error must stop before any commit or PR call"
+fi
+pass "update-package-manifests: stops before PR when git diff fails"
+
 (
   cd "${PKG_LOCAL}"
   git checkout -q -- Formula/veripii.rb bucket/veripii.json

@@ -461,10 +461,15 @@ jobs:
               echo "Existing branch ${BRANCH} (${FETCH_HEAD_OID}) is not based on ${BASE_SHA}" >&2
               exit 1
             fi
-            EXTRA_FILES="$(git diff --name-only "${BASE_SHA}..FETCH_HEAD" | grep -Ev '^(Formula/veripii\.rb|bucket/veripii\.json)$' || true)"
-            if [ -n "${EXTRA_FILES}" ]; then
-              echo "Existing branch ${BRANCH} contains unexpected changes outside packaging manifests:" >&2
-              printf '%s\n' "${EXTRA_FILES}" >&2
+            set +e
+            git diff --quiet --no-renames "${BASE_SHA}" FETCH_HEAD -- ':(exclude)Formula/veripii.rb' ':(exclude)bucket/veripii.json'
+            DIFF_RC=$?
+            set -e
+            if [ "${DIFF_RC}" -eq 1 ]; then
+              echo "Existing branch ${BRANCH} contains unexpected changes outside packaging manifests" >&2
+              exit 1
+            elif [ "${DIFF_RC}" -ne 0 ]; then
+              echo "git diff against ${BASE_SHA} failed with status ${DIFF_RC}" >&2
               exit 1
             fi
             if git diff --quiet FETCH_HEAD -- Formula/veripii.rb bucket/veripii.json; then
