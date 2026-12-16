@@ -146,44 +146,22 @@ impl ModelManifest {
                 )));
             }
         }
-        let known_labels: BTreeSet<&str> = self.id2label.values().map(String::as_str).collect();
-        for label in &known_labels {
+        let mut known_labels: BTreeSet<&str> = BTreeSet::new();
+        for label in self.id2label.values() {
             if label.trim().is_empty() {
                 return Err(ModelBundleError::InvalidManifest(
                     "id2label values must not be empty".to_string(),
                 ));
             }
-        }
-
-        for (rule_id, labels) in &self.rule_labels {
-            if rule_id.trim().is_empty() {
-                return Err(ModelBundleError::InvalidManifest(
-                    "rule_labels keys must not be empty".to_string(),
-                ));
-            }
-            for label in labels {
-                if !known_labels.contains(label.as_str()) {
-                    return Err(ModelBundleError::InvalidManifest(format!(
-                        "rule_labels['{rule_id}'] references unknown label '{label}'"
-                    )));
-                }
+            if !known_labels.insert(label.as_str()) {
+                return Err(ModelBundleError::InvalidManifest(format!(
+                    "duplicate label '{label}' in id2label"
+                )));
             }
         }
 
-        for (cat_id, labels) in &self.category_labels {
-            if cat_id.trim().is_empty() {
-                return Err(ModelBundleError::InvalidManifest(
-                    "category_labels keys must not be empty".to_string(),
-                ));
-            }
-            for label in labels {
-                if !known_labels.contains(label.as_str()) {
-                    return Err(ModelBundleError::InvalidManifest(format!(
-                        "category_labels['{cat_id}'] references unknown label '{label}'"
-                    )));
-                }
-            }
-        }
+        validate_label_map(&self.rule_labels, "rule_labels", &known_labels)?;
+        validate_label_map(&self.category_labels, "category_labels", &known_labels)?;
 
         Ok(())
     }
@@ -409,6 +387,39 @@ pub fn pack_dir_to_tar(dir: &Path) -> Result<Vec<u8>, ModelBundleError> {
     Ok(builder.into_inner()?)
 }
 
+fn validate_label_map(
+    map: &BTreeMap<String, Vec<String>>,
+    field: &str,
+    known_labels: &BTreeSet<&str>,
+) -> Result<(), ModelBundleError> {
+    for (key, labels) in map {
+        if key.trim().is_empty() {
+            return Err(ModelBundleError::InvalidManifest(format!(
+                "{field} keys must not be empty"
+            )));
+        }
+        if labels.is_empty() {
+            return Err(ModelBundleError::InvalidManifest(format!(
+                "{field}['{key}'] must not be empty"
+            )));
+        }
+        let mut seen = BTreeSet::new();
+        for label in labels {
+            if !known_labels.contains(label.as_str()) {
+                return Err(ModelBundleError::InvalidManifest(format!(
+                    "{field}['{key}'] references unknown label '{label}'"
+                )));
+            }
+            if !seen.insert(label.as_str()) {
+                return Err(ModelBundleError::InvalidManifest(format!(
+                    "{field}['{key}'] contains duplicate label '{label}'"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_model_id(id: &str) -> Result<(), ModelBundleError> {
     if id.is_empty()
         || id.len() > 128
@@ -528,4 +539,75 @@ fn compute_bundle_digest(manifest: &[u8], model: &[u8], tokenizer: &[u8]) -> Str
         hasher.update(part);
     }
     hex::encode(hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_manifest() -> ModelManifest {
+        let mut id2label = BTreeMap::new();
+        id2label.insert(0, "O".to_string());
+        id2label.insert(1, "B-PER".to_string());
+
+        let mut rule_labels = BTreeMap::new();
+        rule_labels.insert("pii.person_name".to_string(), vec!["B-PER".to_string()]);
+
+        ModelManifest {
+            schema_version: 1,
+            model_id: "test-ner".to_string(),
+            max_seq_len: 16,
+            model_file: "model.onnx".to_string(),
+            tokenizer_file: "tokenizer.json".to_string(),
+            model_sha256: "a".repeat(64),
+            tokenizer_sha256: "b".repeat(64),
+            inputs: ModelInputs {
+                input_ids: "input_ids".to_string(),
+                attention_mask: None,
+                token_type_ids: None,
+            },
+            output: "logits".to_string(),
+            id2label,
+            rule_labels,
+            category_labels: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn rejects_empty_label_list_duplicate_labels_and_duplicate_id2label_values() {
+        // 1. Empty list in rule_labels
+        let mut m1 = sample_manifest();
+        m1.rule_labels.insert("pii.empty".to_string(), vec![]);
+        assert!(matches!(
+            m1.validate(),
+            Err(ModelBundleError::InvalidManifest(_))
+        ));
+
+        // 2. Empty list in category_labels
+        let mut m2 = sample_manifest();
+        m2.category_labels.insert("pii".to_string(), vec![]);
+        assert!(matches!(
+            m2.validate(),
+            Err(ModelBundleError::InvalidManifest(_))
+        ));
+
+        // 3. Duplicate label inside rule_labels list
+        let mut m3 = sample_manifest();
+        m3.rule_labels.insert(
+            "pii.dup".to_string(),
+            vec!["B-PER".to_string(), "B-PER".to_string()],
+        );
+        assert!(matches!(
+            m3.validate(),
+            Err(ModelBundleError::InvalidManifest(_))
+        ));
+
+        // 4. Duplicate value in id2label
+        let mut m4 = sample_manifest();
+        m4.id2label.insert(2, "B-PER".to_string());
+        assert!(matches!(
+            m4.validate(),
+            Err(ModelBundleError::InvalidManifest(_))
+        ));
+    }
 }

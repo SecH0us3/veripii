@@ -4,6 +4,7 @@ use std::path::Path;
 
 use thiserror::Error;
 use tract_onnx::prelude::*;
+use tract_onnx::tract_hir::infer::Factoid;
 use veripii_core::{ReasonCode, VerificationDecision, VerificationRequest, Verifier, VerifyError};
 use zeroize::Zeroizing;
 
@@ -34,6 +35,11 @@ enum InputKind {
     TokenTypeIds,
 }
 
+/// Local pure-Rust ONNX NER verifier backed by `tract-onnx`.
+///
+/// API boundary (PR 1 of 2): `OnnxNerVerifier` implements `veripii_core::Verifier`
+/// inside `veripii-ai`, while `veripii-cli --ai` continues to use `EmbeddedDecisionVerifier`
+/// until CLI integration lands in PR 2.
 pub struct OnnxNerVerifier {
     manifest: ModelManifest,
     bundle_sha256: String,
@@ -97,15 +103,38 @@ impl OnnxNerVerifier {
             let fact = inference_model
                 .input_fact(idx)
                 .map_err(|e| OnnxNerError::Onnx(e.to_string()))?;
-            if let Some(shape) = fact.shape.as_concrete_finite().ok().flatten()
-                && shape.len() == 2
+            if fact.shape.rank().concretize() != Some(2) {
+                return Err(OnnxNerError::InvalidModelSignature(format!(
+                    "input '{name}' must have rank 2 [batch, seq_len], got {:?}",
+                    fact.shape.rank()
+                )));
+            }
+            if let Some(batch) = fact
+                .shape
+                .dim(0)
+                .and_then(|d| d.concretize())
+                .and_then(|d| d.to_i64().ok())
+                && batch != 1
             {
-                let seq_dim = shape[1];
-                if let Some(prev) = fixed_seq_len
-                    && prev != seq_dim
-                {
+                return Err(OnnxNerError::InvalidModelSignature(format!(
+                    "input '{name}' batch dimension must be 1, got {batch}"
+                )));
+            }
+            if let Some(seq_dim_i64) = fact
+                .shape
+                .dim(1)
+                .and_then(|d| d.concretize())
+                .and_then(|d| d.to_i64().ok())
+            {
+                let seq_dim = usize::try_from(seq_dim_i64).map_err(|_| {
+                    OnnxNerError::InvalidModelSignature(format!(
+                        "input '{name}' has negative sequence dimension {seq_dim_i64}"
+                    ))
+                })?;
+                if seq_dim != bundle.manifest.max_seq_len {
                     return Err(OnnxNerError::InvalidModelSignature(format!(
-                        "mismatched fixed sequence lengths {prev} vs {seq_dim}"
+                        "input '{name}' fixed sequence length {seq_dim} does not match manifest max_seq_len {}",
+                        bundle.manifest.max_seq_len
                     )));
                 }
                 fixed_seq_len = Some(seq_dim);
@@ -124,7 +153,10 @@ impl OnnxNerVerifier {
             .map_err(|e| OnnxNerError::Onnx(e.to_string()))?;
         let output_index = output_outlets
             .iter()
-            .position(|o| inference_model.node(o.node).name == bundle.manifest.output)
+            .position(|o| {
+                inference_model.outlet_label(*o) == Some(bundle.manifest.output.as_str())
+                    || inference_model.node(o.node).name == bundle.manifest.output
+            })
             .ok_or_else(|| {
                 OnnxNerError::InvalidModelSignature(format!(
                     "missing output '{}'",
@@ -208,14 +240,64 @@ impl OnnxNerVerifier {
         let max_len = self.fixed_seq_len.map_or(self.manifest.max_seq_len, |n| {
             n.min(self.manifest.max_seq_len)
         });
-        let mut encoded = self.tokenizer.encode(sanitized, max_len);
+
+        let (mut max_prob, first_truncated) =
+            self.run_ner_window(sanitized, max_len, target_indices)?;
+
+        if first_truncated {
+            // Slide overlapping windows over `sanitized` (<= 512 bytes) so a match at the tail
+            // is never silently dropped by head-only truncation.
+            let mut still_truncated = false;
+            let stride = ((max_len.saturating_sub(2)) * 2).clamp(4, 64);
+            let mut offset = next_window_offset(sanitized, stride);
+            let mut windows = 0usize;
+
+            while offset < sanitized.len() && windows < 64 {
+                let slice = &sanitized[offset..];
+                let (prob, win_trunc) = self.run_ner_window(slice, max_len, target_indices)?;
+                if prob > max_prob {
+                    max_prob = prob;
+                }
+                if !win_trunc {
+                    break;
+                }
+                still_truncated = true;
+                let next = next_window_offset(sanitized, offset + stride);
+                if next <= offset {
+                    break;
+                }
+                offset = next;
+                windows += 1;
+            }
+
+            // If coverage is still not guaranteed (e.g. a single oversized token), never suppress.
+            if still_truncated && max_prob < 0.15 {
+                max_prob = 0.15;
+            }
+        }
+
+        Ok(max_prob.clamp(0.0, 1.0))
+    }
+
+    fn run_ner_window(
+        &self,
+        text: &str,
+        max_len: usize,
+        target_indices: &[usize],
+    ) -> Result<(f32, bool), VerifyError> {
+        let mut encoded = self.tokenizer.encode(text, max_len);
+        let truncated = encoded.truncated;
         if let Some(fixed) = self.fixed_seq_len {
-            pad_sequence(&mut encoded, fixed, self.tokenizer.pad_token_id());
+            pad_sequence(
+                &mut encoded,
+                fixed.min(self.manifest.max_seq_len),
+                self.tokenizer.pad_token_id(),
+            );
         }
 
         let seq_len = encoded.input_ids.len();
         if seq_len == 0 {
-            return Ok(0.0);
+            return Ok((0.0, truncated));
         }
 
         let mut inputs: TVec<TValue> = tvec![];
@@ -273,7 +355,7 @@ impl OnnxNerVerifier {
             }
         }
 
-        Ok(max_prob.clamp(0.0, 1.0))
+        Ok((max_prob, truncated))
     }
 }
 
@@ -290,7 +372,7 @@ impl Verifier for OnnxNerVerifier {
             return Ok(signals.decision);
         };
 
-        if signals.is_test_path || signals.is_doc_path {
+        if (signals.is_test_path || signals.is_doc_path) && !signals.is_sql_insert {
             return Ok(VerificationDecision {
                 p_real_pii: signals.decision.p_real_pii.min(0.10),
                 reason_code: signals.decision.reason_code,
@@ -331,6 +413,26 @@ impl Verifier for OnnxNerVerifier {
             reason_code,
         })
     }
+}
+
+fn next_window_offset(s: &str, target: usize) -> usize {
+    if target >= s.len() {
+        return s.len();
+    }
+    let mut idx = target;
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    if let Some(ws_rel) = s[idx..].find(char::is_whitespace)
+        && ws_rel <= 32
+    {
+        let after_ws = idx + ws_rel;
+        return s[after_ws..]
+            .char_indices()
+            .find(|&(_, c)| !c.is_whitespace())
+            .map_or(s.len(), |(rel, _)| after_ws + rel);
+    }
+    idx
 }
 
 fn pad_sequence(seq: &mut EncodedSequence, target_len: usize, pad_id: i64) {
@@ -455,6 +557,16 @@ mod tests {
         num_labels: usize,
         fixed_seq_len: Option<usize>,
     ) -> Vec<u8> {
+        build_gather_onnx_model_with_node_name(weights, vocab_size, num_labels, fixed_seq_len, None)
+    }
+
+    fn build_gather_onnx_model_with_node_name(
+        weights: &[f32],
+        vocab_size: usize,
+        num_labels: usize,
+        fixed_seq_len: Option<usize>,
+        node_name: Option<&str>,
+    ) -> Vec<u8> {
         assert_eq!(weights.len(), vocab_size * num_labels);
 
         // AttributeProto: name="axis", i=0, type=INT (2)
@@ -468,6 +580,9 @@ mod tests {
         pb_str(&mut node, 1, "embedding_weights");
         pb_str(&mut node, 1, "input_ids");
         pb_str(&mut node, 2, "logits");
+        if let Some(name) = node_name {
+            pb_str(&mut node, 3, name);
+        }
         pb_str(&mut node, 4, "Gather");
         pb_bytes(&mut node, 5, &attr);
 
@@ -877,5 +992,85 @@ mod tests {
         let dec = guarded.verify(&req).unwrap();
         assert!(dec.p_real_pii >= 0.85);
         assert_eq!(dec.reason_code, ReasonCode::RealData);
+    }
+
+    #[test]
+    fn sliding_window_detects_pii_at_tail_after_long_prefix() {
+        let (dir, _) = write_test_bundle_dir(None); // max_seq_len = 16
+        let verifier = OnnxNerVerifier::from_path(dir.path()).unwrap();
+        let cat = CategoryId::new("pii");
+
+        let mut text = "word ".repeat(18);
+        text.push_str("Patient: Ivan Petrov");
+        let ctx = SensitiveText::new(text);
+        let dec = verifier
+            .verify(&make_req("pii.person_name", &cat, "src/notes.txt", &ctx))
+            .unwrap();
+        assert!(dec.p_real_pii >= 0.85, "p={}", dec.p_real_pii);
+        assert_eq!(dec.reason_code, ReasonCode::RealData);
+    }
+
+    #[test]
+    fn rejects_fixed_seq_len_mismatch_with_manifest() {
+        let (dir, mut manifest) = write_test_bundle_dir(None);
+        let tok_bytes = std::fs::read(dir.path().join("tokenizer.json")).unwrap();
+
+        for bad_len in [2usize, 513usize] {
+            let model_bytes = build_gather_onnx_model(&build_test_weights(), 13, 4, Some(bad_len));
+            manifest.model_sha256 = sha256_hex(&model_bytes);
+            let bundle = LoadedModelBundle {
+                manifest: manifest.clone(),
+                model_bytes,
+                tokenizer_bytes: tok_bytes.clone(),
+                bundle_sha256: "c".repeat(64),
+            };
+            assert!(
+                matches!(
+                    OnnxNerVerifier::from_bundle(bundle),
+                    Err(OnnxNerError::InvalidModelSignature(_))
+                ),
+                "expected InvalidModelSignature for fixed_seq_len={bad_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn matches_output_by_tensor_outlet_label_even_when_node_is_named() {
+        let (dir, mut manifest) = write_test_bundle_dir(None);
+        let tok_bytes = std::fs::read(dir.path().join("tokenizer.json")).unwrap();
+        let model_bytes = build_gather_onnx_model_with_node_name(
+            &build_test_weights(),
+            13,
+            4,
+            None,
+            Some("classifier/Gather"),
+        );
+        manifest.model_sha256 = sha256_hex(&model_bytes);
+        let bundle = LoadedModelBundle {
+            manifest,
+            model_bytes,
+            tokenizer_bytes: tok_bytes,
+            bundle_sha256: "d".repeat(64),
+        };
+        let verifier = OnnxNerVerifier::from_bundle(bundle).unwrap();
+        let cat = CategoryId::new("pii");
+        let ctx = SensitiveText::new("Ivan Petrov");
+        let dec = verifier
+            .verify(&make_req("pii.person_name", &cat, "src/notes.txt", &ctx))
+            .unwrap();
+        assert!(dec.p_real_pii >= 0.85);
+        assert_eq!(dec.reason_code, ReasonCode::RealData);
+    }
+
+    #[test]
+    fn doc_path_with_sql_insert_keeps_warn_priority_over_doc_suppression() {
+        let (dir, _) = write_test_bundle_dir(None);
+        let verifier = OnnxNerVerifier::from_path(dir.path()).unwrap();
+        let cat = CategoryId::new("pii");
+        let ctx = SensitiveText::new("INSERT INTO users VALUES ('network timeout')");
+        let dec = verifier
+            .verify(&make_req("pii.person_name", &cat, "docs/README.md", &ctx))
+            .unwrap();
+        assert!(dec.p_real_pii >= 0.15, "p={}", dec.p_real_pii);
     }
 }

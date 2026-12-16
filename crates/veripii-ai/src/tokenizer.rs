@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 use thiserror::Error;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug, Error)]
 pub enum TokenizerError {
@@ -19,6 +20,7 @@ pub struct EncodedSequence {
     pub attention_mask: Vec<i64>,
     pub token_type_ids: Vec<i64>,
     pub special_mask: Vec<bool>,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,6 +202,7 @@ impl Tokenizer {
                 attention_mask: Vec::new(),
                 token_type_ids: Vec::new(),
                 special_mask: Vec::new(),
+                truncated: !text.trim().is_empty(),
             };
         }
         if max_seq_len == 1 {
@@ -208,15 +211,17 @@ impl Tokenizer {
                 attention_mask: vec![1],
                 token_type_ids: vec![0],
                 special_mask: vec![true],
+                truncated: !text.trim().is_empty(),
             };
         }
 
         // Bound work on pathological huge inputs while preserving enough characters for max_seq_len.
         let char_budget = max_seq_len.saturating_mul(32).max(2048);
         let bounded = truncate_chars(text, char_budget);
+        let mut truncated = bounded.len() < text.len();
         let max_content = max_seq_len - 2;
 
-        let mut content_ids = match &self.model {
+        let (mut content_ids, model_truncated) = match &self.model {
             TokenizerModel::WordPiece {
                 vocab,
                 continuing_subword_prefix,
@@ -242,6 +247,9 @@ impl Tokenizer {
                 max_content,
             ),
         };
+        if model_truncated || content_ids.len() > max_content {
+            truncated = true;
+        }
         content_ids.truncate(max_content);
 
         let total_len = content_ids.len() + 2;
@@ -266,6 +274,7 @@ impl Tokenizer {
             attention_mask: vec![1; total_len],
             token_type_ids: vec![0; total_len],
             special_mask,
+            truncated,
         }
     }
 }
@@ -327,18 +336,23 @@ fn encode_wordpiece(
     lowercase: bool,
     unk_id: i64,
     max_tokens: usize,
-) -> Vec<i64> {
-    let normalized = if lowercase {
+) -> (Vec<i64>, bool) {
+    let normalized = Zeroizing::new(if lowercase {
         text.to_lowercase()
     } else {
         text.to_string()
-    };
+    });
 
     let mut out = Vec::new();
-    let mut current = String::new();
+    let mut truncated = false;
+    let mut current = Zeroizing::new(String::new());
 
-    let flush_word = |word: &str, out: &mut Vec<i64>| {
-        if word.is_empty() || out.len() >= max_tokens {
+    let flush_word = |word: &str, out: &mut Vec<i64>, truncated: &mut bool| {
+        if word.is_empty() {
+            return;
+        }
+        if out.len() >= max_tokens {
+            *truncated = true;
             return;
         }
         if word.chars().count() > max_chars_per_word {
@@ -349,7 +363,7 @@ fn encode_wordpiece(
         let mut start = 0usize;
         let mut sub_tokens = Vec::new();
         let mut is_bad = false;
-        let mut buf = String::new();
+        let mut buf = Zeroizing::new(String::new());
 
         while start < word.len() {
             let mut end = word.len();
@@ -359,6 +373,7 @@ fn encode_wordpiece(
                 let candidate = if start == 0 {
                     slice
                 } else {
+                    buf.zeroize();
                     buf.clear();
                     buf.push_str(prefix);
                     buf.push_str(slice);
@@ -385,6 +400,7 @@ fn encode_wordpiece(
         } else {
             for id in sub_tokens {
                 if out.len() >= max_tokens {
+                    *truncated = true;
                     break;
                 }
                 out.push(id);
@@ -393,24 +409,28 @@ fn encode_wordpiece(
     };
 
     for ch in normalized.chars() {
-        if out.len() >= max_tokens {
-            break;
-        }
         if ch.is_whitespace() || ch.is_control() {
-            flush_word(&current, &mut out);
+            flush_word(&current, &mut out, &mut truncated);
+            current.zeroize();
             current.clear();
         } else if is_bert_punctuation(ch) {
-            flush_word(&current, &mut out);
+            flush_word(&current, &mut out, &mut truncated);
+            current.zeroize();
             current.clear();
-            let mut pbuf = [0u8; 4];
-            let pstr = ch.encode_utf8(&mut pbuf);
-            flush_word(pstr, &mut out);
+            let mut pbuf = Zeroizing::new([0u8; 4]);
+            let pstr = ch.encode_utf8(&mut pbuf[..]);
+            flush_word(pstr, &mut out, &mut truncated);
+        } else if out.len() >= max_tokens {
+            truncated = true;
+            break;
         } else {
             current.push(ch);
         }
     }
-    flush_word(&current, &mut out);
-    out
+    flush_word(&current, &mut out, &mut truncated);
+    current.zeroize();
+    current.clear();
+    (out, truncated)
 }
 
 fn prev_char_boundary(s: &str, mut idx: usize) -> usize {
@@ -430,22 +450,30 @@ fn encode_unigram(
     max_piece_bytes: usize,
     unk_id: i64,
     max_tokens: usize,
-) -> Vec<i64> {
+) -> (Vec<i64>, bool) {
     let mut out = Vec::new();
+    let mut truncated = false;
     let max_piece_bytes = max_piece_bytes.max(1);
+    let mut segment = Zeroizing::new(String::new());
 
     for word in text.split_whitespace() {
         if out.len() >= max_tokens {
+            truncated = true;
             break;
         }
         // Prefix each whitespace-delimited segment with SentencePiece U+2581.
-        let mut segment = String::with_capacity(word.len() + 3);
+        segment.zeroize();
+        segment.clear();
         segment.push('\u{2581}');
         segment.push_str(word);
 
         // Process in bounded chunks to guarantee O(N) time and memory.
         let mut chunk_start = 0usize;
-        while chunk_start < segment.len() && out.len() < max_tokens {
+        while chunk_start < segment.len() {
+            if out.len() >= max_tokens {
+                truncated = true;
+                break;
+            }
             let mut chunk_end = (chunk_start + 256).min(segment.len());
             while chunk_end < segment.len() && !segment.is_char_boundary(chunk_end) {
                 chunk_end -= 1;
@@ -459,12 +487,16 @@ fn encode_unigram(
             }
 
             let chunk = &segment[chunk_start..chunk_end];
-            viterbi_unigram_chunk(chunk, pieces, max_piece_bytes, unk_id, max_tokens, &mut out);
+            if viterbi_unigram_chunk(chunk, pieces, max_piece_bytes, unk_id, max_tokens, &mut out) {
+                truncated = true;
+            }
             chunk_start = chunk_end;
         }
     }
+    segment.zeroize();
+    segment.clear();
 
-    out
+    (out, truncated)
 }
 
 fn viterbi_unigram_chunk(
@@ -474,10 +506,10 @@ fn viterbi_unigram_chunk(
     unk_id: i64,
     max_tokens: usize,
     out: &mut Vec<i64>,
-) {
+) -> bool {
     let n = chunk.len();
     if n == 0 {
-        return;
+        return false;
     }
 
     // Collect valid UTF-8 byte offsets in `chunk` (0..=n).
@@ -543,12 +575,15 @@ fn viterbi_unigram_chunk(
     }
     rev_ids.reverse();
 
+    let mut truncated = false;
     for id in rev_ids {
         if out.len() >= max_tokens {
+            truncated = true;
             break;
         }
         out.push(id);
     }
+    truncated
 }
 
 #[cfg(test)]
