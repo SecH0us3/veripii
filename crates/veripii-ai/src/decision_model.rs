@@ -69,12 +69,22 @@ impl Default for EmbeddedDecisionVerifier {
     }
 }
 
+#[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "ml"), allow(dead_code))]
+pub(crate) struct PathContextSignals {
+    pub(crate) is_test_path: bool,
+    pub(crate) is_doc_path: bool,
+    pub(crate) is_prod_path: bool,
+    pub(crate) is_sql_insert: bool,
+    pub(crate) decision: VerificationDecision,
+}
+
 impl EmbeddedDecisionVerifier {
     pub fn model_sha256(&self) -> String {
         sha256_hex(MODEL_WEIGHTS_MANIFEST)
     }
 
-    fn score_request(&self, req: &VerificationRequest<'_>) -> VerificationDecision {
+    pub(crate) fn analyze_request(&self, req: &VerificationRequest<'_>) -> PathContextSignals {
         let path_lower = req.file_path.to_ascii_lowercase();
         let sanitized = sanitize_untrusted_context(req.context_window.as_str());
         let ctx_lower = sanitized.to_ascii_lowercase();
@@ -143,10 +153,22 @@ impl EmbeddedDecisionVerifier {
             ReasonCode::MockConfig
         };
 
-        VerificationDecision {
+        let decision = VerificationDecision {
             p_real_pii,
             reason_code,
+        };
+
+        PathContextSignals {
+            is_test_path,
+            is_doc_path,
+            is_prod_path,
+            is_sql_insert,
+            decision,
         }
+    }
+
+    fn score_request(&self, req: &VerificationRequest<'_>) -> VerificationDecision {
+        self.analyze_request(req).decision
     }
 }
 
