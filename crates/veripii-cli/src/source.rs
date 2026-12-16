@@ -134,7 +134,8 @@ pub(crate) fn resolve_source(
             | Commands::Hook { .. }
             | Commands::Mcp { .. }
             | Commands::Redact { .. }
-            | Commands::Completions { .. },
+            | Commands::Completions { .. }
+            | Commands::Doctor { .. },
         ) => {
             unreachable!()
         }

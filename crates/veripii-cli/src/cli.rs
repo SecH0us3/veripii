@@ -231,7 +231,7 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         action: RulesAction,
     },
-    /// Validate veripii.toml configuration and run rule self-tests
+    /// Initialize or validate veripii.toml configuration and run rule self-tests
     Config {
         #[command(subcommand)]
         action: ConfigAction,
@@ -285,6 +285,12 @@ pub(crate) enum Commands {
     Completions {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
+    },
+    /// Check local environment, configuration, Git, OCR, and AI agent integrations
+    Doctor {
+        /// Output diagnostics as JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -468,6 +474,18 @@ pub(crate) enum RulesAction {
 
 #[derive(Subcommand)]
 pub(crate) enum ConfigAction {
+    /// Generate a commented veripii.toml tailored to the current project
+    Init {
+        /// Output path [default: veripii.toml]
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<PathBuf>,
+        /// Overwrite an existing configuration file
+        #[arg(long)]
+        force: bool,
+        /// Print generated configuration to stdout instead of writing a file
+        #[arg(long, conflicts_with_all = ["output", "force"])]
+        stdout: bool,
+    },
     /// Load config, compile custom + built-in rules, and run self-tests
     Check,
 }
