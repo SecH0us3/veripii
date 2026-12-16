@@ -9,6 +9,11 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    groups:
+      hayro:
+        patterns:
+          - "hayro"
+          - "hayro-*"
 
   - package-ecosystem: "docker"
     directory: "/"
