@@ -259,6 +259,28 @@ pub(crate) enum Commands {
         #[arg(long, value_name = "DIR", num_args = 1.., action = clap::ArgAction::Append)]
         root: Vec<PathBuf>,
     },
+    /// Redact PII/PCI in a text file or stdin stream
+    Redact {
+        /// File to redact (omit or pass '-' to read from stdin)
+        #[arg(value_name = "PATH")]
+        path: Option<PathBuf>,
+
+        /// Write redacted output to PATH instead of stdout
+        #[arg(short, long, value_name = "PATH", conflicts_with = "in_place")]
+        output: Option<PathBuf>,
+
+        /// Modify the input file in place (requires PATH; cannot be used with stdin or '-')
+        #[arg(long, requires = "path", conflicts_with = "output")]
+        in_place: bool,
+
+        /// Custom placeholder text for redacted values (default: [veripii:<rule_id>])
+        #[arg(long, value_name = "TEXT")]
+        placeholder: Option<String>,
+
+        /// Only redact BLOCK and HARD_BLOCK findings, leaving WARN findings untouched
+        #[arg(long)]
+        block_only: bool,
+    },
     /// Generate shell autocompletion script for fish, zsh, bash, elvish, or powershell
     Completions {
         #[arg(value_enum)]
