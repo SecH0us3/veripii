@@ -9059,8 +9059,15 @@ mod onnx_ner_e2e {
             .unwrap();
         assert_eq!(tampered_scan.status.code(), Some(2));
 
-        // 9b. Flipping the last byte of TRAILER_MAGIC or appending a trailing byte -> exit 2 for info, scan, and re-pack
-        for tamper_kind in ["flip_magic_last_byte", "append_trailing_byte"] {
+        // 9b. Flipping the last byte of TRAILER_MAGIC, truncating 1 byte, or appending 1/4024/4025/8192 trailing bytes -> exit 2 for info, scan, and re-pack
+        for tamper_kind in [
+            "flip_magic_last_byte",
+            "truncate_1_byte",
+            "append_1_byte",
+            "append_4024_bytes",
+            "append_4025_bytes",
+            "append_8192_bytes",
+        ] {
             let bin_path = out_dir.path().join(format!("veripii-{tamper_kind}"));
             let mut b = std::fs::read(&packed_bin).unwrap();
             match tamper_kind {
@@ -9068,7 +9075,13 @@ mod onnx_ner_e2e {
                     let last = b.len() - 1;
                     b[last] ^= 0x01;
                 }
-                "append_trailing_byte" => b.push(0x00),
+                "truncate_1_byte" => {
+                    b.pop();
+                }
+                "append_1_byte" => b.push(0x00),
+                "append_4024_bytes" => b.extend(std::iter::repeat_n(0x00u8, 4024)),
+                "append_4025_bytes" => b.extend(std::iter::repeat_n(0x00u8, 4025)),
+                "append_8192_bytes" => b.extend(std::iter::repeat_n(0x00u8, 8192)),
                 _ => unreachable!(),
             }
             std::fs::write(&bin_path, &b).unwrap();
@@ -9185,6 +9198,45 @@ mod onnx_ner_e2e {
             .output()
             .unwrap();
         assert_eq!(info_ws_env.status.code(), Some(2));
+    }
+
+    #[cfg(all(feature = "ml", unix))]
+    #[test]
+    fn models_pack_rejects_fifo_without_blocking() {
+        let dir = tempdir().unwrap();
+        let fifo_path = dir.path().join("weights.fifo");
+        let mkfifo_status = Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo should be available on Unix");
+        assert!(mkfifo_status.success());
+
+        let out_path = dir.path().join("veripii-fifo-out");
+        let mut child = veripii_cmd()
+            .args(["models", "pack", "--binary"])
+            .arg(veripii_bin())
+            .args(["--weights"])
+            .arg(&fifo_path)
+            .args(["--output"])
+            .arg(&out_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break s;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("veripii models pack blocked on FIFO!");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(2));
+        assert!(!out_path.exists());
     }
 
     #[cfg(not(feature = "ml"))]

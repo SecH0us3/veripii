@@ -504,14 +504,42 @@ fn canonical_target_path(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(parent).ok().map(|p| p.join(name))
 }
 
+#[cfg(all(
+    feature = "ml",
+    unix,
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0004;
+#[cfg(all(feature = "ml", unix, target_os = "linux"))]
+const UNIX_O_NONBLOCK: i32 = 0o4000;
+
+#[cfg(feature = "ml")]
+fn open_regular_file_nonblocking(path: &Path) -> Result<std::fs::File, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(UNIX_O_NONBLOCK);
+    }
+    opts.open(path)
+        .map_err(|e| format!("failed to open model bundle: {e}"))
+}
+
 #[cfg(feature = "ml")]
 fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let file =
-        std::fs::File::open(path).map_err(|e| format!("failed to open model bundle: {e}"))?;
+    let file = open_regular_file_nonblocking(path)?;
     let meta = file
         .metadata()
         .map_err(|e| format!("failed to inspect model bundle: {e}"))?;
-    if !meta.is_file() {
+    if !meta.file_type().is_file() {
         return Err(format!(
             "model bundle '{}' must be a regular file or directory",
             path.display()
