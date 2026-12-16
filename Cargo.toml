@@ -57,7 +57,7 @@ brotli = { version = "9.1", default-features = false, features = ["std"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["frame"] }
 bytes = "1"
 hayro-interpret = "0.9"
-hayro = { version = "0.9", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
+hayro = { version = "0.10", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
 sevenz-rust2 = { version = "0.28", default-features = false, features = ["bzip2", "deflate", "lz4"] }
 rar-reader = "0.1"
 rlimit = "0.12"
