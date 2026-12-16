@@ -25,8 +25,8 @@ use std::sync::{Arc, Mutex};
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use veripii_ai::{
-    EmbeddedDecisionVerifier, GuardConfig, GuardedVerifier, append_model_payload,
-    read_appended_payload, verify_file_sha256,
+    EmbeddedDecisionVerifier, GuardConfig, GuardedVerifier, read_appended_payload,
+    verify_file_sha256,
 };
 use veripii_core::{
     CategoryRegistry, Finding, GitDiffMode, NameEmailLineMode, NoopVerifier, PathIgnoreRule,
@@ -133,7 +133,7 @@ fn run(cli: Cli) -> i32 {
         return code;
     }
     if let Some(Commands::Models { action }) = cli.command {
-        let code = run_models_cmd(action);
+        let code = run_models_cmd(action, cli.global.ai_model.as_deref());
         if code == 2 {
             cleanup_reports_on_early_exit2(&cli.global.reports);
         }
@@ -292,7 +292,33 @@ fn run_scan_with_reports(
     let ai_enabled = if cli.global.no_ai {
         false
     } else {
-        cli.global.ai || file_cfg.scan.ai_enabled.unwrap_or(false)
+        cli.global.ai || cli.global.ai_model.is_some() || file_cfg.scan.ai_enabled.unwrap_or(false)
+    };
+    let explicit_ai_model = if ai_enabled {
+        match resolve_explicit_ai_model(
+            cli.global.ai_model.as_deref(),
+            file_cfg.scan.ai_model.as_deref(),
+            resolved_cfg_path.as_deref(),
+        ) {
+            Ok(path) => path,
+            Err(msg) => {
+                eprintln!("config error: {msg}");
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
+    let (verifier, ai_model_label) = match build_verifier(
+        ai_enabled,
+        explicit_ai_model.as_deref(),
+        cli.global.max_ai_calls,
+    ) {
+        Ok(res) => res,
+        Err(msg) => {
+            eprintln!("ai model error: {msg}");
+            return 2;
+        }
     };
     let decode_base64 = cli.global.decode_base64 || file_cfg.scan.decode_base64.unwrap_or(false);
     let warn_exit_code = cli.global.warn_exit_code || file_cfg.scan.warn_exit_code.unwrap_or(false);
@@ -338,7 +364,7 @@ fn run_scan_with_reports(
             "off"
         };
         format!(
-            " max_ai_calls={budget} ai_threshold={ai_threshold:.2} show_ai_unconfirmed={unconf}"
+            " ai_model={ai_model_label} max_ai_calls={budget} ai_threshold={ai_threshold:.2} show_ai_unconfirmed={unconf}"
         )
     } else {
         String::new()
@@ -475,18 +501,6 @@ fn run_scan_with_reports(
 
     let color_choice: ColorChoice = cli.global.color.into();
     let progress = create_progress_sink(cli.global.quiet, color_choice);
-
-    let verifier: Box<dyn Verifier> = if ai_enabled {
-        Box::new(GuardedVerifier::new(
-            EmbeddedDecisionVerifier::default(),
-            GuardConfig {
-                max_calls: cli.global.max_ai_calls,
-                ..GuardConfig::default()
-            },
-        ))
-    } else {
-        Box::new(NoopVerifier)
-    };
 
     let stdout = std::io::stdout();
     let use_stdout_color = should_use_color(color_choice, stdout.is_terminal());
@@ -646,6 +660,100 @@ fn run_scan_with_reports(
             eprintln!("{msg}");
             2
         }
+    }
+}
+
+fn resolve_explicit_ai_model(
+    cli_model: Option<&Path>,
+    cfg_model: Option<&str>,
+    resolved_cfg_path: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(p) = cli_model {
+        return Ok(Some(p.to_path_buf()));
+    }
+    if let Some(raw) = std::env::var_os("VERIPII_AI_MODEL") {
+        let s = raw.to_string_lossy();
+        if s.trim().is_empty() {
+            return Err("VERIPII_AI_MODEL must not be empty or whitespace".to_string());
+        }
+        return Ok(Some(PathBuf::from(raw)));
+    }
+    Ok(cfg_model.map(|raw| resolve_config_relative_path(resolved_cfg_path, raw)))
+}
+
+fn build_verifier(
+    ai_enabled: bool,
+    explicit_ai_model: Option<&Path>,
+    max_ai_calls: usize,
+) -> Result<(Box<dyn Verifier>, String), String> {
+    if !ai_enabled {
+        return Ok((Box::new(NoopVerifier), "off".to_string()));
+    }
+
+    if let Some(path) = explicit_ai_model {
+        #[cfg(feature = "ml")]
+        {
+            let ner = veripii_ai::OnnxNerVerifier::from_path(path)
+                .map_err(|e| format!("failed to load ONNX NER model '{}': {e}", path.display()))?;
+            let label = format!("onnx:{}", ner.model_id());
+            let guarded = GuardedVerifier::new(
+                ner,
+                GuardConfig {
+                    max_calls: max_ai_calls,
+                    ..GuardConfig::default()
+                },
+            );
+            return Ok((Box::new(guarded), label));
+        }
+        #[cfg(not(feature = "ml"))]
+        {
+            return Err(format!(
+                "cannot load AI model '{}': binary was built without the 'ml' feature",
+                path.display()
+            ));
+        }
+    }
+
+    let exe =
+        std::env::current_exe().map_err(|e| format!("failed to locate current executable: {e}"))?;
+    match read_appended_payload(&exe) {
+        Ok(Some(bytes)) => {
+            #[cfg(feature = "ml")]
+            {
+                let bundle = veripii_ai::LoadedModelBundle::load_from_archive_bytes(&bytes)
+                    .map_err(|e| format!("failed to load packed AI model bundle: {e}"))?;
+                let ner = veripii_ai::OnnxNerVerifier::from_bundle(bundle)
+                    .map_err(|e| format!("failed to initialize packed ONNX NER model: {e}"))?;
+                let label = format!("packed:{}", ner.model_id());
+                let guarded = GuardedVerifier::new(
+                    ner,
+                    GuardConfig {
+                        max_calls: max_ai_calls,
+                        ..GuardConfig::default()
+                    },
+                );
+                Ok((Box::new(guarded), label))
+            }
+            #[cfg(not(feature = "ml"))]
+            {
+                let _ = bytes;
+                Err(
+                    "binary contains a packed AI model payload, but was built without the 'ml' feature"
+                        .to_string(),
+                )
+            }
+        }
+        Ok(None) => {
+            let guarded = GuardedVerifier::new(
+                EmbeddedDecisionVerifier::default(),
+                GuardConfig {
+                    max_calls: max_ai_calls,
+                    ..GuardConfig::default()
+                },
+            );
+            Ok((Box::new(guarded), "builtin".to_string()))
+        }
+        Err(e) => Err(format!("failed to read packed AI model payload: {e}")),
     }
 }
 

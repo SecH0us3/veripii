@@ -51,11 +51,15 @@ pub(crate) struct GlobalOpts {
     #[arg(long, global = true)]
     pub(crate) quiet: bool,
 
-    /// Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+    /// Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model, appended ONNX NER bundle, or built-in heuristic verifier)
     #[arg(long, global = true)]
     pub(crate) ai: bool,
 
-    /// Force-disable heuristic verification even if enabled in veripii.toml
+    /// Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
+    #[arg(long, value_name = "PATH", global = true)]
+    pub(crate) ai_model: Option<PathBuf>,
+
+    /// Force-disable AI verification even if enabled in veripii.toml or via --ai-model
     #[arg(long, global = true)]
     pub(crate) no_ai: bool,
 
@@ -236,7 +240,7 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         action: ConfigAction,
     },
-    /// Inspect heuristic verifier metadata or verify/pack external payloads
+    /// Inspect AI verifier metadata or verify/pack ONNX NER model bundles
     Models {
         #[command(subcommand)]
         action: ModelsAction,
@@ -492,7 +496,7 @@ pub(crate) enum ConfigAction {
 
 #[derive(Subcommand)]
 pub(crate) enum ModelsAction {
-    /// Print built-in heuristic verifier metadata and manifest SHA-256
+    /// Print active AI verifier metadata, payload status, and SHA-256
     Info,
     /// Verify external payload file against expected SHA-256
     Verify {
@@ -503,12 +507,12 @@ pub(crate) enum ModelsAction {
         #[arg(long)]
         sha256: String,
     },
-    /// [EXPERIMENTAL] Append an external payload + SHA-256 trailer to a binary (not loaded by the heuristic verifier at runtime)
+    /// Validate an ONNX NER model bundle (directory or .tar/.tar.gz) and append it to a veripii binary
     Pack {
         /// Path to input veripii binary
         #[arg(long)]
         binary: PathBuf,
-        /// Path to payload bytes file
+        /// Path to ONNX NER model bundle (directory or .tar/.tar.gz archive)
         #[arg(long)]
         weights: PathBuf,
         /// Output binary path

@@ -190,6 +190,7 @@ pub(crate) fn render_init_config(cwd: &Path) -> String {
     out.push_str(
         "\
 # ai_enabled = true
+# ai_model = \"/path/to/ner-model-bundle\"
 # warn_exit_code = false
 # fail_on_inline_allow = false
 # baseline = \".veripii-baseline.json\"
@@ -314,21 +315,9 @@ pub(crate) fn run_rules_list(explicit_config: Option<&std::path::Path>) -> i32 {
     0
 }
 
-pub(crate) fn run_models_cmd(action: ModelsAction) -> i32 {
+pub(crate) fn run_models_cmd(action: ModelsAction, ai_model: Option<&Path>) -> i32 {
     match action {
-        ModelsAction::Info => {
-            let verifier = EmbeddedDecisionVerifier::default();
-            let exe_status = std::env::current_exe()
-                .ok()
-                .and_then(|p| read_appended_payload(&p).ok())
-                .flatten()
-                .map(|b| format!("appended ({} bytes)", b.len()))
-                .unwrap_or_else(|| "builtin-weights".to_string());
-            println!("model_id: {}", verifier.id());
-            println!("sha256:   {}", verifier.model_sha256());
-            println!("payload:  {exe_status}");
-            0
-        }
+        ModelsAction::Info => run_models_info(ai_model),
         ModelsAction::Verify { file, sha256 } => match verify_file_sha256(&file, &sha256) {
             Ok(actual) => {
                 println!("OK: {} sha256={actual}", file.display());
@@ -347,55 +336,277 @@ pub(crate) fn run_models_cmd(action: ModelsAction) -> i32 {
     }
 }
 
-pub(crate) fn run_models_pack(binary: &PathBuf, weights: &PathBuf, output: &PathBuf) -> i32 {
-    let weights_len = match std::fs::metadata(weights) {
-        Ok(meta) => meta.len(),
-        Err(e) => {
-            eprintln!("FAIL: failed to read weights: {e}");
-            return 2;
-        }
-    };
-    if weights_len > veripii_ai::MAX_PAYLOAD_BYTES {
-        eprintln!(
-            "FAIL: weights size ({weights_len} bytes) exceeds maximum payload size ({} bytes)",
-            veripii_ai::MAX_PAYLOAD_BYTES
-        );
-        return 2;
+#[cfg(feature = "ml")]
+fn format_bundle_rules(manifest: &veripii_ai::ModelManifest) -> String {
+    if manifest.rule_labels.is_empty() && manifest.category_labels.is_empty() {
+        return "none".to_string();
     }
-    if let Err(e) = std::fs::copy(binary, output) {
-        eprintln!("FAIL: failed to copy binary: {e}");
-        return 2;
+    let mut parts: Vec<String> = manifest.rule_labels.keys().cloned().collect();
+    for cat in manifest.category_labels.keys() {
+        parts.push(format!("category:{cat}"));
     }
-    let weights_bytes = match std::fs::read(weights) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("FAIL: failed to read weights: {e}");
-            return 2;
-        }
-    };
-    let digest = match append_model_payload(output, &weights_bytes) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("FAIL: failed to append payload: {e}");
-            return 2;
-        }
-    };
+    parts.join(", ")
+}
 
-    #[cfg(unix)]
+fn run_models_info(ai_model: Option<&Path>) -> i32 {
+    let external_path: Option<PathBuf> = ai_model.map(Path::to_path_buf).or_else(|| {
+        std::env::var_os("VERIPII_AI_MODEL").and_then(|v| {
+            if v.to_string_lossy().trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(v))
+            }
+        })
+    });
+
+    if let Some(ref path) = external_path {
+        #[cfg(feature = "ml")]
+        {
+            let bundle = match veripii_ai::LoadedModelBundle::load_from_path(path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!(
+                        "FAIL: failed to load model bundle '{}': {e}",
+                        path.display()
+                    );
+                    return 2;
+                }
+            };
+            let rules_str = format_bundle_rules(&bundle.manifest);
+            let ner = match veripii_ai::OnnxNerVerifier::from_bundle(bundle) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!(
+                        "FAIL: failed to initialize ONNX NER model '{}': {e}",
+                        path.display()
+                    );
+                    return 2;
+                }
+            };
+            println!("model_id: {}", ner.model_id());
+            println!("sha256:   {}", ner.bundle_sha256());
+            println!("payload:  external ({})", path.display());
+            println!("rules:    {rules_str}");
+            return 0;
+        }
+        #[cfg(not(feature = "ml"))]
+        {
+            eprintln!(
+                "FAIL: cannot inspect external model '{}': binary was built without the 'ml' feature",
+                path.display()
+            );
+            return 2;
+        }
+    }
+
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("FAIL: failed to locate current executable: {e}");
+            return 2;
+        }
+    };
+    match read_appended_payload(&exe) {
+        Ok(Some(bytes)) => {
+            #[cfg(feature = "ml")]
+            {
+                let payload_len = bytes.len();
+                let bundle = match veripii_ai::LoadedModelBundle::load_from_archive_bytes(&bytes) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("FAIL: failed to load appended model bundle: {e}");
+                        return 2;
+                    }
+                };
+                let rules_str = format_bundle_rules(&bundle.manifest);
+                let ner = match veripii_ai::OnnxNerVerifier::from_bundle(bundle) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("FAIL: failed to initialize appended ONNX NER model: {e}");
+                        return 2;
+                    }
+                };
+                println!("model_id: {}", ner.model_id());
+                println!("sha256:   {}", ner.bundle_sha256());
+                println!("payload:  appended ({payload_len} bytes, onnx-ner)");
+                println!("rules:    {rules_str}");
+                0
+            }
+            #[cfg(not(feature = "ml"))]
+            {
+                let _ = bytes;
+                eprintln!(
+                    "FAIL: binary contains an appended ONNX payload, but was built without the 'ml' feature"
+                );
+                2
+            }
+        }
+        Ok(None) => {
+            let verifier = EmbeddedDecisionVerifier::default();
+            println!("model_id: {}", verifier.id());
+            println!("sha256:   {}", verifier.model_sha256());
+            println!("payload:  builtin-weights");
+            0
+        }
+        Err(e) => {
+            eprintln!("FAIL: failed to read appended payload: {e}");
+            2
+        }
+    }
+}
+
+pub(crate) fn run_models_pack(binary: &Path, weights: &Path, output: &Path) -> i32 {
+    #[cfg(not(feature = "ml"))]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = std::fs::set_permissions(output, std::fs::Permissions::from_mode(0o755)) {
-            eprintln!("FAIL: failed to set permissions: {e}");
+        let _ = (binary, weights, output);
+        eprintln!("FAIL: `veripii models pack` requires veripii built with the 'ml' feature");
+        2
+    }
+    #[cfg(feature = "ml")]
+    {
+        let canon_bin = match std::fs::canonicalize(binary) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!(
+                    "FAIL: failed to inspect input binary '{}': {e}",
+                    binary.display()
+                );
+                return 2;
+            }
+        };
+        if let Ok(canon_out) = std::fs::canonicalize(output)
+            && canon_bin == canon_out
+        {
+            eprintln!("FAIL: --output must not be the same file as --binary");
             return 2;
         }
-    }
+        match read_appended_payload(binary) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                eprintln!(
+                    "FAIL: input binary '{}' already contains an appended model payload",
+                    binary.display()
+                );
+                return 2;
+            }
+            Err(e) => {
+                eprintln!(
+                    "FAIL: failed to inspect input binary '{}' trailer: {e}",
+                    binary.display()
+                );
+                return 2;
+            }
+        }
 
-    println!(
-        "OK: packed {} ({} bytes payload, sha256={digest})",
-        output.display(),
-        weights_bytes.len()
-    );
-    0
+        let archive_bytes = if weights.is_dir() {
+            match veripii_ai::pack_dir_to_tar(weights) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("FAIL: failed to pack model directory: {e}");
+                    return 2;
+                }
+            }
+        } else {
+            let weights_len = match std::fs::metadata(weights) {
+                Ok(meta) => meta.len(),
+                Err(e) => {
+                    eprintln!("FAIL: failed to read model bundle: {e}");
+                    return 2;
+                }
+            };
+            if weights_len > veripii_ai::MAX_PAYLOAD_BYTES {
+                eprintln!(
+                    "FAIL: model bundle size ({weights_len} bytes) exceeds maximum payload size ({} bytes)",
+                    veripii_ai::MAX_PAYLOAD_BYTES
+                );
+                return 2;
+            }
+            match std::fs::read(weights) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("FAIL: failed to read model bundle: {e}");
+                    return 2;
+                }
+            }
+        };
+
+        if archive_bytes.len() as u64 > veripii_ai::MAX_PAYLOAD_BYTES {
+            eprintln!(
+                "FAIL: model payload size ({} bytes) exceeds maximum payload size ({} bytes)",
+                archive_bytes.len(),
+                veripii_ai::MAX_PAYLOAD_BYTES
+            );
+            return 2;
+        }
+
+        let bundle = match veripii_ai::LoadedModelBundle::load_from_archive_bytes(&archive_bytes) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("FAIL: invalid ONNX NER model bundle: {e}");
+                return 2;
+            }
+        };
+        let ner = match veripii_ai::OnnxNerVerifier::from_bundle(bundle) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("FAIL: failed to validate ONNX NER model: {e}");
+                return 2;
+            }
+        };
+        let model_id = ner.model_id().to_string();
+
+        let parent = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !parent.exists()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            eprintln!("FAIL: failed to create output directory: {e}");
+            return 2;
+        }
+        let tmp = match tempfile::NamedTempFile::new_in(parent) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("FAIL: failed to create temporary file: {e}");
+                return 2;
+            }
+        };
+        if let Err(e) = std::fs::copy(binary, tmp.path()) {
+            eprintln!("FAIL: failed to copy binary: {e}");
+            return 2;
+        }
+        let digest = match veripii_ai::append_model_payload(tmp.path(), &archive_bytes) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("FAIL: failed to append payload: {e}");
+                return 2;
+            }
+        };
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) =
+                std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755))
+            {
+                eprintln!("FAIL: failed to set permissions: {e}");
+                return 2;
+            }
+        }
+
+        if let Err(e) = tmp.persist(output) {
+            eprintln!("FAIL: failed to write output binary: {}", e.error);
+            return 2;
+        }
+
+        println!(
+            "OK: packed {} (model_id={model_id}, {} bytes payload, sha256={digest})",
+            output.display(),
+            archive_bytes.len()
+        );
+        0
+    }
 }
 
 #[cfg(test)]
