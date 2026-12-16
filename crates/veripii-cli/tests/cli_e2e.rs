@@ -9033,14 +9033,14 @@ mod onnx_ner_e2e {
         // 9. Tampered packed binary -> exit 2 for both models info and --ai scan fs
         let tampered_bin = out_dir.path().join("veripii-tampered");
         let mut bytes = std::fs::read(&packed_bin).unwrap();
-        // Flip a byte inside the appended payload (before the 40-byte trailer: 8 len + 32 sha256 + 16 magic = 56 bytes)
-        let flip_idx = bytes.len() - 60;
+        // Flip a byte inside the appended payload (before the 72-byte framed trailer)
+        let flip_idx = bytes.len() - 80;
         bytes[flip_idx] ^= 0xff;
         std::fs::write(&tampered_bin, &bytes).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tampered_bin, std::fs::Permissions::from_mode(0o755))
+            std::fs::set_permissions(&tampered_bin, std::fs::Permissions::from_mode(0o700))
                 .unwrap();
         }
 
@@ -9058,6 +9058,133 @@ mod onnx_ner_e2e {
             .output()
             .unwrap();
         assert_eq!(tampered_scan.status.code(), Some(2));
+
+        // 9b. Flipping the last byte of TRAILER_MAGIC or appending a trailing byte -> exit 2 for info, scan, and re-pack
+        for tamper_kind in ["flip_magic_last_byte", "append_trailing_byte"] {
+            let bin_path = out_dir.path().join(format!("veripii-{tamper_kind}"));
+            let mut b = std::fs::read(&packed_bin).unwrap();
+            match tamper_kind {
+                "flip_magic_last_byte" => {
+                    let last = b.len() - 1;
+                    b[last] ^= 0x01;
+                }
+                "append_trailing_byte" => b.push(0x00),
+                _ => unreachable!(),
+            }
+            std::fs::write(&bin_path, &b).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+
+            let info_res = Command::new(&bin_path)
+                .env_remove("VERIPII_AI_MODEL")
+                .args(["models", "info"])
+                .output()
+                .unwrap();
+            assert_eq!(info_res.status.code(), Some(2), "{tamper_kind} info");
+
+            let scan_res = Command::new(&bin_path)
+                .env_remove("VERIPII_AI_MODEL")
+                .args(["--ai", "scan", "fs"])
+                .arg(scan_dir.path())
+                .output()
+                .unwrap();
+            assert_eq!(scan_res.status.code(), Some(2), "{tamper_kind} scan");
+
+            let repack_out = out_dir.path().join(format!("repack-{tamper_kind}"));
+            let repack_res = veripii_cmd()
+                .args(["models", "pack", "--binary"])
+                .arg(&bin_path)
+                .args(["--weights"])
+                .arg(bundle_dir.path())
+                .args(["--output"])
+                .arg(&repack_out)
+                .output()
+                .unwrap();
+            assert_eq!(repack_res.status.code(), Some(2), "{tamper_kind} repack");
+            assert!(!repack_out.exists());
+        }
+
+        // 10. Packed binary permissions on Unix must be private (0o700, mode & 0o077 == 0)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&packed_bin).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "expected no group/other bits, got {mode:o}"
+            );
+            assert_eq!(mode, 0o700, "expected 0o700, got {mode:o}");
+        }
+
+        // 11. models pack refuses overwriting input .tar or files inside bundle directory
+        let tar_path = out_dir.path().join("input.tar");
+        write_synthetic_bundle_tar(bundle_dir.path(), &tar_path);
+        let tar_before = std::fs::read(&tar_path).unwrap();
+        let overwrite_tar = veripii_cmd()
+            .args(["models", "pack", "--binary"])
+            .arg(veripii_bin())
+            .args(["--weights"])
+            .arg(&tar_path)
+            .args(["--output"])
+            .arg(&tar_path)
+            .output()
+            .unwrap();
+        assert_eq!(overwrite_tar.status.code(), Some(2));
+        assert_eq!(std::fs::read(&tar_path).unwrap(), tar_before);
+
+        let manifest_path = bundle_dir.path().join("manifest.json");
+        let manifest_before = std::fs::read(&manifest_path).unwrap();
+        let overwrite_manifest = veripii_cmd()
+            .args(["models", "pack", "--binary"])
+            .arg(veripii_bin())
+            .args(["--weights"])
+            .arg(bundle_dir.path())
+            .args(["--output"])
+            .arg(&manifest_path)
+            .output()
+            .unwrap();
+        assert_eq!(overwrite_manifest.status.code(), Some(2));
+        assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest_before);
+
+        // 12. models info respects --config (scan.ai_model) and rejects whitespace VERIPII_AI_MODEL
+        let cfg_dir = tempdir().unwrap();
+        let rel_tar = cfg_dir.path().join("models/ner.tar");
+        std::fs::create_dir_all(rel_tar.parent().unwrap()).unwrap();
+        std::fs::copy(&tar_path, &rel_tar).unwrap();
+        let cfg_path = cfg_dir.path().join("veripii.toml");
+        std::fs::write(
+            &cfg_path,
+            "[scan]\nai_enabled = true\nai_model = \"models/ner.tar\"\n",
+        )
+        .unwrap();
+        let info_cfg = veripii_cmd()
+            .args(["--config"])
+            .arg(&cfg_path)
+            .args(["models", "info"])
+            .output()
+            .unwrap();
+        assert_eq!(info_cfg.status.code(), Some(0));
+        let info_cfg_out = String::from_utf8_lossy(&info_cfg.stdout);
+        assert!(
+            info_cfg_out.contains("model_id: test-ner-e2e-v1"),
+            "{info_cfg_out}"
+        );
+        assert!(
+            info_cfg_out.contains("payload:  external"),
+            "{info_cfg_out}"
+        );
+
+        let info_ws_env = veripii_cmd()
+            .env("VERIPII_AI_MODEL", "   ")
+            .args(["models", "info"])
+            .output()
+            .unwrap();
+        assert_eq!(info_ws_env.status.code(), Some(2));
     }
 
     #[cfg(not(feature = "ml"))]

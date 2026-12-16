@@ -6,8 +6,10 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub const TRAILER_MAGIC: &[u8; 16] = b"VERIPII_MODEL_V1";
+const TRAILER_START_MAGIC: &[u8; 16] = b"VPII_M_FRAME_V1\0";
 pub const MAX_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
-const TRAILER_LEN: usize = 32 + 8 + 16;
+const TRAILER_LEN: usize = 16 + 32 + 8 + 16;
+const TAIL_SCAN_WINDOW: usize = 4096;
 
 #[derive(Debug, Error)]
 pub enum BundleError {
@@ -67,6 +69,7 @@ pub fn append_model_payload(binary_path: &Path, weights: &[u8]) -> Result<String
 
     let mut file = OpenOptions::new().append(true).open(binary_path)?;
     file.write_all(weights)?;
+    file.write_all(TRAILER_START_MAGIC)?;
     file.write_all(&digest)?;
     file.write_all(&(weights.len() as u64).to_le_bytes())?;
     file.write_all(TRAILER_MAGIC)?;
@@ -83,16 +86,33 @@ pub fn read_appended_payload(binary_path: &Path) -> Result<Option<Vec<u8>>, Bund
         return Ok(None);
     }
 
-    file.seek(SeekFrom::End(-(TRAILER_LEN as i64)))?;
-    let mut trailer = [0u8; TRAILER_LEN];
-    file.read_exact(&mut trailer)?;
+    let scan_len = total_len.min(TAIL_SCAN_WINDOW as u64) as usize;
+    file.seek(SeekFrom::End(-(scan_len as i64)))?;
+    let mut tail = vec![0u8; scan_len];
+    file.read_exact(&mut tail)?;
 
-    if &trailer[40..56] != TRAILER_MAGIC {
+    let trailer_start_in_tail = scan_len - TRAILER_LEN;
+    let trailer = &tail[trailer_start_in_tail..];
+    let has_start = &trailer[0..16] == TRAILER_START_MAGIC;
+    let has_end = &trailer[56..72] == TRAILER_MAGIC;
+
+    if has_start ^ has_end {
+        return Err(BundleError::InvalidFormat);
+    }
+
+    if !(has_start && has_end) {
+        // Detect trailing bytes appended after a valid framed trailer.
+        if tail[..tail.len() - 1]
+            .windows(TRAILER_LEN)
+            .any(|w| &w[0..16] == TRAILER_START_MAGIC && &w[56..72] == TRAILER_MAGIC)
+        {
+            return Err(BundleError::InvalidFormat);
+        }
         return Ok(None);
     }
 
-    let expected_digest = &trailer[0..32];
-    let payload_len = u64::from_le_bytes(trailer[32..40].try_into().unwrap());
+    let expected_digest = &trailer[16..48];
+    let payload_len = u64::from_le_bytes(trailer[48..56].try_into().unwrap());
     if payload_len > total_len - trailer_len {
         return Err(BundleError::InvalidFormat);
     }
@@ -167,15 +187,38 @@ mod tests {
             read_appended_payload(tmp.path()),
             Err(BundleError::ChecksumMismatch { .. })
         ));
+        // Flipping the last byte of TRAILER_MAGIC must fail closed, not return Ok(None).
+        let total = tmp.as_file().metadata().unwrap().len();
+        file.seek(SeekFrom::Start(total - 1)).unwrap();
+        file.write_all(b"X").unwrap();
+        assert!(matches!(
+            read_appended_payload(tmp.path()),
+            Err(BundleError::InvalidFormat)
+        ));
+    }
+
+    #[test]
+    fn read_appended_payload_rejects_trailing_bytes_after_trailer() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        tmp.write_all(b"ELF_BINARY_STUB").unwrap();
+        append_model_payload(tmp.path(), b"ONNX_INT8_WEIGHTS_BLOB").unwrap();
+
+        let mut file = OpenOptions::new().append(true).open(tmp.path()).unwrap();
+        file.write_all(b"\x00").unwrap();
+        assert!(matches!(
+            read_appended_payload(tmp.path()),
+            Err(BundleError::InvalidFormat)
+        ));
     }
 
     #[test]
     fn read_appended_payload_rejects_overflowing_length() {
         let mut tmp = NamedTempFile::new().unwrap();
         let mut trailer = [0u8; TRAILER_LEN];
+        trailer[0..16].copy_from_slice(TRAILER_START_MAGIC);
         // u64::MAX would overflow `payload_len + TRAILER_LEN` without checked bounds.
-        trailer[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
-        trailer[40..56].copy_from_slice(TRAILER_MAGIC);
+        trailer[48..56].copy_from_slice(&u64::MAX.to_le_bytes());
+        trailer[56..72].copy_from_slice(TRAILER_MAGIC);
         tmp.write_all(&trailer).unwrap();
         assert!(matches!(
             read_appended_payload(tmp.path()),
@@ -198,8 +241,9 @@ mod tests {
         tmp.as_file().set_len(oversized).unwrap();
         tmp.seek(SeekFrom::End(0)).unwrap();
         let mut trailer = [0u8; TRAILER_LEN];
-        trailer[32..40].copy_from_slice(&oversized.to_le_bytes());
-        trailer[40..56].copy_from_slice(TRAILER_MAGIC);
+        trailer[0..16].copy_from_slice(TRAILER_START_MAGIC);
+        trailer[48..56].copy_from_slice(&oversized.to_le_bytes());
+        trailer[56..72].copy_from_slice(TRAILER_MAGIC);
         tmp.write_all(&trailer).unwrap();
         assert!(matches!(
             read_appended_payload(tmp.path()),

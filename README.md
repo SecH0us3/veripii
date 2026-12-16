@@ -220,10 +220,12 @@ veripii --ai scan ci --format sarif > veripii.sarif
 # 5. Validate veripii.toml and run built-in + custom rule self-tests
 veripii --config veripii.toml config check
 
-# 6. Inspect built-in heuristic verifier metadata or verify/pack external payloads
+# 6. Inspect AI verifier metadata, verify checksums, or pack an ONNX NER bundle (directory or .tar/.tar.gz containing manifest.json, model.onnx, tokenizer.json)
+#    Model priority: --ai-model > VERIPII_AI_MODEL > scan.ai_model (veripii.toml) > packed binary payload > builtin heuristic
+#    (--ai-model implies --ai; VERIPII_AI_MODEL, packed payload, and builtin heuristic require --ai or scan.ai_enabled = true)
 veripii models info
-veripii models verify --file weights.onnx --sha256 <HEX>
-veripii models pack --binary target/release/veripii --weights weights.onnx --output veripii-airgapped
+veripii models verify --file ner-bundle.tar.gz --sha256 <HEX>
+veripii models pack --binary target/release/veripii --weights ./ner-bundle/ --output veripii-airgapped
 ```
 
 > **Note for macOS:** After running `veripii models pack` on a Mach-O binary, re-sign the output binary locally with `codesign -s - veripii-airgapped` if Gatekeeper/code-signing requires it.

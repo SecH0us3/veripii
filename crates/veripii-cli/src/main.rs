@@ -133,7 +133,11 @@ fn run(cli: Cli) -> i32 {
         return code;
     }
     if let Some(Commands::Models { action }) = cli.command {
-        let code = run_models_cmd(action, cli.global.ai_model.as_deref());
+        let code = run_models_cmd(
+            action,
+            cli.global.ai_model.as_deref(),
+            cli.global.config.as_deref(),
+        );
         if code == 2 {
             cleanup_reports_on_early_exit2(&cli.global.reports);
         }
@@ -661,24 +665,6 @@ fn run_scan_with_reports(
             2
         }
     }
-}
-
-fn resolve_explicit_ai_model(
-    cli_model: Option<&Path>,
-    cfg_model: Option<&str>,
-    resolved_cfg_path: Option<&Path>,
-) -> Result<Option<PathBuf>, String> {
-    if let Some(p) = cli_model {
-        return Ok(Some(p.to_path_buf()));
-    }
-    if let Some(raw) = std::env::var_os("VERIPII_AI_MODEL") {
-        let s = raw.to_string_lossy();
-        if s.trim().is_empty() {
-            return Err("VERIPII_AI_MODEL must not be empty or whitespace".to_string());
-        }
-        return Ok(Some(PathBuf::from(raw)));
-    }
-    Ok(cfg_model.map(|raw| resolve_config_relative_path(resolved_cfg_path, raw)))
 }
 
 fn build_verifier(
