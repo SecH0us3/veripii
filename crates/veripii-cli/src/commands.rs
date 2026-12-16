@@ -99,6 +99,141 @@ pub(crate) fn run_config_check(explicit_config: Option<&std::path::Path>) -> i32
     }
 }
 
+pub(crate) fn run_config_init(output: Option<&Path>, force: bool, to_stdout: bool) -> i32 {
+    let cwd = match std::env::current_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("FAIL: cannot determine current directory: {e}");
+            return 2;
+        }
+    };
+    let rendered = render_init_config(&cwd);
+    if to_stdout {
+        print!("{rendered}");
+        return 0;
+    }
+
+    let dest = output.unwrap_or_else(|| Path::new("veripii.toml"));
+    match write_config_atomic(dest, &rendered, force) {
+        Ok(()) => {
+            println!("OK: wrote {}", dest.display());
+            0
+        }
+        Err(msg) => {
+            eprintln!("FAIL: {msg}");
+            2
+        }
+    }
+}
+
+pub(crate) fn render_init_config(cwd: &Path) -> String {
+    let mut ecosystems: Vec<&'static str> = Vec::new();
+    let mut excludes: Vec<&'static str> = Vec::new();
+    let mut push_exclude = |pat: &'static str| {
+        if !excludes.contains(&pat) {
+            excludes.push(pat);
+        }
+    };
+
+    if cwd.join("Cargo.toml").is_file() {
+        ecosystems.push("Rust");
+        push_exclude("target/**");
+    }
+    if cwd.join("package.json").is_file() {
+        ecosystems.push("Node.js");
+        push_exclude("node_modules/**");
+        push_exclude("dist/**");
+        push_exclude("build/**");
+    }
+    if cwd.join("pyproject.toml").is_file()
+        || cwd.join("requirements.txt").is_file()
+        || cwd.join("setup.py").is_file()
+    {
+        ecosystems.push("Python");
+        push_exclude(".venv/**");
+        push_exclude("venv/**");
+        push_exclude("__pycache__/**");
+        push_exclude("dist/**");
+    }
+    if cwd.join("go.mod").is_file() {
+        ecosystems.push("Go");
+        push_exclude("vendor/**");
+    }
+    if cwd.join("pom.xml").is_file()
+        || cwd.join("build.gradle").is_file()
+        || cwd.join("build.gradle.kts").is_file()
+    {
+        ecosystems.push("JVM");
+        push_exclude("target/**");
+        push_exclude("build/**");
+        push_exclude(".gradle/**");
+    }
+
+    let mut out = String::new();
+    out.push_str("# veripii configuration — validate anytime with `veripii config check`\n");
+    if !ecosystems.is_empty() {
+        out.push_str("# Detected project markers: ");
+        out.push_str(&ecosystems.join(", "));
+        out.push('\n');
+    }
+    out.push('\n');
+    out.push_str("[scan]\n");
+    if excludes.is_empty() {
+        out.push_str("# exclude_paths = [\"**/testdata/**\", \"**/fixtures/**\"]\n");
+    } else {
+        out.push_str("exclude_paths = [\n");
+        for pat in &excludes {
+            out.push_str(&format!("  \"{pat}\",\n"));
+        }
+        out.push_str("]\n");
+    }
+    out.push_str(
+        "\
+# ai_enabled = true
+# warn_exit_code = false
+# fail_on_inline_allow = false
+# baseline = \".veripii-baseline.json\"
+# ocr = true
+# scan_filenames = true
+# name_email_line = \"warn\" # \"block\", \"warn\", or \"off\"
+
+# [allowlist]
+# synthetic_values = [\"example@example.com\"]
+
+# [[scan.path_ignores]]
+# paths = [\"**/*.lock\"]
+# rules = [\"contact.email\", \"contact.person_name\"]
+# reason = \"Dependency lockfiles\"
+
+# [[rules]]
+# id = \"custom.internal_id\"
+# category = \"national_id\"
+# description = \"Internal identifier\"
+# pattern = \"INT-[0-9]{8}\"
+# base_verdict = \"context_required\"
+# context_keywords = [\"internal\", \"employee\"]
+# positive = [\"internal INT-12345678\"]
+# negative = [\"INT-1234\"]
+",
+    );
+    out
+}
+
+fn write_config_atomic(dest: &Path, content: &str, force: bool) -> Result<(), String> {
+    let policy = if force {
+        crate::fs_atomic::OverwritePolicy::Force
+    } else {
+        crate::fs_atomic::OverwritePolicy::RefuseExisting
+    };
+    crate::fs_atomic::write_bytes(dest, content.as_bytes(), policy).map_err(|err| match err {
+        crate::fs_atomic::AtomicWriteError::AlreadyExists(path) => format!(
+            "'{}' already exists (use --force to overwrite)",
+            path.display()
+        ),
+        other => other.to_string(),
+    })
+}
+
 pub(crate) fn run_rules_list(explicit_config: Option<&std::path::Path>) -> i32 {
     use std::io::Write as _;
 
@@ -280,5 +415,76 @@ mod tests {
         let code = run_models_pack(&binary, &weights, &output);
         assert_eq!(code, 2);
         assert!(!output.exists());
+    }
+
+    #[test]
+    fn render_init_config_detects_markers_and_parses_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+
+        let toml_text = render_init_config(dir.path());
+        assert!(toml_text.contains("Rust, Node.js"));
+        assert!(toml_text.contains("\"target/**\""));
+        assert!(toml_text.contains("\"node_modules/**\""));
+
+        let cfg = VeripiiConfig::from_toml_str(&toml_text).expect("generated TOML must parse");
+        assert!(cfg.scan.exclude_paths.contains(&"target/**".to_string()));
+        assert!(
+            cfg.scan
+                .exclude_paths
+                .contains(&"node_modules/**".to_string())
+        );
+    }
+
+    #[test]
+    fn render_init_config_detects_python_requirements_and_setup_py() {
+        for marker in ["requirements.txt", "setup.py"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(marker), "").unwrap();
+
+            let toml_text = render_init_config(dir.path());
+            assert!(
+                toml_text.contains("Python"),
+                "expected Python marker for {marker}: {toml_text}"
+            );
+            let cfg = VeripiiConfig::from_toml_str(&toml_text).expect("generated TOML must parse");
+            assert!(cfg.scan.exclude_paths.contains(&".venv/**".to_string()));
+            assert!(
+                cfg.scan
+                    .exclude_paths
+                    .contains(&"__pycache__/**".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn write_config_atomic_rejects_existing_dir_and_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("veripii.toml");
+        write_config_atomic(&target, "[scan]\n", false).unwrap();
+
+        // Refuses overwrite without --force
+        assert!(write_config_atomic(&target, "[scan]\n", false).is_err());
+        // Allows overwrite with --force
+        write_config_atomic(&target, "[scan]\nocr = false\n", true).unwrap();
+        assert!(
+            std::fs::read_to_string(&target)
+                .unwrap()
+                .contains("ocr = false")
+        );
+
+        // Rejects directory
+        let subdir = dir.path().join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(write_config_atomic(&subdir, "[scan]\n", true).is_err());
+
+        // Rejects symlink
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.toml");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(write_config_atomic(&link, "[scan]\n", true).is_err());
+        }
     }
 }

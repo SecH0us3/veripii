@@ -6,7 +6,7 @@ Every way of running `veripii` ends in the same scan engine; they differ in the 
 
 ```mermaid
 flowchart LR
-    CLI["Developer: veripii scan fs,<br/>scan stdin or a pipe"]
+    CLI["Developer: veripii scan fs,<br/>scan stdin, redact or a pipe"]
     IMAGE["Developer or CI: saved image<br/>scan image --input"]
     PULL["Developer or CI: image in a registry<br/>veripii-net scan image REFERENCE"]
     PRECOMMIT["Developer: pre-commit framework<br/>scan git --mode staged"]
@@ -54,6 +54,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | `veripii scan fs <path>` | `FsSource`: walks a directory, respects `.gitignore` | Local checks, any CI |
 | `veripii scan stdin`, `veripii scan -`, a pipe | `StdinSource` | Shell pipelines |
+| `veripii redact [PATH]` | `StdinSource` (file or stdin) | Redacting PII/PCI in text files or shell pipelines (`--output`, `--in-place`) |
 | `veripii scan image --input <file or folder>` | `ImageSource`: a container image saved by `docker save`, `podman save` or `skopeo copy`, every layer and the image settings; see [Containers](containers.md#container-images) | Local checks, GitHub Action (`image` input), `templates/gitlab/veripii-image.gitlab-ci.yml` |
 | `veripii-net scan image <reference>` | `NetImageSource` (`veripii-net` build only): downloads one platform of the image into a temporary OCI layout, then `ImageSource`; `--base-image` may be a reference too; see [Containers](containers.md#images-from-a-registry) | CI after the image is pushed, without Docker |
 | `veripii scan git --base A --head B` | `GitDiffSource`: every commit in `A..B` (`--mode commits`), the net diff (`--mode net-diff`) or the index (`--mode staged`) | CI, pre-commit |
@@ -64,7 +65,7 @@ flowchart LR
 | `veripii hook` | Units built from the agent's event | Claude Code, Codex, Cursor (`veripii hook install --agent claude\|codex\|cursor`) |
 | `veripii mcp` | Units built from a tool call or a prompt: text (`StdinSource`), a file inside the chosen folders, or a patch (`units_from_patch`) | Any MCP client: Claude Code, Claude Desktop (also as the `veripii.mcpb` extension), Cursor, Codex |
 | `veripii mcp install` | none: adds the server to the configuration of Claude Desktop, Cursor or Codex | People |
-| `veripii rules`, `config`, `models`, `completions` | none: rule lists and self-tests, configuration check, verifier metadata, shell completion | People and CI setup |
+| `veripii rules`, `config`, `models`, `completions`, `doctor` | none: rule lists and self-tests, configuration init/check, verifier metadata, shell completion, environment diagnostics | People and CI setup |
 | `veripii Desktop` (`desktop/`) | Any of `scan fs`, `scan git`, `scan image --input` via the local `veripii` binary | People who prefer a desktop GUI over a terminal |
 
 Git is read through the `git` command (`CliGitBackend`), not a library: it handles shallow and partial clones, LFS and every pack format. Blobs are read with one `git cat-file --batch` process and each blob is scanned once.

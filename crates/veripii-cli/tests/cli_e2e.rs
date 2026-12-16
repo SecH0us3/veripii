@@ -4059,6 +4059,23 @@ mod agent_hooks {
         ));
         assert_eq!(read("freed.db", &freed), (0, Value::Null));
 
+        // Code packages (.jar, .whl, etc.) are opened and scanned by agent hooks.
+        let clean_jar = super::containers::zip_of(&[(
+            "com/example/Main.class",
+            b"\xCA\xFE\xBA\xBE\x00\x00\x00\x3D",
+        )]);
+        assert_eq!(read("clean.jar", &clean_jar), (0, Value::Null));
+        let dirty_jar = super::containers::zip_of(&[(
+            "application.properties",
+            format!("card={PAN}\n").as_bytes(),
+        )]);
+        let out = read("dirty.jar", &dirty_jar);
+        assert!(denied(&out), "{out:?}");
+        assert!(
+            reason(&out).contains("dirty.jar!/application.properties"),
+            "{out:?}"
+        );
+
         // A part that could not be checked denies the read.
         for (name, bytes) in [
             ("a.pdf", &b"%PDF-1.7\nhello"[..]),
@@ -4976,6 +4993,118 @@ mod containers {
 
         let gitlab: Value = serde_json::from_str(&scan("gitlab-codequality")).unwrap();
         assert_eq!(gitlab[0]["location"]["path"], "report.docx");
+    }
+
+    #[test]
+    fn code_packages_scan_configs_skip_bytecode_and_suppress_manifest_names() {
+        let dir = tempdir().unwrap();
+
+        // 1. Clean .jar with compiled bytecode, native libs, and manifest author names/emails:
+        //    bytecode is silently skipped (no --fail-on-skipped failure) and manifest names/emails
+        //    are suppressed by builtin_system_file.
+        let clean_jar = zip_of(&[
+            ("com/example/Main.class", b"\xCA\xFE\xBA\xBE\x00\x00\x00\x3D"),
+            ("lib/native.so", b"\x7FELF\x02\x01\x01\x00"),
+            (
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\nBuilt-By: Marcus Vance <marcus.vance@acme-corp.io>\n",
+            ),
+            (
+                "META-INF/maven/com.example/app/pom.xml",
+                b"<project><developer><name>Elena Rostova</name><email>elena@acme-corp.io</email></developer></project>\n",
+            ),
+        ]);
+        std::fs::write(dir.path().join("clean.jar"), clean_jar).unwrap();
+        let (out, stdout) = run(dir.path(), &["--fail-on-skipped", "scan", "fs", "."]);
+        assert_eq!(out.status.code(), Some(0), "{stdout}");
+
+        // 2. .whl with a real PAN in config.json and a PAN in .dist-info/METADATA:
+        //    both PANs must be caught, while bytecode .pyc is silently skipped.
+        let dirty_whl = zip_of(&[
+            ("pkg/mod.pyc", b"\x61\x0d\x0d\x0a\x00\x00\x00\x00"),
+            (
+                "pkg/config.json",
+                format!("{{\"card\":\"{PAN}\"}}\n").as_bytes(),
+            ),
+            (
+                "dirty-1.0.dist-info/METADATA",
+                format!("Author: Marcus Vance <marcus.vance@acme-corp.io>\nCard: {PAN}\n")
+                    .as_bytes(),
+            ),
+        ]);
+        std::fs::write(dir.path().join("dirty.whl"), dirty_whl).unwrap();
+        let (out, stdout) = run(
+            dir.path(),
+            &["--format", "json", "--fail-on-skipped", "scan", "fs", "."],
+        );
+        assert_eq!(out.status.code(), Some(1), "{stdout}");
+        let report: Value = serde_json::from_str(&stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        assert!(
+            findings.iter().any(|f| {
+                f["rule_id"] == "pci.pan"
+                    && f["location"]["path"]
+                        .as_str()
+                        .is_some_and(|p| p.ends_with("dirty.whl!/pkg/config.json"))
+            }),
+            "{findings:?}"
+        );
+        assert!(
+            findings.iter().any(|f| {
+                f["rule_id"] == "pci.pan"
+                    && f["location"]["path"]
+                        .as_str()
+                        .is_some_and(|p| p.ends_with("dirty.whl!/dirty-1.0.dist-info/METADATA"))
+            }),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn jmod_code_package_detects_pan_in_text_resource_and_skips_bytecode() {
+        let dir = tempdir().unwrap();
+
+        let mut clean_jmod = b"JM\x01\x00".to_vec();
+        clean_jmod.extend_from_slice(&zip_of(&[
+            (
+                "classes/module-info.class",
+                b"\xCA\xFE\xBA\xBE\x00\x00\x00\x3D",
+            ),
+            ("lib/libnative.so", b"\x7FELF\x02\x01\x01\x00"),
+            ("conf/logging.properties", b"level=INFO\n"),
+        ]));
+        std::fs::write(dir.path().join("clean.jmod"), clean_jmod).unwrap();
+        let (out, stdout) = run(dir.path(), &["--fail-on-skipped", "scan", "fs", "."]);
+        assert_eq!(out.status.code(), Some(0), "{stdout}");
+
+        let mut dirty_jmod = b"JM\x01\x00".to_vec();
+        dirty_jmod.extend_from_slice(&zip_of(&[
+            (
+                "classes/module-info.class",
+                b"\xCA\xFE\xBA\xBE\x00\x00\x00\x3D",
+            ),
+            (
+                "conf/application.properties",
+                format!("card={PAN}\n").as_bytes(),
+            ),
+        ]));
+        std::fs::write(dir.path().join("dirty.jmod"), dirty_jmod).unwrap();
+        let (out, stdout) = run(
+            dir.path(),
+            &["--format", "json", "--fail-on-skipped", "scan", "fs", "."],
+        );
+        assert_eq!(out.status.code(), Some(1), "{stdout}");
+        let report: Value = serde_json::from_str(&stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        assert!(
+            findings.iter().any(|f| {
+                f["rule_id"] == "pci.pan"
+                    && f["location"]["path"]
+                        .as_str()
+                        .is_some_and(|p| p.ends_with("dirty.jmod!/conf/application.properties"))
+            }),
+            "{findings:?}"
+        );
     }
 }
 
@@ -7882,6 +8011,464 @@ fn baseline_without_the_variable_keeps_a_generated_key_outside_the_repo() {
     );
     assert_eq!(short.status.code(), Some(2), "{short:?}");
     assert!(!repo.path().join("new.json").exists());
+}
+
+mod redact_cli {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    use tempfile::tempdir;
+
+    use super::veripii_cmd;
+
+    const PAN: &str = "4532015112830366";
+    const EMAIL: &str = "alice.smith@acme-corp.io";
+
+    fn run_with_stdin(args: &[&str], stdin_bytes: &[u8]) -> std::process::Output {
+        let mut child = veripii_cmd()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(stdin_bytes)
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    #[test]
+    fn redact_stdin_pipe_and_dash_to_stdout() {
+        let input = format!("pay {PAN} and mail {EMAIL}\n");
+        let out = run_with_stdin(&["redact"], input.as_bytes());
+        assert_eq!(out.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stdout,
+            "pay [veripii:pci.pan] and mail [veripii:contact.email]\n"
+        );
+        assert!(!stdout.contains(PAN) && !stdout.contains(EMAIL));
+        assert!(!stderr.contains(PAN) && !stderr.contains(EMAIL));
+        assert!(stderr.contains("Redacted 2 finding(s)"), "{stderr}");
+
+        let quiet_out = run_with_stdin(&["--quiet", "redact", "-"], input.as_bytes());
+        assert_eq!(quiet_out.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&quiet_out.stdout),
+            "pay [veripii:pci.pan] and mail [veripii:contact.email]\n"
+        );
+        assert!(quiet_out.stderr.is_empty());
+    }
+
+    #[test]
+    fn redact_file_to_stdout_and_output_file() {
+        let dir = tempdir().unwrap();
+        let input_path = dir.path().join("input.txt");
+        let original = format!("card={PAN}\n");
+        std::fs::write(&input_path, &original).unwrap();
+
+        let stdout_run = veripii_cmd()
+            .args(["redact", input_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(stdout_run.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&stdout_run.stdout),
+            "card=[veripii:pci.pan]\n"
+        );
+        assert_eq!(std::fs::read_to_string(&input_path).unwrap(), original);
+
+        let out_path = dir.path().join("nested/out.txt");
+        let file_run = veripii_cmd()
+            .args([
+                "redact",
+                input_path.to_str().unwrap(),
+                "-o",
+                out_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(file_run.status.code(), Some(0));
+        assert!(file_run.stdout.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&out_path).unwrap(),
+            "card=[veripii:pci.pan]\n"
+        );
+        assert_eq!(std::fs::read_to_string(&input_path).unwrap(), original);
+    }
+
+    #[test]
+    fn redact_in_place_and_rejects_invalid_targets() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, format!("card={PAN}\n")).unwrap();
+
+        let ok = veripii_cmd()
+            .args(["redact", "--in-place", target.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(ok.status.code(), Some(0));
+        assert!(ok.stdout.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "card=[veripii:pci.pan]\n"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        let dash = run_with_stdin(&["redact", "--in-place", "-"], b"hello");
+        assert_eq!(dash.status.code(), Some(2));
+
+        let missing_path = veripii_cmd()
+            .args(["redact", "--in-place"])
+            .output()
+            .unwrap();
+        assert_eq!(missing_path.status.code(), Some(2));
+
+        let sub = dir.path().join("subdir");
+        std::fs::create_dir(&sub).unwrap();
+        let dir_err = veripii_cmd()
+            .args(["redact", "--in-place", sub.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(dir_err.status.code(), Some(2));
+
+        #[cfg(unix)]
+        {
+            let real = dir.path().join("real.txt");
+            std::fs::write(&real, format!("card={PAN}\n")).unwrap();
+            let sym = dir.path().join("sym.txt");
+            std::os::unix::fs::symlink(&real, &sym).unwrap();
+
+            let sym_in_place = veripii_cmd()
+                .args(["redact", "--in-place", sym.to_str().unwrap()])
+                .output()
+                .unwrap();
+            assert_eq!(sym_in_place.status.code(), Some(2));
+            assert_eq!(
+                std::fs::read_to_string(&real).unwrap(),
+                format!("card={PAN}\n")
+            );
+
+            let sym_out = veripii_cmd()
+                .args([
+                    "redact",
+                    target.to_str().unwrap(),
+                    "-o",
+                    sym.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(sym_out.status.code(), Some(2));
+            assert_eq!(
+                std::fs::read_to_string(&real).unwrap(),
+                format!("card={PAN}\n")
+            );
+        }
+    }
+
+    #[test]
+    fn redact_placeholder_block_only_and_rule_filters() {
+        let input = format!("card={PAN}\nemail={EMAIL}\n");
+
+        let custom = run_with_stdin(&["redact", "--placeholder", "[REDACTED]"], input.as_bytes());
+        assert_eq!(custom.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&custom.stdout),
+            "card=[REDACTED]\nemail=[REDACTED]\n"
+        );
+
+        let block_only = run_with_stdin(&["redact", "--block-only"], input.as_bytes());
+        assert_eq!(block_only.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&block_only.stdout),
+            format!("card=[veripii:pci.pan]\nemail={EMAIL}\n")
+        );
+        assert!(
+            String::from_utf8_lossy(&block_only.stderr).contains("Redacted 1 finding(s)"),
+            "{}",
+            String::from_utf8_lossy(&block_only.stderr)
+        );
+
+        let only_email = run_with_stdin(&["--only", "email", "redact"], input.as_bytes());
+        assert_eq!(only_email.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&only_email.stdout),
+            format!("card={PAN}\nemail=[veripii:contact.email]\n")
+        );
+
+        let exclude_email = run_with_stdin(&["--exclude", "email", "redact"], input.as_bytes());
+        assert_eq!(exclude_email.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&exclude_email.stdout),
+            format!("card=[veripii:pci.pan]\nemail={EMAIL}\n")
+        );
+    }
+
+    #[test]
+    fn redact_rejects_binary_and_non_utf8_input() {
+        let non_utf8 = run_with_stdin(&["redact"], b"\xff\xfe\x00\x01");
+        assert_eq!(non_utf8.status.code(), Some(2));
+        assert!(non_utf8.stdout.is_empty());
+
+        let nul_bytes = run_with_stdin(&["redact"], b"hello\x00world");
+        assert_eq!(nul_bytes.status.code(), Some(2));
+        assert!(nul_bytes.stdout.is_empty());
+
+        let dir = tempdir().unwrap();
+        let bin_file = dir.path().join("bin.dat");
+        std::fs::write(&bin_file, b"\x80\x81\x82\xff").unwrap();
+        let file_err = veripii_cmd()
+            .args(["redact", bin_file.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(file_err.status.code(), Some(2));
+        assert!(file_err.stdout.is_empty());
+    }
+
+    #[test]
+    fn redact_text_containers_preserves_structure_without_collapsing() {
+        let dir = tempdir().unwrap();
+        let eml_path = dir.path().join("message.eml");
+        let eml_content = format!(
+            "From: sender@example.com\nTo: {EMAIL}\nSubject: Test\n\nBody with card {PAN}\n"
+        );
+        std::fs::write(&eml_path, &eml_content).unwrap();
+
+        let out = veripii_cmd()
+            .args(["redact", eml_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains("[veripii: text hidden"), "{stdout}");
+        assert!(stdout.contains("Subject: Test"), "{stdout}");
+        assert!(stdout.contains("To: [veripii:contact.email]"), "{stdout}");
+        assert!(
+            stdout.contains("Body with card [veripii:pci.pan]"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains(PAN) && !stdout.contains(EMAIL));
+    }
+
+    #[test]
+    fn redact_clean_body_in_pii_named_file_stays_intact() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join(format!("{PAN}.txt"));
+        let clean_body = "just some clean text\nsecond line\n";
+        std::fs::write(&file_path, clean_body).unwrap();
+
+        let out = veripii_cmd()
+            .args(["redact", file_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), clean_body);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Redacted 0 finding(s)"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn redact_decode_base64_flag_redacts_encoded_pii() {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(format!("card={PAN}"));
+        let input = format!("payload={encoded}\n");
+
+        let out = run_with_stdin(&["--decode-base64", "redact"], input.as_bytes());
+        assert_eq!(out.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains(&encoded), "{stdout}");
+        assert!(stdout.contains("[veripii:"), "{stdout}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redact_preserves_permissions_and_restricts_new_output() {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+
+        let in_place = dir.path().join("in_place.txt");
+        std::fs::write(&in_place, format!("card={PAN}\n")).unwrap();
+        std::fs::set_permissions(&in_place, Permissions::from_mode(0o640)).unwrap();
+        let res = veripii_cmd()
+            .args(["redact", "--in-place", in_place.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(res.status.code(), Some(0));
+        assert_eq!(
+            std::fs::metadata(&in_place).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        let existing_out = dir.path().join("existing_out.txt");
+        std::fs::write(&existing_out, "stale").unwrap();
+        std::fs::set_permissions(&existing_out, Permissions::from_mode(0o640)).unwrap();
+        let res = veripii_cmd()
+            .args([
+                "redact",
+                in_place.to_str().unwrap(),
+                "-o",
+                existing_out.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(res.status.code(), Some(0));
+        assert_eq!(
+            std::fs::metadata(&existing_out)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+
+        let new_out = dir.path().join("new_out.txt");
+        let res = veripii_cmd()
+            .args([
+                "redact",
+                in_place.to_str().unwrap(),
+                "-o",
+                new_out.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(res.status.code(), Some(0));
+        assert_eq!(
+            std::fs::metadata(&new_out).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn config_init_generates_valid_config_and_respects_force_and_stdout() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\n",
+    )
+    .unwrap();
+
+    // --stdout prints generated config without writing a file
+    let stdout_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["config", "init", "--stdout"])
+        .output()
+        .unwrap();
+    assert_eq!(stdout_out.status.code(), Some(0), "{stdout_out:?}");
+    let stdout_str = String::from_utf8_lossy(&stdout_out.stdout);
+    assert!(stdout_str.contains("[scan]"), "{stdout_str}");
+    assert!(stdout_str.contains("\"target/**\""), "{stdout_str}");
+    assert!(!dir.path().join("veripii.toml").exists());
+
+    // --stdout conflicts with --output and --force
+    let conflict = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["config", "init", "--stdout", "--force"])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2), "{conflict:?}");
+
+    // Default `config init` writes veripii.toml and passes `config check`
+    let init_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["config", "init"])
+        .output()
+        .unwrap();
+    assert_eq!(init_out.status.code(), Some(0), "{init_out:?}");
+    assert!(dir.path().join("veripii.toml").is_file());
+
+    let check_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["config", "check"])
+        .output()
+        .unwrap();
+    assert_eq!(check_out.status.code(), Some(0), "{check_out:?}");
+
+    // Refuses overwrite without --force (exit 2)
+    let refuse_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["config", "init"])
+        .output()
+        .unwrap();
+    assert_eq!(refuse_out.status.code(), Some(2), "{refuse_out:?}");
+
+    // Overwrites with --force
+    let force_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["config", "init", "--force"])
+        .output()
+        .unwrap();
+    assert_eq!(force_out.status.code(), Some(0), "{force_out:?}");
+}
+
+#[test]
+fn doctor_reports_human_and_json_and_exits_2_on_invalid_config() {
+    let dir = tempdir().unwrap();
+
+    // Healthy in empty dir without veripii.toml
+    let human = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["doctor"])
+        .output()
+        .unwrap();
+    assert_eq!(human.status.code(), Some(0), "{human:?}");
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(human_stdout.contains("veripii doctor"), "{human_stdout}");
+    assert!(human_stdout.contains("status: healthy"), "{human_stdout}");
+
+    // --json output
+    let json_out = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(json_out.status.code(), Some(0), "{json_out:?}");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("doctor --json must emit valid JSON");
+    assert_eq!(parsed["healthy"], true);
+    assert_eq!(parsed["config"]["status"], "not_found");
+    assert!(parsed["version"].is_string());
+    assert!(parsed["ocr"]["backend"].is_string());
+
+    // Invalid veripii.toml -> exit 2 and healthy == false
+    std::fs::write(dir.path().join("veripii.toml"), "[scan\ninvalid").unwrap();
+    let bad_human = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["doctor"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_human.status.code(), Some(2), "{bad_human:?}");
+    let bad_human_stdout = String::from_utf8_lossy(&bad_human.stdout);
+    assert!(
+        bad_human_stdout.contains("status: unhealthy"),
+        "{bad_human_stdout}"
+    );
+
+    let bad_json = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_json.status.code(), Some(2), "{bad_json:?}");
+    let bad_parsed: serde_json::Value =
+        serde_json::from_slice(&bad_json.stdout).expect("doctor --json must emit valid JSON");
+    assert_eq!(bad_parsed["healthy"], false);
+    assert_eq!(bad_parsed["config"]["status"], "invalid");
 }
 
 #[cfg(feature = "net")]

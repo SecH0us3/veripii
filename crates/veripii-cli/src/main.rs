@@ -5,9 +5,12 @@ mod baseline_key;
 mod cli;
 mod codex_cursor_hook;
 mod commands;
+mod doctor;
+mod fs_atomic;
 mod mcp;
 mod mcp_install;
 mod push_hook;
+mod redact;
 mod reports;
 mod scanner;
 mod source;
@@ -115,11 +118,15 @@ fn run(cli: Cli) -> i32 {
         }
         return code;
     }
-    if let Some(Commands::Config {
-        action: ConfigAction::Check,
-    }) = cli.command
-    {
-        let code = run_config_check(cli.global.config.as_deref());
+    if let Some(Commands::Config { action }) = &cli.command {
+        let code = match action {
+            ConfigAction::Init {
+                output,
+                force,
+                stdout,
+            } => run_config_init(output.as_deref(), *force, *stdout),
+            ConfigAction::Check => run_config_check(cli.global.config.as_deref()),
+        };
         if code == 2 {
             cleanup_reports_on_early_exit2(&cli.global.reports);
         }
@@ -137,11 +144,46 @@ fn run(cli: Cli) -> i32 {
         clap_complete::generate(shell, &mut cmd, "veripii", &mut std::io::stdout());
         return 0;
     }
+    if let Some(Commands::Doctor { json }) = cli.command {
+        let code = doctor::run(cli.global.config.as_deref(), json);
+        if code == 2 {
+            cleanup_reports_on_early_exit2(&cli.global.reports);
+        }
+        return code;
+    }
 
-    let overrides = scanner::ScannerOverrides {
+    let mut overrides = scanner::ScannerOverrides {
         no_ocr: cli.global.no_ocr,
         no_scan_filenames: cli.global.no_scan_filenames,
+        no_extract_containers: false,
+        decode_base64: cli.global.decode_base64,
+        only: cli.global.only.clone(),
+        exclude: cli.global.exclude.clone(),
+        no_path_ignores: cli.global.no_path_ignores,
+        name_email_line: cli.global.name_email_line.map(Into::into),
     };
+
+    if let Some(Commands::Redact {
+        path,
+        output,
+        in_place,
+        placeholder,
+        block_only,
+    }) = &cli.command
+    {
+        overrides.no_extract_containers = true;
+        overrides.no_scan_filenames = true;
+        return redact::run(
+            path.as_deref(),
+            output.as_deref(),
+            *in_place,
+            placeholder.as_deref(),
+            *block_only,
+            cli.global.quiet,
+            cli.global.config.as_deref(),
+            overrides,
+        );
+    }
 
     if let Some(Commands::Mcp { action, root }) = &cli.command {
         return match action {

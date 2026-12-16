@@ -15,7 +15,7 @@ flowchart TD
     BIG -->|"yes"| ART["binary.* finding for the file itself,<br/>when the format is a risky one"]
     ART --> FORMAT{"Format"}
 
-    FORMAT -->|"Zip, SevenZ, Rar, Gzip,<br/>Zstd, Xz, Bzip2, Tar"| ARCH["Archive entries<br/>ZIP, 7z, RAR, TAR, compressed,<br/>hidden ZIP data too"]
+    FORMAT -->|"Zip, CodePackage, SevenZ, Rar,<br/>Gzip, Zstd, Xz, Bzip2, Tar"| ARCH["Archive entries<br/>ZIP, code packages, 7z, RAR,<br/>TAR, compressed, hidden ZIP data too"]
     FORMAT -->|"Email, Mailbox, OutlookMessage"| MAIL["E-mail<br/>subject and body,<br/>attachments as entries"]
     FORMAT -->|"Zip holding OOXML<br/>or OpenDocument"| DOC["Office documents<br/>text, comments, properties,<br/>deleted and hidden text"]
     FORMAT -->|"Notebook, Har, TfState,<br/>Pcap, DsStore"| NB["Notebook / HAR / debug<br/>cell outputs, HTTP/gzip,<br/>PCAP, .DS_Store, tfstate"]
@@ -64,7 +64,7 @@ PostgreSQL custom-format dumps (`PgDump`, `container/pg_dump.rs`) unpack `BLK_DA
 
 JPEG, PNG, WebP, TIFF, GIF, HEIC/HEIF, and AVIF images (`Image`, `container/image_meta.rs`) are scanned for EXIF, IPTC (`APP13` and TIFF tag), XMP, GIF extensions, ISO BMFF `iinf`/`iloc` items, and PNG text chunks (`COM`, `tEXt`, `zTXt`, `iTXt`, `eXIf`). When offline OCR is enabled (default; disable with `--no-ocr` or `scan.ocr = false`), `container/ocr.rs` also runs `tesseract` or the macOS Apple Vision helper via stdin/stdout without writing image bytes to disk. MP4, MOV, M4V, and M4A containers (`Video`, `container/video_meta.rs`) are scanned for `moov/udta`, QuickTime `keys`/`ilst`, ISO 6709 GPS coordinates, and XMP `uuid` boxes without reading `mdat` media frames. DuckDB files (`DUCK` magic or `.duckdb`) are flagged as `OtherDatabase` (`unsupported`).
 
-A parser panic inside one file is caught (`catch_unwind`) and reported as `parser_panic`; the scan goes on. Code packages (`.jar`, `.whl`, `.apk` and similar) are not opened.
+A parser panic inside one file is caught (`catch_unwind`) and reported as `parser_panic`; the scan goes on. Code packages (`CodePackage`: `.jar`, `.war`, `.ear`, `.aar`, `.apk`, `.aab`, `.ipa`, `.whl`, `.egg`, `.nupkg`, `.vsix`, `.xpi`, `.jmod`) are opened as ZIP archives, silently skipping compiled bytecode, native binaries and font assets (`.class`, `.dex`, `.so`, `.dylib`, `.dll`, `.pyc`, `.pyo`, `.o`, `.a`, `.wasm`, `.ttf`, `.otf`, `.woff`, `.woff2`) instead of emitting `Skipped("binary")` while still scanning configs, scripts and nested containers.
 
 ## Limits
 
@@ -109,7 +109,7 @@ flowchart TD
 - A file over 10 MB is `limit_size`; a binary file is `binary` after reading its first 8 KB. Symbolic links, devices and whiteout markers are not read. At most 1,000,000 files per image (`limit_entries`).
 - Layers of `--base-image` are neither checked nor read, so they may be missing from the image folder.
 - Archives and databases inside an image are opened, but the `binary.*` rules, which flag such files in a repository, do not apply.
-- Names and email addresses in the folders of installed software (`share/doc`, `share/licenses`, `share/man`, `usr/include`, `lib/gcc`, package databases of apk, dpkg, rpm and pacman, Python `.dist-info`) are not reported. The rule applies to any path inside an archive or image (`builtin_system_file`); cards, documents and secrets are still found there.
+- Names and email addresses in the folders of installed software (`share/doc`, `share/licenses`, `share/man`, `usr/include`, `lib/gcc`, package databases of apk, dpkg, rpm and pacman, Python `.dist-info` and `.egg-info`) and code-package manifest metadata (`META-INF/MANIFEST.MF`, `META-INF/*.SF`, `META-INF/*.RSA`, `META-INF/*.DSA`, `META-INF/*.EC`, `META-INF/maven/**`, `*.nuspec`) are not reported. The rule applies to any path inside an archive or image (`builtin_system_file`); cards, documents and secrets are still found there.
 
 ## Images from a registry
 

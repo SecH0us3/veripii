@@ -93,6 +93,41 @@ const MAX_OCR_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PROBE_OUTPUT_BYTES: u64 = 64 * 1024;
 
+/// Availability of local offline OCR backends without running OCR on any file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OcrBackendStatus {
+    /// `tesseract` CLI is available (with detected language pack(s), e.g. `eng` or `eng+rus`).
+    Tesseract { langs: Option<String> },
+    /// macOS Apple Vision framework is available (cached helper or `swiftc` ready).
+    AppleVision,
+    /// No local OCR backend is available.
+    None,
+}
+
+/// Probes local offline OCR backend availability without running OCR or compiling helpers.
+pub fn ocr_backend_status() -> OcrBackendStatus {
+    if let Some(bin) = std::env::var_os("VERIPII_TESSERACT_BIN") {
+        if bin.is_empty() {
+            return OcrBackendStatus::None;
+        }
+        return match probe_tesseract_cached(&bin) {
+            Some(langs) => OcrBackendStatus::Tesseract { langs },
+            None => OcrBackendStatus::None,
+        };
+    }
+
+    if let Some(langs) = probe_tesseract_cached(OsStr::new("tesseract")) {
+        return OcrBackendStatus::Tesseract { langs };
+    }
+
+    #[cfg(target_os = "macos")]
+    if apple_vision_available_readonly() {
+        return OcrBackendStatus::AppleVision;
+    }
+
+    OcrBackendStatus::None
+}
+
 pub(crate) enum OcrOutcome {
     Text(Zeroizing<Vec<u8>>),
     Empty,
@@ -241,21 +276,57 @@ if let results = request.results {
 "#;
 
 #[cfg(target_os = "macos")]
-fn ensure_apple_vision_helper() -> Option<PathBuf> {
+fn apple_vision_paths() -> (PathBuf, PathBuf) {
     use sha2::{Digest, Sha256};
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
     let hash = hex::encode(&Sha256::digest(VISION_SWIFT_SRC.as_bytes())[..8]);
     let dir = std::env::temp_dir().join(format!("veripii-ocr-{hash}"));
     let cached_bin = dir.join("vision-ocr");
-    if let Ok(dir_meta) = std::fs::symlink_metadata(&dir)
-        && dir_meta.is_dir()
-        && (dir_meta.permissions().mode() & 0o077) == 0
-        && let Ok(meta) = std::fs::symlink_metadata(&cached_bin)
-        && meta.is_file()
+    (dir, cached_bin)
+}
+
+#[cfg(target_os = "macos")]
+fn cached_apple_vision_helper() -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, cached_bin) = apple_vision_paths();
+    let dir_meta = std::fs::symlink_metadata(&dir).ok()?;
+    if !dir_meta.is_dir() || (dir_meta.permissions().mode() & 0o077) != 0 {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(&cached_bin).ok()?;
+    if meta.is_file()
         && (meta.permissions().mode() & 0o100) != 0
         && (meta.permissions().mode() & 0o077) == 0
     {
+        Some(cached_bin)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn swiftc_available() -> bool {
+    let mut cmd = Command::new("swiftc");
+    cmd.arg("--version");
+    run_probe_cmd(cmd, PROBE_TIMEOUT).is_some_and(|(ok, _)| ok)
+}
+
+#[cfg(target_os = "macos")]
+fn apple_vision_available_readonly() -> bool {
+    if APPLE_VISION_FALLBACK.get().is_some_and(Option::is_some)
+        || cached_apple_vision_helper().is_some()
+    {
+        return true;
+    }
+    OCR_ALLOW_JIT_COMPILE.load(Ordering::Relaxed) && swiftc_available()
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_apple_vision_helper() -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+    if let Some(cached_bin) = cached_apple_vision_helper() {
         return Some(cached_bin);
     }
 
@@ -263,16 +334,11 @@ fn ensure_apple_vision_helper() -> Option<PathBuf> {
         return None;
     }
 
-    let swiftc_ok = Command::new("swiftc")
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if !swiftc_ok {
+    if !swiftc_available() {
         return None;
     }
+
+    let (dir, cached_bin) = apple_vision_paths();
 
     let mut builder = std::fs::DirBuilder::new();
     builder.mode(0o700);
