@@ -596,11 +596,21 @@ awk '
   need_job && /^  [a-zA-Z0-9_-]+:/ { need_job = 0 }
   need_job && /needs:[ ]*\[validate-tag, build-binaries\]/ { needs_ok++ }
   need_job && /(always\(\)|continue-on-error:[ ]*true)/ { bad_cond = 1 }
+  /^  update-package-manifests:/ { pkg_job = 1; next }
+  pkg_job && /^  [a-zA-Z0-9_-]+:/ { pkg_job = 0 }
+  pkg_job && /createCommitOnBranch/ { pkg_commit_api = 1 }
+  pkg_job && /isValid/ { pkg_sig_check = 1 }
+  pkg_job && /git commit/ { pkg_bad_git = 1 }
+  pkg_job && /git push --force-with-lease/ { pkg_bad_force = 1 }
   END {
     if (!ff) { print "missing fail-fast: false in release.yml build-binaries" > "/dev/stderr"; exit 1 }
     if (shared < 2) { print "release.yml must use scripts/build-release-archive.sh for native and musl packaging" > "/dev/stderr"; exit 1 }
     if (needs_ok != 2) { print "release and docker jobs must both require build-binaries" > "/dev/stderr"; exit 1 }
     if (bad_cond) { print "release/docker must not bypass build-binaries failures" > "/dev/stderr"; exit 1 }
+    if (!pkg_commit_api) { print "release.yml update-package-manifests must use createCommitOnBranch" > "/dev/stderr"; exit 1 }
+    if (!pkg_sig_check) { print "release.yml update-package-manifests must verify signature.isValid" > "/dev/stderr"; exit 1 }
+    if (pkg_bad_git) { print "release.yml update-package-manifests must not use local git commit" > "/dev/stderr"; exit 1 }
+    if (pkg_bad_force) { print "release.yml update-package-manifests must not use git push --force-with-lease" > "/dev/stderr"; exit 1 }
   }
 ' "${RELEASE_WF}" || fail "release.yml invariant check failed"
 

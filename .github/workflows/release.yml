@@ -424,6 +424,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           VERSION_TAG: ${{ github.ref_name }}
           VERSION: ${{ needs.validate-tag.outputs.version }}
         run: |
@@ -433,12 +434,86 @@ jobs:
             exit 0
           fi
           BRANCH="chore/packaging-${VERSION}"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b "${BRANCH}"
-          git add Formula/veripii.rb bucket/veripii.json
-          git commit -m "chore(packaging): point Homebrew and Scoop at ${VERSION_TAG}"
-          git push --force-with-lease origin "HEAD:refs/heads/${BRANCH}"
+          HEADLINE="chore(packaging): point Homebrew and Scoop at ${VERSION_TAG}"
+          BASE_SHA="$(git rev-parse HEAD)"
+
+          REF_ERR_FILE="$(mktemp)"
+          set +e
+          REF_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${BRANCH}" 2>"${REF_ERR_FILE}")"
+          REF_RC=$?
+          set -e
+          REF_ERR="$(cat "${REF_ERR_FILE}")"
+          rm -f "${REF_ERR_FILE}"
+
+          if [ "${REF_RC}" -eq 0 ]; then
+            EXPECTED_HEAD_OID="$(printf '%s' "${REF_JSON}" | jq -r '.object.sha // empty')"
+            if [ -z "${EXPECTED_HEAD_OID}" ]; then
+              echo "Failed to resolve SHA for existing branch ${BRANCH}" >&2
+              exit 1
+            fi
+            git fetch --no-tags --depth=1 origin "${BRANCH}"
+            if git diff --quiet FETCH_HEAD -- Formula/veripii.rb bucket/veripii.json; then
+              NEED_COMMIT=false
+            else
+              NEED_COMMIT=true
+            fi
+          elif printf '%s' "${REF_ERR}" | grep -qF "HTTP 404"; then
+            gh api "repos/${GITHUB_REPOSITORY}/git/refs" \
+              --method POST \
+              -f "ref=refs/heads/${BRANCH}" \
+              -f "sha=${BASE_SHA}" >/dev/null
+            EXPECTED_HEAD_OID="${BASE_SHA}"
+            NEED_COMMIT=true
+          else
+            printf '%s\n' "${REF_ERR}" >&2
+            [ -n "${REF_JSON}" ] && printf '%s\n' "${REF_JSON}" >&2
+            exit "${REF_RC}"
+          fi
+
+          if [ "${NEED_COMMIT}" = "true" ]; then
+            FORMULA_B64="$(base64 -w 0 Formula/veripii.rb)"
+            SCOOP_B64="$(base64 -w 0 bucket/veripii.json)"
+            QUERY='mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid signature { isValid state } } } }'
+            RESPONSE="$(jq -n \
+              --arg query "${QUERY}" \
+              --arg repo "${GITHUB_REPOSITORY}" \
+              --arg branch "${BRANCH}" \
+              --arg expectedHeadOid "${EXPECTED_HEAD_OID}" \
+              --arg headline "${HEADLINE}" \
+              --arg formula "${FORMULA_B64}" \
+              --arg scoop "${SCOOP_B64}" \
+              '{
+                query: $query,
+                variables: {
+                  input: {
+                    branch: {
+                      repositoryNameWithOwner: $repo,
+                      branchName: $branch
+                    },
+                    expectedHeadOid: $expectedHeadOid,
+                    message: {
+                      headline: $headline
+                    },
+                    fileChanges: {
+                      additions: [
+                        { path: "Formula/veripii.rb", contents: $formula },
+                        { path: "bucket/veripii.json", contents: $scoop }
+                      ]
+                    }
+                  }
+                }
+              }' | gh api graphql --input -)"
+            COMMIT_OID="$(printf '%s' "${RESPONSE}" | jq -r '.data.createCommitOnBranch.commit.oid // empty')"
+            SIG_VALID="$(printf '%s' "${RESPONSE}" | jq -r '.data.createCommitOnBranch.commit.signature.isValid // false')"
+            SIG_STATE="$(printf '%s' "${RESPONSE}" | jq -r '.data.createCommitOnBranch.commit.signature.state // "UNKNOWN"')"
+            if [ -z "${COMMIT_OID}" ] || [ "${SIG_VALID}" != "true" ]; then
+              echo "createCommitOnBranch failed or produced an unsigned commit (oid=${COMMIT_OID:-<empty>}, isValid=${SIG_VALID}, state=${SIG_STATE})" >&2
+              printf '%s\n' "${RESPONSE}" >&2
+              exit 1
+            fi
+            echo "Created signed commit ${COMMIT_OID} on ${BRANCH} (signature state: ${SIG_STATE})."
+          fi
+
           EXISTING="$(gh pr list --base main --head "${BRANCH}" --state open --json number --jq 'length')"
           if [ "${EXISTING}" = "0" ]; then
             gh pr create \
