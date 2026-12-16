@@ -1139,6 +1139,8 @@ impl<'a> Device<'a> for TextDevice {
         opacity: f32,
         mask: Option<SoftMask<'a>>,
         blend: BlendMode,
+        _isolated: bool,
+        _knockout: bool,
     ) {
         let clear = opacity < 1.0 || mask.is_some() || !matches!(blend, BlendMode::Normal);
         self.see_through += usize::from(clear);
