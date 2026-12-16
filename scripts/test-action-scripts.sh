@@ -1680,4 +1680,128 @@ VERIPII_BIN="${COMPACT_BIN}" \
 [ -z "$(awk -F= '$1=="report_path"{print $2}' "${GH_NL}")" ] || fail "multiline INPUT_SARIF_FILE must leave report_path empty"
 pass "scan wrapper: compact JSON count and multiline report path rejection"
 
+# --- release.yml update-package-manifests behavioral tests ---
+PKG_PR_SCRIPT="${WORK}/open-packaging-pr.sh"
+awk '
+  /^      - name: Open packaging pull request$/ { in_step = 1; next }
+  in_step && /^        run: \|$/ { in_run = 1; next }
+  in_run && /^      - name:/ { exit }
+  in_run && /^  [a-zA-Z0-9_-]+:/ { exit }
+  in_run {
+    sub(/^          /, "")
+    print
+  }
+' "${RELEASE_WF}" > "${PKG_PR_SCRIPT}"
+[ -s "${PKG_PR_SCRIPT}" ] || fail "failed to extract Open packaging pull request script from release.yml"
+
+PKG_MOCK_BIN="${WORK}/pkg-mock-bin"
+mkdir -p "${PKG_MOCK_BIN}"
+cat > "${PKG_MOCK_BIN}/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-} ${2:-}" in
+  "api repos/"*"/git/ref/heads/"*)
+    printf '{"object":{"sha":"%s"}}\n' "${MOCK_EXPECTED_OID}"
+    ;;
+  "api graphql")
+    cat >/dev/null
+    printf '{"data":{"repository":{"ref":{"target":{"oid":"%s","signature":{"isValid":%s,"state":"%s"}}}}}}\n' \
+      "${MOCK_ACTUAL_OID}" "${MOCK_SIG_VALID}" "${MOCK_SIG_STATE}"
+    ;;
+  "pr list")
+    printf '1\n'
+    ;;
+  *)
+    echo "unexpected gh invocation: $*" >&2
+    exit 99
+    ;;
+esac
+EOF
+chmod +x "${PKG_MOCK_BIN}/gh"
+
+PKG_REMOTE="${WORK}/pkg-remote.git"
+PKG_LOCAL="${WORK}/pkg-local"
+git init --bare -q "${PKG_REMOTE}"
+git clone -q "${PKG_REMOTE}" "${PKG_LOCAL}"
+(
+  cd "${PKG_LOCAL}"
+  git config user.name "Test"
+  git config user.email "test@example.com"
+  mkdir -p Formula bucket
+  printf 'v0.1.0\n' > Formula/veripii.rb
+  printf '{"version":"0.1.0"}\n' > bucket/veripii.json
+  printf 'readme\n' > README.md
+  git add Formula/veripii.rb bucket/veripii.json README.md
+  git commit -q -m "init"
+  git branch -M main
+  git push -q -u origin main
+
+  git checkout -q -b chore/packaging-0.2.0
+  printf 'v0.2.0\n' > Formula/veripii.rb
+  printf '{"version":"0.2.0"}\n' > bucket/veripii.json
+  git add Formula/veripii.rb bucket/veripii.json
+  git commit -q -m "chore(packaging): point Homebrew and Scoop at v0.2.0"
+  git push -q -u origin chore/packaging-0.2.0
+
+  git checkout -q main
+  printf 'v0.2.0\n' > Formula/veripii.rb
+  printf '{"version":"0.2.0"}\n' > bucket/veripii.json
+)
+
+BRANCH_SHA="$(git -C "${PKG_REMOTE}" rev-parse refs/heads/chore/packaging-0.2.0)"
+
+run_pkg_pr() {
+  (
+    cd "${PKG_LOCAL}"
+    env PATH="${PKG_MOCK_BIN}:${PATH}" \
+      GH_TOKEN="mock-token" \
+      GITHUB_REPOSITORY="SecH0us3/veripii" \
+      VERSION_TAG="v0.2.0" \
+      VERSION="0.2.0" \
+      MOCK_EXPECTED_OID="$1" \
+      MOCK_ACTUAL_OID="$2" \
+      MOCK_SIG_VALID="$3" \
+      MOCK_SIG_STATE="$4" \
+      bash "${PKG_PR_SCRIPT}"
+  )
+}
+
+run_pkg_pr "${BRANCH_SHA}" "${BRANCH_SHA}" "true" "VALID" >/dev/null 2>&1 \
+  || fail "update-package-manifests: NEED_COMMIT=false with valid signature must succeed"
+pass "update-package-manifests: NEED_COMMIT=false verifies valid signature and exits 0"
+
+set +e
+run_pkg_pr "${BRANCH_SHA}" "${BRANCH_SHA}" "false" "UNSIGNED" >/dev/null 2>&1
+rc=$?
+set -e
+[ "${rc}" -ne 0 ] || fail "update-package-manifests: NEED_COMMIT=false with isValid=false must fail"
+pass "update-package-manifests: NEED_COMMIT=false rejects unsigned branch HEAD"
+
+set +e
+run_pkg_pr "0000000000000000000000000000000000000000" "${BRANCH_SHA}" "true" "VALID" >/dev/null 2>&1
+rc=$?
+set -e
+[ "${rc}" -ne 0 ] || fail "update-package-manifests: FETCH_HEAD != EXPECTED_HEAD_OID must fail"
+pass "update-package-manifests: rejects FETCH_HEAD mismatch against EXPECTED_HEAD_OID"
+
+(
+  cd "${PKG_LOCAL}"
+  git checkout -q -- Formula/veripii.rb bucket/veripii.json
+  git checkout -q chore/packaging-0.2.0
+  printf 'tampered\n' >> README.md
+  git add README.md
+  git commit -q -m "unexpected change"
+  git push -q origin chore/packaging-0.2.0
+  git checkout -q main
+  printf 'v0.2.0\n' > Formula/veripii.rb
+  printf '{"version":"0.2.0"}\n' > bucket/veripii.json
+)
+TAMPERED_SHA="$(git -C "${PKG_REMOTE}" rev-parse refs/heads/chore/packaging-0.2.0)"
+set +e
+run_pkg_pr "${TAMPERED_SHA}" "${TAMPERED_SHA}" "true" "VALID" >/dev/null 2>&1
+rc=$?
+set -e
+[ "${rc}" -ne 0 ] || fail "update-package-manifests: unrelated diff on existing branch must fail"
+pass "update-package-manifests: rejects existing branch with unrelated diff to main"
+
 echo "All ${PASS} action script tests passed."
