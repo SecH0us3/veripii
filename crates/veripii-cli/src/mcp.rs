@@ -14,6 +14,7 @@ use veripii_core::Verdict;
 
 use crate::agent_hook::{MAX_FILE_BYTES, OPENED_EXTENSIONS, OPENED_MAGIC, UNOPENED_EXTENSIONS};
 use crate::mcp_install::plain;
+use crate::redact::redact;
 use crate::scanner::{Hit, Scan, Scanner, ScannerOverrides};
 
 /// Protocol versions this server speaks, the newest first.
@@ -625,137 +626,8 @@ fn unchecked(shown: &Path, reason: &str) -> Value {
     })
 }
 
-const HIDDEN_TEXT: &str = "[veripii: text hidden, it could not be checked]";
-
-/// `text` with every finding replaced. Matches are replaced where they are;
-/// what a second scan still finds is hidden by line, and if that is not
-/// enough, the whole text is hidden.
-fn redact(scanner: &Scanner, text: &str, name: &Path, scan: &Scan) -> String {
-    if !scan.skipped.is_empty() {
-        return HIDDEN_TEXT.to_string();
-    }
-    if scan.hits.is_empty() {
-        return text.to_string();
-    }
-    let hidden_all = || format!("[veripii: text hidden, {}]", rules_of(&scan.hits));
-    if scan.hits.iter().any(|h| h.place.is_some()) {
-        return hidden_all();
-    }
-    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
-    let mut spans: Vec<Vec<(usize, usize, &str)>> = vec![Vec::new(); lines.len()];
-    for hit in &scan.hits {
-        if let (Some(line), Some(column)) = (hit.line, hit.column)
-            && let Some(slot) = (line as usize)
-                .checked_sub(1)
-                .and_then(|i| spans.get_mut(i))
-            && let Some(start) = (column as usize).checked_sub(1)
-            && hit.length > 0
-        {
-            slot.push((start, start + hit.length, &hit.rule_id));
-        }
-    }
-    for (line, spans) in lines.iter_mut().zip(spans) {
-        if !spans.is_empty() {
-            *line =
-                replace_spans(line, spans).unwrap_or_else(|| "[veripii: line hidden]".to_string());
-        }
-    }
-    let mut cleaned = lines.join("\n");
-    for _ in 0..2 {
-        let Ok(again) = scanner.scan(cleaned.as_bytes(), name) else {
-            return hidden_all();
-        };
-        if again.hits.is_empty() && again.skipped.is_empty() {
-            return cleaned;
-        }
-        // Rules over several lines or a whole table: hide the lines.
-        let mut lines: Vec<String> = cleaned.split('\n').map(str::to_string).collect();
-        for hit in &again.hits {
-            match hit
-                .line
-                .and_then(|n| lines.get_mut((n as usize).checked_sub(1)?))
-            {
-                Some(slot) => *slot = format!("[veripii: line hidden, {}]", hit.rule_id),
-                None => return hidden_all(),
-            }
-        }
-        cleaned = lines.join("\n");
-    }
-    hidden_all()
-}
-
-/// `line` with each byte range `start..end` replaced by a marker for its
-/// rule; overlapping ranges become one marker. `None` when a range is not on
-/// character boundaries of the line.
-fn replace_spans(line: &str, mut spans: Vec<(usize, usize, &str)>) -> Option<String> {
-    spans.sort_by_key(|s| s.0);
-    let mut out = String::with_capacity(line.len());
-    let mut at = 0;
-    for (start, end, rule) in spans {
-        line.get(start..end)?;
-        if start < at {
-            // Overlaps a match that is already replaced: extend it.
-            at = at.max(end);
-            continue;
-        }
-        out.push_str(line.get(at..start)?);
-        out.push_str(&format!("[veripii:{rule}]"));
-        at = end;
-    }
-    out.push_str(line.get(at..)?);
-    Some(out)
-}
-
-fn rules_of(hits: &[Hit]) -> String {
-    let mut rules: Vec<&str> = Vec::new();
-    for hit in hits {
-        if !rules.contains(&hit.rule_id.as_str()) {
-            rules.push(&hit.rule_id);
-        }
-    }
-    rules.join(", ")
-}
-
 #[cfg(test)]
 mod tests {
-    use super::replace_spans;
-
-    #[test]
-    fn spans_are_replaced_in_place() {
-        assert_eq!(
-            replace_spans("pay 1234 now", vec![(4, 8, "pci.pan")]).as_deref(),
-            Some("pay [veripii:pci.pan] now")
-        );
-        // Two matches, given out of order.
-        assert_eq!(
-            replace_spans("a 12 b 34", vec![(7, 9, "y"), (2, 4, "x")]).as_deref(),
-            Some("a [veripii:x] b [veripii:y]")
-        );
-    }
-
-    #[test]
-    fn overlapping_spans_become_one_marker() {
-        assert_eq!(
-            replace_spans("x 123456 y", vec![(2, 6, "a"), (4, 8, "b")]).as_deref(),
-            Some("x [veripii:a] y")
-        );
-        // The second ends inside a two-byte letter.
-        assert_eq!(
-            replace_spans("x 12é y", vec![(2, 4, "a"), (3, 5, "b")]),
-            None
-        );
-    }
-
-    #[test]
-    fn ranges_off_the_line_or_inside_a_letter_are_refused() {
-        assert_eq!(replace_spans("short", vec![(2, 40, "a")]), None);
-        assert_eq!(replace_spans("é1234", vec![(1, 3, "a")]), None);
-        assert_eq!(
-            replace_spans("é1234", vec![(2, 6, "a")]).as_deref(),
-            Some("é[veripii:a]")
-        );
-    }
-
     #[test]
     fn scan_file_hides_existence_outside_roots_and_redact_handles_non_ascii() {
         let dir = tempfile::tempdir().unwrap();

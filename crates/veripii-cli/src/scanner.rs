@@ -19,10 +19,16 @@ use crate::commands::load_effective_rules_exact;
 /// Database dumps and backups keep theirs: they cannot be opened.
 const BINARY_RULES_KEPT: &[&str] = &["binary.pg_dump", "binary.database_backup"];
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ScannerOverrides {
     pub(crate) no_ocr: bool,
     pub(crate) no_scan_filenames: bool,
+    pub(crate) no_extract_containers: bool,
+    pub(crate) decode_base64: bool,
+    pub(crate) only: Vec<String>,
+    pub(crate) exclude: Vec<String>,
+    pub(crate) no_path_ignores: bool,
+    pub(crate) name_email_line: Option<NameEmailLineMode>,
 }
 
 pub(crate) struct Scanner {
@@ -168,14 +174,25 @@ impl Scanner {
         let config_path = explicit_config
             .map(Path::to_path_buf)
             .or_else(|| project_config.exists().then_some(project_config));
-        let (file_cfg, _, rules) = load_effective_rules_exact(config_path.as_deref())?;
-        let name_email_line = match file_cfg.scan.name_email_line.as_deref() {
-            Some("block") | None => NameEmailLineMode::Block,
-            Some("warn") => NameEmailLineMode::Warn,
-            Some("off") => NameEmailLineMode::Off,
-            Some(_) => return Err("invalid scan.name_email_line in config".to_string()),
+        let (file_cfg, cats, all_rules) = load_effective_rules_exact(config_path.as_deref())?;
+        let analyzers = veripii_rules::filter_analyzers_by_only_and_exclude(
+            all_rules.clone(),
+            &cats,
+            &overrides.only,
+            &overrides.exclude,
+        )?;
+        let rules = analyzers.rules;
+        let name_email_line = match overrides.name_email_line {
+            Some(mode) => mode,
+            None => match file_cfg.scan.name_email_line.as_deref() {
+                Some("block") | None => NameEmailLineMode::Block,
+                Some("warn") => NameEmailLineMode::Warn,
+                Some("off") => NameEmailLineMode::Off,
+                Some(_) => return Err("invalid scan.name_email_line in config".to_string()),
+            },
         };
-        let extract_containers = file_cfg.scan.extract_containers.unwrap_or(true);
+        let extract_containers =
+            !overrides.no_extract_containers && file_cfg.scan.extract_containers.unwrap_or(true);
         let ocr_enabled = if overrides.no_ocr {
             false
         } else {
@@ -195,10 +212,12 @@ impl Scanner {
         });
         let config = ScanConfig {
             enabled_binary_rules,
+            enabled_composite_rules: Some(analyzers.enabled_composite_rules),
             exclude_paths: file_cfg.scan.exclude_paths,
             custom_synthetic_values: file_cfg.allowlist.synthetic_values,
-            decode_base64: file_cfg.scan.decode_base64.unwrap_or(false),
+            decode_base64: overrides.decode_base64 || file_cfg.scan.decode_base64.unwrap_or(false),
             builtin_path_ignores: file_cfg.scan.builtin_path_ignores.unwrap_or(true),
+            no_path_ignores: overrides.no_path_ignores,
             path_ignores: file_cfg
                 .scan
                 .path_ignores
@@ -215,8 +234,8 @@ impl Scanner {
             scan_filenames,
             ..ScanConfig::default()
         };
-        let engine = ScanEngine::new(rules.clone(), veripii_validators::default_validators())
-            .with_all_rules_context(&rules);
+        let engine = ScanEngine::new(rules, veripii_validators::default_validators())
+            .with_all_rules_context(&all_rules);
         Ok(Self {
             engine,
             config,
@@ -304,6 +323,7 @@ mod tests {
             ScannerOverrides {
                 no_ocr: true,
                 no_scan_filenames: true,
+                ..ScannerOverrides::default()
             },
         )
         .unwrap();
