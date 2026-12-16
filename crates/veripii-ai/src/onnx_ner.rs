@@ -153,9 +153,18 @@ impl OnnxNerVerifier {
             .map_err(|e| OnnxNerError::Onnx(e.to_string()))?;
         let output_index = output_outlets
             .iter()
-            .position(|o| {
-                inference_model.outlet_label(*o) == Some(bundle.manifest.output.as_str())
-                    || inference_model.node(o.node).name == bundle.manifest.output
+            .position(|o| inference_model.outlet_label(*o) == Some(bundle.manifest.output.as_str()))
+            .or_else(|| {
+                let mut matches = output_outlets.iter().enumerate().filter(|(_, o)| {
+                    inference_model.outlet_label(**o).is_none()
+                        && inference_model.node(o.node).name == bundle.manifest.output
+                });
+                let first = matches.next()?;
+                if matches.next().is_some() {
+                    None
+                } else {
+                    Some(first.0)
+                }
             })
             .ok_or_else(|| {
                 OnnxNerError::InvalidModelSignature(format!(
@@ -240,53 +249,28 @@ impl OnnxNerVerifier {
         let max_len = self.fixed_seq_len.map_or(self.manifest.max_seq_len, |n| {
             n.min(self.manifest.max_seq_len)
         });
+        let (windows, coverage_guaranteed) = self.tokenizer.encode_windows(sanitized, max_len);
 
-        let (mut max_prob, first_truncated) =
-            self.run_ner_window(sanitized, max_len, target_indices)?;
-
-        if first_truncated {
-            // Slide overlapping windows over `sanitized` (<= 512 bytes) so a match at the tail
-            // is never silently dropped by head-only truncation.
-            let mut still_truncated = false;
-            let stride = ((max_len.saturating_sub(2)) * 2).clamp(4, 64);
-            let mut offset = next_window_offset(sanitized, stride);
-            let mut windows = 0usize;
-
-            while offset < sanitized.len() && windows < 64 {
-                let slice = &sanitized[offset..];
-                let (prob, win_trunc) = self.run_ner_window(slice, max_len, target_indices)?;
-                if prob > max_prob {
-                    max_prob = prob;
-                }
-                if !win_trunc {
-                    break;
-                }
-                still_truncated = true;
-                let next = next_window_offset(sanitized, offset + stride);
-                if next <= offset {
-                    break;
-                }
-                offset = next;
-                windows += 1;
+        let mut max_prob: f32 = 0.0;
+        for encoded in windows {
+            let prob = self.run_ner_encoded(encoded, target_indices)?;
+            if prob > max_prob {
+                max_prob = prob;
             }
+        }
 
-            // If coverage is still not guaranteed (e.g. a single oversized token), never suppress.
-            if still_truncated && max_prob < 0.15 {
-                max_prob = 0.15;
-            }
+        if !coverage_guaranteed && max_prob < 0.15 {
+            max_prob = 0.15;
         }
 
         Ok(max_prob.clamp(0.0, 1.0))
     }
 
-    fn run_ner_window(
+    fn run_ner_encoded(
         &self,
-        text: &str,
-        max_len: usize,
+        mut encoded: EncodedSequence,
         target_indices: &[usize],
-    ) -> Result<(f32, bool), VerifyError> {
-        let mut encoded = self.tokenizer.encode(text, max_len);
-        let truncated = encoded.truncated;
+    ) -> Result<f32, VerifyError> {
         if let Some(fixed) = self.fixed_seq_len {
             pad_sequence(
                 &mut encoded,
@@ -297,7 +281,7 @@ impl OnnxNerVerifier {
 
         let seq_len = encoded.input_ids.len();
         if seq_len == 0 {
-            return Ok((0.0, truncated));
+            return Ok(0.0);
         }
 
         let mut inputs: TVec<TValue> = tvec![];
@@ -355,7 +339,7 @@ impl OnnxNerVerifier {
             }
         }
 
-        Ok((max_prob, truncated))
+        Ok(max_prob)
     }
 }
 
@@ -413,26 +397,6 @@ impl Verifier for OnnxNerVerifier {
             reason_code,
         })
     }
-}
-
-fn next_window_offset(s: &str, target: usize) -> usize {
-    if target >= s.len() {
-        return s.len();
-    }
-    let mut idx = target;
-    while idx < s.len() && !s.is_char_boundary(idx) {
-        idx += 1;
-    }
-    if let Some(ws_rel) = s[idx..].find(char::is_whitespace)
-        && ws_rel <= 32
-    {
-        let after_ws = idx + ws_rel;
-        return s[after_ws..]
-            .char_indices()
-            .find(|&(_, c)| !c.is_whitespace())
-            .map_or(s.len(), |(rel, _)| after_ws + rel);
-    }
-    idx
 }
 
 fn pad_sequence(seq: &mut EncodedSequence, target_len: usize, pad_id: i64) {
@@ -1072,5 +1036,134 @@ mod tests {
             .verify(&make_req("pii.person_name", &cat, "docs/README.md", &ctx))
             .unwrap();
         assert!(dec.p_real_pii >= 0.15, "p={}", dec.p_real_pii);
+    }
+
+    #[test]
+    fn token_windows_detect_ivan_petrov_after_14_commas_dynamic_and_fixed() {
+        for fixed_seq_len in [None, Some(16)] {
+            let (dir, _) = write_test_bundle_dir(fixed_seq_len);
+            let verifier = OnnxNerVerifier::from_path(dir.path()).unwrap();
+            let cat = CategoryId::new("pii");
+
+            for text in [
+                ",,,,,,,,,,,,,, Ivan Petrov",
+                ",,,,,,,,,,,,,, Ivan Petrov today",
+            ] {
+                let ctx = SensitiveText::new(text);
+                let dec = verifier
+                    .verify(&make_req("pii.person_name", &cat, "src/notes.txt", &ctx))
+                    .unwrap();
+                assert!(
+                    dec.p_real_pii >= 0.85,
+                    "fixed={fixed_seq_len:?} text={text:?} p={}",
+                    dec.p_real_pii
+                );
+                assert_eq!(dec.reason_code, ReasonCode::RealData);
+            }
+        }
+    }
+
+    fn build_two_output_onnx_model(
+        weights: &[f32],
+        vocab_size: usize,
+        num_labels: usize,
+    ) -> Vec<u8> {
+        assert_eq!(weights.len(), vocab_size * num_labels);
+
+        let mut attr = Vec::new();
+        pb_str(&mut attr, 1, "axis");
+        pb_int64(&mut attr, 3, 0);
+        pb_int64(&mut attr, 20, 2);
+
+        // Node 1: Gather(embedding_weights, input_ids) -> logits
+        let mut gather = Vec::new();
+        pb_str(&mut gather, 1, "embedding_weights");
+        pb_str(&mut gather, 1, "input_ids");
+        pb_str(&mut gather, 2, "logits");
+        pb_str(&mut gather, 3, "gather_node");
+        pb_str(&mut gather, 4, "Gather");
+        pb_bytes(&mut gather, 5, &attr);
+
+        // Node 2: Neg(logits) -> aux, intentionally named "logits" to test two-pass matching!
+        let mut neg = Vec::new();
+        pb_str(&mut neg, 1, "logits");
+        pb_str(&mut neg, 2, "aux");
+        pb_str(&mut neg, 3, "logits");
+        pb_str(&mut neg, 4, "Neg");
+
+        let mut raw_weights = Vec::with_capacity(weights.len() * 4);
+        for &w in weights {
+            raw_weights.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut init = Vec::new();
+        pb_int64(&mut init, 1, vocab_size as i64);
+        pb_int64(&mut init, 1, num_labels as i64);
+        pb_int64(&mut init, 2, 1);
+        pb_str(&mut init, 8, "embedding_weights");
+        pb_bytes(&mut init, 9, &raw_weights);
+
+        let seq_dim = encode_dim_param("seq_len");
+        let input_vi = encode_value_info("input_ids", 7, &[encode_dim_value(1), seq_dim.clone()]);
+        let aux_vi = encode_value_info(
+            "aux",
+            1,
+            &[
+                encode_dim_value(1),
+                seq_dim.clone(),
+                encode_dim_value(num_labels as i64),
+            ],
+        );
+        let logits_vi = encode_value_info(
+            "logits",
+            1,
+            &[
+                encode_dim_value(1),
+                seq_dim,
+                encode_dim_value(num_labels as i64),
+            ],
+        );
+
+        let mut graph = Vec::new();
+        pb_bytes(&mut graph, 1, &gather);
+        pb_bytes(&mut graph, 1, &neg);
+        pb_str(&mut graph, 2, "two_output_graph");
+        pb_bytes(&mut graph, 5, &init);
+        pb_bytes(&mut graph, 11, &input_vi);
+        // Graph outputs ordered [aux, logits]
+        pb_bytes(&mut graph, 12, &aux_vi);
+        pb_bytes(&mut graph, 12, &logits_vi);
+
+        let mut opset = Vec::new();
+        pb_int64(&mut opset, 2, 13);
+
+        let mut model = Vec::new();
+        pb_int64(&mut model, 1, 7);
+        pb_bytes(&mut model, 7, &graph);
+        pb_bytes(&mut model, 8, &opset);
+        model
+    }
+
+    #[test]
+    fn two_pass_output_matching_prefers_exact_outlet_label_over_node_name() {
+        let (dir, mut manifest) = write_test_bundle_dir(None);
+        let tok_bytes = std::fs::read(dir.path().join("tokenizer.json")).unwrap();
+        let model_bytes = build_two_output_onnx_model(&build_test_weights(), 13, 4);
+        manifest.model_sha256 = sha256_hex(&model_bytes);
+        let bundle = LoadedModelBundle {
+            manifest,
+            model_bytes,
+            tokenizer_bytes: tok_bytes,
+            bundle_sha256: "e".repeat(64),
+        };
+        let verifier = OnnxNerVerifier::from_bundle(bundle).unwrap();
+        assert_eq!(verifier.output_index, 1);
+
+        let cat = CategoryId::new("pii");
+        let ctx = SensitiveText::new("Ivan Petrov");
+        let dec = verifier
+            .verify(&make_req("pii.person_name", &cat, "src/notes.txt", &ctx))
+            .unwrap();
+        assert!(dec.p_real_pii >= 0.85, "p={}", dec.p_real_pii);
+        assert_eq!(dec.reason_code, ReasonCode::RealData);
     }
 }

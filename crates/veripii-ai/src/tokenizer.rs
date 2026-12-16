@@ -277,6 +277,103 @@ impl Tokenizer {
             truncated,
         }
     }
+
+    /// Encodes `text` into overlapping token windows of at most `max_seq_len` tokens each
+    /// (including `[CLS]` and `[SEP]`), guaranteeing zero gaps across all content tokens.
+    /// Returns `(windows, coverage_guaranteed)`.
+    pub(crate) fn encode_windows(
+        &self,
+        text: &str,
+        max_seq_len: usize,
+    ) -> (Vec<EncodedSequence>, bool) {
+        if max_seq_len <= 2 {
+            let seq = self.encode(text, max_seq_len);
+            let coverage_guaranteed = !seq.truncated;
+            return (vec![seq], coverage_guaranteed);
+        }
+
+        const MAX_WINDOW_CONTENT_TOKENS: usize = 2048;
+        let char_budget = MAX_WINDOW_CONTENT_TOKENS.saturating_mul(8);
+        let bounded = truncate_chars(text, char_budget);
+        let mut text_truncated = bounded.len() < text.len();
+
+        let (content_ids, model_truncated) = match &self.model {
+            TokenizerModel::WordPiece {
+                vocab,
+                continuing_subword_prefix,
+                max_input_chars_per_word,
+                lowercase,
+            } => encode_wordpiece(
+                bounded,
+                vocab,
+                continuing_subword_prefix,
+                *max_input_chars_per_word,
+                *lowercase,
+                self.unk_token_id,
+                MAX_WINDOW_CONTENT_TOKENS,
+            ),
+            TokenizerModel::Unigram {
+                pieces,
+                max_piece_bytes,
+            } => encode_unigram(
+                bounded,
+                pieces,
+                *max_piece_bytes,
+                self.unk_token_id,
+                MAX_WINDOW_CONTENT_TOKENS,
+            ),
+        };
+        if model_truncated {
+            text_truncated = true;
+        }
+
+        let max_content = max_seq_len - 2;
+        if content_ids.len() <= max_content {
+            let seq = self.wrap_content_tokens(&content_ids, text_truncated);
+            return (vec![seq], !text_truncated);
+        }
+
+        let stride = (max_content / 2).max(1);
+        let mut windows = Vec::new();
+        let mut start = 0usize;
+        while start < content_ids.len() {
+            let end = (start + max_content).min(content_ids.len());
+            windows.push(self.wrap_content_tokens(&content_ids[start..end], false));
+            if end == content_ids.len() {
+                break;
+            }
+            start += stride;
+        }
+
+        (windows, !text_truncated)
+    }
+
+    fn wrap_content_tokens(&self, content_ids: &[i64], truncated: bool) -> EncodedSequence {
+        let total_len = content_ids.len() + 2;
+        let mut input_ids = Vec::with_capacity(total_len);
+        let mut special_mask = Vec::with_capacity(total_len);
+
+        input_ids.push(self.cls_token_id);
+        special_mask.push(true);
+
+        for &id in content_ids {
+            let is_special = self.special_ids.contains(&id)
+                && (id == self.cls_token_id || id == self.sep_token_id || id == self.pad_token_id);
+            input_ids.push(id);
+            special_mask.push(is_special);
+        }
+
+        input_ids.push(self.sep_token_id);
+        special_mask.push(true);
+
+        EncodedSequence {
+            input_ids,
+            attention_mask: vec![1; total_len],
+            token_type_ids: vec![0; total_len],
+            special_mask,
+            truncated,
+        }
+    }
 }
 
 fn lookup_token(
