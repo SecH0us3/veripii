@@ -12,11 +12,13 @@ path = "src/main.rs"
 workspace = true
 
 [features]
-default = ["parquet", "pdf"]
+default = ["parquet", "pdf", "ml"]
 # Reads Parquet files. Off: they are skipped as `unsupported`.
 parquet = ["veripii-sources/parquet"]
 # Reads text from PDF files. Off: they are skipped as `unsupported`.
 pdf = ["veripii-sources/pdf"]
+# Local ONNX NER backend. Off: heuristic decision verifier only.
+ml = ["veripii-ai/ml"]
 # The veripii-net build: `scan image <reference>` downloads images from a
 # registry. Off by default, so the default binary has no network code.
 net = ["dep:veripii-net"]
