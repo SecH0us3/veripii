@@ -424,6 +424,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           VERSION_TAG: ${{ github.ref_name }}
           VERSION: ${{ needs.validate-tag.outputs.version }}
         run: |
@@ -433,12 +434,135 @@ jobs:
             exit 0
           fi
           BRANCH="chore/packaging-${VERSION}"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b "${BRANCH}"
-          git add Formula/veripii.rb bucket/veripii.json
-          git commit -m "chore(packaging): point Homebrew and Scoop at ${VERSION_TAG}"
-          git push --force-with-lease origin "HEAD:refs/heads/${BRANCH}"
+          HEADLINE="chore(packaging): point Homebrew and Scoop at ${VERSION_TAG}"
+          BASE_SHA="$(git rev-parse HEAD)"
+
+          REF_ERR_FILE="$(mktemp)"
+          set +e
+          REF_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${BRANCH}" 2>"${REF_ERR_FILE}")"
+          REF_RC=$?
+          set -e
+          REF_ERR="$(cat "${REF_ERR_FILE}")"
+          rm -f "${REF_ERR_FILE}"
+
+          if [ "${REF_RC}" -eq 0 ]; then
+            EXPECTED_HEAD_OID="$(printf '%s' "${REF_JSON}" | jq -r '.object.sha // empty')"
+            if [ -z "${EXPECTED_HEAD_OID}" ]; then
+              echo "Failed to resolve SHA for existing branch ${BRANCH}" >&2
+              exit 1
+            fi
+            git fetch --no-tags origin "${BRANCH}"
+            FETCH_HEAD_OID="$(git rev-parse FETCH_HEAD)"
+            if [ "${FETCH_HEAD_OID}" != "${EXPECTED_HEAD_OID}" ]; then
+              echo "Fetched HEAD (${FETCH_HEAD_OID}) does not match expected branch OID (${EXPECTED_HEAD_OID}) for ${BRANCH}" >&2
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "${BASE_SHA}" FETCH_HEAD; then
+              echo "Existing branch ${BRANCH} (${FETCH_HEAD_OID}) is not based on ${BASE_SHA}" >&2
+              exit 1
+            fi
+            set +e
+            git diff --quiet --no-renames "${BASE_SHA}" FETCH_HEAD -- ':(exclude)Formula/veripii.rb' ':(exclude)bucket/veripii.json'
+            DIFF_RC=$?
+            set -e
+            if [ "${DIFF_RC}" -eq 1 ]; then
+              echo "Existing branch ${BRANCH} contains unexpected changes outside packaging manifests" >&2
+              exit 1
+            elif [ "${DIFF_RC}" -ne 0 ]; then
+              echo "git diff against ${BASE_SHA} failed with status ${DIFF_RC}" >&2
+              exit 1
+            fi
+            if git diff --quiet FETCH_HEAD -- Formula/veripii.rb bucket/veripii.json; then
+              NEED_COMMIT=false
+            else
+              NEED_COMMIT=true
+            fi
+          elif printf '%s' "${REF_ERR}" | grep -qF "HTTP 404"; then
+            gh api "repos/${GITHUB_REPOSITORY}/git/refs" \
+              --method POST \
+              -f "ref=refs/heads/${BRANCH}" \
+              -f "sha=${BASE_SHA}" >/dev/null
+            EXPECTED_HEAD_OID="${BASE_SHA}"
+            NEED_COMMIT=true
+          else
+            printf '%s\n' "${REF_ERR}" >&2
+            [ -n "${REF_JSON}" ] && printf '%s\n' "${REF_JSON}" >&2
+            exit "${REF_RC}"
+          fi
+
+          if [ "${NEED_COMMIT}" = "true" ]; then
+            FORMULA_B64="$(base64 -w 0 Formula/veripii.rb)"
+            SCOOP_B64="$(base64 -w 0 bucket/veripii.json)"
+            QUERY='mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid signature { isValid state } } } }'
+            RESPONSE="$(jq -n \
+              --arg query "${QUERY}" \
+              --arg repo "${GITHUB_REPOSITORY}" \
+              --arg branch "${BRANCH}" \
+              --arg expectedHeadOid "${EXPECTED_HEAD_OID}" \
+              --arg headline "${HEADLINE}" \
+              --arg formula "${FORMULA_B64}" \
+              --arg scoop "${SCOOP_B64}" \
+              '{
+                query: $query,
+                variables: {
+                  input: {
+                    branch: {
+                      repositoryNameWithOwner: $repo,
+                      branchName: $branch
+                    },
+                    expectedHeadOid: $expectedHeadOid,
+                    message: {
+                      headline: $headline
+                    },
+                    fileChanges: {
+                      additions: [
+                        { path: "Formula/veripii.rb", contents: $formula },
+                        { path: "bucket/veripii.json", contents: $scoop }
+                      ]
+                    }
+                  }
+                }
+              }' | gh api graphql --input -)"
+            COMMIT_OID="$(printf '%s' "${RESPONSE}" | jq -r '.data.createCommitOnBranch.commit.oid // empty')"
+            SIG_VALID="$(printf '%s' "${RESPONSE}" | jq -r '.data.createCommitOnBranch.commit.signature.isValid // false')"
+            SIG_STATE="$(printf '%s' "${RESPONSE}" | jq -r '.data.createCommitOnBranch.commit.signature.state // "UNKNOWN"')"
+            if [ -z "${COMMIT_OID}" ] || [ "${SIG_VALID}" != "true" ]; then
+              echo "createCommitOnBranch failed or produced an unsigned commit (oid=${COMMIT_OID:-<empty>}, isValid=${SIG_VALID}, state=${SIG_STATE})" >&2
+              printf '%s\n' "${RESPONSE}" >&2
+              exit 1
+            fi
+            FINAL_HEAD_OID="${COMMIT_OID}"
+            echo "Created signed commit ${COMMIT_OID} on ${BRANCH} (signature state: ${SIG_STATE})."
+          else
+            FINAL_HEAD_OID="${EXPECTED_HEAD_OID}"
+          fi
+
+          REPO_OWNER="${GITHUB_REPOSITORY%%/*}"
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          VERIFY_QUERY='query($owner: String!, $name: String!, $qualifiedName: String!) { repository(owner: $owner, name: $name) { ref(qualifiedName: $qualifiedName) { target { ... on Commit { oid signature { isValid state } } } } } }'
+          VERIFY_RESPONSE="$(jq -n \
+            --arg query "${VERIFY_QUERY}" \
+            --arg owner "${REPO_OWNER}" \
+            --arg name "${REPO_NAME}" \
+            --arg qualifiedName "refs/heads/${BRANCH}" \
+            '{
+              query: $query,
+              variables: {
+                owner: $owner,
+                name: $name,
+                qualifiedName: $qualifiedName
+              }
+            }' | gh api graphql --input -)"
+          ACTUAL_HEAD_OID="$(printf '%s' "${VERIFY_RESPONSE}" | jq -r '.data.repository.ref.target.oid // empty')"
+          ACTUAL_SIG_VALID="$(printf '%s' "${VERIFY_RESPONSE}" | jq -r '.data.repository.ref.target.signature.isValid // false')"
+          ACTUAL_SIG_STATE="$(printf '%s' "${VERIFY_RESPONSE}" | jq -r '.data.repository.ref.target.signature.state // "UNKNOWN"')"
+          if [ -z "${ACTUAL_HEAD_OID}" ] || [ "${ACTUAL_HEAD_OID}" != "${FINAL_HEAD_OID}" ] || [ "${ACTUAL_SIG_VALID}" != "true" ]; then
+            echo "Branch ${BRANCH} head verification failed (expected=${FINAL_HEAD_OID}, actual=${ACTUAL_HEAD_OID:-<empty>}, isValid=${ACTUAL_SIG_VALID}, state=${ACTUAL_SIG_STATE})" >&2
+            printf '%s\n' "${VERIFY_RESPONSE}" >&2
+            exit 1
+          fi
+          echo "Verified signed HEAD ${ACTUAL_HEAD_OID} on ${BRANCH} (signature state: ${ACTUAL_SIG_STATE})."
+
           EXISTING="$(gh pr list --base main --head "${BRANCH}" --state open --json number --jq 'length')"
           if [ "${EXISTING}" = "0" ]; then
             gh pr create \

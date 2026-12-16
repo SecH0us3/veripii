@@ -596,11 +596,21 @@ awk '
   need_job && /^  [a-zA-Z0-9_-]+:/ { need_job = 0 }
   need_job && /needs:[ ]*\[validate-tag, build-binaries\]/ { needs_ok++ }
   need_job && /(always\(\)|continue-on-error:[ ]*true)/ { bad_cond = 1 }
+  /^  update-package-manifests:/ { pkg_job = 1; next }
+  pkg_job && /^  [a-zA-Z0-9_-]+:/ { pkg_job = 0 }
+  pkg_job && /createCommitOnBranch/ { pkg_commit_api = 1 }
+  pkg_job && /isValid/ { pkg_sig_check = 1 }
+  pkg_job && /git commit/ { pkg_bad_git = 1 }
+  pkg_job && /git push --force-with-lease/ { pkg_bad_force = 1 }
   END {
     if (!ff) { print "missing fail-fast: false in release.yml build-binaries" > "/dev/stderr"; exit 1 }
     if (shared < 2) { print "release.yml must use scripts/build-release-archive.sh for native and musl packaging" > "/dev/stderr"; exit 1 }
     if (needs_ok != 2) { print "release and docker jobs must both require build-binaries" > "/dev/stderr"; exit 1 }
     if (bad_cond) { print "release/docker must not bypass build-binaries failures" > "/dev/stderr"; exit 1 }
+    if (!pkg_commit_api) { print "release.yml update-package-manifests must use createCommitOnBranch" > "/dev/stderr"; exit 1 }
+    if (!pkg_sig_check) { print "release.yml update-package-manifests must verify signature.isValid" > "/dev/stderr"; exit 1 }
+    if (pkg_bad_git) { print "release.yml update-package-manifests must not use local git commit" > "/dev/stderr"; exit 1 }
+    if (pkg_bad_force) { print "release.yml update-package-manifests must not use git push --force-with-lease" > "/dev/stderr"; exit 1 }
   }
 ' "${RELEASE_WF}" || fail "release.yml invariant check failed"
 
@@ -1669,5 +1679,160 @@ VERIPII_BIN="${COMPACT_BIN}" \
 [ "$(awk -F= '$1=="exit_code"{print $2}' "${GH_NL}")" = "2" ] || fail "multiline INPUT_SARIF_FILE must report exit_code=2, got $(cat "${GH_NL}")"
 [ -z "$(awk -F= '$1=="report_path"{print $2}' "${GH_NL}")" ] || fail "multiline INPUT_SARIF_FILE must leave report_path empty"
 pass "scan wrapper: compact JSON count and multiline report path rejection"
+
+# --- release.yml update-package-manifests behavioral tests ---
+PKG_PR_SCRIPT="${WORK}/open-packaging-pr.sh"
+awk '
+  /^      - name: Open packaging pull request$/ { in_step = 1; next }
+  in_step && /^        run: \|$/ { in_run = 1; next }
+  in_run && /^      - name:/ { exit }
+  in_run && /^  [a-zA-Z0-9_-]+:/ { exit }
+  in_run {
+    sub(/^          /, "")
+    print
+  }
+' "${RELEASE_WF}" > "${PKG_PR_SCRIPT}"
+[ -s "${PKG_PR_SCRIPT}" ] || fail "failed to extract Open packaging pull request script from release.yml"
+
+PKG_MOCK_BIN="${WORK}/pkg-mock-bin"
+mkdir -p "${PKG_MOCK_BIN}"
+cat > "${PKG_MOCK_BIN}/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-} ${2:-}" in
+  "api repos/"*"/git/ref/heads/"*)
+    printf '{"object":{"sha":"%s"}}\n' "${MOCK_EXPECTED_OID}"
+    ;;
+  "api graphql")
+    cat >/dev/null
+    printf '{"data":{"repository":{"ref":{"target":{"oid":"%s","signature":{"isValid":%s,"state":"%s"}}}}}}\n' \
+      "${MOCK_ACTUAL_OID}" "${MOCK_SIG_VALID}" "${MOCK_SIG_STATE}"
+    ;;
+  "pr list")
+    printf '1\n'
+    ;;
+  *)
+    echo "unexpected gh invocation: $*" >&2
+    exit 99
+    ;;
+esac
+EOF
+chmod +x "${PKG_MOCK_BIN}/gh"
+
+PKG_REMOTE="${WORK}/pkg-remote.git"
+PKG_LOCAL="${WORK}/pkg-local"
+git init --bare -q "${PKG_REMOTE}"
+git clone -q "${PKG_REMOTE}" "${PKG_LOCAL}"
+(
+  cd "${PKG_LOCAL}"
+  git config user.name "Test"
+  git config user.email "test@example.com"
+  mkdir -p Formula bucket
+  printf 'v0.1.0\n' > Formula/veripii.rb
+  printf '{"version":"0.1.0"}\n' > bucket/veripii.json
+  printf 'readme\n' > README.md
+  git add Formula/veripii.rb bucket/veripii.json README.md
+  git commit -q -m "init"
+  git branch -M main
+  git push -q -u origin main
+
+  git checkout -q -b chore/packaging-0.2.0
+  printf 'v0.2.0\n' > Formula/veripii.rb
+  printf '{"version":"0.2.0"}\n' > bucket/veripii.json
+  git add Formula/veripii.rb bucket/veripii.json
+  git commit -q -m "chore(packaging): point Homebrew and Scoop at v0.2.0"
+  git push -q -u origin chore/packaging-0.2.0
+
+  git checkout -q main
+  printf 'v0.2.0\n' > Formula/veripii.rb
+  printf '{"version":"0.2.0"}\n' > bucket/veripii.json
+)
+
+BRANCH_SHA="$(git -C "${PKG_REMOTE}" rev-parse refs/heads/chore/packaging-0.2.0)"
+
+run_pkg_pr() {
+  (
+    cd "${PKG_LOCAL}"
+    env PATH="${PKG_MOCK_BIN}:${PATH}" \
+      GH_TOKEN="mock-token" \
+      GITHUB_REPOSITORY="SecH0us3/veripii" \
+      VERSION_TAG="v0.2.0" \
+      VERSION="0.2.0" \
+      MOCK_EXPECTED_OID="$1" \
+      MOCK_ACTUAL_OID="$2" \
+      MOCK_SIG_VALID="$3" \
+      MOCK_SIG_STATE="$4" \
+      bash "${PKG_PR_SCRIPT}"
+  )
+}
+
+run_pkg_pr "${BRANCH_SHA}" "${BRANCH_SHA}" "true" "VALID" >/dev/null 2>&1 \
+  || fail "update-package-manifests: NEED_COMMIT=false with valid signature must succeed"
+pass "update-package-manifests: NEED_COMMIT=false verifies valid signature and exits 0"
+
+set +e
+run_pkg_pr "${BRANCH_SHA}" "${BRANCH_SHA}" "false" "UNSIGNED" >/dev/null 2>&1
+rc=$?
+set -e
+[ "${rc}" -ne 0 ] || fail "update-package-manifests: NEED_COMMIT=false with isValid=false must fail"
+pass "update-package-manifests: NEED_COMMIT=false rejects unsigned branch HEAD"
+
+set +e
+run_pkg_pr "0000000000000000000000000000000000000000" "${BRANCH_SHA}" "true" "VALID" >/dev/null 2>&1
+rc=$?
+set -e
+[ "${rc}" -ne 0 ] || fail "update-package-manifests: FETCH_HEAD != EXPECTED_HEAD_OID must fail"
+pass "update-package-manifests: rejects FETCH_HEAD mismatch against EXPECTED_HEAD_OID"
+
+PKG_GIT_FAIL_BIN="${WORK}/pkg-git-fail-bin"
+PKG_GH_CALLS="${WORK}/pkg-gh-calls"
+mkdir -p "${PKG_GIT_FAIL_BIN}"
+cat > "${PKG_GIT_FAIL_BIN}/git" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-} \${2:-} \${3:-}" = "diff --quiet --no-renames" ]; then
+  exit 128
+fi
+exec "$(command -v git)" "\$@"
+EOF
+cat > "${PKG_GIT_FAIL_BIN}/gh" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "${PKG_GH_CALLS}"
+exec "${PKG_MOCK_BIN}/gh" "\$@"
+EOF
+chmod +x "${PKG_GIT_FAIL_BIN}/git" "${PKG_GIT_FAIL_BIN}/gh"
+: > "${PKG_GH_CALLS}"
+set +e
+(
+  PKG_MOCK_BIN="${PKG_GIT_FAIL_BIN}:${PKG_MOCK_BIN}"
+  run_pkg_pr "${BRANCH_SHA}" "${BRANCH_SHA}" "true" "VALID"
+) >/dev/null 2>&1
+rc=$?
+set -e
+[ "${rc}" -ne 0 ] || fail "update-package-manifests: git diff error must fail"
+grep -q '^api repos/' "${PKG_GH_CALLS}" || fail "update-package-manifests: diff error test did not reach the branch check"
+if grep -qE '^(pr |api graphql)' "${PKG_GH_CALLS}"; then
+  fail "update-package-manifests: git diff error must stop before any commit or PR call"
+fi
+pass "update-package-manifests: stops before PR when git diff fails"
+
+(
+  cd "${PKG_LOCAL}"
+  git checkout -q -- Formula/veripii.rb bucket/veripii.json
+  git checkout -q chore/packaging-0.2.0
+  printf 'tampered\n' >> README.md
+  git add README.md
+  git commit -q -m "unexpected change"
+  git push -q origin chore/packaging-0.2.0
+  git checkout -q main
+  printf 'v0.2.0\n' > Formula/veripii.rb
+  printf '{"version":"0.2.0"}\n' > bucket/veripii.json
+)
+TAMPERED_SHA="$(git -C "${PKG_REMOTE}" rev-parse refs/heads/chore/packaging-0.2.0)"
+set +e
+run_pkg_pr "${TAMPERED_SHA}" "${TAMPERED_SHA}" "true" "VALID" >/dev/null 2>&1
+rc=$?
+set -e
+[ "${rc}" -ne 0 ] || fail "update-package-manifests: unrelated diff on existing branch must fail"
+pass "update-package-manifests: rejects existing branch with unrelated diff to main"
 
 echo "All ${PASS} action script tests passed."
