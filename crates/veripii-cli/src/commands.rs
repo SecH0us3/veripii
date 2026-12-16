@@ -535,6 +535,14 @@ fn open_regular_file_nonblocking(path: &Path) -> Result<std::fs::File, String> {
 
 #[cfg(feature = "ml")]
 fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let pre_meta =
+        std::fs::metadata(path).map_err(|e| format!("failed to inspect model bundle: {e}"))?;
+    if !pre_meta.file_type().is_file() {
+        return Err(format!(
+            "model bundle '{}' must be a regular file or directory",
+            path.display()
+        ));
+    }
     let file = open_regular_file_nonblocking(path)?;
     let meta = file
         .metadata()
@@ -607,6 +615,25 @@ pub(crate) fn run_models_pack(binary: &Path, weights: &Path, output: &Path) -> i
                 && *out_p == canon_manifest
             {
                 eprintln!("FAIL: --output must not overwrite bundle manifest.json");
+                return 2;
+            }
+        }
+        if !weights.is_dir() {
+            let weights_meta = match std::fs::metadata(weights) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!(
+                        "FAIL: failed to inspect model bundle '{}': {e}",
+                        weights.display()
+                    );
+                    return 2;
+                }
+            };
+            if !weights_meta.file_type().is_file() {
+                eprintln!(
+                    "FAIL: model bundle '{}' must be a regular file or directory",
+                    weights.display()
+                );
                 return 2;
             }
         }
@@ -721,7 +748,25 @@ pub(crate) fn run_models_pack(binary: &Path, weights: &Path, output: &Path) -> i
             eprintln!("FAIL: failed to flush temporary binary: {e}");
             return 2;
         }
-        let digest = match veripii_ai::append_model_payload(tmp.path(), &archive_bytes) {
+        if let Err(e) = veripii_ai::patch_pack_state_slot(tmp.path()) {
+            eprintln!("FAIL: failed to mark binary as packed: {e}");
+            return 2;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(status) = std::process::Command::new("codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(tmp.path())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                && !status.success()
+            {
+                eprintln!("FAIL: failed to re-sign packed macOS binary");
+                return 2;
+            }
+        }
+        let digest = match veripii_ai::append_framed_payload(tmp.path(), &archive_bytes) {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("FAIL: failed to append payload: {e}");

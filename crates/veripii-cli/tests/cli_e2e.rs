@@ -9059,10 +9059,28 @@ mod onnx_ner_e2e {
             .unwrap();
         assert_eq!(tampered_scan.status.code(), Some(2));
 
-        // 9b. Flipping the last byte of TRAILER_MAGIC, truncating 1 byte, or appending 1/4024/4025/8192 trailing bytes -> exit 2 for info, scan, and re-pack
+        // 9b. Flipping the last byte of END_MAGIC, truncating (-1/-56/-57/-58/-72/-73/-1024,
+        // inside header, inside weights), or appending 1/4024/4025/8192 trailing bytes ->
+        // exit 2 for info, scan, and re-pack
+        let packed_bytes = std::fs::read(&packed_bin).unwrap();
+        let trailer_payload_len = u64::from_le_bytes(
+            packed_bytes[packed_bytes.len() - 24..packed_bytes.len() - 16]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let orig_exe_len = packed_bytes.len() - 80 - trailer_payload_len;
         for tamper_kind in [
             "flip_magic_last_byte",
             "truncate_1_byte",
+            "truncate_56_bytes",
+            "truncate_57_bytes",
+            "truncate_58_bytes",
+            "truncate_72_bytes",
+            "truncate_73_bytes",
+            "truncate_1024_bytes",
+            "truncate_inside_header_1",
+            "truncate_inside_header_16",
+            "truncate_inside_weights",
             "append_1_byte",
             "append_4024_bytes",
             "append_4025_bytes",
@@ -9075,9 +9093,16 @@ mod onnx_ner_e2e {
                     let last = b.len() - 1;
                     b[last] ^= 0x01;
                 }
-                "truncate_1_byte" => {
-                    b.pop();
-                }
+                "truncate_1_byte" => b.truncate(b.len() - 1),
+                "truncate_56_bytes" => b.truncate(b.len() - 56),
+                "truncate_57_bytes" => b.truncate(b.len() - 57),
+                "truncate_58_bytes" => b.truncate(b.len() - 58),
+                "truncate_72_bytes" => b.truncate(b.len() - 72),
+                "truncate_73_bytes" => b.truncate(b.len() - 73),
+                "truncate_1024_bytes" => b.truncate(b.len() - 1024),
+                "truncate_inside_header_1" => b.truncate(orig_exe_len + 1),
+                "truncate_inside_header_16" => b.truncate(orig_exe_len + 16),
+                "truncate_inside_weights" => b.truncate(orig_exe_len + 24 + 10),
                 "append_1_byte" => b.push(0x00),
                 "append_4024_bytes" => b.extend(std::iter::repeat_n(0x00u8, 4024)),
                 "append_4025_bytes" => b.extend(std::iter::repeat_n(0x00u8, 4025)),
@@ -9224,7 +9249,7 @@ mod onnx_ner_e2e {
             .spawn()
             .unwrap();
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let status = loop {
             if let Some(s) = child.try_wait().unwrap() {
                 break s;

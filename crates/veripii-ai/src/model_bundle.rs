@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use tar::{Archive, Builder, EntryType, Header};
 use thiserror::Error;
 
-use crate::bundle::{BundleError, MAX_PAYLOAD_BYTES, read_appended_payload, sha256_hex};
+use crate::bundle::{BundleError, MAX_PAYLOAD_BYTES, sha256_hex};
 
 const MANIFEST_FILE_NAME: &str = "manifest.json";
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -177,25 +177,14 @@ pub struct LoadedModelBundle {
 
 impl LoadedModelBundle {
     pub fn load_from_path(path: &Path) -> Result<Self, ModelBundleError> {
-        if path.is_dir() {
+        let meta = fs::metadata(path)?;
+        if meta.is_dir() {
             return Self::load_from_dir(path);
         }
-
-        let meta = fs::metadata(path)?;
-        if meta.len() > MAX_PAYLOAD_BYTES {
-            // Allow executable binaries with appended payload up to reasonable size,
-            // but read_appended_payload enforces MAX_PAYLOAD_BYTES on the payload itself.
-            if let Some(payload) = read_appended_payload(path)? {
-                return Self::load_from_archive_bytes(&payload);
-            }
-            return Err(ModelBundleError::PayloadTooLarge {
-                size: meta.len(),
-                limit: MAX_PAYLOAD_BYTES,
-            });
-        }
-
-        if let Some(payload) = read_appended_payload(path)? {
-            return Self::load_from_archive_bytes(&payload);
+        if !meta.is_file() {
+            return Err(ModelBundleError::UnsupportedEntryType(
+                path.display().to_string(),
+            ));
         }
 
         let bytes = read_bounded_file(path, MAX_PAYLOAD_BYTES)?;
@@ -608,6 +597,22 @@ mod tests {
         assert!(matches!(
             m4.validate(),
             Err(ModelBundleError::InvalidManifest(_))
+        ));
+    }
+
+    #[test]
+    fn load_from_path_rejects_oversized_external_bundle_without_scanning() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let oversized = 513 * 1024 * 1024;
+        tmp.as_file().set_len(oversized).unwrap();
+
+        let err = LoadedModelBundle::load_from_path(tmp.path()).unwrap_err();
+        assert!(matches!(
+            err,
+            ModelBundleError::PayloadTooLarge {
+                size,
+                limit,
+            } if size == oversized && limit == MAX_PAYLOAD_BYTES
         ));
     }
 }
