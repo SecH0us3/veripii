@@ -14,7 +14,7 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, 
   1. **Sources (`SourceRegistry`):** auto-detection order is `ci` (GitHub Actions / GitLab CI) → `stdin` pipe → `fs` (inside CI, pass explicit `veripii scan -` or `veripii scan stdin` when piping); Unix `stdin` pipe (`cat file | veripii`), filesystem (`.gitignore`-aware + dangerous binary magic-bytes detection for `.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`), Git diff (`--mode commits` per-commit by default like Gitleaks/Betterleaks, plus `net-diff` and `staged`), Git full history (`--all-history` with blob OID deduplication), auto-detected CI PR/MR (`scan ci` for GitHub Actions / GitLab CI), and container images saved to a file (`scan image --input`: every layer, deleted files, image settings) or, in the separate `veripii-net` build, pulled from a registry (`scan image ghcr.io/org/app:1.2`).
   2. **Fast Pre-filter:** SIMD `aho-corasick` + linear-time `regex` (no ReDoS).
   3. **Native Checksums & Synthetic Allowlists:** Visa/MC/Amex/Discover/UnionPay/Mir/JCB/Diners (Luhn), CVV (context-required), IBAN (ISO 7064 mod 97), US ABA routing (3-7-1), US SSN/ITIN, DE Steuer-IdNr & RVNR, FR NIR (incl. `2A`/`2B`), UK NINO, ES DNI/NIE, IT Codice Fiscale, PL PESEL, NL BSN, SE Personnummer, Email, E.164 phones, and inline `veripii:allow [rule_id]`.
-  4. **Optional Offline AI Verifier (`--ai` / `--ai-model` / `--no-ai`):** Pass 2 verifier over `UNCERTAIN` findings, supporting a local pure-Rust ONNX NER model bundle (`--ai-model <PATH>`, `VERIPII_AI_MODEL`, `scan.ai_model` in `veripii.toml`, or a self-verifying appended payload packed with `veripii models pack`) as well as the built-in deterministic heuristic scorer (`EmbeddedDecisionVerifier`), with prompt-injection sanitization, path+context-hash cache, call budget, and fail-closed error handling when an explicit or packed ONNX model cannot be loaded. `HARD_BLOCK` findings can never be downgraded.
+  4. **Optional Offline AI Verifier (`--ai` / `--ai-model` / `--no-ai`):** Pass 2 verifier over `UNCERTAIN` findings, supporting a local pure-Rust ONNX NER model bundle (`--ai-model <PATH>`, `VERIPII_AI_MODEL`, `scan.ai_model` in `veripii.toml`) as well as the built-in deterministic heuristic scorer (`EmbeddedDecisionVerifier`), with prompt-injection sanitization, path+context-hash cache, call budget, and fail-closed error handling when an explicit ONNX model cannot be loaded. `HARD_BLOCK` findings can never be downgraded. `veripii models pack` is experimental and appends a verified trailer without changing the runtime heuristic scorer.
 * **Live Progress (`stderr`):** single-screen colored dashboard in interactive TTYs; throttled line-by-line progress with `NO_COLOR` by default in CI/non-TTY (`--color auto|always|never`).
 
 ## Installation
@@ -220,15 +220,13 @@ veripii --ai scan ci --format sarif > veripii.sarif
 # 5. Validate veripii.toml and run built-in + custom rule self-tests
 veripii --config veripii.toml config check
 
-# 6. Inspect AI verifier metadata, verify checksums, or pack an ONNX NER bundle (directory or .tar/.tar.gz containing manifest.json, model.onnx, tokenizer.json)
-#    Model priority: --ai-model > VERIPII_AI_MODEL > scan.ai_model (veripii.toml) > packed binary payload > builtin heuristic
-#    (--ai-model implies --ai; VERIPII_AI_MODEL, packed payload, and builtin heuristic require --ai or scan.ai_enabled = true)
+# 6. Inspect AI verifier metadata, verify checksums, or pack external payloads (experimental)
+#    Model priority: --ai-model > VERIPII_AI_MODEL > scan.ai_model (veripii.toml) > builtin heuristic
+#    (--ai-model implies --ai; VERIPII_AI_MODEL and builtin heuristic require --ai or scan.ai_enabled = true)
 veripii models info
-veripii models verify --file ner-bundle.tar.gz --sha256 <HEX>
-veripii models pack --binary target/release/veripii --weights ./ner-bundle/ --output veripii-airgapped
+veripii models verify --file weights.onnx --sha256 <HEX>
+veripii models pack --binary target/release/veripii --weights weights.onnx --output veripii-airgapped
 ```
-
-> **Note for macOS:** After running `veripii models pack` on a Mach-O binary, re-sign the output binary locally with `codesign -s - veripii-airgapped` if Gatekeeper/code-signing requires it.
 
 ## Archives, Office Files and Databases
 
@@ -854,7 +852,7 @@ Commands:
   scan         Scan a specific source (fs, git, image, stdin, ci, or '-' for stdin)
   rules        List or verify built-in and custom rules
   config       Initialize or validate veripii.toml configuration and run rule self-tests
-  models       Inspect AI verifier metadata or verify/pack ONNX NER model bundles
+  models       Inspect AI verifier metadata, external model bundles, or verify/pack external payloads
   hook         Hook for AI coding agents: keep personal data away from the model
   mcp          MCP server over stdio: tools for AI agents to check text, files and diffs
   redact       Redact PII/PCI in a text file or stdin stream
@@ -872,7 +870,7 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model, appended ONNX NER bundle, or built-in heuristic verifier)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
       --ai-model <PATH>
           Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
@@ -969,7 +967,7 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model, appended ONNX NER bundle, or built-in heuristic verifier)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
       --ai-model <PATH>
           Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
@@ -1048,7 +1046,7 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model, appended ONNX NER bundle, or built-in heuristic verifier)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
       --all-history
           Scan all reachable commits and blobs across full Git history
       --ai-model <PATH>
@@ -1134,7 +1132,7 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model, appended ONNX NER bundle, or built-in heuristic verifier)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
       --ai-model <PATH>
           Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
@@ -1214,7 +1212,7 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model, appended ONNX NER bundle, or built-in heuristic verifier)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
       --ai-model <PATH>
           Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
@@ -1295,7 +1293,7 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model, appended ONNX NER bundle, or built-in heuristic verifier)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
       --ai-model <PATH>
           Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
@@ -1372,7 +1370,7 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model, appended ONNX NER bundle, or built-in heuristic verifier)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
       --ai-model <PATH>
           Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
@@ -1450,7 +1448,7 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model, appended ONNX NER bundle, or built-in heuristic verifier)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
       --ai-model <PATH>
           Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
@@ -1529,7 +1527,7 @@ Options:
       --yes
           Apply without asking
       --ai
-          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model, appended ONNX NER bundle, or built-in heuristic verifier)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
       --ai-model <PATH>
           Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
@@ -1586,14 +1584,14 @@ Options:
 <summary><code>veripii models --help</code></summary>
 
 ```text
-Inspect AI verifier metadata or verify/pack ONNX NER model bundles
+Inspect AI verifier metadata, external model bundles, or verify/pack external payloads
 
 Usage: veripii models [OPTIONS] <COMMAND>
 
 Commands:
   info    Print active AI verifier metadata, payload status, and SHA-256
   verify  Verify external payload file against expected SHA-256
-  pack    Validate an ONNX NER model bundle (directory or .tar/.tar.gz) and append it to a veripii binary
+  pack    [EXPERIMENTAL] Append an external payload + SHA-256 trailer to a binary (not loaded by the heuristic verifier at runtime)
   help    Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1606,7 +1604,7 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model, appended ONNX NER bundle, or built-in heuristic verifier)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
       --ai-model <PATH>
           Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
@@ -1683,7 +1681,7 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model, appended ONNX NER bundle, or built-in heuristic verifier)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
       --ai-model <PATH>
           Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
@@ -1762,7 +1760,7 @@ Options:
       --yes
           Apply without asking
       --ai
-          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model, appended ONNX NER bundle, or built-in heuristic verifier)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
       --ai-model <PATH>
           Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
@@ -1844,7 +1842,7 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model, appended ONNX NER bundle, or built-in heuristic verifier)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
       --ai-model <PATH>
           Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
@@ -1920,7 +1918,7 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model, appended ONNX NER bundle, or built-in heuristic verifier)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
       --ai-model <PATH>
           Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
@@ -1997,7 +1995,7 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model, appended ONNX NER bundle, or built-in heuristic verifier)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
       --ai-model <PATH>
           Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
@@ -2070,7 +2068,7 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model, appended ONNX NER bundle, or built-in heuristic verifier)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
       --ai-model <PATH>
           Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai

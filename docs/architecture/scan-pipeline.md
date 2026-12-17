@@ -31,7 +31,7 @@ flowchart TD
     PASS2 -->|"no"| W1["WARN"]
     PASS2 -->|"yes"| GUARD["guard: cache by context hash,<br/>budget --max-ai-calls"]
     GUARD -->|"over budget"| W1
-    GUARD --> MODEL["sanitize context,<br/>score with ONNX NER (--ai-model / packed)<br/>or built-in heuristic model"]
+    GUARD --> MODEL["sanitize context,<br/>score with ONNX NER (--ai-model)<br/>or built-in heuristic model"]
     MODEL -->|"score 0.85 or more"| B2["BLOCK"]
     MODEL -->|"between"| W1
     MODEL -->|"score 0.10 or less"| S2["SUPPRESSED_BY_AI"]

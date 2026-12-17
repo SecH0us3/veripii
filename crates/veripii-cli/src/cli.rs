@@ -51,7 +51,7 @@ pub(crate) struct GlobalOpts {
     #[arg(long, global = true)]
     pub(crate) quiet: bool,
 
-    /// Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model, appended ONNX NER bundle, or built-in heuristic verifier)
+    /// Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
     #[arg(long, global = true)]
     pub(crate) ai: bool,
 
@@ -240,7 +240,7 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         action: ConfigAction,
     },
-    /// Inspect AI verifier metadata or verify/pack ONNX NER model bundles
+    /// Inspect AI verifier metadata, external model bundles, or verify/pack external payloads
     Models {
         #[command(subcommand)]
         action: ModelsAction,
@@ -507,12 +507,12 @@ pub(crate) enum ModelsAction {
         #[arg(long)]
         sha256: String,
     },
-    /// Validate an ONNX NER model bundle (directory or .tar/.tar.gz) and append it to a veripii binary
+    /// [EXPERIMENTAL] Append an external payload + SHA-256 trailer to a binary (not loaded by the heuristic verifier at runtime)
     Pack {
         /// Path to input veripii binary
         #[arg(long)]
         binary: PathBuf,
-        /// Path to ONNX NER model bundle (directory or .tar/.tar.gz archive)
+        /// Path to payload bytes file
         #[arg(long)]
         weights: PathBuf,
         /// Output binary path

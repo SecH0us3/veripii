@@ -412,49 +412,6 @@ fn models_info_and_verify_work() {
     assert_eq!(bad.status.code(), Some(2));
 }
 
-#[cfg(feature = "ml")]
-#[test]
-fn models_pack_creates_self_verifying_single_file_binary() {
-    let bundle_dir = tempfile::tempdir().unwrap();
-    onnx_ner_e2e::write_synthetic_bundle_dir(bundle_dir.path());
-    let dir = tempdir().unwrap();
-    let packed_bin = dir.path().join("veripii-packed");
-
-    let pack_out = veripii_cmd()
-        .args(["models", "pack", "--binary"])
-        .arg(veripii_bin())
-        .args(["--weights"])
-        .arg(bundle_dir.path())
-        .args(["--output"])
-        .arg(&packed_bin)
-        .output()
-        .unwrap();
-    assert_eq!(
-        pack_out.status.code(),
-        Some(0),
-        "pack stderr: {}",
-        String::from_utf8_lossy(&pack_out.stderr)
-    );
-    let pack_stdout = String::from_utf8_lossy(&pack_out.stdout);
-    assert!(
-        pack_stdout.contains("model_id=test-ner-e2e-v1"),
-        "{pack_stdout}"
-    );
-
-    let info_out = Command::new(&packed_bin)
-        .env_remove("VERIPII_AI_MODEL")
-        .args(["models", "info"])
-        .output()
-        .unwrap();
-    assert_eq!(info_out.status.code(), Some(0));
-    let info_stdout = String::from_utf8_lossy(&info_out.stdout);
-    assert!(
-        info_stdout.contains("model_id: test-ner-e2e-v1"),
-        "{info_stdout}"
-    );
-    assert!(info_stdout.contains("onnx-ner)"), "{info_stdout}");
-}
-
 #[test]
 fn help_and_unsafe_unredacted_behave_as_documented() {
     let help = veripii_cmd().arg("--help").output().unwrap();
@@ -8956,244 +8913,11 @@ mod onnx_ner_e2e {
             .unwrap();
         assert_eq!(out_bad_sha.status.code(), Some(2));
 
-        // 7. models pack + packed_bin models info + packed_bin --ai scan fs
-        let out_dir = tempdir().unwrap();
-        let packed_bin = out_dir.path().join("veripii-packed");
-        let pack = veripii_cmd()
-            .args(["models", "pack", "--binary"])
-            .arg(veripii_bin())
-            .args(["--weights"])
-            .arg(bundle_dir.path())
-            .args(["--output"])
-            .arg(&packed_bin)
-            .output()
-            .unwrap();
-        assert_eq!(pack.status.code(), Some(0), "{pack:?}");
-
-        let info = Command::new(&packed_bin)
-            .env_remove("VERIPII_AI_MODEL")
-            .args(["models", "info"])
-            .output()
-            .unwrap();
-        assert_eq!(info.status.code(), Some(0));
-        let info_stdout = String::from_utf8_lossy(&info.stdout);
-        assert!(
-            info_stdout.contains("model_id: test-ner-e2e-v1"),
-            "{info_stdout}"
-        );
-        assert!(info_stdout.contains("onnx-ner)"), "{info_stdout}");
-        assert!(
-            info_stdout.contains("contact.person_full_name"),
-            "{info_stdout}"
-        );
-
-        let packed_scan = Command::new(&packed_bin)
-            .env_remove("VERIPII_AI_MODEL")
-            .args(["--format", "json", "--ai", "scan", "fs"])
-            .arg(scan_dir.path())
-            .output()
-            .unwrap();
-        assert_eq!(packed_scan.status.code(), Some(1), "{packed_scan:?}");
-        let packed_stderr = String::from_utf8_lossy(&packed_scan.stderr);
-        assert!(
-            packed_stderr.contains("ai_model=packed:test-ner-e2e-v1"),
-            "{packed_stderr}"
-        );
-
-        // 8a. Refusal on invalid bytes
-        let invalid_weights = out_dir.path().join("invalid.bin");
-        let invalid_out = out_dir.path().join("should-not-exist");
-        std::fs::write(&invalid_weights, b"not-a-valid-bundle").unwrap();
-        let pack_bad = veripii_cmd()
-            .args(["models", "pack", "--binary"])
-            .arg(veripii_bin())
-            .args(["--weights"])
-            .arg(&invalid_weights)
-            .args(["--output"])
-            .arg(&invalid_out)
-            .output()
-            .unwrap();
-        assert_eq!(pack_bad.status.code(), Some(2));
-        assert!(!invalid_out.exists());
-
-        // 8b. Refusal on re-packing an already-packed binary
-        let repacked_out = out_dir.path().join("repacked");
-        let repack = veripii_cmd()
-            .args(["models", "pack", "--binary"])
-            .arg(&packed_bin)
-            .args(["--weights"])
-            .arg(bundle_dir.path())
-            .args(["--output"])
-            .arg(&repacked_out)
-            .output()
-            .unwrap();
-        assert_eq!(repack.status.code(), Some(2));
-        assert!(!repacked_out.exists());
-
-        // 9. Tampered packed binary -> exit 2 for both models info and --ai scan fs
-        let tampered_bin = out_dir.path().join("veripii-tampered");
-        let mut bytes = std::fs::read(&packed_bin).unwrap();
-        // Flip a byte inside the appended payload (before the 72-byte framed trailer)
-        let flip_idx = bytes.len() - 80;
-        bytes[flip_idx] ^= 0xff;
-        std::fs::write(&tampered_bin, &bytes).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tampered_bin, std::fs::Permissions::from_mode(0o700))
-                .unwrap();
-        }
-
-        let tampered_info = Command::new(&tampered_bin)
-            .env_remove("VERIPII_AI_MODEL")
-            .args(["models", "info"])
-            .output()
-            .unwrap();
-        assert_eq!(tampered_info.status.code(), Some(2));
-
-        let tampered_scan = Command::new(&tampered_bin)
-            .env_remove("VERIPII_AI_MODEL")
-            .args(["--ai", "scan", "fs"])
-            .arg(scan_dir.path())
-            .output()
-            .unwrap();
-        assert_eq!(tampered_scan.status.code(), Some(2));
-
-        // 9b. Flipping the last byte of END_MAGIC, truncating (-1/-56/-57/-58/-72/-73/-1024,
-        // inside header, inside weights), or appending 1/4024/4025/8192 trailing bytes ->
-        // exit 2 for info, scan, and re-pack
-        let packed_bytes = std::fs::read(&packed_bin).unwrap();
-        let trailer_payload_len = u64::from_le_bytes(
-            packed_bytes[packed_bytes.len() - 24..packed_bytes.len() - 16]
-                .try_into()
-                .unwrap(),
-        ) as usize;
-        let orig_exe_len = packed_bytes.len() - 80 - trailer_payload_len;
-        for tamper_kind in [
-            "flip_magic_last_byte",
-            "truncate_1_byte",
-            "truncate_56_bytes",
-            "truncate_57_bytes",
-            "truncate_58_bytes",
-            "truncate_72_bytes",
-            "truncate_73_bytes",
-            "truncate_1024_bytes",
-            "truncate_inside_header_1",
-            "truncate_inside_header_16",
-            "truncate_inside_weights",
-            "append_1_byte",
-            "append_4024_bytes",
-            "append_4025_bytes",
-            "append_8192_bytes",
-        ] {
-            let bin_path = out_dir.path().join(format!("veripii-{tamper_kind}"));
-            let mut b = std::fs::read(&packed_bin).unwrap();
-            match tamper_kind {
-                "flip_magic_last_byte" => {
-                    let last = b.len() - 1;
-                    b[last] ^= 0x01;
-                }
-                "truncate_1_byte" => b.truncate(b.len() - 1),
-                "truncate_56_bytes" => b.truncate(b.len() - 56),
-                "truncate_57_bytes" => b.truncate(b.len() - 57),
-                "truncate_58_bytes" => b.truncate(b.len() - 58),
-                "truncate_72_bytes" => b.truncate(b.len() - 72),
-                "truncate_73_bytes" => b.truncate(b.len() - 73),
-                "truncate_1024_bytes" => b.truncate(b.len() - 1024),
-                "truncate_inside_header_1" => b.truncate(orig_exe_len + 1),
-                "truncate_inside_header_16" => b.truncate(orig_exe_len + 16),
-                "truncate_inside_weights" => b.truncate(orig_exe_len + 24 + 10),
-                "append_1_byte" => b.push(0x00),
-                "append_4024_bytes" => b.extend(std::iter::repeat_n(0x00u8, 4024)),
-                "append_4025_bytes" => b.extend(std::iter::repeat_n(0x00u8, 4025)),
-                "append_8192_bytes" => b.extend(std::iter::repeat_n(0x00u8, 8192)),
-                _ => unreachable!(),
-            }
-            std::fs::write(&bin_path, &b).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o700))
-                    .unwrap();
-            }
-
-            let info_res = Command::new(&bin_path)
-                .env_remove("VERIPII_AI_MODEL")
-                .args(["models", "info"])
-                .output()
-                .unwrap();
-            assert_eq!(info_res.status.code(), Some(2), "{tamper_kind} info");
-
-            let scan_res = Command::new(&bin_path)
-                .env_remove("VERIPII_AI_MODEL")
-                .args(["--ai", "scan", "fs"])
-                .arg(scan_dir.path())
-                .output()
-                .unwrap();
-            assert_eq!(scan_res.status.code(), Some(2), "{tamper_kind} scan");
-
-            let repack_out = out_dir.path().join(format!("repack-{tamper_kind}"));
-            let repack_res = veripii_cmd()
-                .args(["models", "pack", "--binary"])
-                .arg(&bin_path)
-                .args(["--weights"])
-                .arg(bundle_dir.path())
-                .args(["--output"])
-                .arg(&repack_out)
-                .output()
-                .unwrap();
-            assert_eq!(repack_res.status.code(), Some(2), "{tamper_kind} repack");
-            assert!(!repack_out.exists());
-        }
-
-        // 10. Packed binary permissions on Unix must be private (0o700, mode & 0o077 == 0)
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&packed_bin).unwrap().permissions().mode() & 0o777;
-            assert_eq!(
-                mode & 0o077,
-                0,
-                "expected no group/other bits, got {mode:o}"
-            );
-            assert_eq!(mode, 0o700, "expected 0o700, got {mode:o}");
-        }
-
-        // 11. models pack refuses overwriting input .tar or files inside bundle directory
-        let tar_path = out_dir.path().join("input.tar");
-        write_synthetic_bundle_tar(bundle_dir.path(), &tar_path);
-        let tar_before = std::fs::read(&tar_path).unwrap();
-        let overwrite_tar = veripii_cmd()
-            .args(["models", "pack", "--binary"])
-            .arg(veripii_bin())
-            .args(["--weights"])
-            .arg(&tar_path)
-            .args(["--output"])
-            .arg(&tar_path)
-            .output()
-            .unwrap();
-        assert_eq!(overwrite_tar.status.code(), Some(2));
-        assert_eq!(std::fs::read(&tar_path).unwrap(), tar_before);
-
-        let manifest_path = bundle_dir.path().join("manifest.json");
-        let manifest_before = std::fs::read(&manifest_path).unwrap();
-        let overwrite_manifest = veripii_cmd()
-            .args(["models", "pack", "--binary"])
-            .arg(veripii_bin())
-            .args(["--weights"])
-            .arg(bundle_dir.path())
-            .args(["--output"])
-            .arg(&manifest_path)
-            .output()
-            .unwrap();
-        assert_eq!(overwrite_manifest.status.code(), Some(2));
-        assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest_before);
-
-        // 12. models info respects --config (scan.ai_model) and rejects whitespace VERIPII_AI_MODEL
+        // 7. models info respects --config (scan.ai_model) and rejects whitespace VERIPII_AI_MODEL
         let cfg_dir = tempdir().unwrap();
         let rel_tar = cfg_dir.path().join("models/ner.tar");
         std::fs::create_dir_all(rel_tar.parent().unwrap()).unwrap();
-        std::fs::copy(&tar_path, &rel_tar).unwrap();
+        write_synthetic_bundle_tar(bundle_dir.path(), &rel_tar);
         let cfg_path = cfg_dir.path().join("veripii.toml");
         std::fs::write(
             &cfg_path,
@@ -9227,23 +8951,23 @@ mod onnx_ner_e2e {
 
     #[cfg(all(feature = "ml", unix))]
     #[test]
-    fn models_pack_rejects_fifo_without_blocking() {
+    fn ai_model_rejects_fifo_and_atomic_symlink_swap_without_blocking() {
+        use std::os::unix::fs::symlink;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let dir = tempdir().unwrap();
-        let fifo_path = dir.path().join("weights.fifo");
+        let fifo_path = dir.path().join("bundle.fifo");
         let mkfifo_status = Command::new("mkfifo")
             .arg(&fifo_path)
             .status()
             .expect("mkfifo should be available on Unix");
         assert!(mkfifo_status.success());
 
-        let out_path = dir.path().join("veripii-fifo-out");
         let mut child = veripii_cmd()
-            .args(["models", "pack", "--binary"])
-            .arg(veripii_bin())
-            .args(["--weights"])
+            .args(["--ai-model"])
             .arg(&fifo_path)
-            .args(["--output"])
-            .arg(&out_path)
+            .args(["models", "info"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -9256,17 +8980,70 @@ mod onnx_ner_e2e {
             }
             if std::time::Instant::now() >= deadline {
                 let _ = child.kill();
-                panic!("veripii models pack blocked on FIFO!");
+                panic!("veripii models info --ai-model blocked on FIFO!");
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
         assert_eq!(status.code(), Some(2));
-        assert!(!out_path.exists());
+
+        // Atomic symlink swap between a regular file and a FIFO must never block.
+        let reg_path = dir.path().join("regular.tar");
+        std::fs::write(&reg_path, b"not-a-valid-bundle").unwrap();
+        let link_path = dir.path().join("active.tar");
+        symlink(&reg_path, &link_path).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let dir_bg = dir.path().to_path_buf();
+        let reg_bg = reg_path.clone();
+        let fifo_bg = fifo_path.clone();
+        let link_bg = link_path.clone();
+        let swapper = std::thread::spawn(move || {
+            let mut use_fifo = true;
+            let mut idx = 0usize;
+            while !stop_bg.load(Ordering::Relaxed) {
+                let tmp_link = dir_bg.join(format!("tmp-swap-{idx}"));
+                idx = idx.wrapping_add(1);
+                let target = if use_fifo { &fifo_bg } else { &reg_bg };
+                if symlink(target, &tmp_link).is_ok() {
+                    let _ = std::fs::rename(&tmp_link, &link_bg);
+                }
+                use_fifo = !use_fifo;
+            }
+        });
+
+        for _ in 0..10 {
+            let mut swap_child = veripii_cmd()
+                .args(["--ai-model"])
+                .arg(&link_path)
+                .args(["models", "info"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let swap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let swap_status = loop {
+                if let Some(s) = swap_child.try_wait().unwrap() {
+                    break s;
+                }
+                if std::time::Instant::now() >= swap_deadline {
+                    let _ = swap_child.kill();
+                    stop.store(true, Ordering::Relaxed);
+                    let _ = swapper.join();
+                    panic!("veripii models info --ai-model blocked during atomic symlink swap!");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            assert_eq!(swap_status.code(), Some(2));
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
     }
 
     #[cfg(not(feature = "ml"))]
     #[test]
-    fn no_ml_feature_rejects_ai_model_and_models_pack() {
+    fn no_ml_feature_rejects_ai_model() {
         let bundle_dir = tempdir().unwrap();
         write_synthetic_bundle_dir(bundle_dir.path());
         let scan_dir = tempdir().unwrap();
@@ -9280,19 +9057,5 @@ mod onnx_ner_e2e {
             .output()
             .unwrap();
         assert_eq!(out_scan.status.code(), Some(2));
-
-        let out_dir = tempdir().unwrap();
-        let packed = out_dir.path().join("veripii-packed");
-        let out_pack = veripii_cmd()
-            .args(["models", "pack", "--binary"])
-            .arg(veripii_bin())
-            .args(["--weights"])
-            .arg(bundle_dir.path())
-            .args(["--output"])
-            .arg(&packed)
-            .output()
-            .unwrap();
-        assert_eq!(out_pack.status.code(), Some(2));
-        assert!(!packed.exists());
     }
 }

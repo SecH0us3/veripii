@@ -12,8 +12,8 @@ pub mod sanitize;
 pub mod tokenizer;
 
 pub use bundle::{
-    BundleError, MAX_PAYLOAD_BYTES, TRAILER_MAGIC, append_framed_payload, append_model_payload,
-    patch_pack_state_slot, read_appended_payload, sha256_hex, verify_file_sha256,
+    BundleError, MAX_PAYLOAD_BYTES, TRAILER_MAGIC, append_model_payload, read_appended_payload,
+    sha256_hex, verify_file_sha256,
 };
 pub use decision_model::EmbeddedDecisionVerifier;
 pub use guard::{GuardConfig, GuardedVerifier};

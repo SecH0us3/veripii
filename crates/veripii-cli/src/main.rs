@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use veripii_ai::{
-    EmbeddedDecisionVerifier, GuardConfig, GuardedVerifier, read_appended_payload,
+    EmbeddedDecisionVerifier, GuardConfig, GuardedVerifier, append_model_payload,
     verify_file_sha256,
 };
 use veripii_core::{
@@ -700,47 +700,14 @@ fn build_verifier(
         }
     }
 
-    let exe =
-        std::env::current_exe().map_err(|e| format!("failed to locate current executable: {e}"))?;
-    match read_appended_payload(&exe) {
-        Ok(Some(bytes)) => {
-            #[cfg(feature = "ml")]
-            {
-                let bundle = veripii_ai::LoadedModelBundle::load_from_archive_bytes(&bytes)
-                    .map_err(|e| format!("failed to load packed AI model bundle: {e}"))?;
-                let ner = veripii_ai::OnnxNerVerifier::from_bundle(bundle)
-                    .map_err(|e| format!("failed to initialize packed ONNX NER model: {e}"))?;
-                let label = format!("packed:{}", ner.model_id());
-                let guarded = GuardedVerifier::new(
-                    ner,
-                    GuardConfig {
-                        max_calls: max_ai_calls,
-                        ..GuardConfig::default()
-                    },
-                );
-                Ok((Box::new(guarded), label))
-            }
-            #[cfg(not(feature = "ml"))]
-            {
-                let _ = bytes;
-                Err(
-                    "binary contains a packed AI model payload, but was built without the 'ml' feature"
-                        .to_string(),
-                )
-            }
-        }
-        Ok(None) => {
-            let guarded = GuardedVerifier::new(
-                EmbeddedDecisionVerifier::default(),
-                GuardConfig {
-                    max_calls: max_ai_calls,
-                    ..GuardConfig::default()
-                },
-            );
-            Ok((Box::new(guarded), "builtin".to_string()))
-        }
-        Err(e) => Err(format!("failed to read packed AI model payload: {e}")),
-    }
+    let guarded = GuardedVerifier::new(
+        EmbeddedDecisionVerifier::default(),
+        GuardConfig {
+            max_calls: max_ai_calls,
+            ..GuardConfig::default()
+        },
+    );
+    Ok((Box::new(guarded), "builtin".to_string()))
 }
 
 fn load_baseline(path: &Path) -> Result<veripii_core::Baseline, String> {

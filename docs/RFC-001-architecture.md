@@ -439,7 +439,7 @@ p_real_pii <= 0.10               --> SUPPRESSED_BY_AI (Recorded in audit log / S
 * **Mode A — Standard (lightweight binary + external cache/Docker layer):**
   * Small `veripii` binary + external payload verified against `SHA-256` (`veripii models verify`). `veripii scan` **never makes network requests**.
 * **Mode B — Air-gapped single-file (appended payload + planned `mmap`):**
-  * `veripii models pack` *(experimental)* patches the binary's reserved pack-state slot (`PACK_STATE_SLOT`) and appends a framed SHA-256-verified payload (`[START_MAGIC: 16B][payload_len: u64 LE][weights_bytes][sha256: 32B][payload_len: u64 LE][END_MAGIC: 16B]`) to the binary so any truncation or trailing bytes fail closed. Runtime `mmap` loading into a neural backend is planned for Phase 2+.
+  * `veripii models pack` *(experimental)* appends a SHA-256-verified trailer (`[weights_bytes][sha256: 32B][payload_len: u64][MAGIC_TRAILER]`) to the binary. Runtime `mmap` loading into a neural backend is planned for Phase 2+.
 
 ### Prompt Injection Defense & Performance Budget
 
