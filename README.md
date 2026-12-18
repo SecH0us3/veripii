@@ -14,7 +14,7 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, 
   1. **Sources (`SourceRegistry`):** auto-detection order is `ci` (GitHub Actions / GitLab CI) → `stdin` pipe → `fs` (inside CI, pass explicit `veripii scan -` or `veripii scan stdin` when piping); Unix `stdin` pipe (`cat file | veripii`), filesystem (`.gitignore`-aware + dangerous binary magic-bytes detection for `.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`), Git diff (`--mode commits` per-commit by default like Gitleaks/Betterleaks, plus `net-diff` and `staged`), Git full history (`--all-history` with blob OID deduplication), auto-detected CI PR/MR (`scan ci` for GitHub Actions / GitLab CI), and container images saved to a file (`scan image --input`: every layer, deleted files, image settings) or, in the separate `veripii-net` build, pulled from a registry (`scan image ghcr.io/org/app:1.2`).
   2. **Fast Pre-filter:** SIMD `aho-corasick` + linear-time `regex` (no ReDoS).
   3. **Native Checksums & Synthetic Allowlists:** Visa/MC/Amex/Discover/UnionPay/Mir/JCB/Diners (Luhn), CVV (context-required), IBAN (ISO 7064 mod 97), US ABA routing (3-7-1), US SSN/ITIN, DE Steuer-IdNr & RVNR, FR NIR (incl. `2A`/`2B`), UK NINO, ES DNI/NIE, IT Codice Fiscale, PL PESEL, NL BSN, SE Personnummer, Email, E.164 phones, and inline `veripii:allow [rule_id]`.
-  4. **Optional Built-in Heuristic Verifier (`--ai` / `--no-ai`):** deterministic rule/feature-based weighted scorer (no neural network) running as a dedicated Pass 2 over `UNCERTAIN` findings, outputting a heuristic `p_real_pii` score + `reason_code`, with prompt-injection sanitization, path+context-hash cache, call budget, and safe fallback to `WARN`. `HARD_BLOCK` findings can never be downgraded. `veripii models pack` is experimental and appends a verified trailer without changing the runtime heuristic scorer.
+  4. **Optional Offline AI Verifier (`--ai` / `--ai-model` / `--no-ai`):** Pass 2 verifier over `UNCERTAIN` findings, supporting a local pure-Rust ONNX NER model bundle (`--ai-model <PATH>`, `VERIPII_AI_MODEL`, `scan.ai_model` in `veripii.toml`) as well as the built-in deterministic heuristic scorer (`EmbeddedDecisionVerifier`), with prompt-injection sanitization, path+context-hash cache, call budget, and fail-closed error handling when an explicit ONNX model cannot be loaded. `HARD_BLOCK` findings can never be downgraded. `veripii models pack` is experimental and appends a verified trailer without changing the runtime heuristic scorer.
 * **Live Progress (`stderr`):** single-screen colored dashboard in interactive TTYs; throttled line-by-line progress with `NO_COLOR` by default in CI/non-TTY (`--color auto|always|never`).
 
 ## Installation
@@ -220,13 +220,13 @@ veripii --ai scan ci --format sarif > veripii.sarif
 # 5. Validate veripii.toml and run built-in + custom rule self-tests
 veripii --config veripii.toml config check
 
-# 6. Inspect built-in heuristic verifier metadata or verify/pack external payloads
+# 6. Inspect AI verifier metadata, verify checksums, or pack external payloads (experimental)
+#    Model priority: --ai-model > VERIPII_AI_MODEL > scan.ai_model (veripii.toml) > builtin heuristic
+#    (--ai-model implies --ai; VERIPII_AI_MODEL and builtin heuristic require --ai or scan.ai_enabled = true)
 veripii models info
 veripii models verify --file weights.onnx --sha256 <HEX>
 veripii models pack --binary target/release/veripii --weights weights.onnx --output veripii-airgapped
 ```
-
-> **Note for macOS:** After running `veripii models pack` on a Mach-O binary, re-sign the output binary locally with `codesign -s - veripii-airgapped` if Gatekeeper/code-signing requires it.
 
 ## Archives, Office Files and Databases
 
@@ -708,6 +708,7 @@ veripii config check            # validate veripii.toml, baseline, and run rule 
 ```toml
 [scan]
 ai_enabled = false
+# ai_model = "/path/to/ner-model-bundle"
 ai_threshold = 0.85          # 0.0..=1.0
 decode_base64 = false
 extract_containers = true    # open archives and office files
@@ -851,7 +852,7 @@ Commands:
   scan         Scan a specific source (fs, git, image, stdin, ci, or '-' for stdin)
   rules        List or verify built-in and custom rules
   config       Initialize or validate veripii.toml configuration and run rule self-tests
-  models       Inspect heuristic verifier metadata or verify/pack external payloads
+  models       Inspect AI verifier metadata, external model bundles, or verify/pack external payloads
   hook         Hook for AI coding agents: keep personal data away from the model
   mcp          MCP server over stdio: tools for AI agents to check text, files and diffs
   redact       Redact PII/PCI in a text file or stdin stream
@@ -869,9 +870,11 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
+      --ai-model <PATH>
+          Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
-          Force-disable heuristic verification even if enabled in veripii.toml
+          Force-disable AI verification even if enabled in veripii.toml or via --ai-model
       --warn-exit-code
           Exit with code 3 instead of 0 when WARN findings remain
       --fail-on-inline-allow
@@ -964,9 +967,11 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
+      --ai-model <PATH>
+          Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
-          Force-disable heuristic verification even if enabled in veripii.toml
+          Force-disable AI verification even if enabled in veripii.toml or via --ai-model
       --warn-exit-code
           Exit with code 3 instead of 0 when WARN findings remain
       --fail-on-inline-allow
@@ -1041,13 +1046,15 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
       --all-history
           Scan all reachable commits and blobs across full Git history
+      --ai-model <PATH>
+          Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --include-stashes
           Also scan `git stash` entries (requires --all-history)
       --no-ai
-          Force-disable heuristic verification even if enabled in veripii.toml
+          Force-disable AI verification even if enabled in veripii.toml or via --ai-model
       --scan-authors
           Also scan commit author/committer names and emails (requires --all-history)
       --warn-exit-code
@@ -1125,9 +1132,11 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
+      --ai-model <PATH>
+          Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
-          Force-disable heuristic verification even if enabled in veripii.toml
+          Force-disable AI verification even if enabled in veripii.toml or via --ai-model
       --warn-exit-code
           Exit with code 3 instead of 0 when WARN findings remain
       --fail-on-inline-allow
@@ -1203,9 +1212,11 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
+      --ai-model <PATH>
+          Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
-          Force-disable heuristic verification even if enabled in veripii.toml
+          Force-disable AI verification even if enabled in veripii.toml or via --ai-model
       --warn-exit-code
           Exit with code 3 instead of 0 when WARN findings remain
       --fail-on-inline-allow
@@ -1282,9 +1293,11 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
+      --ai-model <PATH>
+          Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
-          Force-disable heuristic verification even if enabled in veripii.toml
+          Force-disable AI verification even if enabled in veripii.toml or via --ai-model
       --warn-exit-code
           Exit with code 3 instead of 0 when WARN findings remain
       --fail-on-inline-allow
@@ -1357,9 +1370,11 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
+      --ai-model <PATH>
+          Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
-          Force-disable heuristic verification even if enabled in veripii.toml
+          Force-disable AI verification even if enabled in veripii.toml or via --ai-model
       --warn-exit-code
           Exit with code 3 instead of 0 when WARN findings remain
       --fail-on-inline-allow
@@ -1433,9 +1448,11 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
+      --ai-model <PATH>
+          Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
-          Force-disable heuristic verification even if enabled in veripii.toml
+          Force-disable AI verification even if enabled in veripii.toml or via --ai-model
       --warn-exit-code
           Exit with code 3 instead of 0 when WARN findings remain
       --fail-on-inline-allow
@@ -1510,9 +1527,11 @@ Options:
       --yes
           Apply without asking
       --ai
-          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
+      --ai-model <PATH>
+          Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
-          Force-disable heuristic verification even if enabled in veripii.toml
+          Force-disable AI verification even if enabled in veripii.toml or via --ai-model
       --warn-exit-code
           Exit with code 3 instead of 0 when WARN findings remain
       --fail-on-inline-allow
@@ -1565,12 +1584,12 @@ Options:
 <summary><code>veripii models --help</code></summary>
 
 ```text
-Inspect heuristic verifier metadata or verify/pack external payloads
+Inspect AI verifier metadata, external model bundles, or verify/pack external payloads
 
 Usage: veripii models [OPTIONS] <COMMAND>
 
 Commands:
-  info    Print built-in heuristic verifier metadata and manifest SHA-256
+  info    Print active AI verifier metadata, payload status, and SHA-256
   verify  Verify external payload file against expected SHA-256
   pack    [EXPERIMENTAL] Append an external payload + SHA-256 trailer to a binary (not loaded by the heuristic verifier at runtime)
   help    Print this message or the help of the given subcommand(s)
@@ -1585,9 +1604,11 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
+      --ai-model <PATH>
+          Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
-          Force-disable heuristic verification even if enabled in veripii.toml
+          Force-disable AI verification even if enabled in veripii.toml or via --ai-model
       --warn-exit-code
           Exit with code 3 instead of 0 when WARN findings remain
       --fail-on-inline-allow
@@ -1660,9 +1681,11 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
+      --ai-model <PATH>
+          Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
-          Force-disable heuristic verification even if enabled in veripii.toml
+          Force-disable AI verification even if enabled in veripii.toml or via --ai-model
       --warn-exit-code
           Exit with code 3 instead of 0 when WARN findings remain
       --fail-on-inline-allow
@@ -1737,9 +1760,11 @@ Options:
       --yes
           Apply without asking
       --ai
-          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
+      --ai-model <PATH>
+          Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
-          Force-disable heuristic verification even if enabled in veripii.toml
+          Force-disable AI verification even if enabled in veripii.toml or via --ai-model
       --warn-exit-code
           Exit with code 3 instead of 0 when WARN findings remain
       --fail-on-inline-allow
@@ -1817,9 +1842,11 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
+      --ai-model <PATH>
+          Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
-          Force-disable heuristic verification even if enabled in veripii.toml
+          Force-disable AI verification even if enabled in veripii.toml or via --ai-model
       --warn-exit-code
           Exit with code 3 instead of 0 when WARN findings remain
       --fail-on-inline-allow
@@ -1891,9 +1918,11 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
+      --ai-model <PATH>
+          Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
-          Force-disable heuristic verification even if enabled in veripii.toml
+          Force-disable AI verification even if enabled in veripii.toml or via --ai-model
       --warn-exit-code
           Exit with code 3 instead of 0 when WARN findings remain
       --fail-on-inline-allow
@@ -1966,9 +1995,11 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
+      --ai-model <PATH>
+          Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
-          Force-disable heuristic verification even if enabled in veripii.toml
+          Force-disable AI verification even if enabled in veripii.toml or via --ai-model
       --warn-exit-code
           Exit with code 3 instead of 0 when WARN findings remain
       --fail-on-inline-allow
@@ -2037,9 +2068,11 @@ Options:
       --quiet
           Suppress live progress output on stderr
       --ai
-          Enable built-in offline heuristic verifier (Pass 2 scoring of UNCERTAIN findings; no neural network)
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
+      --ai-model <PATH>
+          Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
-          Force-disable heuristic verification even if enabled in veripii.toml
+          Force-disable AI verification even if enabled in veripii.toml or via --ai-model
       --warn-exit-code
           Exit with code 3 instead of 0 when WARN findings remain
       --fail-on-inline-allow

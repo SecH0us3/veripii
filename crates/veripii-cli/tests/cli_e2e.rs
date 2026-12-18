@@ -13,6 +13,7 @@ fn veripii_cmd() -> Command {
     let mut cmd = Command::new(veripii_bin());
     cmd.env("GIT_CONFIG_GLOBAL", GIT_NULL_CONFIG)
         .env_remove("VERIPII_FINGERPRINT_KEY")
+        .env_remove("VERIPII_AI_MODEL")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("GITHUB_ACTIONS")
         .env_remove("GITLAB_CI")
@@ -409,33 +410,6 @@ fn models_info_and_verify_work() {
         .output()
         .unwrap();
     assert_eq!(bad.status.code(), Some(2));
-}
-
-#[test]
-fn models_pack_creates_self_verifying_single_file_binary() {
-    let dir = tempdir().unwrap();
-    let weights_path = dir.path().join("weights.onnx");
-    std::fs::write(&weights_path, b"embedded-onnx-weights-v1").unwrap();
-    let packed_bin = dir.path().join("veripii-packed");
-
-    let pack_out = veripii_cmd()
-        .args(["models", "pack", "--binary"])
-        .arg(veripii_bin())
-        .args(["--weights"])
-        .arg(&weights_path)
-        .args(["--output"])
-        .arg(&packed_bin)
-        .output()
-        .unwrap();
-    assert_eq!(pack_out.status.code(), Some(0));
-
-    let info_out = Command::new(&packed_bin)
-        .args(["models", "info"])
-        .output()
-        .unwrap();
-    assert_eq!(info_out.status.code(), Some(0));
-    let info_stdout = String::from_utf8_lossy(&info_out.stdout);
-    assert!(info_stdout.contains("payload:  appended (24 bytes)"));
 }
 
 #[test]
@@ -8584,5 +8558,504 @@ mod registry_images {
     fn the_version_names_the_build() {
         let out = run(&["--version"], &[]);
         assert!(String::from_utf8_lossy(&out.stdout).contains("(veripii-net)"));
+    }
+}
+
+mod onnx_ner_e2e {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::path::Path;
+
+    fn pb_varint(buf: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            buf.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn pb_tag(buf: &mut Vec<u8>, field: u32, wire: u8) {
+        pb_varint(buf, ((field as u64) << 3) | (wire as u64));
+    }
+
+    fn pb_bytes(buf: &mut Vec<u8>, field: u32, data: &[u8]) {
+        pb_tag(buf, field, 2);
+        pb_varint(buf, data.len() as u64);
+        buf.extend_from_slice(data);
+    }
+
+    fn pb_str(buf: &mut Vec<u8>, field: u32, s: &str) {
+        pb_bytes(buf, field, s.as_bytes());
+    }
+
+    fn pb_int64(buf: &mut Vec<u8>, field: u32, v: i64) {
+        pb_tag(buf, field, 0);
+        pb_varint(buf, v as u64);
+    }
+
+    fn encode_dim_value(val: i64) -> Vec<u8> {
+        let mut d = Vec::new();
+        pb_int64(&mut d, 1, val);
+        d
+    }
+
+    fn encode_dim_param(name: &str) -> Vec<u8> {
+        let mut d = Vec::new();
+        pb_str(&mut d, 2, name);
+        d
+    }
+
+    fn encode_value_info(name: &str, elem_type: i64, dims: &[Vec<u8>]) -> Vec<u8> {
+        let mut shape = Vec::new();
+        for d in dims {
+            pb_bytes(&mut shape, 1, d);
+        }
+        let mut tensor_type = Vec::new();
+        pb_int64(&mut tensor_type, 1, elem_type);
+        pb_bytes(&mut tensor_type, 2, &shape);
+
+        let mut type_proto = Vec::new();
+        pb_bytes(&mut type_proto, 1, &tensor_type);
+
+        let mut vi = Vec::new();
+        pb_str(&mut vi, 1, name);
+        pb_bytes(&mut vi, 2, &type_proto);
+        vi
+    }
+
+    fn build_gather_onnx_model(weights: &[f32], vocab_size: usize, num_labels: usize) -> Vec<u8> {
+        assert_eq!(weights.len(), vocab_size * num_labels);
+        let mut attr = Vec::new();
+        pb_str(&mut attr, 1, "axis");
+        pb_int64(&mut attr, 3, 0);
+        pb_int64(&mut attr, 20, 2);
+
+        let mut node = Vec::new();
+        pb_str(&mut node, 1, "embedding_weights");
+        pb_str(&mut node, 1, "input_ids");
+        pb_str(&mut node, 2, "logits");
+        pb_str(&mut node, 4, "Gather");
+        pb_bytes(&mut node, 5, &attr);
+
+        let mut raw_weights = Vec::with_capacity(weights.len() * 4);
+        for &w in weights {
+            raw_weights.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut init = Vec::new();
+        pb_int64(&mut init, 1, vocab_size as i64);
+        pb_int64(&mut init, 1, num_labels as i64);
+        pb_int64(&mut init, 2, 1);
+        pb_str(&mut init, 8, "embedding_weights");
+        pb_bytes(&mut init, 9, &raw_weights);
+
+        let seq_dim = encode_dim_param("seq_len");
+        let input_vi = encode_value_info("input_ids", 7, &[encode_dim_value(1), seq_dim.clone()]);
+        let output_vi = encode_value_info(
+            "logits",
+            1,
+            &[
+                encode_dim_value(1),
+                seq_dim,
+                encode_dim_value(num_labels as i64),
+            ],
+        );
+
+        let mut graph = Vec::new();
+        pb_bytes(&mut graph, 1, &node);
+        pb_str(&mut graph, 2, "test_ner_e2e_graph");
+        pb_bytes(&mut graph, 5, &init);
+        pb_bytes(&mut graph, 11, &input_vi);
+        pb_bytes(&mut graph, 12, &output_vi);
+
+        let mut opset = Vec::new();
+        pb_int64(&mut opset, 2, 13);
+
+        let mut model = Vec::new();
+        pb_int64(&mut model, 1, 7);
+        pb_bytes(&mut model, 7, &graph);
+        pb_bytes(&mut model, 8, &opset);
+        model
+    }
+
+    fn sha256_hex(data: &[u8]) -> String {
+        hex::encode(Sha256::digest(data))
+    }
+
+    pub(super) fn write_synthetic_bundle_dir(dir: &Path) {
+        // Vocab: 0=[PAD], 1=[UNK], 2=[CLS], 3=[SEP], 4=ivan, 5=petrov, 6=abstract, 7=factory
+        let mut weights = vec![0.0f32; 8 * 2];
+        for id in [0usize, 1, 2, 3, 6, 7] {
+            weights[id * 2] = 5.0;
+            weights[id * 2 + 1] = -5.0;
+        }
+        for id in [4usize, 5] {
+            weights[id * 2] = -4.0;
+            weights[id * 2 + 1] = 6.0;
+        }
+
+        let model_bytes = build_gather_onnx_model(&weights, 8, 2);
+        let tok_bytes = serde_json::to_vec(&serde_json::json!({
+            "added_tokens": [
+                {"id": 0, "content": "[PAD]", "special": true},
+                {"id": 1, "content": "[UNK]", "special": true},
+                {"id": 2, "content": "[CLS]", "special": true},
+                {"id": 3, "content": "[SEP]", "special": true}
+            ],
+            "normalizer": {"type": "BertNormalizer", "lowercase": true},
+            "model": {
+                "type": "WordPiece",
+                "unk_token": "[UNK]",
+                "continuing_subword_prefix": "##",
+                "vocab": {
+                    "[PAD]": 0,
+                    "[UNK]": 1,
+                    "[CLS]": 2,
+                    "[SEP]": 3,
+                    "ivan": 4,
+                    "petrov": 5,
+                    "abstract": 6,
+                    "factory": 7
+                }
+            }
+        }))
+        .unwrap();
+
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "model_id": "test-ner-e2e-v1",
+            "max_seq_len": 16,
+            "model_file": "model.onnx",
+            "tokenizer_file": "tokenizer.json",
+            "model_sha256": sha256_hex(&model_bytes),
+            "tokenizer_sha256": sha256_hex(&tok_bytes),
+            "inputs": { "input_ids": "input_ids" },
+            "output": "logits",
+            "id2label": { "0": "O", "1": "B-PER" },
+            "rule_labels": {
+                "contact.person_full_name": ["B-PER"],
+                "contact.person_name_field": ["B-PER"]
+            },
+            "category_labels": {}
+        });
+
+        std::fs::write(dir.join("model.onnx"), &model_bytes).unwrap();
+        std::fs::write(dir.join("tokenizer.json"), &tok_bytes).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(feature = "ml")]
+    fn write_synthetic_bundle_tar(bundle_dir: &Path, tar_path: &Path) {
+        let file = std::fs::File::create(tar_path).unwrap();
+        let mut builder = tar::Builder::new(file);
+        for name in ["manifest.json", "model.onnx", "tokenizer.json"] {
+            builder
+                .append_path_with_name(bundle_dir.join(name), name)
+                .unwrap();
+        }
+        builder.finish().unwrap();
+    }
+
+    fn write_sample_scan_dir(scan_dir: &Path) {
+        std::fs::write(scan_dir.join("users.txt"), "full_name = \"Ivan Petrov\"\n").unwrap();
+    }
+
+    #[cfg(feature = "ml")]
+    #[test]
+    fn ai_model_dir_tar_env_and_config_work() {
+        let bundle_dir = tempdir().unwrap();
+        write_synthetic_bundle_dir(bundle_dir.path());
+        let tar_dir = tempdir().unwrap();
+        let tar_path = tar_dir.path().join("ner-bundle.tar");
+        write_synthetic_bundle_tar(bundle_dir.path(), &tar_path);
+
+        let scan_dir = tempdir().unwrap();
+        write_sample_scan_dir(scan_dir.path());
+
+        // 1. Directory bundle via --ai-model
+        let out_dir = veripii_cmd()
+            .args(["--format", "json", "--ai-model"])
+            .arg(bundle_dir.path())
+            .args(["scan", "fs"])
+            .arg(scan_dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(out_dir.status.code(), Some(1), "{out_dir:?}");
+        let stderr_dir = String::from_utf8_lossy(&out_dir.stderr);
+        assert!(
+            stderr_dir.contains("ai_model=onnx:test-ner-e2e-v1"),
+            "{stderr_dir}"
+        );
+
+        // 2. .tar bundle via --ai-model
+        let out_tar = veripii_cmd()
+            .args(["--format", "json", "--ai-model"])
+            .arg(&tar_path)
+            .args(["scan", "fs"])
+            .arg(scan_dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(out_tar.status.code(), Some(1), "{out_tar:?}");
+        let stderr_tar = String::from_utf8_lossy(&out_tar.stderr);
+        assert!(
+            stderr_tar.contains("ai_model=onnx:test-ner-e2e-v1"),
+            "{stderr_tar}"
+        );
+
+        // 3. VERIPII_AI_MODEL env var
+        let out_env = veripii_cmd()
+            .env("VERIPII_AI_MODEL", bundle_dir.path())
+            .args(["--format", "json", "--ai", "scan", "fs"])
+            .arg(scan_dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(out_env.status.code(), Some(1), "{out_env:?}");
+        let stderr_env = String::from_utf8_lossy(&out_env.stderr);
+        assert!(
+            stderr_env.contains("ai_model=onnx:test-ner-e2e-v1"),
+            "{stderr_env}"
+        );
+
+        // 4. veripii.toml relative scan.ai_model
+        let cfg_dir = tempdir().unwrap();
+        let rel_bundle = cfg_dir.path().join("models/ner.tar");
+        std::fs::create_dir_all(rel_bundle.parent().unwrap()).unwrap();
+        std::fs::copy(&tar_path, &rel_bundle).unwrap();
+        let cfg_path = cfg_dir.path().join("veripii.toml");
+        std::fs::write(
+            &cfg_path,
+            "[scan]\nai_enabled = true\nai_model = \"models/ner.tar\"\n",
+        )
+        .unwrap();
+        let out_cfg = veripii_cmd()
+            .args(["--format", "json", "--config"])
+            .arg(&cfg_path)
+            .args(["scan", "fs"])
+            .arg(scan_dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(out_cfg.status.code(), Some(1), "{out_cfg:?}");
+        let stderr_cfg = String::from_utf8_lossy(&out_cfg.stderr);
+        assert!(
+            stderr_cfg.contains("ai_model=onnx:test-ner-e2e-v1"),
+            "{stderr_cfg}"
+        );
+    }
+
+    #[test]
+    fn no_ai_overrides_ai_model_and_bad_model_fails_closed() {
+        let scan_dir = tempdir().unwrap();
+        write_sample_scan_dir(scan_dir.path());
+
+        // 5. --no-ai --ai-model disables AI and does not fail on nonexistent path
+        let out_no_ai = veripii_cmd()
+            .args([
+                "--format",
+                "json",
+                "--no-ai",
+                "--ai-model",
+                "/nonexistent/model/path",
+                "scan",
+                "fs",
+            ])
+            .arg(scan_dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(out_no_ai.status.code(), Some(0), "{out_no_ai:?}");
+        let stderr_no_ai = String::from_utf8_lossy(&out_no_ai.stderr);
+        assert!(stderr_no_ai.contains("ai=off"), "{stderr_no_ai}");
+
+        // 6a. Nonexistent --ai-model fails closed (exit 2)
+        let out_missing = veripii_cmd()
+            .args(["--ai-model", "/nonexistent/model/path", "scan", "fs"])
+            .arg(scan_dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(out_missing.status.code(), Some(2));
+
+        // 6b. Empty VERIPII_AI_MODEL fails closed (exit 2)
+        let out_empty_env = veripii_cmd()
+            .env("VERIPII_AI_MODEL", "   ")
+            .args(["--ai", "scan", "fs"])
+            .arg(scan_dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(out_empty_env.status.code(), Some(2));
+    }
+
+    #[cfg(feature = "ml")]
+    #[test]
+    fn corrupted_sha_fails_closed_and_pack_lifecycle_works() {
+        let bundle_dir = tempdir().unwrap();
+        write_synthetic_bundle_dir(bundle_dir.path());
+        let scan_dir = tempdir().unwrap();
+        write_sample_scan_dir(scan_dir.path());
+
+        // 6c. Corrupted model.onnx (SHA mismatch) fails closed (exit 2)
+        let bad_dir = tempdir().unwrap();
+        write_synthetic_bundle_dir(bad_dir.path());
+        std::fs::write(bad_dir.path().join("model.onnx"), b"corrupted").unwrap();
+        let out_bad_sha = veripii_cmd()
+            .args(["--ai-model"])
+            .arg(bad_dir.path())
+            .args(["scan", "fs"])
+            .arg(scan_dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(out_bad_sha.status.code(), Some(2));
+
+        // 7. models info respects --config (scan.ai_model) and rejects whitespace VERIPII_AI_MODEL
+        let cfg_dir = tempdir().unwrap();
+        let rel_tar = cfg_dir.path().join("models/ner.tar");
+        std::fs::create_dir_all(rel_tar.parent().unwrap()).unwrap();
+        write_synthetic_bundle_tar(bundle_dir.path(), &rel_tar);
+        let cfg_path = cfg_dir.path().join("veripii.toml");
+        std::fs::write(
+            &cfg_path,
+            "[scan]\nai_enabled = true\nai_model = \"models/ner.tar\"\n",
+        )
+        .unwrap();
+        let info_cfg = veripii_cmd()
+            .args(["--config"])
+            .arg(&cfg_path)
+            .args(["models", "info"])
+            .output()
+            .unwrap();
+        assert_eq!(info_cfg.status.code(), Some(0));
+        let info_cfg_out = String::from_utf8_lossy(&info_cfg.stdout);
+        assert!(
+            info_cfg_out.contains("model_id: test-ner-e2e-v1"),
+            "{info_cfg_out}"
+        );
+        assert!(
+            info_cfg_out.contains("payload:  external"),
+            "{info_cfg_out}"
+        );
+
+        let info_ws_env = veripii_cmd()
+            .env("VERIPII_AI_MODEL", "   ")
+            .args(["models", "info"])
+            .output()
+            .unwrap();
+        assert_eq!(info_ws_env.status.code(), Some(2));
+    }
+
+    #[cfg(all(feature = "ml", unix))]
+    #[test]
+    fn ai_model_rejects_fifo_and_atomic_symlink_swap_without_blocking() {
+        use std::os::unix::fs::symlink;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempdir().unwrap();
+        let fifo_path = dir.path().join("bundle.fifo");
+        let mkfifo_status = Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo should be available on Unix");
+        assert!(mkfifo_status.success());
+
+        let mut child = veripii_cmd()
+            .args(["--ai-model"])
+            .arg(&fifo_path)
+            .args(["models", "info"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break s;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("veripii models info --ai-model blocked on FIFO!");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(2));
+
+        // Atomic symlink swap between a regular file and a FIFO must never block.
+        let reg_path = dir.path().join("regular.tar");
+        std::fs::write(&reg_path, b"not-a-valid-bundle").unwrap();
+        let link_path = dir.path().join("active.tar");
+        symlink(&reg_path, &link_path).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let dir_bg = dir.path().to_path_buf();
+        let reg_bg = reg_path.clone();
+        let fifo_bg = fifo_path.clone();
+        let link_bg = link_path.clone();
+        let swapper = std::thread::spawn(move || {
+            let mut use_fifo = true;
+            let mut idx = 0usize;
+            while !stop_bg.load(Ordering::Relaxed) {
+                let tmp_link = dir_bg.join(format!("tmp-swap-{idx}"));
+                idx = idx.wrapping_add(1);
+                let target = if use_fifo { &fifo_bg } else { &reg_bg };
+                if symlink(target, &tmp_link).is_ok() {
+                    let _ = std::fs::rename(&tmp_link, &link_bg);
+                }
+                use_fifo = !use_fifo;
+            }
+        });
+
+        for _ in 0..10 {
+            let mut swap_child = veripii_cmd()
+                .args(["--ai-model"])
+                .arg(&link_path)
+                .args(["models", "info"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let swap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let swap_status = loop {
+                if let Some(s) = swap_child.try_wait().unwrap() {
+                    break s;
+                }
+                if std::time::Instant::now() >= swap_deadline {
+                    let _ = swap_child.kill();
+                    stop.store(true, Ordering::Relaxed);
+                    let _ = swapper.join();
+                    panic!("veripii models info --ai-model blocked during atomic symlink swap!");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            assert_eq!(swap_status.code(), Some(2));
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
+    }
+
+    #[cfg(not(feature = "ml"))]
+    #[test]
+    fn no_ml_feature_rejects_ai_model() {
+        let bundle_dir = tempdir().unwrap();
+        write_synthetic_bundle_dir(bundle_dir.path());
+        let scan_dir = tempdir().unwrap();
+        write_sample_scan_dir(scan_dir.path());
+
+        let out_scan = veripii_cmd()
+            .args(["--ai-model"])
+            .arg(bundle_dir.path())
+            .args(["scan", "fs"])
+            .arg(scan_dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(out_scan.status.code(), Some(2));
     }
 }

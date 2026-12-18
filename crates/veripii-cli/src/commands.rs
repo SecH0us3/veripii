@@ -190,6 +190,7 @@ pub(crate) fn render_init_config(cwd: &Path) -> String {
     out.push_str(
         "\
 # ai_enabled = true
+# ai_model = \"/path/to/ner-model-bundle\"
 # warn_exit_code = false
 # fail_on_inline_allow = false
 # baseline = \".veripii-baseline.json\"
@@ -314,21 +315,31 @@ pub(crate) fn run_rules_list(explicit_config: Option<&std::path::Path>) -> i32 {
     0
 }
 
-pub(crate) fn run_models_cmd(action: ModelsAction) -> i32 {
-    match action {
-        ModelsAction::Info => {
-            let verifier = EmbeddedDecisionVerifier::default();
-            let exe_status = std::env::current_exe()
-                .ok()
-                .and_then(|p| read_appended_payload(&p).ok())
-                .flatten()
-                .map(|b| format!("appended ({} bytes)", b.len()))
-                .unwrap_or_else(|| "builtin-weights".to_string());
-            println!("model_id: {}", verifier.id());
-            println!("sha256:   {}", verifier.model_sha256());
-            println!("payload:  {exe_status}");
-            0
+pub(crate) fn resolve_explicit_ai_model(
+    cli_model: Option<&Path>,
+    cfg_model: Option<&str>,
+    resolved_cfg_path: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(p) = cli_model {
+        return Ok(Some(p.to_path_buf()));
+    }
+    if let Some(raw) = std::env::var_os("VERIPII_AI_MODEL") {
+        let s = raw.to_string_lossy();
+        if s.trim().is_empty() {
+            return Err("VERIPII_AI_MODEL must not be empty or whitespace".to_string());
         }
+        return Ok(Some(PathBuf::from(raw)));
+    }
+    Ok(cfg_model.map(|raw| resolve_config_relative_path(resolved_cfg_path, raw)))
+}
+
+pub(crate) fn run_models_cmd(
+    action: ModelsAction,
+    ai_model: Option<&Path>,
+    explicit_config: Option<&Path>,
+) -> i32 {
+    match action {
+        ModelsAction::Info => run_models_info(ai_model, explicit_config),
         ModelsAction::Verify { file, sha256 } => match verify_file_sha256(&file, &sha256) {
             Ok(actual) => {
                 println!("OK: {} sha256={actual}", file.display());
@@ -345,6 +356,90 @@ pub(crate) fn run_models_cmd(action: ModelsAction) -> i32 {
             output,
         } => run_models_pack(&binary, &weights, &output),
     }
+}
+
+#[cfg(feature = "ml")]
+fn format_bundle_rules(manifest: &veripii_ai::ModelManifest) -> String {
+    if manifest.rule_labels.is_empty() && manifest.category_labels.is_empty() {
+        return "none".to_string();
+    }
+    let mut parts: Vec<String> = manifest.rule_labels.keys().cloned().collect();
+    for cat in manifest.category_labels.keys() {
+        parts.push(format!("category:{cat}"));
+    }
+    parts.join(", ")
+}
+
+fn run_models_info(ai_model: Option<&Path>, explicit_config: Option<&Path>) -> i32 {
+    let resolved_cfg_path = resolve_effective_config_path(explicit_config);
+    let cfg_ai_model = match resolved_cfg_path.as_deref() {
+        Some(path) => match load_effective_rules_exact(Some(path)) {
+            Ok((cfg, _, _)) => cfg.scan.ai_model,
+            Err(msg) => {
+                eprintln!("FAIL: config error: {msg}");
+                return 2;
+            }
+        },
+        None => None,
+    };
+
+    let external_path = match resolve_explicit_ai_model(
+        ai_model,
+        cfg_ai_model.as_deref(),
+        resolved_cfg_path.as_deref(),
+    ) {
+        Ok(path) => path,
+        Err(msg) => {
+            eprintln!("FAIL: {msg}");
+            return 2;
+        }
+    };
+
+    if let Some(ref path) = external_path {
+        #[cfg(feature = "ml")]
+        {
+            let bundle = match veripii_ai::LoadedModelBundle::load_from_path(path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!(
+                        "FAIL: failed to load model bundle '{}': {e}",
+                        path.display()
+                    );
+                    return 2;
+                }
+            };
+            let rules_str = format_bundle_rules(&bundle.manifest);
+            let ner = match veripii_ai::OnnxNerVerifier::from_bundle(bundle) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!(
+                        "FAIL: failed to initialize ONNX NER model '{}': {e}",
+                        path.display()
+                    );
+                    return 2;
+                }
+            };
+            println!("model_id: {}", ner.model_id());
+            println!("sha256:   {}", ner.bundle_sha256());
+            println!("payload:  external ({})", path.display());
+            println!("rules:    {rules_str}");
+            return 0;
+        }
+        #[cfg(not(feature = "ml"))]
+        {
+            eprintln!(
+                "FAIL: cannot inspect external model '{}': binary was built without the 'ml' feature",
+                path.display()
+            );
+            return 2;
+        }
+    }
+
+    let verifier = EmbeddedDecisionVerifier::default();
+    println!("model_id: {}", verifier.id());
+    println!("sha256:   {}", verifier.model_sha256());
+    println!("payload:  builtin-weights");
+    0
 }
 
 pub(crate) fn run_models_pack(binary: &PathBuf, weights: &PathBuf, output: &PathBuf) -> i32 {
