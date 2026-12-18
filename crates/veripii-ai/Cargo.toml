@@ -7,13 +7,21 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["ml"]
+ml = ["dep:tract-onnx", "dep:tar", "dep:flate2"]
+
 [dependencies]
+flate2 = { workspace = true, optional = true }
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tar = { workspace = true, optional = true }
 thiserror.workspace = true
+tract-onnx = { workspace = true, optional = true }
 veripii-core.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
