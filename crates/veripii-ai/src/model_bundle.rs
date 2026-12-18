@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use tar::{Archive, Builder, EntryType, Header};
 use thiserror::Error;
 
-use crate::bundle::{BundleError, MAX_PAYLOAD_BYTES, read_appended_payload, sha256_hex};
+use crate::bundle::{BundleError, MAX_PAYLOAD_BYTES, sha256_hex};
 
 const MANIFEST_FILE_NAME: &str = "manifest.json";
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -177,29 +177,27 @@ pub struct LoadedModelBundle {
 
 impl LoadedModelBundle {
     pub fn load_from_path(path: &Path) -> Result<Self, ModelBundleError> {
-        if path.is_dir() {
-            return Self::load_from_dir(path);
-        }
-
-        let meta = fs::metadata(path)?;
-        if meta.len() > MAX_PAYLOAD_BYTES {
-            // Allow executable binaries with appended payload up to reasonable size,
-            // but read_appended_payload enforces MAX_PAYLOAD_BYTES on the payload itself.
-            if let Some(payload) = read_appended_payload(path)? {
-                return Self::load_from_archive_bytes(&payload);
+        #[cfg(unix)]
+        {
+            let file = open_nonblocking(path)?;
+            let meta = file.metadata()?;
+            if meta.is_dir() {
+                drop(file);
+                return Self::load_from_dir(path);
             }
-            return Err(ModelBundleError::PayloadTooLarge {
-                size: meta.len(),
-                limit: MAX_PAYLOAD_BYTES,
-            });
+            let bytes = read_opened_regular_file(file, path, MAX_PAYLOAD_BYTES)?;
+            Self::load_from_archive_bytes(&bytes)
         }
-
-        if let Some(payload) = read_appended_payload(path)? {
-            return Self::load_from_archive_bytes(&payload);
+        #[cfg(not(unix))]
+        {
+            let meta = fs::metadata(path)?;
+            if meta.is_dir() {
+                return Self::load_from_dir(path);
+            }
+            let file = open_nonblocking(path)?;
+            let bytes = read_opened_regular_file(file, path, MAX_PAYLOAD_BYTES)?;
+            Self::load_from_archive_bytes(&bytes)
         }
-
-        let bytes = read_bounded_file(path, MAX_PAYLOAD_BYTES)?;
-        Self::load_from_archive_bytes(&bytes)
     }
 
     pub fn load_from_dir(dir: &Path) -> Result<Self, ModelBundleError> {
@@ -474,19 +472,55 @@ fn normalize_and_validate_archive_path(raw: &str) -> Result<String, ModelBundleE
     Ok(trimmed.to_string())
 }
 
+#[cfg(all(
+    unix,
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0004;
+#[cfg(all(unix, target_os = "linux"))]
+const UNIX_O_NONBLOCK: i32 = 0o4000;
+
+fn open_nonblocking(path: &Path) -> Result<File, ModelBundleError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(UNIX_O_NONBLOCK);
+    }
+    Ok(opts.open(path)?)
+}
+
 fn read_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ModelBundleError> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    let sym_meta = fs::symlink_metadata(path)?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
         return Err(ModelBundleError::UnsupportedEntryType(
             path.display().to_string(),
         ));
     }
-    read_bounded_file(path, max_bytes)
+    let file = open_nonblocking(path)?;
+    read_opened_regular_file(file, path, max_bytes)
 }
 
-fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ModelBundleError> {
-    let file = File::open(path)?;
-    let meta_len = file.metadata()?.len();
+fn read_opened_regular_file(
+    file: File,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ModelBundleError> {
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(ModelBundleError::UnsupportedEntryType(
+            path.display().to_string(),
+        ));
+    }
+    let meta_len = meta.len();
     if meta_len > max_bytes {
         return Err(ModelBundleError::PayloadTooLarge {
             size: meta_len,
@@ -609,5 +643,93 @@ mod tests {
             m4.validate(),
             Err(ModelBundleError::InvalidManifest(_))
         ));
+    }
+
+    #[test]
+    fn load_from_path_rejects_oversized_external_bundle_without_scanning() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let oversized = 513 * 1024 * 1024;
+        tmp.as_file().set_len(oversized).unwrap();
+
+        let err = LoadedModelBundle::load_from_path(tmp.path()).unwrap_err();
+        assert!(matches!(
+            err,
+            ModelBundleError::PayloadTooLarge {
+                size,
+                limit,
+            } if size == oversized && limit == MAX_PAYLOAD_BYTES
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_path_rejects_fifo_and_atomic_symlink_swap_without_blocking() {
+        use std::os::unix::fs::symlink;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo_path = dir.path().join("bundle.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo should be available on Unix");
+        assert!(status.success());
+
+        // 1. Direct FIFO path fails immediately with UnsupportedEntryType.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_clone = fifo_path.clone();
+        std::thread::spawn(move || {
+            let res = LoadedModelBundle::load_from_path(&fifo_clone);
+            let _ = tx.send(res);
+        });
+        let err = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("load_from_path blocked on FIFO")
+            .unwrap_err();
+        assert!(matches!(err, ModelBundleError::UnsupportedEntryType(_)));
+
+        // 2. Atomic symlink swap between regular file and FIFO never blocks.
+        let reg_path = dir.path().join("regular.tar");
+        fs::write(&reg_path, b"not-a-valid-tar").unwrap();
+        let link_path = dir.path().join("active.tar");
+        symlink(&reg_path, &link_path).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let dir_bg = dir.path().to_path_buf();
+        let reg_bg = reg_path.clone();
+        let fifo_bg = fifo_path.clone();
+        let link_bg = link_path.clone();
+        let swapper = std::thread::spawn(move || {
+            let mut use_fifo = true;
+            let mut idx = 0usize;
+            while !stop_bg.load(Ordering::Relaxed) {
+                let tmp_link = dir_bg.join(format!("tmp-link-{idx}"));
+                idx = idx.wrapping_add(1);
+                let target = if use_fifo { &fifo_bg } else { &reg_bg };
+                if symlink(target, &tmp_link).is_ok() {
+                    let _ = fs::rename(&tmp_link, &link_bg);
+                }
+                use_fifo = !use_fifo;
+            }
+        });
+
+        let start = Instant::now();
+        for _ in 0..100 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let p = link_path.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(LoadedModelBundle::load_from_path(&p));
+            });
+            let res = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("load_from_path blocked during atomic symlink swap");
+            assert!(res.is_err());
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
     }
 }

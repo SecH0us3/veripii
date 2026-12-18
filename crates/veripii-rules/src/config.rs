@@ -44,6 +44,10 @@ pub enum ConfigError {
     UnknownPathIgnoreRule { rule_id: String },
     #[error("invalid scan.name_email_line '{0}' (expected 'block', 'warn', or 'off')")]
     InvalidNameEmailLine(String),
+    #[error(
+        "invalid scan.ai_model '{0}' (must be a non-empty path without NUL or newline characters)"
+    )]
+    InvalidAiModel(String),
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -59,6 +63,8 @@ pub struct VeripiiConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct ScanSection {
     pub ai_enabled: Option<bool>,
+    /// Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive).
+    pub ai_model: Option<String>,
     pub ai_threshold: Option<f32>,
     pub decode_base64: Option<bool>,
     pub warn_exit_code: Option<bool>,
@@ -171,6 +177,12 @@ pub fn validate_config_and_apply(
         && !matches!(mode.as_str(), "block" | "warn" | "off")
     {
         return Err(ConfigError::InvalidNameEmailLine(mode.clone()));
+    }
+
+    if let Some(ref raw) = cfg.scan.ai_model
+        && (raw.trim().is_empty() || raw.contains(['\0', '\n', '\r']))
+    {
+        return Err(ConfigError::InvalidAiModel(raw.clone()));
     }
 
     for (id_str, cat_cfg) in &cfg.categories {
@@ -382,5 +394,32 @@ pattern = "abc"
         let raw = "[scan]\nbaseline = \".veripii-baseline.json\"\n";
         let cfg = VeripiiConfig::from_toml_str(raw).unwrap();
         assert_eq!(cfg.scan.baseline.as_deref(), Some(".veripii-baseline.json"));
+    }
+
+    #[test]
+    fn scan_ai_model_validation() {
+        let valid = "[scan]\nai_model = \"models/ner.tar.gz\"\n";
+        let cfg = VeripiiConfig::from_toml_str(valid).unwrap();
+        assert_eq!(cfg.scan.ai_model.as_deref(), Some("models/ner.tar.gz"));
+        let (mut cats, mut rules) = load_default_rules_and_categories();
+        apply_config(&cfg, &mut cats, &mut rules).unwrap();
+
+        for bad in [
+            "[scan]\nai_model = \"\"\n",
+            "[scan]\nai_model = \"   \"\n",
+            "[scan]\nai_model = \"bad\\u0000path\"\n",
+            "[scan]\nai_model = \"bad\\npath\"\n",
+            "[scan]\nai_model = \"bad\\rpath\"\n",
+        ] {
+            let cfg_bad = VeripiiConfig::from_toml_str(bad).unwrap();
+            let (mut cats, mut rules) = load_default_rules_and_categories();
+            assert!(
+                matches!(
+                    apply_config(&cfg_bad, &mut cats, &mut rules),
+                    Err(ConfigError::InvalidAiModel(_))
+                ),
+                "expected InvalidAiModel for: {bad}"
+            );
+        }
     }
 }
