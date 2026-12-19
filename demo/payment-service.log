@@ -1,0 +1,5 @@
+2026-11-01 10:10:07 INFO  charge accepted card=4123456789012349 amount=19.00
+2026-11-02 10:11:07 INFO  charge accepted card=4223456789012348 amount=26.00
+2026-11-02 10:11:30 DEBUG request cvv=731 retry=1
+2026-11-03 10:12:07 INFO  charge accepted card=4323456789012347 amount=33.00
+2026-11-04 10:13:07 INFO  charge accepted card=4423456789012346 amount=40.00
