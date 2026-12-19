@@ -712,7 +712,7 @@ impl RulePack for NationalIdRulePack {
                 .into_iter()
                 .map(String::from)
                 .collect(),
-                pattern: Regex::new(r"[0-9]{4}[- ]?[0-9]{4}[- ]?[0-9]{4}").unwrap(),
+                pattern: Regex::new(r"(?-u:\b)[0-9]{4}[- ]?[0-9]{4}[- ]?[0-9]{4}(?-u:\b)").unwrap(),
                 validator_id: Some("jp_my_number".to_string()),
                 context_keywords: vec![
                     "my_number",
@@ -2079,5 +2079,41 @@ mod tests {
             filter_rules_by_only_and_exclude(rules, &cats, &["oms".into()], &[]).unwrap();
         assert_eq!(oms.len(), 1);
         assert_eq!(oms[0].id, "ru.oms");
+    }
+
+    #[test]
+    fn jp_my_number_regex_ascii_word_boundary() {
+        let (_, rules) = load_default_rules_and_categories();
+        let rule = rules.iter().find(|r| r.id == "jp.my_number").unwrap();
+
+        let jp_line = "個人番号：1234567890123456 234567890121".as_bytes();
+        let jp_matches: Vec<&[u8]> = rule
+            .pattern
+            .find_iter(jp_line)
+            .map(|m| m.as_bytes())
+            .collect();
+        assert_eq!(jp_matches, vec![b"234567890121".as_slice()]);
+
+        let ascii_line = b"my_number=1234567890123456 234567890121";
+        let ascii_matches: Vec<&[u8]> = rule
+            .pattern
+            .find_iter(ascii_line)
+            .map(|m| m.as_bytes())
+            .collect();
+        assert_eq!(ascii_matches, vec![b"234567890121".as_slice()]);
+
+        assert_eq!(
+            rule.pattern
+                .find_iter("個人番号：1234567890123456".as_bytes())
+                .count(),
+            0
+        );
+
+        let attached: Vec<&[u8]> = rule
+            .pattern
+            .find_iter("個人番号234567890121".as_bytes())
+            .map(|m| m.as_bytes())
+            .collect();
+        assert_eq!(attached, vec![b"234567890121".as_slice()]);
     }
 }
