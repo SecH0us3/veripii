@@ -642,6 +642,7 @@ mod tests {
             line_bytes: b"",
             path: Path::new("test.txt"),
             has_context_keyword: has_kw,
+            match_start: None,
         }
     }
 
@@ -716,6 +717,7 @@ mod tests {
             line_bytes: line,
             path: std::path::Path::new("Analyzers.sln"),
             has_context_keyword: false,
+            match_start: None,
         };
         // Tail of Visual Studio C# SDK project GUID accidentally passes BE mod-97.
         assert_eq!(
@@ -877,6 +879,7 @@ mod tests {
             line_bytes: b"import SwiftUI // DEUTDEFF",
             path: Path::new("App.swift"),
             has_context_keyword: true,
+            match_start: None,
         };
         assert_eq!(
             v.validate("DEUTDEFF", &swift_ui_ctx),
@@ -887,6 +890,7 @@ mod tests {
             line_bytes: b"bic: DEUTDEFF",
             path: Path::new("App.swift"),
             has_context_keyword: true,
+            match_start: None,
         };
         assert_eq!(
             v.validate("DEUTDEFF", &swift_bic_ctx),
@@ -897,6 +901,7 @@ mod tests {
             line_bytes: b"swift: DEUTDEFF",
             path: Path::new("bank.txt"),
             has_context_keyword: true,
+            match_start: None,
         };
         assert_eq!(v.validate("DEUTDEFF", &bank_ctx), ValidationStatus::Valid);
     }

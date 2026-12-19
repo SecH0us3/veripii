@@ -9059,3 +9059,254 @@ mod onnx_ner_e2e {
         assert_eq!(out_scan.status.code(), Some(2));
     }
 }
+
+#[test]
+fn custom_checksum_rules_config_check_and_scan_fs() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("veripii.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[[rules]]
+id = "custom.luhn_id"
+category = "national_id"
+pattern = '\bLUHN-[0-9]{11}\b'
+checksum = "luhn"
+base_verdict = "hard_block"
+positive = ["LUHN-79927398713"]
+negative = ["LUHN-79927398714"]
+
+[[rules]]
+id = "custom.mod11_id"
+category = "national_id"
+prefilter_literals = ["M11-"]
+pattern = '\b[0-9]{6}[0-9X]\b'
+checksum = "mod11"
+base_verdict = "hard_block"
+positive = ["M11-1234560"]
+negative = ["M11-1234561"]
+
+[[rules]]
+id = "custom.mod97_id"
+category = "national_id"
+prefilter_literals = ["M97-"]
+pattern = '\b[0-9]{11}\b'
+checksum = "mod97"
+base_verdict = "hard_block"
+positive = ["M97-12345678978"]
+negative = ["M97-12345678979"]
+"#,
+    )
+    .unwrap();
+
+    let check = veripii_cmd()
+        .args(["--config"])
+        .arg(&cfg_path)
+        .args(["config", "check"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        check.status.code(),
+        Some(0),
+        "config check failed: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let scan_dir = tempdir().unwrap();
+    std::fs::write(
+        scan_dir.path().join("ids.txt"),
+        "a=LUHN-79927398713\nb=M11-1234560\nc=M97-12345678978\n",
+    )
+    .unwrap();
+
+    let scan = veripii_cmd()
+        .args(["--config"])
+        .arg(&cfg_path)
+        .args([
+            "--format",
+            "json",
+            "--only",
+            "custom.luhn_id",
+            "--only",
+            "custom.mod11_id",
+            "--only",
+            "custom.mod97_id",
+            "scan",
+            "fs",
+        ])
+        .arg(scan_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(scan.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&scan.stdout);
+    assert!(stdout.contains("custom.luhn_id"), "{stdout}");
+    assert!(stdout.contains("custom.mod11_id"), "{stdout}");
+    assert!(stdout.contains("custom.mod97_id"), "{stdout}");
+}
+
+#[test]
+fn apac_region_only_detects_apac_ids_and_skips_synthetic() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("apac.txt"),
+        "\
+tfn=865 432 102
+medicare=3456 78908 1
+pan=BNZPM2501F
+nric=S7654321F
+my_number=9876 5432 1093
+aadhaar=2345 6789 0124
+",
+    )
+    .unwrap();
+
+    let out = veripii_cmd()
+        .args(["--format", "json", "--only", "apac", "scan", "fs"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for rule_id in [
+        "au.tfn",
+        "au.medicare",
+        "in.pan",
+        "sg.nric",
+        "jp.my_number",
+        "in.aadhaar",
+    ] {
+        assert!(stdout.contains(rule_id), "missing {rule_id} in {stdout}");
+    }
+
+    let synth_dir = tempdir().unwrap();
+    std::fs::write(
+        synth_dir.path().join("synth.txt"),
+        "\
+tfn=123456782
+medicare=2123456701
+pan=AAAAA0000A
+nric=S1234567D
+my_number=123456789018
+",
+    )
+    .unwrap();
+    let synth_out = veripii_cmd()
+        .args(["--format", "json", "--only", "apac", "scan", "fs"])
+        .arg(synth_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(synth_out.status.code(), Some(0));
+
+    // BLOCKER 1: Without any context keyword, prefilter_literals prevent matching (exit 0)
+    let no_ctx_dir = tempdir().unwrap();
+    std::fs::write(
+        no_ctx_dir.path().join("plain.txt"),
+        "\
+865 432 102
+3456 78908 1
+BNZPM2501F
+S7654321F
+9876 5432 1093
+",
+    )
+    .unwrap();
+    let no_ctx_out = veripii_cmd()
+        .args(["--format", "json", "--only", "apac", "scan", "fs"])
+        .arg(no_ctx_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(no_ctx_out.status.code(), Some(0));
+
+    // BLOCKER 2: jp.my_number attached Japanese labels, fullwidth colon, and 13+ digit exclusion
+    for attached in [
+        "個人番号987654321093\n",
+        "マイナンバー987654321093\n",
+        "個人番号：987654321093\n",
+    ] {
+        let jp_dir = tempdir().unwrap();
+        std::fs::write(jp_dir.path().join("jp.txt"), attached).unwrap();
+        let jp_out = veripii_cmd()
+            .args(["--format", "json", "--only", "jp", "scan", "fs"])
+            .arg(jp_dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(jp_out.status.code(), Some(1), "expected hit for {attached}");
+        let jp_stdout = String::from_utf8_lossy(&jp_out.stdout);
+        assert!(jp_stdout.contains("jp.my_number"), "{jp_stdout}");
+    }
+
+    let long_num_dir = tempdir().unwrap();
+    std::fs::write(
+        long_num_dir.path().join("long.txt"),
+        "my_number=0987654321093\nmy_number=9876543210939\n",
+    )
+    .unwrap();
+    let long_out = veripii_cmd()
+        .args(["--format", "json", "--only", "jp", "scan", "fs"])
+        .arg(long_num_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(long_out.status.code(), Some(0));
+
+    // BLOCKER 1 (Round 2): same 12 digits standalone AND as prefix of 13-digit number on same line
+    // must produce exactly 1 HardBlock (only for the standalone number).
+    for mixed in [
+        "個人番号: 987654321093 9876543210939\n",
+        "個人番号: 9876543210939 987654321093\n",
+    ] {
+        let mixed_dir = tempdir().unwrap();
+        std::fs::write(mixed_dir.path().join("mixed.txt"), mixed).unwrap();
+        let mixed_out = veripii_cmd()
+            .args(["--format", "json", "--only", "jp", "scan", "fs"])
+            .arg(mixed_dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(mixed_out.status.code(), Some(1), "expected hit for {mixed}");
+        let mixed_json: serde_json::Value = serde_json::from_slice(&mixed_out.stdout).unwrap();
+        assert_eq!(mixed_json["summary"]["hard_blocks"], 1, "{mixed_json}");
+        let findings = mixed_json["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{mixed_json}");
+        assert_eq!(findings[0]["rule_id"], "jp.my_number");
+        assert_eq!(findings[0]["verdict"], "HardBlock");
+    }
+
+    // BLOCKER 2 (Round 2): attached numeric suffix must NOT trigger context for non-jp rules (e.g. ru.inn)
+    // or non-attached jp labels.
+    let inn_dir = tempdir().unwrap();
+    std::fs::write(inn_dir.path().join("inn.txt"), "ИНН77 500100732259\n").unwrap();
+    let inn_out = veripii_cmd()
+        .args(["--format", "json", "--only", "ru.inn", "scan", "fs"])
+        .arg(inn_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(inn_out.status.code(), Some(0));
+    let inn_json: serde_json::Value = serde_json::from_slice(&inn_out.stdout).unwrap();
+    assert_eq!(inn_json["summary"]["hard_blocks"], 0, "{inn_json}");
+    assert_eq!(inn_json["summary"]["warns"], 1, "{inn_json}");
+    assert_eq!(inn_json["findings"][0]["rule_id"], "ru.inn");
+    assert_eq!(inn_json["findings"][0]["verdict"], "Warn");
+
+    let jp_non_attached_dir = tempdir().unwrap();
+    std::fs::write(
+        jp_non_attached_dir.path().join("jp_non_attached.txt"),
+        "個人番号12 987654321093\n",
+    )
+    .unwrap();
+    let jp_non_attached_out = veripii_cmd()
+        .args(["--format", "json", "--only", "jp", "scan", "fs"])
+        .arg(jp_non_attached_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(jp_non_attached_out.status.code(), Some(0));
+    let jp_non_attached_json: serde_json::Value =
+        serde_json::from_slice(&jp_non_attached_out.stdout).unwrap();
+    assert_eq!(
+        jp_non_attached_json["summary"]["hard_blocks"], 0,
+        "{jp_non_attached_json}"
+    );
+    assert_eq!(
+        jp_non_attached_json["summary"]["warns"], 1,
+        "{jp_non_attached_json}"
+    );
+    assert_eq!(jp_non_attached_json["findings"][0]["verdict"], "Warn");
+}

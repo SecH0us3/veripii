@@ -1957,6 +1957,7 @@ mod tests {
             line_bytes: b"",
             path: std::path::Path::new("test.txt"),
             has_context_keyword: false,
+            match_start: None,
         }
     }
 
