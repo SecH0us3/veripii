@@ -1600,6 +1600,7 @@ fn eval_rule_sample(
                     line_bytes: bytes,
                     path: Path::new("rule_check.txt"),
                     has_context_keyword: has_kw,
+                    match_start: Some(m.start()),
                 };
                 v.validate(&cand, &ctx)
             } else {

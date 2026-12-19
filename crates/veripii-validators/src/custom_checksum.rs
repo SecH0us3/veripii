@@ -133,6 +133,7 @@ mod tests {
             line_bytes: b"",
             path: Path::new("test.txt"),
             has_context_keyword: true,
+            match_start: None,
         }
     }
 

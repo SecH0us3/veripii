@@ -128,6 +128,7 @@ pub struct ValidationContext<'a> {
     pub line_bytes: &'a [u8],
     pub path: &'a Path,
     pub has_context_keyword: bool,
+    pub match_start: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

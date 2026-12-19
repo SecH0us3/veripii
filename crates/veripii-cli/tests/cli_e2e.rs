@@ -9247,4 +9247,66 @@ S7654321F
         .output()
         .unwrap();
     assert_eq!(long_out.status.code(), Some(0));
+
+    // BLOCKER 1 (Round 2): same 12 digits standalone AND as prefix of 13-digit number on same line
+    // must produce exactly 1 HardBlock (only for the standalone number).
+    for mixed in [
+        "個人番号: 987654321093 9876543210939\n",
+        "個人番号: 9876543210939 987654321093\n",
+    ] {
+        let mixed_dir = tempdir().unwrap();
+        std::fs::write(mixed_dir.path().join("mixed.txt"), mixed).unwrap();
+        let mixed_out = veripii_cmd()
+            .args(["--format", "json", "--only", "jp", "scan", "fs"])
+            .arg(mixed_dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(mixed_out.status.code(), Some(1), "expected hit for {mixed}");
+        let mixed_json: serde_json::Value = serde_json::from_slice(&mixed_out.stdout).unwrap();
+        assert_eq!(mixed_json["summary"]["hard_blocks"], 1, "{mixed_json}");
+        let findings = mixed_json["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{mixed_json}");
+        assert_eq!(findings[0]["rule_id"], "jp.my_number");
+        assert_eq!(findings[0]["verdict"], "HardBlock");
+    }
+
+    // BLOCKER 2 (Round 2): attached numeric suffix must NOT trigger context for non-jp rules (e.g. ru.inn)
+    // or non-attached jp labels.
+    let inn_dir = tempdir().unwrap();
+    std::fs::write(inn_dir.path().join("inn.txt"), "ИНН77 500100732259\n").unwrap();
+    let inn_out = veripii_cmd()
+        .args(["--format", "json", "--only", "ru.inn", "scan", "fs"])
+        .arg(inn_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(inn_out.status.code(), Some(0));
+    let inn_json: serde_json::Value = serde_json::from_slice(&inn_out.stdout).unwrap();
+    assert_eq!(inn_json["summary"]["hard_blocks"], 0, "{inn_json}");
+    assert_eq!(inn_json["summary"]["warns"], 1, "{inn_json}");
+    assert_eq!(inn_json["findings"][0]["rule_id"], "ru.inn");
+    assert_eq!(inn_json["findings"][0]["verdict"], "Warn");
+
+    let jp_non_attached_dir = tempdir().unwrap();
+    std::fs::write(
+        jp_non_attached_dir.path().join("jp_non_attached.txt"),
+        "個人番号12 987654321093\n",
+    )
+    .unwrap();
+    let jp_non_attached_out = veripii_cmd()
+        .args(["--format", "json", "--only", "jp", "scan", "fs"])
+        .arg(jp_non_attached_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(jp_non_attached_out.status.code(), Some(0));
+    let jp_non_attached_json: serde_json::Value =
+        serde_json::from_slice(&jp_non_attached_out.stdout).unwrap();
+    assert_eq!(
+        jp_non_attached_json["summary"]["hard_blocks"], 0,
+        "{jp_non_attached_json}"
+    );
+    assert_eq!(
+        jp_non_attached_json["summary"]["warns"], 1,
+        "{jp_non_attached_json}"
+    );
+    assert_eq!(jp_non_attached_json["findings"][0]["verdict"], "Warn");
 }

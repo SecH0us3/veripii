@@ -172,28 +172,24 @@ impl Validator for SgNricValidator {
 /// Japanese My Number (Individual Number) validator (12 digits, mod-11 check).
 pub struct JpMyNumberValidator;
 
-fn has_digit_boundary(candidate: &str, line_bytes: &[u8]) -> bool {
+fn has_digit_boundary(candidate: &str, ctx: &ValidationContext<'_>) -> bool {
+    let line_bytes = ctx.line_bytes;
     if line_bytes.is_empty() {
         return true;
     }
+    let Some(start) = ctx.match_start else {
+        return true;
+    };
     let b = candidate.as_bytes();
-    if b.is_empty() || b.len() > line_bytes.len() {
+    let Some(end) = start.checked_add(b.len()) else {
+        return false;
+    };
+    if line_bytes.get(start..end) != Some(b) {
         return false;
     }
-    let mut start = 0usize;
-    let mut found_any = false;
-    while let Some(rel) = line_bytes[start..].windows(b.len()).position(|w| w == b) {
-        found_any = true;
-        let abs = start + rel;
-        let left_ok = abs == 0 || !line_bytes[abs - 1].is_ascii_digit();
-        let right_ok =
-            abs + b.len() >= line_bytes.len() || !line_bytes[abs + b.len()].is_ascii_digit();
-        if left_ok && right_ok {
-            return true;
-        }
-        start = abs + 1;
-    }
-    !found_any
+    let left_ok = start == 0 || !line_bytes[start - 1].is_ascii_digit();
+    let right_ok = end >= line_bytes.len() || !line_bytes[end].is_ascii_digit();
+    left_ok && right_ok
 }
 
 impl Validator for JpMyNumberValidator {
@@ -202,7 +198,7 @@ impl Validator for JpMyNumberValidator {
     }
 
     fn validate(&self, candidate: &str, ctx: &ValidationContext<'_>) -> ValidationStatus {
-        if !has_digit_boundary(candidate, ctx.line_bytes) {
+        if !has_digit_boundary(candidate, ctx) {
             return ValidationStatus::Invalid;
         }
         let d = digits_only(candidate);
@@ -239,6 +235,7 @@ mod tests {
             line_bytes: b"",
             path: Path::new("test.txt"),
             has_context_keyword: true,
+            match_start: None,
         }
     }
 
@@ -397,12 +394,13 @@ mod tests {
             v.validate("012345678902", &ctx()),
             ValidationStatus::Invalid
         );
-        // Digit boundary checks via ctx.line_bytes
+        // Digit boundary checks via ctx.line_bytes and ctx.match_start
         let attached_line = concat!("個人番号", "987654", "321093");
         let attached_ctx = ValidationContext {
             line_bytes: attached_line.as_bytes(),
             path: Path::new("test.txt"),
             has_context_keyword: true,
+            match_start: Some("個人番号".len()),
         };
         assert_eq!(
             v.validate(concat!("987654", "321093"), &attached_ctx),
@@ -412,6 +410,7 @@ mod tests {
             line_bytes: b"my_number=0987654321093",
             path: Path::new("test.txt"),
             has_context_keyword: true,
+            match_start: Some("my_number=0".len()),
         };
         assert_eq!(
             v.validate("987654321093", &leading_digit_ctx),
@@ -421,9 +420,31 @@ mod tests {
             line_bytes: b"my_number=9876543210939",
             path: Path::new("test.txt"),
             has_context_keyword: true,
+            match_start: Some("my_number=".len()),
         };
         assert_eq!(
             v.validate("987654321093", &trailing_digit_ctx),
+            ValidationStatus::Invalid
+        );
+        let mixed_line = concat!("my_number=", "987654", "321093 ", "987654", "3210939");
+        let standalone_ctx = ValidationContext {
+            line_bytes: mixed_line.as_bytes(),
+            path: Path::new("test.txt"),
+            has_context_keyword: true,
+            match_start: Some("my_number=".len()),
+        };
+        let embedded_ctx = ValidationContext {
+            line_bytes: mixed_line.as_bytes(),
+            path: Path::new("test.txt"),
+            has_context_keyword: true,
+            match_start: Some(concat!("my_number=", "987654", "321093 ").len()),
+        };
+        assert_eq!(
+            v.validate(concat!("987654", "321093"), &standalone_ctx),
+            ValidationStatus::Valid
+        );
+        assert_eq!(
+            v.validate(concat!("987654", "321093"), &embedded_ctx),
             ValidationStatus::Invalid
         );
     }

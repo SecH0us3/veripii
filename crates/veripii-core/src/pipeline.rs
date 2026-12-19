@@ -1529,17 +1529,26 @@ impl ScanEngine {
                         line_bytes,
                         path: &location.path,
                         has_context_keyword: has_context_keyword_tokens(
+                            &rule.id,
                             line_bytes,
                             m.start(),
                             m.end(),
                             kw_tokens,
                             false,
                         ) || header_line.is_some_and(|hdr| {
-                            has_context_keyword_tokens(hdr, 0, hdr.len(), kw_tokens, true)
+                            has_context_keyword_tokens(&rule.id, hdr, 0, hdr.len(), kw_tokens, true)
                         }) || prev_line.is_some_and(|prev| {
                             header_line.is_some()
-                                && has_context_keyword_tokens(prev, 0, prev.len(), kw_tokens, false)
+                                && has_context_keyword_tokens(
+                                    &rule.id,
+                                    prev,
+                                    0,
+                                    prev.len(),
+                                    kw_tokens,
+                                    false,
+                                )
                         }),
+                        match_start: Some(m.start()),
                     };
                     for (sub_start, sub_end, val_status) in extract_pan_submatches(
                         line_bytes,
@@ -1679,16 +1688,24 @@ impl ScanEngine {
 
                 let has_ctx = !kw_tokens.is_empty()
                     && (has_context_keyword_tokens(
+                        &rule.id,
                         line_bytes,
                         m.start(),
                         m.end(),
                         kw_tokens,
                         false,
                     ) || header_line.is_some_and(|hdr| {
-                        has_context_keyword_tokens(hdr, 0, hdr.len(), kw_tokens, true)
+                        has_context_keyword_tokens(&rule.id, hdr, 0, hdr.len(), kw_tokens, true)
                     }) || prev_line.is_some_and(|prev| {
                         header_line.is_some()
-                            && has_context_keyword_tokens(prev, 0, prev.len(), kw_tokens, false)
+                            && has_context_keyword_tokens(
+                                &rule.id,
+                                prev,
+                                0,
+                                prev.len(),
+                                kw_tokens,
+                                false,
+                            )
                     }));
 
                 let val_status = if let Some(ref vid) = rule.validator_id {
@@ -1699,6 +1716,7 @@ impl ScanEngine {
                         line_bytes,
                         path: &location.path,
                         has_context_keyword: has_ctx,
+                        match_start: Some(m.start()),
                     };
                     validator.validate(raw_secret.as_str(), &ctx)
                 } else {
@@ -2630,6 +2648,7 @@ fn has_short_keyword_excluding_fn_call(win_text: &str, kw: &str) -> bool {
 }
 
 fn has_context_keyword_tokens(
+    rule_id: &str,
     line_bytes: &[u8],
     match_start: usize,
     match_end: usize,
@@ -2657,13 +2676,18 @@ fn has_context_keyword_tokens(
             return has_short_keyword_excluding_fn_call(&win_text, &kw_tokens[0]);
         }
         if kw_tokens.len() == 1 && !kw_tokens[0].is_ascii() {
-            return win_text.split(|c: char| !c.is_alphanumeric()).any(|w| {
-                let lower = w.to_lowercase();
-                lower == kw_tokens[0]
-                    || lower
-                        .strip_prefix(&kw_tokens[0])
-                        .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()))
-            });
+            let exact_token = win_text
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|w| w.to_lowercase() == kw_tokens[0]);
+            if exact_token {
+                return true;
+            }
+            return !is_header
+                && rule_id == "jp.my_number"
+                && matches!(kw_tokens[0].as_str(), "個人番号" | "マイナンバー")
+                && line_bytes
+                    .get(..match_start)
+                    .is_some_and(|prefix| prefix.ends_with(kw_tokens[0].as_bytes()));
         }
         win_tokens
             .windows(kw_tokens.len())
@@ -4143,7 +4167,7 @@ mod tests {
             .map(|kw| tokenize_identifiers(kw))
             .filter(|t| !t.is_empty())
             .collect();
-        has_context_keyword_tokens(line_bytes, match_start, match_end, &kw_tokens, false)
+        has_context_keyword_tokens("", line_bytes, match_start, match_end, &kw_tokens, false)
     }
 
     #[test]
