@@ -53,15 +53,11 @@ impl Validator for Mod11ChecksumValidator {
             b'X' => 10,
             _ => return ValidationStatus::Invalid,
         };
-        let weighted_sum: u32 = body
-            .iter()
-            .rev()
-            .enumerate()
-            .map(|(idx_from_right, &ch)| {
-                let weight = ((idx_from_right % 6) + 2) as u32;
-                u32::from(ch - b'0') * weight
-            })
-            .sum();
+        let mut weighted_sum: u32 = 0;
+        for (idx_from_right, &ch) in body.iter().rev().enumerate() {
+            let weight = ((idx_from_right % 6) + 2) as u32;
+            weighted_sum = (weighted_sum + u32::from(ch - b'0') * weight) % 11;
+        }
         if !(weighted_sum + check_val).is_multiple_of(11) {
             return ValidationStatus::Invalid;
         }
@@ -173,6 +169,12 @@ mod tests {
         // Too short or repeated
         assert_eq!(v.validate("0", &ctx()), ValidationStatus::Invalid);
         assert_eq!(v.validate("0000", &ctx()), ValidationStatus::Invalid);
+        // Very long input (20,000 digits) must not overflow:
+        // 19,999 = 3333 * 6 + 1; cycle sum = 27 % 11 = 5; 3333 * 5 % 11 = 0; + 1*2 = 2 -> check 9
+        let long_valid = format!("{}9", "1".repeat(19_999));
+        let long_invalid = format!("{}8", "1".repeat(19_999));
+        assert_eq!(v.validate(&long_valid, &ctx()), ValidationStatus::Valid);
+        assert_eq!(v.validate(&long_invalid, &ctx()), ValidationStatus::Invalid);
     }
 
     #[test]

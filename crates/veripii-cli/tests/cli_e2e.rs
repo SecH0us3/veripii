@@ -9196,4 +9196,55 @@ my_number=123456789018
         .output()
         .unwrap();
     assert_eq!(synth_out.status.code(), Some(0));
+
+    // BLOCKER 1: Without any context keyword, prefilter_literals prevent matching (exit 0)
+    let no_ctx_dir = tempdir().unwrap();
+    std::fs::write(
+        no_ctx_dir.path().join("plain.txt"),
+        "\
+865 432 102
+3456 78908 1
+BNZPM2501F
+S7654321F
+9876 5432 1093
+",
+    )
+    .unwrap();
+    let no_ctx_out = veripii_cmd()
+        .args(["--format", "json", "--only", "apac", "scan", "fs"])
+        .arg(no_ctx_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(no_ctx_out.status.code(), Some(0));
+
+    // BLOCKER 2: jp.my_number attached Japanese labels, fullwidth colon, and 13+ digit exclusion
+    for attached in [
+        "個人番号987654321093\n",
+        "マイナンバー987654321093\n",
+        "個人番号：987654321093\n",
+    ] {
+        let jp_dir = tempdir().unwrap();
+        std::fs::write(jp_dir.path().join("jp.txt"), attached).unwrap();
+        let jp_out = veripii_cmd()
+            .args(["--format", "json", "--only", "jp", "scan", "fs"])
+            .arg(jp_dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(jp_out.status.code(), Some(1), "expected hit for {attached}");
+        let jp_stdout = String::from_utf8_lossy(&jp_out.stdout);
+        assert!(jp_stdout.contains("jp.my_number"), "{jp_stdout}");
+    }
+
+    let long_num_dir = tempdir().unwrap();
+    std::fs::write(
+        long_num_dir.path().join("long.txt"),
+        "my_number=0987654321093\nmy_number=9876543210939\n",
+    )
+    .unwrap();
+    let long_out = veripii_cmd()
+        .args(["--format", "json", "--only", "jp", "scan", "fs"])
+        .arg(long_num_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(long_out.status.code(), Some(0));
 }

@@ -674,11 +674,11 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 | `br.cnpj` | `national_id` | `cnpj` | Brazilian CNPJ (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `br.titulo_eleitor` | `national_id` | `titulo`, `titulo_eleitor` | Brazilian Titulo de Eleitor (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `in.aadhaar` | `national_id` | `aadhaar`, `aadhar` | Indian Aadhaar (Verhoeff checksum, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
-| `au.tfn` | `national_id` | `au`, `apac` | Australian Tax File Number (TFN, 8 or 9 digits, mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
-| `au.medicare` | `national_id` | `au`, `apac` | Australian Medicare card number (10 or 11 digits, mod 10, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
-| `in.pan` | `national_id` | `in`, `apac` | Indian Permanent Account Number (PAN, uppercase, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
-| `sg.nric` | `national_id` | `sg`, `apac` | Singapore NRIC / FIN (`S`/`T`/`F`/`G`/`M`, mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
-| `jp.my_number` | `national_id` | `jp`, `apac` | Japanese My Number / Individual Number (12 digits, mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `au.tfn` | `national_id` | `au`, `apac` | Australian Tax File Number (TFN, 8 or 9 digits, mod 11, context required) | `HARD_BLOCK (requires context keyword)` |
+| `au.medicare` | `national_id` | `au`, `apac` | Australian Medicare card number (10 or 11 digits, mod 10, context required) | `HARD_BLOCK (requires context keyword)` |
+| `in.pan` | `national_id` | `in`, `apac` | Indian Permanent Account Number (PAN, uppercase, context required) | `HARD_BLOCK (requires context keyword)` |
+| `sg.nric` | `national_id` | `sg`, `apac` | Singapore NRIC / FIN (`S`/`T`/`F`/`G`/`M`, mod 11, context required) | `HARD_BLOCK (requires context keyword)` |
+| `jp.my_number` | `national_id` | `jp`, `apac` | Japanese My Number / Individual Number (12 digits, mod 11, context required) | `HARD_BLOCK (requires context keyword)` |
 | `contact.email` | `contact` | `email` | Email address (filters Retina `@1x/@2x/@3x/@4x` assets) | `WARN` (heuristic-verifiable) |
 | `contact.phone_e164` | `contact` | `phone` | International phone number (E.164) | `WARN` (heuristic-verifiable) |
 | `contact.person_name_field` | `contact` | `name` | Structured personal name / cardholder / FIO field | `WARN` (heuristic-verifiable) |

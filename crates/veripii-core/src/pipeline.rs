@@ -2657,9 +2657,13 @@ fn has_context_keyword_tokens(
             return has_short_keyword_excluding_fn_call(&win_text, &kw_tokens[0]);
         }
         if kw_tokens.len() == 1 && !kw_tokens[0].is_ascii() {
-            return win_text
-                .split(|c: char| !c.is_alphanumeric())
-                .any(|w| w.to_lowercase() == kw_tokens[0]);
+            return win_text.split(|c: char| !c.is_alphanumeric()).any(|w| {
+                let lower = w.to_lowercase();
+                lower == kw_tokens[0]
+                    || lower
+                        .strip_prefix(&kw_tokens[0])
+                        .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()))
+            });
         }
         win_tokens
             .windows(kw_tokens.len())

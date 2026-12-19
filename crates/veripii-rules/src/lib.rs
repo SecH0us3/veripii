@@ -712,7 +712,7 @@ impl RulePack for NationalIdRulePack {
                 .into_iter()
                 .map(String::from)
                 .collect(),
-                pattern: Regex::new(r"\b[0-9]{4}[- ]?[0-9]{4}[- ]?[0-9]{4}\b").unwrap(),
+                pattern: Regex::new(r"[0-9]{4}[- ]?[0-9]{4}[- ]?[0-9]{4}").unwrap(),
                 validator_id: Some("jp_my_number".to_string()),
                 context_keywords: vec![
                     "my_number",
