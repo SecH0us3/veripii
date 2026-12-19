@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 pub mod americas_uk;
+pub mod apac;
 pub mod contacts;
+pub mod custom_checksum;
 pub mod device_pii;
 pub mod eu_extended;
 pub mod global_id;
@@ -62,6 +64,11 @@ pub fn default_validators() -> HashMap<String, Arc<dyn Validator>> {
         Arc::new(global_id::CaSinValidator),
         Arc::new(global_id::BrCpfValidator),
         Arc::new(global_id::InAadhaarValidator),
+        Arc::new(apac::AuTfnValidator),
+        Arc::new(apac::AuMedicareValidator),
+        Arc::new(apac::InPanValidator),
+        Arc::new(apac::SgNricValidator),
+        Arc::new(apac::JpMyNumberValidator),
         Arc::new(global_id::ChAhvValidator),
         Arc::new(global_id::UkNhsValidator),
         Arc::new(global_id::ImeiValidator),
@@ -75,6 +82,10 @@ pub fn default_validators() -> HashMap<String, Arc<dyn Validator>> {
         Arc::new(device_pii::GpsCoordsValidator),
         Arc::new(device_pii::DobValidator),
         Arc::new(person_names::PersonFullNameValidator),
+        Arc::new(custom_checksum::LuhnChecksumValidator),
+        Arc::new(custom_checksum::Mod11ChecksumValidator),
+        Arc::new(custom_checksum::Mod97ChecksumValidator),
+        Arc::new(custom_checksum::VerhoeffChecksumValidator),
     ];
 
     list.into_iter().map(|v| (v.id().to_string(), v)).collect()
