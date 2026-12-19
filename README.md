@@ -13,7 +13,7 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, 
 * **Multi-Stage Funnel:**
   1. **Sources (`SourceRegistry`):** auto-detection order is `ci` (GitHub Actions / GitLab CI) → `stdin` pipe → `fs` (inside CI, pass explicit `veripii scan -` or `veripii scan stdin` when piping); Unix `stdin` pipe (`cat file | veripii`), filesystem (`.gitignore`-aware + dangerous binary magic-bytes detection for `.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`), Git diff (`--mode commits` per-commit by default like Gitleaks/Betterleaks, plus `net-diff` and `staged`), Git full history (`--all-history` with blob OID deduplication), auto-detected CI PR/MR (`scan ci` for GitHub Actions / GitLab CI), and container images saved to a file (`scan image --input`: every layer, deleted files, image settings) or, in the separate `veripii-net` build, pulled from a registry (`scan image ghcr.io/org/app:1.2`).
   2. **Fast Pre-filter:** SIMD `aho-corasick` + linear-time `regex` (no ReDoS).
-  3. **Native Checksums & Synthetic Allowlists:** Visa/MC/Amex/Discover/UnionPay/Mir/JCB/Diners (Luhn), CVV (context-required), IBAN (ISO 7064 mod 97), US ABA routing (3-7-1), US SSN/ITIN, DE Steuer-IdNr & RVNR, FR NIR (incl. `2A`/`2B`), UK NINO, ES DNI/NIE, IT Codice Fiscale, PL PESEL, NL BSN, SE Personnummer, Email, E.164 phones, and inline `veripii:allow [rule_id]`.
+  3. **Native Checksums & Synthetic Allowlists:** Visa/MC/Amex/Discover/UnionPay/Mir/JCB/Diners (Luhn), CVV (context-required), IBAN (ISO 7064 mod 97), US ABA routing (3-7-1), US SSN/ITIN, DE Steuer-IdNr & RVNR, FR NIR (incl. `2A`/`2B`), UK NINO, ES DNI/NIE, IT Codice Fiscale, PL PESEL, NL BSN, SE Personnummer, AU TFN/Medicare, IN PAN/Aadhaar, SG NRIC/FIN, JP My Number, Email, E.164 phones, custom `veripii.toml` `checksum` templates (`luhn`, `mod11`, `mod97`, `verhoeff`), and inline `veripii:allow [rule_id]`.
   4. **Optional Offline AI Verifier (`--ai` / `--ai-model` / `--no-ai`):** Pass 2 verifier over `UNCERTAIN` findings, supporting a local pure-Rust ONNX NER model bundle (`--ai-model <PATH>`, `VERIPII_AI_MODEL`, `scan.ai_model` in `veripii.toml`) as well as the built-in deterministic heuristic scorer (`EmbeddedDecisionVerifier`), with prompt-injection sanitization, path+context-hash cache, call budget, and fail-closed error handling when an explicit ONNX model cannot be loaded. `HARD_BLOCK` findings can never be downgraded. `veripii models pack` is experimental and appends a verified trailer without changing the runtime heuristic scorer.
 * **Live Progress (`stderr`):** single-screen colored dashboard in interactive TTYs; throttled line-by-line progress with `NO_COLOR` by default in CI/non-TTY (`--color auto|always|never`).
 
@@ -620,7 +620,7 @@ Tested with Claude Code `2.1.331`.
 
 ## Detected Data Types & Rules
 
-Run `veripii rules list` to inspect all built-in rules, categories, and `--only` aliases.
+Run `veripii rules list` to inspect all built-in rules, categories, and `--only` / `--exclude` aliases (including region aliases `us`, `eu`, `uk`, `br`, `cis`/`ru`, `ca`, `in`, `au`, `sg`, `jp`, `apac`).
 
 | Rule ID | Category | `--only` Alias | Validation / Check | Default Verdict |
 | :--- | :--- | :--- | :--- | :--- |
@@ -674,6 +674,11 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 | `br.cnpj` | `national_id` | `cnpj` | Brazilian CNPJ (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `br.titulo_eleitor` | `national_id` | `titulo`, `titulo_eleitor` | Brazilian Titulo de Eleitor (mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `in.aadhaar` | `national_id` | `aadhaar`, `aadhar` | Indian Aadhaar (Verhoeff checksum, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `au.tfn` | `national_id` | `au`, `apac` | Australian Tax File Number (TFN, 8 or 9 digits, mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `au.medicare` | `national_id` | `au`, `apac` | Australian Medicare card number (10 or 11 digits, mod 10, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `in.pan` | `national_id` | `in`, `apac` | Indian Permanent Account Number (PAN, uppercase, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `sg.nric` | `national_id` | `sg`, `apac` | Singapore NRIC / FIN (`S`/`T`/`F`/`G`/`M`, mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
+| `jp.my_number` | `national_id` | `jp`, `apac` | Japanese My Number / Individual Number (12 digits, mod 11, context required) | `HARD_BLOCK` (with context) / `WARN` (without) |
 | `contact.email` | `contact` | `email` | Email address (filters Retina `@1x/@2x/@3x/@4x` assets) | `WARN` (heuristic-verifiable) |
 | `contact.phone_e164` | `contact` | `phone` | International phone number (E.164) | `WARN` (heuristic-verifiable) |
 | `contact.person_name_field` | `contact` | `name` | Structured personal name / cardholder / FIO field | `WARN` (heuristic-verifiable) |
@@ -733,12 +738,20 @@ category = "corp_hr"
 description = "Internal employee badge ID"
 prefilter_literals = ["EMP-"]
 pattern = "\\bEMP-[0-9]{6}\\b"
-# validator_id = "luhn_pan"  # optional built-in validator ID
+# validator_id = "luhn_pan"  # optional built-in validator ID (mutually exclusive with checksum)
+# checksum = "luhn"          # optional checksum template: "luhn", "mod11", "mod97", or "verhoeff"
 context_keywords = ["employee"]
 base_verdict = "hard_block"  # "hard_block", "context_required", or "uncertain"
 positive = ["employee EMP-123456"]
 negative = ["EMP-123"]
 ```
+
+Custom `[[rules]]` can attach a built-in `checksum` template (mutually exclusive with `validator_id`), rejecting all-identical sequences:
+
+* `luhn`: digits-only (length >= 2), standard Luhn (mod 10) check.
+* `mod11`: strips spaces/hyphens/zero-width chars and uppercases ASCII (length >= 2); body is ASCII digits and trailing check character is `'0'..'9'` or `'X'` (10). Body digits are weighted right-to-left cycling `2..=7` (`(idx_from_right % 6) + 2`), check character has weight `1`, and `(weighted_sum + check_val) % 11 == 0`.
+* `mod97`: strips spaces/hyphens/zero-width chars and uppercases ASCII (length >= 3, ASCII alphanumeric); ISO 7064 Mod 97-10 evaluated left-to-right (`rem = (rem * 10 + digit) % 97`, letters `A..=Z` as `10..=35` via `rem * 100 + val`) requiring `rem == 1`.
+* `verhoeff`: digits-only (length >= 2), Verhoeff dihedral group D5 check.
 
 ### Path Ignores, Commit Trailers, and Name+Email Lines
 

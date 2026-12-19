@@ -9059,3 +9059,141 @@ mod onnx_ner_e2e {
         assert_eq!(out_scan.status.code(), Some(2));
     }
 }
+
+#[test]
+fn custom_checksum_rules_config_check_and_scan_fs() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("veripii.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[[rules]]
+id = "custom.luhn_id"
+category = "national_id"
+pattern = '\bLUHN-[0-9]{11}\b'
+checksum = "luhn"
+base_verdict = "hard_block"
+positive = ["LUHN-79927398713"]
+negative = ["LUHN-79927398714"]
+
+[[rules]]
+id = "custom.mod11_id"
+category = "national_id"
+prefilter_literals = ["M11-"]
+pattern = '\b[0-9]{6}[0-9X]\b'
+checksum = "mod11"
+base_verdict = "hard_block"
+positive = ["M11-1234560"]
+negative = ["M11-1234561"]
+
+[[rules]]
+id = "custom.mod97_id"
+category = "national_id"
+prefilter_literals = ["M97-"]
+pattern = '\b[0-9]{11}\b'
+checksum = "mod97"
+base_verdict = "hard_block"
+positive = ["M97-12345678978"]
+negative = ["M97-12345678979"]
+"#,
+    )
+    .unwrap();
+
+    let check = veripii_cmd()
+        .args(["--config"])
+        .arg(&cfg_path)
+        .args(["config", "check"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        check.status.code(),
+        Some(0),
+        "config check failed: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let scan_dir = tempdir().unwrap();
+    std::fs::write(
+        scan_dir.path().join("ids.txt"),
+        "a=LUHN-79927398713\nb=M11-1234560\nc=M97-12345678978\n",
+    )
+    .unwrap();
+
+    let scan = veripii_cmd()
+        .args(["--config"])
+        .arg(&cfg_path)
+        .args([
+            "--format",
+            "json",
+            "--only",
+            "custom.luhn_id",
+            "--only",
+            "custom.mod11_id",
+            "--only",
+            "custom.mod97_id",
+            "scan",
+            "fs",
+        ])
+        .arg(scan_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(scan.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&scan.stdout);
+    assert!(stdout.contains("custom.luhn_id"), "{stdout}");
+    assert!(stdout.contains("custom.mod11_id"), "{stdout}");
+    assert!(stdout.contains("custom.mod97_id"), "{stdout}");
+}
+
+#[test]
+fn apac_region_only_detects_apac_ids_and_skips_synthetic() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("apac.txt"),
+        "\
+tfn=865 432 102
+medicare=3456 78908 1
+pan=BNZPM2501F
+nric=S7654321F
+my_number=9876 5432 1093
+aadhaar=2345 6789 0124
+",
+    )
+    .unwrap();
+
+    let out = veripii_cmd()
+        .args(["--format", "json", "--only", "apac", "scan", "fs"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for rule_id in [
+        "au.tfn",
+        "au.medicare",
+        "in.pan",
+        "sg.nric",
+        "jp.my_number",
+        "in.aadhaar",
+    ] {
+        assert!(stdout.contains(rule_id), "missing {rule_id} in {stdout}");
+    }
+
+    let synth_dir = tempdir().unwrap();
+    std::fs::write(
+        synth_dir.path().join("synth.txt"),
+        "\
+tfn=123456782
+medicare=2123456701
+pan=AAAAA0000A
+nric=S1234567D
+my_number=123456789018
+",
+    )
+    .unwrap();
+    let synth_out = veripii_cmd()
+        .args(["--format", "json", "--only", "apac", "scan", "fs"])
+        .arg(synth_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(synth_out.status.code(), Some(0));
+}

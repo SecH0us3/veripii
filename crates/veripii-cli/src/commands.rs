@@ -210,11 +210,12 @@ pub(crate) fn render_init_config(cwd: &Path) -> String {
 # id = \"custom.internal_id\"
 # category = \"national_id\"
 # description = \"Internal identifier\"
-# pattern = \"INT-[0-9]{8}\"
+# pattern = \"[0-9]{8,12}\"
+# checksum = \"luhn\" # optional: \"luhn\", \"mod11\", \"mod97\", or \"verhoeff\"
 # base_verdict = \"context_required\"
 # context_keywords = [\"internal\", \"employee\"]
-# positive = [\"internal INT-12345678\"]
-# negative = [\"INT-1234\"]
+# positive = [\"internal 79927398713\"]
+# negative = [\"79927398714\"]
 ",
     );
     out
@@ -256,7 +257,7 @@ pub(crate) fn run_rules_list(explicit_config: Option<&std::path::Path>) -> i32 {
         writeln!(out, "\nShort aliases (--only):")?;
         writeln!(
             out,
-            "  Regions (--only/--exclude): us, eu, uk, br, cis/ru, ca, in"
+            "  Regions (--only/--exclude): us, eu, uk, br, cis/ru, ca, in, au, sg, jp, apac"
         )?;
         writeln!(
             out,

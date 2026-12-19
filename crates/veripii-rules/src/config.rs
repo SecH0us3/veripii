@@ -28,6 +28,12 @@ pub enum ConfigError {
         rule_id: String,
         validator_id: String,
     },
+    #[error(
+        "rule '{rule_id}' references unknown checksum '{checksum}' (expected 'luhn', 'mod11', 'mod97', or 'verhoeff')"
+    )]
+    UnknownChecksum { rule_id: String, checksum: String },
+    #[error("rule '{rule_id}' cannot specify both 'validator_id' and 'checksum'")]
+    ConflictingValidatorAndChecksum { rule_id: String },
     #[error("duplicate rule id '{0}'")]
     DuplicateRuleId(String),
     #[error("invalid severity '{0}' (expected 'block' or 'warn')")]
@@ -126,6 +132,8 @@ pub struct CustomRuleConfig {
     #[serde(default)]
     pub validator_id: Option<String>,
     #[serde(default)]
+    pub checksum: Option<String>,
+    #[serde(default)]
     pub context_keywords: Vec<String>,
     #[serde(default)]
     pub base_verdict: Option<String>,
@@ -211,7 +219,31 @@ pub fn validate_config_and_apply(
                 category: r_cfg.category.clone(),
             });
         };
-        if let Some(ref vid) = r_cfg.validator_id
+        if r_cfg.validator_id.is_some() && r_cfg.checksum.is_some() {
+            return Err(ConfigError::ConflictingValidatorAndChecksum {
+                rule_id: r_cfg.id.clone(),
+            });
+        }
+        let resolved_validator_id = if let Some(ref vid) = r_cfg.validator_id {
+            Some(vid.clone())
+        } else if let Some(ref cs) = r_cfg.checksum {
+            let mapped = match cs.as_str() {
+                "luhn" => "checksum_luhn",
+                "mod11" => "checksum_mod11",
+                "mod97" => "checksum_mod97",
+                "verhoeff" => "checksum_verhoeff",
+                _ => {
+                    return Err(ConfigError::UnknownChecksum {
+                        rule_id: r_cfg.id.clone(),
+                        checksum: cs.clone(),
+                    });
+                }
+            };
+            Some(mapped.to_string())
+        } else {
+            None
+        };
+        if let Some(ref vid) = resolved_validator_id
             && let Some(known) = known_validators
             && !known.contains(vid.as_str())
         {
@@ -241,7 +273,7 @@ pub fn validate_config_and_apply(
             description: r_cfg.description.clone(),
             prefilter_literals: r_cfg.prefilter_literals.clone(),
             pattern,
-            validator_id: r_cfg.validator_id.clone(),
+            validator_id: resolved_validator_id,
             context_keywords: r_cfg.context_keywords.clone(),
             base_verdict,
             test_cases: RuleTestCases {
@@ -421,5 +453,67 @@ pattern = "abc"
                 "expected InvalidAiModel for: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn checksum_maps_to_validator_and_validates_conflicts() {
+        let validators = veripii_validators::default_validators();
+        let known: HashSet<&str> = validators.keys().map(|s| s.as_str()).collect();
+
+        for (cs, expected_vid) in [
+            ("luhn", "checksum_luhn"),
+            ("mod11", "checksum_mod11"),
+            ("mod97", "checksum_mod97"),
+            ("verhoeff", "checksum_verhoeff"),
+        ] {
+            let raw = format!(
+                r#"
+[[rules]]
+id = "custom.{cs}"
+category = "national_id"
+pattern = "[0-9]{{4,12}}"
+checksum = "{cs}"
+"#
+            );
+            let cfg = VeripiiConfig::from_toml_str(&raw).unwrap();
+            let (mut cats, mut rules) = load_default_rules_and_categories();
+            validate_config_and_apply(&cfg, &mut cats, &mut rules, Some(&known)).unwrap();
+            let rule = rules
+                .iter()
+                .find(|r| r.id == format!("custom.{cs}"))
+                .unwrap();
+            assert_eq!(rule.validator_id.as_deref(), Some(expected_vid));
+        }
+
+        // Unknown checksum
+        let bad_cs = r#"
+[[rules]]
+id = "custom.bad"
+category = "national_id"
+pattern = "[0-9]+"
+checksum = "crc32"
+"#;
+        let cfg_bad = VeripiiConfig::from_toml_str(bad_cs).unwrap();
+        let (mut cats, mut rules) = load_default_rules_and_categories();
+        assert!(matches!(
+            validate_config_and_apply(&cfg_bad, &mut cats, &mut rules, Some(&known)),
+            Err(ConfigError::UnknownChecksum { .. })
+        ));
+
+        // Conflicting validator_id and checksum
+        let conflict = r#"
+[[rules]]
+id = "custom.conflict"
+category = "national_id"
+pattern = "[0-9]+"
+validator_id = "checksum_luhn"
+checksum = "luhn"
+"#;
+        let cfg_conflict = VeripiiConfig::from_toml_str(conflict).unwrap();
+        let (mut cats, mut rules) = load_default_rules_and_categories();
+        assert!(matches!(
+            validate_config_and_apply(&cfg_conflict, &mut cats, &mut rules, Some(&known)),
+            Err(ConfigError::ConflictingValidatorAndChecksum { .. })
+        ));
     }
 }

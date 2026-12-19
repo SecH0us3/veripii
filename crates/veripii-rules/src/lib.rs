@@ -587,6 +587,154 @@ impl RulePack for NationalIdRulePack {
                 },
             },
             Rule {
+                id: "au.tfn".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Australian Tax File Number (TFN, mod 11, context required)".to_string(),
+                prefilter_literals: vec!["tfn", "tax_file_number", "tax file number", "ato"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(r"\b[0-9]{3}[- ]?[0-9]{3}[- ]?[0-9]{2,3}\b").unwrap(),
+                validator_id: Some("au_tfn".to_string()),
+                context_keywords: vec!["tfn", "tax_file_number", "tax file number", "ato"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["tfn=865432102".to_string()],
+                    negative: vec![
+                        "tfn=865432103".to_string(),
+                        "tfn=123456782".to_string(),
+                    ],
+                },
+            },
+            Rule {
+                id: "au.medicare".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Australian Medicare card number (mod 10, context required)".to_string(),
+                prefilter_literals: vec!["medicare"].into_iter().map(String::from).collect(),
+                pattern: Regex::new(r"\b[2-6][0-9]{3}[- ]?[0-9]{5}[- ]?[0-9](?:[- ]?[0-9])?\b")
+                    .unwrap(),
+                validator_id: Some("au_medicare".to_string()),
+                context_keywords: vec![
+                    "medicare",
+                    "medicare_number",
+                    "medicare number",
+                    "medicare_card",
+                    "medicare card",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["medicare=3456 78908 1".to_string()],
+                    negative: vec![
+                        "medicare=3456 78909 1".to_string(),
+                        "medicare=2123456701".to_string(),
+                    ],
+                },
+            },
+            Rule {
+                id: "in.pan".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Indian Permanent Account Number (PAN, context required)".to_string(),
+                prefilter_literals: vec![
+                    "pan",
+                    "permanent account number",
+                    "income_tax",
+                    "income tax",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                pattern: Regex::new(r"\b[A-Z]{3}[ABCFGHLJPT][A-Z][0-9]{4}[A-Z]\b").unwrap(),
+                validator_id: Some("in_pan".to_string()),
+                context_keywords: vec![
+                    "pan",
+                    "pan_number",
+                    "pan number",
+                    "pan_card",
+                    "pan card",
+                    "permanent account number",
+                    "income_tax",
+                    "income tax",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["pan=BNZPM2501F".to_string()],
+                    negative: vec![
+                        "pan=AAAAA0000A".to_string(),
+                        "pan=BNZPM0000F".to_string(),
+                    ],
+                },
+            },
+            Rule {
+                id: "sg.nric".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Singapore NRIC / FIN (mod 11, context required)".to_string(),
+                prefilter_literals: vec!["nric", "fin", "singpass", "ic_number", "ic number"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(r"\b[STFGM][0-9]{7}[A-Z]\b").unwrap(),
+                validator_id: Some("sg_nric".to_string()),
+                context_keywords: vec!["nric", "fin", "singpass", "ic_number", "ic number"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["nric=S7654321F".to_string()],
+                    negative: vec![
+                        "nric=S7654321A".to_string(),
+                        "nric=S1234567D".to_string(),
+                    ],
+                },
+            },
+            Rule {
+                id: "jp.my_number".to_string(),
+                category: CategoryId::NATIONAL_ID,
+                description: "Japanese My Number / Individual Number (mod 11, context required)"
+                    .to_string(),
+                prefilter_literals: vec![
+                    "my_number",
+                    "my number",
+                    "mynumber",
+                    "kojin_bango",
+                    "個人番号",
+                    "マイナンバー",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                pattern: Regex::new(r"\b[0-9]{4}[- ]?[0-9]{4}[- ]?[0-9]{4}\b").unwrap(),
+                validator_id: Some("jp_my_number".to_string()),
+                context_keywords: vec![
+                    "my_number",
+                    "my number",
+                    "mynumber",
+                    "kojin_bango",
+                    "個人番号",
+                    "マイナンバー",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec!["my_number=9876 5432 1093".to_string()],
+                    negative: vec![
+                        "my_number=9876 5432 1094".to_string(),
+                        "my_number=123456789018".to_string(),
+                    ],
+                },
+            },
+            Rule {
                 id: "eu.ch_ahv".to_string(),
                 category: CategoryId::NATIONAL_ID,
                 description: "Swiss AHV / AVS number (756.XXXX.XXXX.XX, EAN-13)".to_string(),
@@ -1667,6 +1815,10 @@ fn resolve_selector_tokens(
             "cis" | "ru" => &["ru.", "ua.", "kz."],
             "ca" => &["ca."],
             "in" => &["in."],
+            "au" => &["au."],
+            "sg" => &["sg."],
+            "jp" => &["jp."],
+            "apac" => &["au.", "in.", "sg.", "jp."],
             _ => &[],
         };
         if !region_prefixes.is_empty() {
@@ -1867,11 +2019,38 @@ mod tests {
         assert!(!no_br_cis.iter().any(|r| r.id.starts_with("ru.")));
         assert!(no_br_cis.iter().any(|r| r.id == "pci.pan"));
 
-        let (nat_no_us, _) =
-            filter_rules_by_only_and_exclude(rules, &cats, &["national_id".into()], &["us".into()])
-                .unwrap();
+        let (nat_no_us, _) = filter_rules_by_only_and_exclude(
+            rules.clone(),
+            &cats,
+            &["national_id".into()],
+            &["us".into()],
+        )
+        .unwrap();
         assert!(!nat_no_us.iter().any(|r| r.id.starts_with("us.")));
         assert!(nat_no_us.iter().any(|r| r.id == "eu.fr_nir"));
+
+        let (apac_only, _) =
+            filter_rules_by_only_and_exclude(rules.clone(), &cats, &["apac".into()], &[]).unwrap();
+        let apac_ids: Vec<&str> = apac_only.iter().map(|r| r.id.as_str()).collect();
+        for expected in [
+            "au.tfn",
+            "au.medicare",
+            "in.aadhaar",
+            "in.pan",
+            "sg.nric",
+            "jp.my_number",
+        ] {
+            assert!(apac_ids.contains(&expected), "missing {expected} in apac");
+        }
+        assert_eq!(apac_ids.len(), 6);
+
+        for (alias, expected_prefix) in [("au", "au."), ("sg", "sg."), ("jp", "jp.")] {
+            let (filtered, _) =
+                filter_rules_by_only_and_exclude(rules.clone(), &cats, &[alias.into()], &[])
+                    .unwrap();
+            assert!(!filtered.is_empty(), "{alias} should match rules");
+            assert!(filtered.iter().all(|r| r.id.starts_with(expected_prefix)));
+        }
     }
 
     #[test]
