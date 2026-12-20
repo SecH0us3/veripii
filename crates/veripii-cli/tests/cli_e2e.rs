@@ -9703,3 +9703,111 @@ fn config_init_presets_redact_and_rules_list() {
         assert!(list_stdout.contains(preset), "{list_stdout}");
     }
 }
+
+#[test]
+fn preset_with_colliding_custom_rule_ids_keeps_builtin_and_supports_exclude() {
+    let dir = tempdir().unwrap();
+    let cfg_hipaa = dir.path().join("hipaa.toml");
+    std::fs::write(
+        &cfg_hipaa,
+        r#"
+[scan]
+preset = "hipaa"
+
+[[rules]]
+id = "us"
+category = "national_id"
+pattern = '\bUS-CUSTOM-[0-9]{4}\b'
+base_verdict = "hard_block"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("hipaa.txt"),
+        "ssn=123-45-6780\nUS-CUSTOM-4242\n",
+    )
+    .unwrap();
+
+    let hipaa_out = veripii_cmd()
+        .args(["--config"])
+        .arg(&cfg_hipaa)
+        .args(["--format", "json", "scan", "fs"])
+        .arg(dir.path().join("hipaa.txt"))
+        .output()
+        .unwrap();
+    assert_eq!(hipaa_out.status.code(), Some(1));
+    let hipaa_json: serde_json::Value = serde_json::from_slice(&hipaa_out.stdout).unwrap();
+    let hipaa_ids: Vec<&str> = hipaa_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["rule_id"].as_str())
+        .collect();
+    assert!(hipaa_ids.contains(&"us.ssn_dashed"), "{hipaa_ids:?}");
+    assert!(hipaa_ids.contains(&"us"), "{hipaa_ids:?}");
+
+    let cfg_pci = dir.path().join("pci.toml");
+    std::fs::write(
+        &cfg_pci,
+        r#"
+[scan]
+preset = "pci-dss"
+
+[[rules]]
+id = "Contact.Email"
+category = "national_id"
+pattern = '\bCE-[0-9]{6}\b'
+base_verdict = "hard_block"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("pci.txt"),
+        "card=4532015112830366\nCE-123456\nalice.smith@acme-corp.org\n",
+    )
+    .unwrap();
+
+    let pci_out = veripii_cmd()
+        .args(["--config"])
+        .arg(&cfg_pci)
+        .args(["--format", "json", "scan", "fs"])
+        .arg(dir.path().join("pci.txt"))
+        .output()
+        .unwrap();
+    assert_eq!(pci_out.status.code(), Some(1));
+    let pci_json: serde_json::Value = serde_json::from_slice(&pci_out.stdout).unwrap();
+    let pci_ids: Vec<&str> = pci_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["rule_id"].as_str())
+        .collect();
+    assert!(pci_ids.contains(&"pci.pan"), "{pci_ids:?}");
+    assert!(pci_ids.contains(&"Contact.Email"), "{pci_ids:?}");
+    assert!(!pci_ids.contains(&"contact.email"), "{pci_ids:?}");
+
+    let pci_excl_out = veripii_cmd()
+        .args(["--config"])
+        .arg(&cfg_pci)
+        .args([
+            "--format",
+            "json",
+            "--exclude",
+            "Contact.Email",
+            "scan",
+            "fs",
+        ])
+        .arg(dir.path().join("pci.txt"))
+        .output()
+        .unwrap();
+    assert_eq!(pci_excl_out.status.code(), Some(1));
+    let pci_excl_json: serde_json::Value = serde_json::from_slice(&pci_excl_out.stdout).unwrap();
+    let pci_excl_ids: Vec<&str> = pci_excl_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["rule_id"].as_str())
+        .collect();
+    assert!(pci_excl_ids.contains(&"pci.pan"), "{pci_excl_ids:?}");
+    assert!(!pci_excl_ids.contains(&"Contact.Email"), "{pci_excl_ids:?}");
+}

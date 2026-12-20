@@ -185,15 +185,13 @@ impl Scanner {
         let preset_defaults = effective_preset
             .map(veripii_rules::ScanPreset::scan_defaults)
             .unwrap_or_default();
-        let effective_only = veripii_rules::effective_only_tokens(
-            &overrides.only,
-            effective_preset,
-            file_cfg.rules.iter().map(|r| r.id.clone()),
-        );
-        let analyzers = veripii_rules::filter_analyzers_by_only_and_exclude(
+        let custom_rule_ids: Vec<String> = file_cfg.rules.iter().map(|r| r.id.clone()).collect();
+        let analyzers = veripii_rules::filter_analyzers_with_preset(
             all_rules.clone(),
             &cats,
-            &effective_only,
+            &overrides.only,
+            effective_preset,
+            &custom_rule_ids,
             &overrides.exclude,
         )?;
         let rules = analyzers.rules;

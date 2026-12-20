@@ -291,16 +291,14 @@ fn run_scan_with_reports(
     let preset_defaults = effective_preset
         .map(veripii_rules::ScanPreset::scan_defaults)
         .unwrap_or_default();
-    let effective_only = veripii_rules::effective_only_tokens(
-        &cli.global.only,
-        effective_preset,
-        file_cfg.rules.iter().map(|r| r.id.clone()),
-    );
+    let custom_rule_ids: Vec<String> = file_cfg.rules.iter().map(|r| r.id.clone()).collect();
 
-    let analyzers = match veripii_rules::filter_analyzers_by_only_and_exclude(
+    let analyzers = match veripii_rules::filter_analyzers_with_preset(
         all_rules.clone(),
         &cats,
-        &effective_only,
+        &cli.global.only,
+        effective_preset,
+        &custom_rule_ids,
         &cli.global.exclude,
     ) {
         Ok(res) => res,

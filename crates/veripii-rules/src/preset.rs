@@ -128,38 +128,11 @@ impl FromStr for ScanPreset {
     }
 }
 
-/// Computes effective `--only` selector tokens from CLI `--only`, an optional
-/// active [`ScanPreset`], and custom rule IDs defined in `veripii.toml`.
-///
-/// Explicit CLI `--only` takes precedence over any preset filter. When a
-/// preset with a rule subset is active, custom rule IDs are appended so
-/// user-defined `[[rules]]` remain active unless excluded via `--exclude`.
-pub fn effective_only_tokens<I>(
-    cli_only: &[String],
-    preset: Option<ScanPreset>,
-    custom_rule_ids: I,
-) -> Vec<String>
-where
-    I: IntoIterator<Item = String>,
-{
-    if !cli_only.is_empty() {
-        return cli_only.to_vec();
-    }
-    let Some(preset) = preset else {
-        return Vec::new();
-    };
-    let Some(tokens) = preset.only_tokens() else {
-        return Vec::new();
-    };
-    let mut out: Vec<String> = tokens.iter().map(|s| (*s).to_string()).collect();
-    out.extend(custom_rule_ids);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{filter_analyzers_by_only_and_exclude, load_default_rules_and_categories};
+    use crate::config::{VeripiiConfig, apply_config};
+    use crate::{filter_analyzers_with_preset, load_default_rules_and_categories};
 
     #[test]
     fn parses_all_presets_case_insensitively_and_rejects_unknown() {
@@ -181,19 +154,30 @@ mod tests {
         let (cats, all_rules) = load_default_rules_and_categories();
 
         // pci-dss: pci.pan yes, contact.email and us.ssn_dashed no
-        let pci_tokens = effective_only_tokens(&[], Some(ScanPreset::PciDss), std::iter::empty());
-        let pci = filter_analyzers_by_only_and_exclude(all_rules.clone(), &cats, &pci_tokens, &[])
-            .unwrap();
+        let pci = filter_analyzers_with_preset(
+            all_rules.clone(),
+            &cats,
+            &[],
+            Some(ScanPreset::PciDss),
+            &[],
+            &[],
+        )
+        .unwrap();
         assert!(pci.rules.iter().any(|r| r.id == "pci.pan"));
         assert!(!pci.rules.iter().any(|r| r.id == "contact.email"));
         assert!(!pci.rules.iter().any(|r| r.id == "us.ssn_dashed"));
         assert!(!pci.enabled_binary_rules.is_empty());
 
         // gdpr: eu.de_steuer_id, uk.nhs, contact.email yes; us.ssn_dashed, jp.my_number no
-        let gdpr_tokens = effective_only_tokens(&[], Some(ScanPreset::Gdpr), std::iter::empty());
-        let gdpr =
-            filter_analyzers_by_only_and_exclude(all_rules.clone(), &cats, &gdpr_tokens, &[])
-                .unwrap();
+        let gdpr = filter_analyzers_with_preset(
+            all_rules.clone(),
+            &cats,
+            &[],
+            Some(ScanPreset::Gdpr),
+            &[],
+            &[],
+        )
+        .unwrap();
         assert!(gdpr.rules.iter().any(|r| r.id == "eu.de_steuer_id"));
         assert!(gdpr.rules.iter().any(|r| r.id == "uk.nhs"));
         assert!(gdpr.rules.iter().any(|r| r.id == "contact.email"));
@@ -203,10 +187,15 @@ mod tests {
 
         // hipaa: us.npi, us.mbi, us.ssn_dashed, contact.special_category_gdpr yes;
         // eu.de_steuer_id, ru.oms, uk.nhs no
-        let hipaa_tokens = effective_only_tokens(&[], Some(ScanPreset::Hipaa), std::iter::empty());
-        let hipaa =
-            filter_analyzers_by_only_and_exclude(all_rules.clone(), &cats, &hipaa_tokens, &[])
-                .unwrap();
+        let hipaa = filter_analyzers_with_preset(
+            all_rules.clone(),
+            &cats,
+            &[],
+            Some(ScanPreset::Hipaa),
+            &[],
+            &[],
+        )
+        .unwrap();
         assert!(hipaa.rules.iter().any(|r| r.id == "us.npi"));
         assert!(hipaa.rules.iter().any(|r| r.id == "us.mbi"));
         assert!(hipaa.rules.iter().any(|r| r.id == "us.ssn_dashed"));
@@ -221,11 +210,15 @@ mod tests {
         assert!(!hipaa.rules.iter().any(|r| r.id == "uk.nhs"));
 
         // strict: all rules + all 5 strict bool flags + name_email_line = Block
-        let strict_tokens =
-            effective_only_tokens(&[], Some(ScanPreset::Strict), std::iter::empty());
-        let strict =
-            filter_analyzers_by_only_and_exclude(all_rules.clone(), &cats, &strict_tokens, &[])
-                .unwrap();
+        let strict = filter_analyzers_with_preset(
+            all_rules.clone(),
+            &cats,
+            &[],
+            Some(ScanPreset::Strict),
+            &[],
+            &[],
+        )
+        .unwrap();
         assert_eq!(strict.rules.len(), all_rules.len());
         let d = ScanPreset::Strict.scan_defaults();
         assert!(d.warn_exit_code);
@@ -237,19 +230,117 @@ mod tests {
     }
 
     #[test]
-    fn custom_rules_are_preserved_under_preset_unless_cli_only_is_used() {
-        let tokens = effective_only_tokens(
+    fn custom_rule_ids_colliding_with_selectors_do_not_shadow_preset_rules() {
+        // 1) preset = "hipaa" + [[rules]] id = "us" must keep all built-in us.* rules AND custom "us"
+        let (mut cats, mut rules) = load_default_rules_and_categories();
+        let cfg = VeripiiConfig::from_toml_str(
+            r#"
+[scan]
+preset = "hipaa"
+
+[[rules]]
+id = "us"
+category = "national_id"
+pattern = '\bUS-CUSTOM-[0-9]{4}\b'
+"#,
+        )
+        .unwrap();
+        apply_config(&cfg, &mut cats, &mut rules).unwrap();
+        let custom_ids: Vec<String> = cfg.rules.iter().map(|r| r.id.clone()).collect();
+        let hipaa = filter_analyzers_with_preset(
+            rules,
+            &cats,
+            &[],
+            Some(ScanPreset::Hipaa),
+            &custom_ids,
+            &[],
+        )
+        .unwrap();
+        for expected in [
+            "us",
+            "us.ssn_dashed",
+            "us.ssn_plain",
+            "us.itin",
+            "us.npi",
+            "us.mbi",
+            "us.dea",
+        ] {
+            assert!(
+                hipaa.rules.iter().any(|r| r.id == expected),
+                "expected '{expected}' to be active under hipaa"
+            );
+        }
+
+        // 2) preset = "pci-dss" + [[rules]] id = "contact" (category = "national_id")
+        // must include custom "contact" without enabling built-in contact.* rules
+        let (mut cats, mut rules) = load_default_rules_and_categories();
+        let cfg = VeripiiConfig::from_toml_str(
+            r#"
+[scan]
+preset = "pci-dss"
+
+[[rules]]
+id = "contact"
+category = "national_id"
+pattern = '\bCUST-CONTACT-[0-9]{4}\b'
+"#,
+        )
+        .unwrap();
+        apply_config(&cfg, &mut cats, &mut rules).unwrap();
+        let custom_ids: Vec<String> = cfg.rules.iter().map(|r| r.id.clone()).collect();
+        let pci = filter_analyzers_with_preset(
+            rules,
+            &cats,
             &[],
             Some(ScanPreset::PciDss),
-            vec!["custom.mrn".to_string()],
-        );
-        assert_eq!(tokens, vec!["pci", "binary_dump", "custom.mrn"]);
+            &custom_ids,
+            &[],
+        )
+        .unwrap();
+        assert!(pci.rules.iter().any(|r| r.id == "contact"));
+        assert!(pci.rules.iter().any(|r| r.id == "pci.pan"));
+        assert!(!pci.rules.iter().any(|r| r.id == "contact.email"));
 
-        let cli_override = effective_only_tokens(
-            &["email".to_string()],
+        // 3) preset = "pci-dss" + [[rules]] id = "Contact.Email" (case-variant of built-in)
+        // must include custom "Contact.Email" without enabling built-in "contact.email"
+        let (mut cats, mut rules) = load_default_rules_and_categories();
+        let cfg = VeripiiConfig::from_toml_str(
+            r#"
+[scan]
+preset = "pci-dss"
+
+[[rules]]
+id = "Contact.Email"
+category = "national_id"
+pattern = '\bCE-[0-9]{6}\b'
+"#,
+        )
+        .unwrap();
+        apply_config(&cfg, &mut cats, &mut rules).unwrap();
+        let custom_ids: Vec<String> = cfg.rules.iter().map(|r| r.id.clone()).collect();
+        let pci_case = filter_analyzers_with_preset(
+            rules.clone(),
+            &cats,
+            &[],
             Some(ScanPreset::PciDss),
-            vec!["custom.mrn".to_string()],
-        );
-        assert_eq!(cli_override, vec!["email"]);
+            &custom_ids,
+            &[],
+        )
+        .unwrap();
+        assert!(pci_case.rules.iter().any(|r| r.id == "Contact.Email"));
+        assert!(!pci_case.rules.iter().any(|r| r.id == "contact.email"));
+
+        // 4) --exclude Contact.Email excludes the custom rule while keeping preset rules
+        let pci_excluded = filter_analyzers_with_preset(
+            rules,
+            &cats,
+            &[],
+            Some(ScanPreset::PciDss),
+            &custom_ids,
+            &["Contact.Email".to_string()],
+        )
+        .unwrap();
+        assert!(!pci_excluded.rules.iter().any(|r| r.id == "Contact.Email"));
+        assert!(pci_excluded.rules.iter().any(|r| r.id == "pci.pan"));
     }
 }

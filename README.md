@@ -749,6 +749,15 @@ positive = ["employee EMP-123456"]
 negative = ["EMP-123"]
 ```
 
+> **Presets & precedence (`CLI > veripii.toml > preset > default`):** If you uncomment `preset = "strict"` in `[scan]` above, any explicit `false` values in `[scan]` (`decode_base64`, `warn_exit_code`, `fail_on_inline_allow`, `fail_on_skipped`) will override `strict`'s defaults—remove or comment out those keys to inherit `strict` behavior. Passing CLI `--only` replaces the rule selection of `scan.preset` from `veripii.toml` for that run (combining CLI `--preset` with CLI `--only` is rejected; use `--exclude` to refine a preset).
+
+| Preset (`--preset` / `scan.preset`) | Included Rules / Categories | Behavioral Defaults |
+| :--- | :--- | :--- |
+| `pci-dss` | `pci`, `binary_dump` | Standard defaults |
+| `gdpr` | `eu`, `uk`, `id.mrz_td3`, `id.mrz_td1`, `pci`, `contact` (incl. `composite.*`), `binary_dump` | Standard defaults |
+| `hipaa` | `us`, `pci`, `contact` (incl. `composite.*`), `id.mrz_td3`, `id.mrz_td1`, `binary_dump` | Standard defaults |
+| `strict` | All built-in & custom rules | `warn_exit_code = true`, `fail_on_inline_allow = true`, `fail_on_skipped = true`, `decode_base64 = true`, `scan_commit_trailers = true`, `name_email_line = "block"` |
+
 Custom `[[rules]]` can attach a built-in `checksum` template (mutually exclusive with `validator_id`), rejecting all-identical sequences:
 
 * `luhn`: digits-only (length >= 2), standard Luhn (mod 10) check.
