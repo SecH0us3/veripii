@@ -5746,7 +5746,8 @@ mod tests {
                 if let Some(offset) = ctx.match_start {
                     assert!(
                         ctx.line_bytes[offset..].starts_with(candidate.as_bytes()),
-                        "line_bytes[{offset}..] does not start with {candidate:?}"
+                        "line_bytes[{offset}..] does not start with candidate (len {})",
+                        candidate.len()
                     );
                 }
                 self.calls
@@ -5787,13 +5788,15 @@ mod tests {
             calls
                 .iter()
                 .any(|(cand, start)| cand == "5555 5555 5555 5554" && *start == Some(first_offset)),
-            "expected first shifted candidate at {first_offset}, got {calls:?}"
+            "expected first shifted candidate at {first_offset} (recorded {} calls)",
+            calls.len()
         );
         assert!(
             calls
                 .iter()
                 .any(|(cand, start)| cand == "4111 1111 1111 1111" && *start == Some(second_start)),
-            "expected second shifted candidate at {second_start}, got {calls:?}"
+            "expected second shifted candidate at {second_start} (recorded {} calls)",
+            calls.len()
         );
     }
 }
