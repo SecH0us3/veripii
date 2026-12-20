@@ -14,7 +14,7 @@ flowchart TD
     EXCL -->|"no"| PATHSCAN["File/directory name scan<br/>(unless --no-scan-filenames)"]
     PATHSCAN --> UNITS{"ScanUnit kind"}
 
-    UNITS -->|"Skipped"| SKIP["Counted by reason<br/>--fail-on-skipped makes it exit 2"]
+    UNITS -->|"Skipped"| SKIP["Counted by reason<br/>--fail-on-skipped / scan.fail_on_skipped<br/>makes it exit 2"]
     UNITS -->|"other kinds"| BATCH["Batches of 32 units or 64 MB<br/>checked in parallel (rayon)<br/>a text of 1 MB or more: by ranges of lines"]
     BATCH -->|"BinaryArtifact"| BIN["binary.* rule<br/>database, dump, spreadsheet, archive"]
     BATCH -->|"Text, DiffLines,<br/>GitMessage, Correlation"| LINES["Each line: see the next diagram<br/>Text: every line, CSV header kept as context<br/>DiffLines: added lines only<br/>GitMessage: commit and tag messages<br/>Correlation: tfstate lines, composite rules only"]
@@ -101,4 +101,4 @@ flowchart TD
 | `SUPPRESSED_BY_AI` | The second pass scored it as not personal data; kept in machine-readable reports | `0` |
 | `IGNORED` | Test value, allowlist, inline `veripii:allow`, path ignore, `--baseline` (`baseline_ignored`); counted for audit | `0` (`1` for `veripii:allow` with `--fail-on-inline-allow`) |
 
-Exit code `2` means a configuration, Git or runtime error, or skipped files with `--fail-on-skipped`.
+Exit code `2` means a configuration, Git or runtime error, or skipped files with `--fail-on-skipped` / `scan.fail_on_skipped`.

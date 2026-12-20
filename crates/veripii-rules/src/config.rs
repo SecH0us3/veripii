@@ -54,6 +54,8 @@ pub enum ConfigError {
         "invalid scan.ai_model '{0}' (must be a non-empty path without NUL or newline characters)"
     )]
     InvalidAiModel(String),
+    #[error("invalid scan.preset '{0}' (expected 'pci-dss', 'gdpr', 'hipaa', or 'strict')")]
+    InvalidPreset(String),
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -68,6 +70,8 @@ pub struct VeripiiConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ScanSection {
+    /// Named scan preset ("pci-dss", "gdpr", "hipaa", or "strict").
+    pub preset: Option<String>,
     pub ai_enabled: Option<bool>,
     /// Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive).
     pub ai_model: Option<String>,
@@ -75,6 +79,8 @@ pub struct ScanSection {
     pub decode_base64: Option<bool>,
     pub warn_exit_code: Option<bool>,
     pub fail_on_inline_allow: Option<bool>,
+    /// Exit with code 2 if any files were skipped (e.g. non-text binary files).
+    pub fail_on_skipped: Option<bool>,
     pub exclude_paths: Vec<String>,
     pub scan_commit_trailers: Option<bool>,
     pub builtin_path_ignores: Option<bool>,
@@ -168,6 +174,12 @@ pub fn validate_config_and_apply(
     rules: &mut Vec<Rule>,
     known_validators: Option<&HashSet<&str>>,
 ) -> Result<(), ConfigError> {
+    if let Some(ref raw_preset) = cfg.scan.preset
+        && crate::ScanPreset::parse(raw_preset).is_none()
+    {
+        return Err(ConfigError::InvalidPreset(raw_preset.clone()));
+    }
+
     if let Some(thr) = cfg.scan.ai_threshold
         && (!thr.is_finite() || !(0.0..=1.0).contains(&thr))
     {
@@ -514,6 +526,26 @@ checksum = "luhn"
         assert!(matches!(
             validate_config_and_apply(&cfg_conflict, &mut cats, &mut rules, Some(&known)),
             Err(ConfigError::ConflictingValidatorAndChecksum { .. })
+        ));
+    }
+
+    #[test]
+    fn scan_preset_and_fail_on_skipped_validate() {
+        for preset in ["pci-dss", "gdpr", "hipaa", "strict", "GDPR"] {
+            let raw = format!("[scan]\npreset = \"{preset}\"\nfail_on_skipped = true\n");
+            let cfg = VeripiiConfig::from_toml_str(&raw).unwrap();
+            assert_eq!(cfg.scan.preset.as_deref(), Some(preset));
+            assert_eq!(cfg.scan.fail_on_skipped, Some(true));
+            let (mut cats, mut rules) = load_default_rules_and_categories();
+            apply_config(&cfg, &mut cats, &mut rules).unwrap();
+        }
+
+        let bad = "[scan]\npreset = \"unknown\"\n";
+        let cfg_bad = VeripiiConfig::from_toml_str(bad).unwrap();
+        let (mut cats, mut rules) = load_default_rules_and_categories();
+        assert!(matches!(
+            apply_config(&cfg_bad, &mut cats, &mut rules),
+            Err(ConfigError::InvalidPreset(_))
         ));
     }
 }

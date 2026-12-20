@@ -105,6 +105,11 @@ fn baseline_flag_conflict(global: &cli::GlobalOpts) -> Option<&'static str> {
     }
     (global.baseline.is_some() && global.no_baseline)
         .then_some("--baseline cannot be used with --no-baseline")
+        .or_else(|| {
+            (global.preset.is_some() && !global.only.is_empty()).then_some(
+                "--preset cannot be combined with --only; use --exclude to refine a preset",
+            )
+        })
 }
 
 fn run(cli: Cli) -> i32 {
@@ -124,7 +129,20 @@ fn run(cli: Cli) -> i32 {
                 output,
                 force,
                 stdout,
-            } => run_config_init(output.as_deref(), *force, *stdout),
+                preset,
+            } => match (*preset, cli.global.preset) {
+                (Some(a), Some(b)) if a != b => {
+                    eprintln!(
+                        "error: conflicting --preset values '{}' and '{}'",
+                        veripii_rules::ScanPreset::from(b),
+                        veripii_rules::ScanPreset::from(a)
+                    );
+                    2
+                }
+                (a, b) => {
+                    run_config_init(output.as_deref(), *force, *stdout, a.or(b).map(Into::into))
+                }
+            },
             ConfigAction::Check => run_config_check(cli.global.config.as_deref()),
         };
         if code == 2 {
@@ -161,6 +179,7 @@ fn run(cli: Cli) -> i32 {
         no_scan_filenames: cli.global.no_scan_filenames,
         no_extract_containers: false,
         decode_base64: cli.global.decode_base64,
+        preset: cli.global.preset.map(Into::into),
         only: cli.global.only.clone(),
         exclude: cli.global.exclude.clone(),
         no_path_ignores: cli.global.no_path_ignores,
@@ -263,10 +282,23 @@ fn run_scan_with_reports(
         }
     };
 
-    let analyzers = match veripii_rules::filter_analyzers_by_only_and_exclude(
+    let parsed_cfg_preset = file_cfg
+        .scan
+        .preset
+        .as_deref()
+        .and_then(veripii_rules::ScanPreset::parse);
+    let effective_preset = cli.global.preset.map(Into::into).or(parsed_cfg_preset);
+    let preset_defaults = effective_preset
+        .map(veripii_rules::ScanPreset::scan_defaults)
+        .unwrap_or_default();
+    let custom_rule_ids: Vec<String> = file_cfg.rules.iter().map(|r| r.id.clone()).collect();
+
+    let analyzers = match veripii_rules::filter_analyzers_with_preset(
         all_rules.clone(),
         &cats,
         &cli.global.only,
+        effective_preset,
+        &custom_rule_ids,
         &cli.global.exclude,
     ) {
         Ok(res) => res,
@@ -324,10 +356,26 @@ fn run_scan_with_reports(
             return 2;
         }
     };
-    let decode_base64 = cli.global.decode_base64 || file_cfg.scan.decode_base64.unwrap_or(false);
-    let warn_exit_code = cli.global.warn_exit_code || file_cfg.scan.warn_exit_code.unwrap_or(false);
-    let fail_on_inline_allow =
-        cli.global.fail_on_inline_allow || file_cfg.scan.fail_on_inline_allow.unwrap_or(false);
+    let decode_base64 = cli.global.decode_base64
+        || file_cfg
+            .scan
+            .decode_base64
+            .unwrap_or(preset_defaults.decode_base64);
+    let warn_exit_code = cli.global.warn_exit_code
+        || file_cfg
+            .scan
+            .warn_exit_code
+            .unwrap_or(preset_defaults.warn_exit_code);
+    let fail_on_inline_allow = cli.global.fail_on_inline_allow
+        || file_cfg
+            .scan
+            .fail_on_inline_allow
+            .unwrap_or(preset_defaults.fail_on_inline_allow);
+    let fail_on_skipped = cli.global.fail_on_skipped
+        || file_cfg
+            .scan
+            .fail_on_skipped
+            .unwrap_or(preset_defaults.fail_on_skipped);
 
     let config_label = if let Some(ref p) = cli.global.config {
         p.display().to_string()
@@ -409,11 +457,16 @@ fn run_scan_with_reports(
         None => None,
     };
 
-    let only_label = if cli.global.only.is_empty() {
-        "all".to_string()
-    } else {
+    let only_label = if !cli.global.only.is_empty() {
         cli.global.only.join(",")
+    } else if let Some(preset) = effective_preset {
+        format!("preset:{}", preset.as_str())
+    } else {
+        "all".to_string()
     };
+    let preset_label = effective_preset
+        .map(|p| format!(" preset={}", p.as_str()))
+        .unwrap_or_default();
     let baseline_label = if let Some(ref p) = cli.global.write_baseline {
         format!(" baseline=write:{}", p.display())
     } else if let Some(ref p) = effective_baseline_path {
@@ -422,7 +475,7 @@ fn run_scan_with_reports(
         String::new()
     };
     let effective_flags_summary = format!(
-        "format={format_label} only={only_label} ai={}{} base64={} warn_exit_code={} fail_on_inline_allow={} redacted={} config={config_label}{baseline_label}",
+        "format={format_label}{preset_label} only={only_label} ai={}{} base64={} warn_exit_code={} fail_on_inline_allow={} redacted={} config={config_label}{baseline_label}",
         if ai_enabled { "on" } else { "off" },
         ai_budget_label,
         if decode_base64 { "on" } else { "off" },
@@ -435,8 +488,11 @@ fn run_scan_with_reports(
         },
     );
 
-    let scan_commit_trailers =
-        cli.global.scan_commit_trailers || file_cfg.scan.scan_commit_trailers.unwrap_or(false);
+    let scan_commit_trailers = cli.global.scan_commit_trailers
+        || file_cfg
+            .scan
+            .scan_commit_trailers
+            .unwrap_or(preset_defaults.scan_commit_trailers);
     let scan_filenames =
         !cli.global.no_scan_filenames && file_cfg.scan.scan_filenames.unwrap_or(true);
     let builtin_path_ignores = file_cfg.scan.builtin_path_ignores.unwrap_or(true);
@@ -454,7 +510,7 @@ fn run_scan_with_reports(
     let name_email_line = match cli.global.name_email_line {
         Some(m) => m.into(),
         None => match file_cfg.scan.name_email_line.as_deref() {
-            Some("block") | None => NameEmailLineMode::Block,
+            Some("block") => NameEmailLineMode::Block,
             Some("warn") => NameEmailLineMode::Warn,
             Some("off") => NameEmailLineMode::Off,
             Some(other) => {
@@ -463,6 +519,9 @@ fn run_scan_with_reports(
                 );
                 return 2;
             }
+            None => preset_defaults
+                .name_email_line
+                .unwrap_or(NameEmailLineMode::Block),
         },
     };
 
@@ -512,7 +571,7 @@ fn run_scan_with_reports(
         use_color: use_stdout_color,
         warn_exit_code,
         fail_on_inline_allow,
-        fail_on_skipped: cli.global.fail_on_skipped,
+        fail_on_skipped,
         ai_enabled,
         show_ai_unconfirmed: cli.global.show_ai_unconfirmed,
         chart: match cli.global.chart {
@@ -560,9 +619,7 @@ fn run_scan_with_reports(
         ) {
             Ok(summary) => {
                 if let Some(ref write_path) = cli.global.write_baseline {
-                    if summary.scan_errors > 0
-                        || (cli.global.fail_on_skipped && summary.skipped > 0)
-                    {
+                    if summary.scan_errors > 0 || (fail_on_skipped && summary.skipped > 0) {
                         return 2;
                     }
                     return finalize_write_baseline(
@@ -572,11 +629,7 @@ fn run_scan_with_reports(
                         cli.global.quiet,
                     );
                 }
-                summary.effective_exit_code(
-                    warn_exit_code,
-                    fail_on_inline_allow,
-                    cli.global.fail_on_skipped,
-                )
+                summary.effective_exit_code(warn_exit_code, fail_on_inline_allow, fail_on_skipped)
             }
             Err(e) => {
                 eprintln!("scan error: {e}");
@@ -632,7 +685,7 @@ fn run_scan_with_reports(
     match scan_result {
         Ok(Ok(summary)) => {
             if let Some(ref write_path) = cli.global.write_baseline {
-                if summary.scan_errors > 0 || (cli.global.fail_on_skipped && summary.skipped > 0) {
+                if summary.scan_errors > 0 || (fail_on_skipped && summary.skipped > 0) {
                     return 2;
                 }
                 if let Err(msg) = commit_staged_reports(staged_reports) {
@@ -650,11 +703,7 @@ fn run_scan_with_reports(
                 eprintln!("report error: {msg}");
                 return 2;
             }
-            summary.effective_exit_code(
-                warn_exit_code,
-                fail_on_inline_allow,
-                cli.global.fail_on_skipped,
-            )
+            summary.effective_exit_code(warn_exit_code, fail_on_inline_allow, fail_on_skipped)
         }
         Ok(Err(e)) => {
             eprintln!("scan error: {e}");

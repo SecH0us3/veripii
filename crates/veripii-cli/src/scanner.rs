@@ -25,6 +25,7 @@ pub(crate) struct ScannerOverrides {
     pub(crate) no_scan_filenames: bool,
     pub(crate) no_extract_containers: bool,
     pub(crate) decode_base64: bool,
+    pub(crate) preset: Option<veripii_rules::ScanPreset>,
     pub(crate) only: Vec<String>,
     pub(crate) exclude: Vec<String>,
     pub(crate) no_path_ignores: bool,
@@ -175,20 +176,35 @@ impl Scanner {
             .map(Path::to_path_buf)
             .or_else(|| project_config.exists().then_some(project_config));
         let (file_cfg, cats, all_rules) = load_effective_rules_exact(config_path.as_deref())?;
-        let analyzers = veripii_rules::filter_analyzers_by_only_and_exclude(
+        let parsed_cfg_preset = file_cfg
+            .scan
+            .preset
+            .as_deref()
+            .and_then(veripii_rules::ScanPreset::parse);
+        let effective_preset = overrides.preset.or(parsed_cfg_preset);
+        let preset_defaults = effective_preset
+            .map(veripii_rules::ScanPreset::scan_defaults)
+            .unwrap_or_default();
+        let custom_rule_ids: Vec<String> = file_cfg.rules.iter().map(|r| r.id.clone()).collect();
+        let analyzers = veripii_rules::filter_analyzers_with_preset(
             all_rules.clone(),
             &cats,
             &overrides.only,
+            effective_preset,
+            &custom_rule_ids,
             &overrides.exclude,
         )?;
         let rules = analyzers.rules;
         let name_email_line = match overrides.name_email_line {
             Some(mode) => mode,
             None => match file_cfg.scan.name_email_line.as_deref() {
-                Some("block") | None => NameEmailLineMode::Block,
+                Some("block") => NameEmailLineMode::Block,
                 Some("warn") => NameEmailLineMode::Warn,
                 Some("off") => NameEmailLineMode::Off,
                 Some(_) => return Err("invalid scan.name_email_line in config".to_string()),
+                None => preset_defaults
+                    .name_email_line
+                    .unwrap_or(NameEmailLineMode::Block),
             },
         };
         let extract_containers =
@@ -215,7 +231,11 @@ impl Scanner {
             enabled_composite_rules: Some(analyzers.enabled_composite_rules),
             exclude_paths: file_cfg.scan.exclude_paths,
             custom_synthetic_values: file_cfg.allowlist.synthetic_values,
-            decode_base64: overrides.decode_base64 || file_cfg.scan.decode_base64.unwrap_or(false),
+            decode_base64: overrides.decode_base64
+                || file_cfg
+                    .scan
+                    .decode_base64
+                    .unwrap_or(preset_defaults.decode_base64),
             builtin_path_ignores: file_cfg.scan.builtin_path_ignores.unwrap_or(true),
             no_path_ignores: overrides.no_path_ignores,
             path_ignores: file_cfg

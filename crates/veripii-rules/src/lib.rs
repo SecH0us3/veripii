@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod preset;
+
+pub use preset::{PresetScanDefaults, ScanPreset};
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -1662,8 +1665,54 @@ pub fn filter_analyzers_by_only_and_exclude(
     only_tokens: &[String],
     exclude_tokens: &[String],
 ) -> Result<FilteredAnalyzers, String> {
+    filter_analyzers_with_preset(all_rules, cats, only_tokens, None, &[], exclude_tokens)
+}
+
+/// Filters built-in, custom, binary, and composite analyzers using CLI `--only`,
+/// an optional active [`ScanPreset`], exact custom `[[rules]]` IDs from config,
+/// and `--exclude`.
+///
+/// Preset selector tokens are resolved strictly against built-in rules so a
+/// custom rule ID that collides with a region/category/rule name (such as
+/// `"us"`, `"contact"`, or `"Contact.Email"`) cannot shadow built-in rules;
+/// custom rule IDs are then added by exact ID unless excluded via `--exclude`.
+pub fn filter_analyzers_with_preset(
+    all_rules: Vec<Rule>,
+    cats: &DefaultCategoryRegistry,
+    cli_only: &[String],
+    preset: Option<ScanPreset>,
+    custom_rule_ids: &[String],
+    exclude_tokens: &[String],
+) -> Result<FilteredAnalyzers, String> {
+    let custom_set: HashSet<&str> = custom_rule_ids.iter().map(String::as_str).collect();
+
     let (selected_cats, selected_ids, mut enabled_binary_rules, mut enabled_composite_rules) =
-        if only_tokens.is_empty() {
+        if !cli_only.is_empty() {
+            let sel = resolve_selector_tokens(&all_rules, cats, cli_only)?;
+            (
+                Some(sel.categories),
+                Some(sel.rule_ids),
+                sel.binary_rules,
+                sel.composite_rules,
+            )
+        } else if let Some(preset_tokens) = preset.and_then(ScanPreset::only_tokens) {
+            let tokens: Vec<String> = preset_tokens.iter().map(|s| (*s).to_string()).collect();
+            let builtin_rules: Vec<Rule> = all_rules
+                .iter()
+                .filter(|r| !custom_set.contains(r.id.as_str()))
+                .cloned()
+                .collect();
+            let mut sel = resolve_selector_tokens(&builtin_rules, cats, &tokens)?;
+            for id in custom_rule_ids {
+                sel.rule_ids.insert(id.clone());
+            }
+            (
+                Some(sel.categories),
+                Some(sel.rule_ids),
+                sel.binary_rules,
+                sel.composite_rules,
+            )
+        } else {
             (
                 None,
                 None,
@@ -1673,18 +1722,16 @@ pub fn filter_analyzers_by_only_and_exclude(
                     .map(|s| (*s).to_string())
                     .collect(),
             )
-        } else {
-            let sel = resolve_selector_tokens(&all_rules, cats, only_tokens)?;
-            (
-                Some(sel.categories),
-                Some(sel.rule_ids),
-                sel.binary_rules,
-                sel.composite_rules,
-            )
         };
 
     if !exclude_tokens.is_empty() {
-        let excl = resolve_selector_tokens(&all_rules, cats, exclude_tokens)?;
+        let mut excl = resolve_selector_tokens(&all_rules, cats, exclude_tokens)?;
+        for raw_tok in exclude_tokens {
+            let trimmed = raw_tok.trim();
+            if custom_set.contains(trimmed) {
+                excl.rule_ids.insert(trimmed.to_string());
+            }
+        }
         for b in &excl.binary_rules {
             enabled_binary_rules.remove(b);
         }
