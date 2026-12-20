@@ -1064,8 +1064,8 @@ impl ScanEngine {
                     .count();
                 (cnt, 1)
             };
-            let suppressed =
-                parse_inline_allow(hdr).is_some_and(|a| a.matches_rule("composite.pii_table_dump"));
+            let suppressed = parse_inline_allows(hdr)
+                .is_some_and(|a| a.matches_rule("composite.pii_table_dump"));
             if pii_cols >= 3
                 && data_rows >= 3
                 && !suppressed
@@ -1181,14 +1181,17 @@ impl ScanEngine {
             }
 
             let prev_line = zero_idx.checked_sub(1).and_then(|i| lines.get(i).copied());
-            let inline_allow = parse_inline_allow(line_bytes).or_else(|| {
+            let inline_allow = parse_inline_allows(line_bytes).or_else(|| {
                 prev_line
                     .filter(|l| is_comment_only_line(l))
-                    .and_then(parse_inline_allow)
+                    .and_then(parse_inline_allows)
             });
             if let Some(ref allow) = inline_allow
-                && let Some(ref rid) = allow.rule_id
-                && !self.known_rule_ids.contains(rid)
+                && allow
+                    .0
+                    .iter()
+                    .filter_map(|a| a.rule_id.as_ref())
+                    .any(|rid| !self.known_rule_ids.contains(rid))
             {
                 eprintln!(
                     "WARNING: {}:{} unknown rule in veripii:allow",
@@ -1328,14 +1331,17 @@ impl ScanEngine {
                 .and_then(|p| lines.get(p))
                 .filter(|(prev_no, _, _)| *prev_no + 1 == *line_no)
                 .map(|(_, prev_bytes, _)| prev_bytes.as_slice());
-            let inline_allow = parse_inline_allow(line_bytes).or_else(|| {
+            let inline_allow = parse_inline_allows(line_bytes).or_else(|| {
                 prev_line
                     .filter(|l| is_comment_only_line(l))
-                    .and_then(parse_inline_allow)
+                    .and_then(parse_inline_allows)
             });
             if let Some(ref allow) = inline_allow
-                && let Some(ref rid) = allow.rule_id
-                && !self.known_rule_ids.contains(rid)
+                && allow
+                    .0
+                    .iter()
+                    .filter_map(|a| a.rule_id.as_ref())
+                    .any(|rid| !self.known_rule_ids.contains(rid))
             {
                 eprintln!(
                     "WARNING: {}:{} unknown rule in veripii:allow",
@@ -1462,7 +1468,7 @@ impl ScanEngine {
         header_line: Option<&[u8]>,
         all_lines: &[&[u8]],
         zero_idx: usize,
-        inline_allow: Option<&InlineAllow>,
+        inline_allow: Option<&InlineAllows>,
         skip_trailer_name_email: bool,
         override_line_hash: Option<&str>,
         config: &ScanConfig,
@@ -1567,9 +1573,7 @@ impl ScanEngine {
                             config.unsafe_unredacted,
                         );
 
-                        if let Some(allow) = inline_allow
-                            && allow.matches_rule(&rule.id)
-                        {
+                        if let Some(allow) = inline_allow.and_then(|a| a.for_rule(&rule.id)) {
                             let reason = allow
                                 .reason
                                 .as_deref()
@@ -1645,9 +1649,7 @@ impl ScanEngine {
                 let raw_str = String::from_utf8_lossy(m.as_bytes()).into_owned();
                 let raw_secret = SensitiveText::new(raw_str);
 
-                if let Some(allow) = inline_allow
-                    && allow.matches_rule(&rule.id)
-                {
+                if let Some(allow) = inline_allow.and_then(|a| a.for_rule(&rule.id)) {
                     search_pos = next_pos_default;
                     let loc = make_location(location, line_no, m.start() + 1);
                     let redacted =
@@ -2104,6 +2106,53 @@ fn has_directive_prefix(before: &str) -> bool {
         || trimmed.ends_with("--")
         || trimmed.ends_with(';')
         || trimmed == "*"
+}
+
+struct InlineAllows(Vec<InlineAllow>);
+
+impl InlineAllows {
+    fn for_rule(&self, id: &str) -> Option<&InlineAllow> {
+        self.0.iter().find(|a| a.matches_rule(id))
+    }
+
+    fn matches_rule(&self, id: &str) -> bool {
+        self.for_rule(id).is_some()
+    }
+}
+
+/// Use the scanner's exact rule matching when deciding whether to edit a line.
+pub fn line_allows_rule(line: &str, id: &str) -> bool {
+    parse_inline_allows(line.as_bytes()).is_some_and(|a| a.matches_rule(id))
+}
+
+fn parse_inline_allows(line: &[u8]) -> Option<InlineAllows> {
+    let text = line.to_str().ok()?;
+    let mut markers = text.match_indices("veripii:allow");
+    let (mut start, _) = markers.next()?;
+    let mut directives = Vec::new();
+    let mut from = 0;
+    for (next, _) in markers {
+        // Only a new comment prefix starts another directive. A marker
+        // inside a quoted reason is part of the reason.
+        let between = &text[start..next];
+        let prefix = between.trim_end();
+        if !has_directive_prefix(prefix) || between.matches('"').count() % 2 != 0 {
+            continue;
+        }
+        let split = start
+            + prefix
+                .trim_end_matches(['/', '#', '*', '<', '!', '-', ';'])
+                .len();
+        if let Some(a) = parse_inline_allow(&text.as_bytes()[from..split]) {
+            directives.push(a);
+        }
+        from = split;
+        start = next;
+    }
+    if let Some(a) = parse_inline_allow(&text.as_bytes()[from..]) {
+        directives.push(a);
+    }
+    (!directives.is_empty()).then_some(InlineAllows(directives))
 }
 
 fn parse_inline_allow(line: &[u8]) -> Option<InlineAllow> {
@@ -3016,7 +3065,7 @@ impl ScanEngine {
         header_line: Option<&[u8]>,
         lines: &[&[u8]],
         zero_idx: usize,
-        inline_allow: Option<&InlineAllow>,
+        inline_allow: Option<&InlineAllows>,
         skip_trailer_name_email: bool,
         config: &ScanConfig,
         allowlist: &PreparedAllowlist,
@@ -3133,7 +3182,7 @@ impl ScanEngine {
         header_line: Option<&[u8]>,
         lines: &[&[u8]],
         zero_idx: usize,
-        inline_allow: Option<&InlineAllow>,
+        inline_allow: Option<&InlineAllows>,
         skip_trailer_name_email: bool,
         config: &ScanConfig,
         allowlist: &PreparedAllowlist,
@@ -3254,7 +3303,7 @@ impl ScanEngine {
         header_line: Option<&[u8]>,
         lines: &[&[u8]],
         zero_idx: usize,
-        inline_allow: Option<&InlineAllow>,
+        inline_allow: Option<&InlineAllows>,
         skip_trailer_name_email: bool,
         config: &ScanConfig,
         allowlist: &PreparedAllowlist,
@@ -3296,7 +3345,7 @@ impl ScanEngine {
         header_line: Option<&[u8]>,
         lines: &[&[u8]],
         zero_idx: usize,
-        inline_allow: Option<&InlineAllow>,
+        inline_allow: Option<&InlineAllows>,
         skip_trailer_name_email: bool,
         config: &ScanConfig,
         allowlist: &PreparedAllowlist,

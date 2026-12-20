@@ -2883,6 +2883,7 @@ dependencies = [
  "clap_complete",
  "console",
  "flate2",
+ "globset",
  "hex",
  "ruzstd",
  "serde_json",

@@ -281,6 +281,11 @@ pub(crate) fn run(
             .scan
             .fail_on_skipped
             .unwrap_or(preset_defaults.fail_on_skipped);
+    let fail_on_inline_allow = global.fail_on_inline_allow
+        || file_cfg
+            .scan
+            .fail_on_inline_allow
+            .unwrap_or(preset_defaults.fail_on_inline_allow);
 
     let ai_threshold = global
         .ai_threshold
@@ -450,15 +455,22 @@ pub(crate) fn run(
         }
     };
 
-    if summary.scan_errors > 0 || (fail_on_skipped && summary.skipped > 0) {
-        return 2;
+    let has_scan_failure = summary.scan_errors > 0 || (fail_on_skipped && summary.skipped > 0);
+    if summary.scan_errors > 0 {
+        eprintln!("scan error: {} file(s) failed to scan", summary.scan_errors);
+    }
+    if fail_on_skipped && summary.skipped > 0 {
+        eprintln!(
+            "scan error: {} file(s) skipped (e.g. binary or oversized) with --fail-on-skipped enabled",
+            summary.skipped
+        );
     }
 
     let total = collector.items.len();
     if total == 0 {
         eprintln!("No active findings to triage.");
         eprintln!("Triage summary: total=0 baselined=0 ignored=0 allowed=0 redacted=0 remaining=0");
-        return 0;
+        return if has_scan_failure { 2 } else { 0 };
     }
 
     let mut baselined = 0usize;
@@ -514,10 +526,7 @@ pub(crate) fn run(
                     });
                     let baseline_file =
                         BaselineFile::new(write_key.key.key_id(), baseline_entries.clone());
-                    if let Err(err) = baseline_file.save(&baseline_target) {
-                        eprintln!("baseline error ({}): {err}", baseline_target.display());
-                        return 2;
-                    }
+                    // Store the key before writing the baseline: a baseline without its key is useless.
                     if !key_stored {
                         match baseline_key::store_new_key(&write_key) {
                             Ok(new_key_path) => {
@@ -525,7 +534,7 @@ pub(crate) fn run(
                                 if let Some(kp) = new_key_path {
                                     eprintln!(
                                         "New baseline key: {}\nDo not commit it. To use the baseline in CI or on another machine, set {} to the contents of this file.",
-                                        kp.display(),
+                                        sanitize_terminal(&kp.display().to_string()),
                                         baseline_key::BASELINE_KEY_VAR
                                     );
                                 }
@@ -536,19 +545,42 @@ pub(crate) fn run(
                             }
                         }
                     }
+                    if let Err(err) = baseline_file.save(&baseline_target) {
+                        eprintln!(
+                            "baseline error ({}): {err}",
+                            sanitize_terminal(&baseline_target.display().to_string())
+                        );
+                        return 2;
+                    }
                     item.resolved = true;
                     baselined += 1;
-                    eprintln!("Added to baseline: {}", baseline_target.display());
+                    eprintln!(
+                        "Added to baseline: {}",
+                        sanitize_terminal(&baseline_target.display().to_string())
+                    );
                     break;
                 }
                 TriageAction::Ignore => {
                     let target_path = ignore_target_path(&collector.items[idx].finding);
                     let rule_id = collector.items[idx].finding.rule_id.clone();
+                    if rule_id.starts_with("binary.")
+                        || rule_id.starts_with("composite.")
+                        || !all_rules.iter().any(|r| r.id == rule_id)
+                    {
+                        eprintln!(
+                            "[[scan.path_ignores]] does not support rule '{rule_id}'; use [b]aseline instead"
+                        );
+                        print_prompt();
+                        continue;
+                    }
                     if let Err(msg) = append_path_ignore(&config_target, &target_path, &rule_id) {
-                        eprintln!("config error ({}): {msg}", config_target.display());
+                        eprintln!(
+                            "config error ({}): {msg}",
+                            sanitize_terminal(&config_target.display().to_string())
+                        );
                         return 2;
                     }
-                    for item in &mut collector.items[idx..] {
+                    for item in &mut collector.items {
                         if !item.resolved
                             && item.finding.rule_id == rule_id
                             && ignore_target_path(&item.finding) == target_path
@@ -558,8 +590,9 @@ pub(crate) fn run(
                         }
                     }
                     eprintln!(
-                        "Added [[scan.path_ignores]] for ({target_path}, {rule_id}) in {}",
-                        config_target.display()
+                        "Added [[scan.path_ignores]] for ({}, {rule_id}) in {}",
+                        sanitize_terminal(&target_path),
+                        sanitize_terminal(&config_target.display().to_string())
                     );
                     break;
                 }
@@ -582,9 +615,17 @@ pub(crate) fn run(
                         print_prompt();
                         continue;
                     }
-                    if is_json_path(&file_path) {
+                    if fail_on_inline_allow {
                         eprintln!(
-                            "JSON files do not support inline comments; use [b]aseline, [i]gnore, or [r]edact"
+                            "inline veripii:allow is disabled when --fail-on-inline-allow is active; use [b]aseline, [i]gnore, or [r]edact"
+                        );
+                        print_prompt();
+                        continue;
+                    }
+                    if inline_allow_comment(&file_path, &rule_id).is_none() {
+                        eprintln!(
+                            "File type '{}' does not support inline comments; use [b]aseline, [i]gnore, or [r]edact",
+                            sanitize_terminal(&file_path.display().to_string())
                         );
                         print_prompt();
                         continue;
@@ -662,7 +703,7 @@ pub(crate) fn run(
                     let scanner = redact_scanner.as_ref().expect("initialized above");
                     match redact_file_in_place(scanner, &file_path) {
                         Ok(true) => {
-                            for item in &mut collector.items[idx..] {
+                            for item in &mut collector.items {
                                 if !item.resolved
                                     && item.finding.location.path == file_path
                                     && item.finding.location.container.is_none()
@@ -713,14 +754,17 @@ pub(crate) fn run(
         "Triage summary: total={total} baselined={baselined} ignored={ignored} allowed={allowed} redacted={redacted} remaining={remaining}"
     );
     if baselined > 0 && file_cfg.scan.baseline.is_none() {
+        let display_target = sanitize_terminal(&baseline_target.display().to_string());
         eprintln!(
-            "Tip: pass --baseline {} or set baseline = \"{}\" under [scan] in veripii.toml",
-            baseline_target.display(),
-            baseline_target.display()
+            "Tip: pass --baseline {display_target} or set baseline = \"{display_target}\" under [scan] in veripii.toml"
         );
     }
 
-    if has_remaining_block {
+    if has_scan_failure {
+        2
+    } else if has_remaining_block
+        || (fail_on_inline_allow && (allowed > 0 || summary.inline_allow_count > 0))
+    {
         1
     } else if has_remaining_warn && warn_exit_code {
         3
@@ -869,7 +913,8 @@ pub(crate) fn ignore_target_path(finding: &Finding) -> String {
 }
 
 pub(crate) fn format_path_ignore_toml(target_path: &str, rule_id: &str) -> String {
-    let toml_path = toml::Value::String(target_path.to_string()).to_string();
+    let escaped_path = globset::escape(target_path);
+    let toml_path = toml::Value::String(escaped_path).to_string();
     let toml_rule = toml::Value::String(rule_id.to_string()).to_string();
     format!(
         "[[scan.path_ignores]]\npaths = [{toml_path}]\nrules = [{toml_rule}]\nreason = \"triaged\"\n"
@@ -916,20 +961,15 @@ pub(crate) fn append_path_ignore(
     }
     updated.push_str(&block);
 
-    VeripiiConfig::from_toml_str(&updated)
+    let cfg = VeripiiConfig::from_toml_str(&updated)
         .map_err(|e| format!("generated invalid config TOML: {e}"))?;
+    crate::commands::validate_rules(&cfg)?;
 
     fs_atomic::write_bytes(config_path, updated.as_bytes(), OverwritePolicy::Force)
         .map_err(|e| e.to_string())
 }
 
-pub(crate) fn is_json_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-}
-
-pub(crate) fn inline_allow_comment(path: &Path, rule_id: &str) -> String {
+pub(crate) fn inline_allow_comment(path: &Path, rule_id: &str) -> Option<String> {
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -941,17 +981,24 @@ pub(crate) fn inline_allow_comment(path: &Path, rule_id: &str) -> String {
         .unwrap_or_default()
         .to_ascii_lowercase();
 
-    if matches!(file_name.as_str(), "makefile" | "dockerfile") || ext == "dockerfile" {
-        return format!("# veripii:allow {rule_id}");
+    if file_name == "makefile" {
+        return Some(format!("# veripii:allow {rule_id}"));
     }
 
     match ext.as_str() {
-        "py" | "sh" | "bash" | "zsh" | "rb" | "yml" | "yaml" | "toml" | "env" | "ini" | "cfg"
-        | "conf" | "pl" | "r" | "tf" | "mk" => format!("# veripii:allow {rule_id}"),
-        "html" | "htm" | "xml" | "svg" | "md" => format!("<!-- veripii:allow {rule_id} -->"),
-        "sql" | "lua" | "hs" => format!("-- veripii:allow {rule_id}"),
-        "css" | "scss" => format!("/* veripii:allow {rule_id} */"),
-        _ => format!("// veripii:allow {rule_id}"),
+        "py" | "sh" | "bash" | "zsh" | "fish" | "rb" | "yml" | "yaml" | "toml" | "env" | "ini"
+        | "cfg" | "conf" | "pl" | "pm" | "r" | "tf" | "tfvars" | "hcl" | "mk" | "ps1" | "psm1"
+        | "properties" => Some(format!("# veripii:allow {rule_id}")),
+        "html" | "htm" | "xml" | "svg" | "md" | "markdown" | "xhtml" => {
+            Some(format!("<!-- veripii:allow {rule_id} -->"))
+        }
+        "sql" | "lua" | "hs" | "elm" | "ada" => Some(format!("-- veripii:allow {rule_id}")),
+        "css" | "scss" | "less" => Some(format!("/* veripii:allow {rule_id} */")),
+        "rs" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "go" | "java"
+        | "kt" | "kts" | "scala" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "cs"
+        | "swift" | "php" | "dart" | "groovy" | "gradle" | "jsonc" | "json5" | "proto" | "zig"
+        | "v" | "sol" => Some(format!("// veripii:allow {rule_id}")),
+        _ => None,
     }
 }
 
@@ -974,8 +1021,12 @@ pub(crate) fn insert_inline_allow_in_text(
     let mut out = String::with_capacity(text.len() + 32);
     let mut found = false;
     let mut outcome = InlineAllowOutcome::Inserted;
-    let marker = format!("veripii:allow {rule_id}");
-    let comment = inline_allow_comment(path, rule_id);
+    let comment = inline_allow_comment(path, rule_id).ok_or_else(|| {
+        format!(
+            "file type '{}' does not support inline comments",
+            path.display()
+        )
+    })?;
 
     for (idx, chunk) in text.split_inclusive('\n').enumerate() {
         if idx == target_idx {
@@ -987,7 +1038,7 @@ pub(crate) fn insert_inline_allow_in_text(
             } else {
                 (chunk, "")
             };
-            if body.contains(&marker) {
+            if veripii_core::pipeline::line_allows_rule(body, rule_id) {
                 outcome = InlineAllowOutcome::AlreadyPresent;
                 out.push_str(chunk);
             } else {
@@ -1094,43 +1145,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn comment_syntax_and_json_refusal() {
-        assert!(is_json_path(Path::new("data.json")));
-        assert!(is_json_path(Path::new("DATA.JSON")));
-        assert!(!is_json_path(Path::new("config.jsonc")));
-
+    fn comment_syntax_whitelist_and_unsupported_formats() {
         assert_eq!(
-            inline_allow_comment(Path::new("app.py"), "contact.email"),
-            "# veripii:allow contact.email"
+            inline_allow_comment(Path::new("app.py"), "contact.email").as_deref(),
+            Some("# veripii:allow contact.email")
         );
         assert_eq!(
-            inline_allow_comment(Path::new("Makefile"), "contact.email"),
-            "# veripii:allow contact.email"
+            inline_allow_comment(Path::new("Makefile"), "contact.email").as_deref(),
+            Some("# veripii:allow contact.email")
+        );
+        assert_eq!(
+            inline_allow_comment(Path::new("index.html"), "contact.email").as_deref(),
+            Some("<!-- veripii:allow contact.email -->")
+        );
+        assert_eq!(
+            inline_allow_comment(Path::new("query.sql"), "contact.email").as_deref(),
+            Some("-- veripii:allow contact.email")
+        );
+        assert_eq!(
+            inline_allow_comment(Path::new("style.css"), "contact.email").as_deref(),
+            Some("/* veripii:allow contact.email */")
+        );
+        assert_eq!(
+            inline_allow_comment(Path::new("main.rs"), "contact.email").as_deref(),
+            Some("// veripii:allow contact.email")
+        );
+
+        assert_eq!(
+            inline_allow_comment(Path::new("data.json"), "contact.email"),
+            None
+        );
+        assert_eq!(
+            inline_allow_comment(Path::new("events.jsonl"), "contact.email"),
+            None
+        );
+        assert_eq!(
+            inline_allow_comment(Path::new("users.csv"), "contact.email"),
+            None
+        );
+        assert_eq!(
+            inline_allow_comment(Path::new("Dockerfile"), "contact.email"),
+            None
         );
         assert_eq!(
             inline_allow_comment(Path::new("prod.dockerfile"), "contact.email"),
-            "# veripii:allow contact.email"
-        );
-        assert_eq!(
-            inline_allow_comment(Path::new("index.html"), "contact.email"),
-            "<!-- veripii:allow contact.email -->"
-        );
-        assert_eq!(
-            inline_allow_comment(Path::new("query.sql"), "contact.email"),
-            "-- veripii:allow contact.email"
-        );
-        assert_eq!(
-            inline_allow_comment(Path::new("style.css"), "contact.email"),
-            "/* veripii:allow contact.email */"
-        );
-        assert_eq!(
-            inline_allow_comment(Path::new("main.rs"), "contact.email"),
-            "// veripii:allow contact.email"
+            None
         );
         assert_eq!(
             inline_allow_comment(Path::new("notes.txt"), "contact.email"),
-            "// veripii:allow contact.email"
+            None
         );
+        assert_eq!(
+            inline_allow_comment(Path::new("README"), "contact.email"),
+            None
+        );
+    }
+
+    #[test]
+    fn insert_inline_allow_handles_multiple_rules_and_prefix_collision() {
+        let line = "let a = \"x\"; // veripii:allow corp.id_card\n";
+        let (updated, outcome) =
+            insert_inline_allow_in_text(line, 1, Path::new("app.rs"), "corp.id").unwrap();
+        assert_eq!(outcome, InlineAllowOutcome::Inserted);
+        assert_eq!(
+            updated,
+            "let a = \"x\"; // veripii:allow corp.id_card // veripii:allow corp.id\n"
+        );
+        assert!(veripii_core::pipeline::line_allows_rule(
+            &updated, "corp.id"
+        ));
+        assert!(veripii_core::pipeline::line_allows_rule(
+            &updated,
+            "corp.id_card"
+        ));
     }
 
     #[test]
@@ -1161,11 +1248,14 @@ mod tests {
 
     #[test]
     fn toml_path_ignore_escaping_produces_valid_config() {
-        let tricky_path = "dir with \"quotes\"\\and\\slashes/file.txt";
+        let tricky_path = "dir with \"quotes\"\\and\\slashes/[id].txt";
         let block = format_path_ignore_toml(tricky_path, "contact.email");
         let cfg = VeripiiConfig::from_toml_str(&block).expect("must parse as valid VeripiiConfig");
         assert_eq!(cfg.scan.path_ignores.len(), 1);
-        assert_eq!(cfg.scan.path_ignores[0].paths, vec![tricky_path]);
+        assert_eq!(
+            cfg.scan.path_ignores[0].paths,
+            vec![globset::escape(tricky_path)]
+        );
         assert_eq!(cfg.scan.path_ignores[0].rules, vec!["contact.email"]);
     }
 

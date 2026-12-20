@@ -52,16 +52,29 @@ pub(crate) fn load_effective_rules_exact(
     ),
     String,
 > {
-    let (mut cats, mut rules) = veripii_rules::load_default_rules_and_categories();
     let cfg = match config_path {
         Some(path) => VeripiiConfig::from_file(path).map_err(|e| e.to_string())?,
         None => VeripiiConfig::default(),
     };
+    let (cats, rules) = validate_rules(&cfg)?;
+    Ok((cfg, cats, rules))
+}
+
+pub(crate) fn validate_rules(
+    cfg: &VeripiiConfig,
+) -> Result<
+    (
+        veripii_core::DefaultCategoryRegistry,
+        Vec<veripii_core::Rule>,
+    ),
+    String,
+> {
+    let (mut cats, mut rules) = veripii_rules::load_default_rules_and_categories();
     let validators = veripii_validators::default_validators();
     let known: std::collections::HashSet<&str> = validators.keys().map(String::as_str).collect();
-    veripii_rules::config::validate_config_and_apply(&cfg, &mut cats, &mut rules, Some(&known))
+    veripii_rules::config::validate_config_and_apply(cfg, &mut cats, &mut rules, Some(&known))
         .map_err(|e| e.to_string())?;
-    Ok((cfg, cats, rules))
+    Ok((cats, rules))
 }
 
 pub(crate) fn run_config_check(explicit_config: Option<&std::path::Path>) -> i32 {

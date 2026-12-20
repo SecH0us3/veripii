@@ -109,7 +109,7 @@ fn write_bytes_with_hook(
         return Err(AtomicWriteError::InvalidPath(dest.to_path_buf()));
     }
 
-    check_destination(dest, policy)?;
+    let permissions = check_destination(dest, policy)?;
 
     let parent = parent_dir(dest);
     if !parent.exists() {
@@ -121,7 +121,14 @@ fn write_bytes_with_hook(
     }
 
     let (tmp, mut file) = allocate_temp_file(parent, dest)?;
-    if let Err(source) = file.write_all(content).and_then(|()| file.sync_all()) {
+    let write = || {
+        if let Some(mode) = permissions {
+            file.set_permissions(mode)?;
+        }
+        file.write_all(content)?;
+        file.sync_all()
+    };
+    if let Err(source) = write() {
         drop(file);
         let _ = std::fs::remove_file(&tmp);
         return Err(AtomicWriteError::Io {
@@ -146,7 +153,10 @@ fn parent_dir(dest: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn check_destination(dest: &Path, policy: OverwritePolicy) -> Result<(), AtomicWriteError> {
+fn check_destination(
+    dest: &Path,
+    policy: OverwritePolicy,
+) -> Result<Option<std::fs::Permissions>, AtomicWriteError> {
     match std::fs::symlink_metadata(dest) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -158,9 +168,9 @@ fn check_destination(dest: &Path, policy: OverwritePolicy) -> Result<(), AtomicW
             if policy == OverwritePolicy::RefuseExisting {
                 return Err(AtomicWriteError::AlreadyExists(dest.to_path_buf()));
             }
-            Ok(())
+            Ok(Some(meta.permissions()))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(source) => Err(AtomicWriteError::Io {
             path: dest.to_path_buf(),
             context: "cannot inspect",

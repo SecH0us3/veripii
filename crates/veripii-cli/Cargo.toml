@@ -27,6 +27,7 @@ net = ["dep:veripii-net"]
 clap.workspace = true
 clap_complete.workspace = true
 console.workspace = true
+globset.workspace = true
 veripii-ai.workspace = true
 veripii-core.workspace = true
 veripii-reporters.workspace = true

@@ -850,7 +850,7 @@ Select the primary output format written to `stdout` via `--format <FORMAT>` (li
 
 Run `veripii triage [PATH]` to review active findings in a file or directory. The default path is the current directory. Press `?` for help, `s` to skip a finding, or `q` to quit. Quitting keeps changes already applied.
 
-* `b` adds the finding to the baseline. Use `--baseline-out` to choose the JSON file.
+* `b` adds the finding to the baseline. Use `--baseline-out` to choose the JSON file (even with `--no-baseline`, `b` still updates the target baseline file).
 * `i` adds a path ignore for the rule to the configuration selected by `--config-out`. This can suppress future findings for that rule on the same path.
 * `a` inserts a `veripii:allow` comment in the source file.
 * `r` redacts the entire text file in place. Review the diff before committing.
