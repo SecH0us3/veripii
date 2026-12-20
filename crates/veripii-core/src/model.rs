@@ -128,6 +128,8 @@ pub struct ValidationContext<'a> {
     pub line_bytes: &'a [u8],
     pub path: &'a Path,
     pub has_context_keyword: bool,
+    /// Byte offset of the candidate being validated within `line_bytes`,
+    /// or `None` when not applicable.
     pub match_start: Option<usize>,
 }
 

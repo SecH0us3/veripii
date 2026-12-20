@@ -3403,7 +3403,13 @@ fn extract_pan_submatches(
             if total_digits >= 13 {
                 let cand_bytes = &slice[groups[i].0..g_end];
                 let cand_str = std::str::from_utf8(cand_bytes).unwrap_or("");
-                let status = validator.validate(cand_str, ctx);
+                let sub_ctx = ValidationContext {
+                    line_bytes: ctx.line_bytes,
+                    path: ctx.path,
+                    has_context_keyword: ctx.has_context_keyword,
+                    match_start: Some(match_start + groups[i].0),
+                };
+                let status = validator.validate(cand_str, &sub_ctx);
                 if matches!(
                     status,
                     ValidationStatus::Valid | ValidationStatus::SyntheticTest
@@ -5721,5 +5727,76 @@ mod tests {
         assert_eq!(sum.baseline_ignored, 1);
         assert_eq!(sum.warns, 0);
         assert_eq!(sum.blocks, 0);
+    }
+
+    #[test]
+    fn extract_pan_submatches_sets_per_submatch_match_start() {
+        use std::sync::Mutex;
+
+        struct RecordingValidator {
+            calls: Mutex<Vec<(String, Option<usize>)>>,
+        }
+
+        impl Validator for RecordingValidator {
+            fn id(&self) -> &'static str {
+                "pci_pan_recording"
+            }
+
+            fn validate(&self, candidate: &str, ctx: &ValidationContext<'_>) -> ValidationStatus {
+                if let Some(offset) = ctx.match_start {
+                    assert!(
+                        ctx.line_bytes[offset..].starts_with(candidate.as_bytes()),
+                        "line_bytes[{offset}..] does not start with candidate (len {})",
+                        candidate.len()
+                    );
+                }
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((candidate.to_string(), ctx.match_start));
+                if candidate == "4111 1111 1111 1111" {
+                    ValidationStatus::SyntheticTest
+                } else {
+                    ValidationStatus::Invalid
+                }
+            }
+        }
+
+        let line = b"prefix 1234 5555 5555 5555 5554 4111 1111 1111 1111";
+        let outer_start = "prefix ".len();
+        let outer_end = line.len();
+        let ctx = ValidationContext {
+            line_bytes: line,
+            path: Path::new("cards.txt"),
+            has_context_keyword: false,
+            match_start: Some(outer_start),
+        };
+        let validator = RecordingValidator {
+            calls: Mutex::new(Vec::new()),
+        };
+
+        let submatches = extract_pan_submatches(line, outer_start, outer_end, &validator, &ctx);
+        let second_start = "prefix 1234 5555 5555 5555 5554 ".len();
+        assert_eq!(
+            submatches,
+            vec![(second_start, line.len(), ValidationStatus::SyntheticTest)]
+        );
+
+        let calls = validator.calls.lock().unwrap();
+        let first_offset = "prefix 1234 ".len();
+        assert!(
+            calls
+                .iter()
+                .any(|(cand, start)| cand == "5555 5555 5555 5554" && *start == Some(first_offset)),
+            "expected first shifted candidate at {first_offset} (recorded {} calls)",
+            calls.len()
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(cand, start)| cand == "4111 1111 1111 1111" && *start == Some(second_start)),
+            "expected second shifted candidate at {second_start} (recorded {} calls)",
+            calls.len()
+        );
     }
 }

@@ -4478,6 +4478,56 @@ mod agent_hooks {
         assert!(!stderr.contains("--absolute-path"), "{stderr}");
     }
 
+    #[cfg(unix)]
+    fn run_output_retry_busy(make_cmd: impl Fn() -> std::process::Command) -> std::process::Output {
+        const MAX_ATTEMPTS: usize = 20;
+        const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(15);
+        for attempt in 1..=MAX_ATTEMPTS {
+            match make_cmd().output() {
+                Ok(out) => return out,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && attempt < MAX_ATTEMPTS =>
+                {
+                    std::thread::sleep(RETRY_DELAY);
+                }
+                Err(err) => panic!("failed to run command: {err}"),
+            }
+        }
+        unreachable!()
+    }
+
+    #[cfg(unix)]
+    fn run_sh_piped_retry_busy(
+        command: &str,
+        cwd: &Path,
+        stdin_bytes: &[u8],
+    ) -> std::process::Output {
+        const MAX_ATTEMPTS: usize = 20;
+        const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(15);
+        for attempt in 1..=MAX_ATTEMPTS {
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", command])
+                .current_dir(cwd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let _ = child.stdin.take().unwrap().write_all(stdin_bytes);
+            let out = child.wait_with_output().unwrap();
+            if out.status.code() == Some(126)
+                && String::from_utf8_lossy(&out.stderr).contains("Text file busy")
+                && attempt < MAX_ATTEMPTS
+            {
+                std::thread::sleep(RETRY_DELAY);
+                continue;
+            }
+            return out;
+        }
+        unreachable!()
+    }
+
     /// The command is written so that a shell runs it, also from a folder
     /// whose name has a space.
     #[cfg(unix)]
@@ -4487,43 +4537,33 @@ mod agent_hooks {
         let folder = tools.path().join("my tools");
         std::fs::create_dir_all(&folder).unwrap();
         let copy = folder.join("veripii");
-        std::fs::copy(super::veripii_bin(), &copy).unwrap();
+        if std::fs::hard_link(super::veripii_bin(), &copy).is_err() {
+            std::fs::copy(super::veripii_bin(), &copy).unwrap();
+        }
         let dir = tempdir().unwrap();
-        let out = std::process::Command::new(&copy)
-            .current_dir(dir.path())
-            .args([
-                "hook",
-                "install",
-                "--agent",
-                "claude",
-                "--yes",
-                "--absolute-path",
-            ])
-            .env("PATH", "/usr/bin:/bin")
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
+        let out = run_output_retry_busy(|| {
+            let mut cmd = std::process::Command::new(&copy);
+            cmd.current_dir(dir.path())
+                .args([
+                    "hook",
+                    "install",
+                    "--agent",
+                    "claude",
+                    "--yes",
+                    "--absolute-path",
+                ])
+                .env("PATH", "/usr/bin:/bin")
+                .stdin(Stdio::null());
+            cmd
+        });
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         let command = our_commands(dir.path()).remove(0);
         assert!(command.starts_with('"'), "{command}");
 
         let event = json!({"hook_event_name": "UserPromptSubmit",
             "prompt": format!("card {PAN}"), "cwd": dir.path()});
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", &command])
-            .current_dir(dir.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(event.to_string().as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
+        let event_bytes = event.to_string();
+        let out = run_sh_piped_retry_busy(&command, dir.path(), event_bytes.as_bytes());
         assert!(!String::from_utf8_lossy(&out.stdout).contains(PAN));
         let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(answer["decision"], "block", "{answer}");
@@ -9269,6 +9309,44 @@ S7654321F
         assert_eq!(findings[0]["rule_id"], "jp.my_number");
         assert_eq!(findings[0]["verdict"], "HardBlock");
     }
+
+    // 16-digit number followed by a space and a valid 12-digit My Number must yield
+    // exactly 1 HardBlock; standalone 16-digit number must yield 0 findings.
+    for line in [
+        "個人番号：1234567890123456 234567890121\n",
+        "my_number=1234567890123456 234567890121\n",
+        "個人番号234567890121\n",
+    ] {
+        let reg_dir = tempdir().unwrap();
+        std::fs::write(reg_dir.path().join("reg.txt"), line).unwrap();
+        let reg_out = veripii_cmd()
+            .args(["--format", "json", "--only", "jp", "scan", "fs"])
+            .arg(reg_dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(reg_out.status.code(), Some(1), "expected hit for {line}");
+        let reg_json: serde_json::Value = serde_json::from_slice(&reg_out.stdout).unwrap();
+        assert_eq!(reg_json["summary"]["hard_blocks"], 1, "{reg_json}");
+        let findings = reg_json["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{reg_json}");
+        assert_eq!(findings[0]["rule_id"], "jp.my_number");
+        assert_eq!(findings[0]["verdict"], "HardBlock");
+    }
+
+    let sixteen_dir = tempdir().unwrap();
+    std::fs::write(
+        sixteen_dir.path().join("sixteen.txt"),
+        "個人番号：1234567890123456\nmy_number=1234567890123456\n",
+    )
+    .unwrap();
+    let sixteen_out = veripii_cmd()
+        .args(["--format", "json", "--only", "jp", "scan", "fs"])
+        .arg(sixteen_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(sixteen_out.status.code(), Some(0));
+    let sixteen_json: serde_json::Value = serde_json::from_slice(&sixteen_out.stdout).unwrap();
+    assert_eq!(sixteen_json["findings"].as_array().unwrap().len(), 0);
 
     // BLOCKER 2 (Round 2): attached numeric suffix must NOT trigger context for non-jp rules (e.g. ru.inn)
     // or non-attached jp labels.
