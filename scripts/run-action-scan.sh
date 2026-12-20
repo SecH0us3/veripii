@@ -31,6 +31,13 @@ INPUT_COMMENT_PR="${INPUT_COMMENT_PR:-false}"
 INPUT_IMAGE="${INPUT_IMAGE:-}"
 INPUT_BASE_IMAGE="${INPUT_BASE_IMAGE:-}"
 INPUT_PLATFORM="${INPUT_PLATFORM:-}"
+INPUT_PRESET="${INPUT_PRESET:-}"
+INPUT_ONLY="${INPUT_ONLY:-}"
+INPUT_EXCLUDE="${INPUT_EXCLUDE:-}"
+INPUT_BASELINE="${INPUT_BASELINE:-}"
+INPUT_FAIL_ON_SKIPPED="${INPUT_FAIL_ON_SKIPPED:-false}"
+INPUT_AI_MODEL="${INPUT_AI_MODEL:-}"
+INPUT_CONFIG="${INPUT_CONFIG:-}"
 
 NEEDS_GITHUB_FMT=0
 NEEDS_CQ_FMT=0
@@ -95,6 +102,52 @@ case "${INPUT_SARIF_FILE}" in
   *$'\n'*|*$'\r'*) config_error "'sarif-file' must be a single line." ;;
 esac
 
+for _pair in \
+  "preset:INPUT_PRESET" \
+  "only:INPUT_ONLY" \
+  "exclude:INPUT_EXCLUDE" \
+  "baseline:INPUT_BASELINE" \
+  "ai-model:INPUT_AI_MODEL" \
+  "config:INPUT_CONFIG"; do
+  _name="${_pair%%:*}"
+  _var="${_pair#*:}"
+  _val="${!_var}"
+  case "${_val}" in
+    *$'\n'*|*$'\r'*) config_error "'${_name}' must be a single line." ;;
+  esac
+  printf -v "${_var}" '%s' "$(trim "${_val}")"
+done
+
+case "${INPUT_FAIL_ON_SKIPPED}" in
+  "") INPUT_FAIL_ON_SKIPPED="false" ;;
+  true|false) ;;
+  *$'\n'*|*$'\r'*) config_error "'fail-on-skipped' must be 'true' or 'false'." ;;
+  *) config_error "'fail-on-skipped' must be 'true' or 'false', got '${INPUT_FAIL_ON_SKIPPED}'." ;;
+esac
+
+if [ -n "${INPUT_PRESET}" ]; then
+  case "${INPUT_PRESET}" in
+    pci-dss|gdpr|hipaa|strict) ;;
+    *) config_error "invalid 'preset' value '${INPUT_PRESET}'; expected one of: pci-dss, gdpr, hipaa, strict." ;;
+  esac
+fi
+
+if [ -n "${INPUT_PRESET}" ] && [ -n "${INPUT_ONLY}" ]; then
+  config_error "'preset' and 'only' cannot be used together; use 'exclude' to refine a preset."
+fi
+
+if [ -n "${INPUT_BASELINE}" ] && [ ! -f "${INPUT_BASELINE}" ]; then
+  config_error "baseline file '${INPUT_BASELINE}' not found."
+fi
+
+if [ -n "${INPUT_CONFIG}" ] && [ ! -f "${INPUT_CONFIG}" ]; then
+  config_error "config file '${INPUT_CONFIG}' not found."
+fi
+
+if [ -n "${INPUT_AI_MODEL}" ] && [ ! -e "${INPUT_AI_MODEL}" ]; then
+  config_error "ai-model path '${INPUT_AI_MODEL}' not found."
+fi
+
 # Arguments after the script name replace the scan command (used by tests and
 # verify-release.yml). Otherwise the Action scans the image named by the `image`
 # input, or the pull request range with `scan ci`.
@@ -147,9 +200,23 @@ else
   fi
 fi
 
-# Only probe capabilities when Stage 3 features are requested so legacy binaries
-# (e.g. v0.1.0) with default or legacy formats continue behaving identically.
-if [ "${NEEDS_GITHUB_FMT}" -eq 1 ] || [ "${NEEDS_CQ_FMT}" -eq 1 ] || [ "${NEEDS_REPORT_FLAG}" -eq 1 ]; then
+NEEDS_PRESET_FLAG=0
+NEEDS_EXCLUDE_FLAG=0
+NEEDS_BASELINE_FLAG=0
+NEEDS_AI_MODEL_FLAG=0
+NEEDS_FAIL_SKIPPED_FLAG=0
+[ -n "${INPUT_PRESET}" ] && NEEDS_PRESET_FLAG=1
+[ -n "${INPUT_EXCLUDE}" ] && NEEDS_EXCLUDE_FLAG=1
+[ -n "${INPUT_BASELINE}" ] && NEEDS_BASELINE_FLAG=1
+[ -n "${INPUT_AI_MODEL}" ] && NEEDS_AI_MODEL_FLAG=1
+[ "${INPUT_FAIL_ON_SKIPPED}" = "true" ] && NEEDS_FAIL_SKIPPED_FLAG=1
+
+# Only probe capabilities when newer features are requested so legacy binaries
+# (e.g. v0.1.0) with default or legacy options continue behaving identically.
+if [ "${NEEDS_GITHUB_FMT}" -eq 1 ] || [ "${NEEDS_CQ_FMT}" -eq 1 ] || [ "${NEEDS_REPORT_FLAG}" -eq 1 ] \
+  || [ "${NEEDS_PRESET_FLAG}" -eq 1 ] || [ "${NEEDS_EXCLUDE_FLAG}" -eq 1 ] \
+  || [ "${NEEDS_BASELINE_FLAG}" -eq 1 ] || [ "${NEEDS_AI_MODEL_FLAG}" -eq 1 ] \
+  || [ "${NEEDS_FAIL_SKIPPED_FLAG}" -eq 1 ]; then
   HELP_OUT="$("${VERIPII_BIN}" --help 2>&1 || true)"
   HELP_FLAT="$(printf '%s' "${HELP_OUT}" | tr '\r\n\t' '   ' | tr -s ' ')"
 
@@ -170,16 +237,56 @@ if [ "${NEEDS_GITHUB_FMT}" -eq 1 ] || [ "${NEEDS_CQ_FMT}" -eq 1 ] || [ "${NEEDS_
     write_outputs 2 "" "" ""
     exit 0
   fi
+
+  if [ "${NEEDS_PRESET_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq '(^| )--preset([ =<,]|$)'; then
+    config_error "selected veripii binary does not support '--preset'. Upgrade Action 'version' to a release with preset support."
+  fi
+
+  if [ "${NEEDS_EXCLUDE_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq '(^| )--exclude([ =<,]|$)'; then
+    config_error "selected veripii binary does not support '--exclude'. Upgrade Action 'version' to a release with '--exclude' support."
+  fi
+
+  if [ "${NEEDS_BASELINE_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq '(^| )--baseline([ =<,]|$)'; then
+    config_error "selected veripii binary does not support '--baseline'. Upgrade Action 'version' to a release with baseline support."
+  fi
+
+  if [ "${NEEDS_AI_MODEL_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq '(^| )--ai-model([ =<,]|$)'; then
+    config_error "selected veripii binary does not support '--ai-model'. Upgrade Action 'version' to a release with '--ai-model' support."
+  fi
+
+  if [ "${NEEDS_FAIL_SKIPPED_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq '(^| )--fail-on-skipped([ =<,]|$)'; then
+    config_error "selected veripii binary does not support '--fail-on-skipped'. Upgrade Action 'version' to a release with '--fail-on-skipped' support."
+  fi
 fi
 
 FLAGS=(--format "${INPUT_FORMAT}")
-if [ "${INPUT_AI}" = "true" ]; then
+if [ -n "${INPUT_AI_MODEL}" ]; then
+  FLAGS+=("--ai-model=$(native_path "${INPUT_AI_MODEL}")")
+elif [ "${INPUT_AI}" = "true" ]; then
   FLAGS+=(--ai)
 else
   FLAGS+=(--no-ai)
 fi
 if [ "${INPUT_WARN_EXIT_CODE}" = "true" ]; then
   FLAGS+=(--warn-exit-code)
+fi
+if [ "${INPUT_FAIL_ON_SKIPPED}" = "true" ]; then
+  FLAGS+=(--fail-on-skipped)
+fi
+if [ -n "${INPUT_PRESET}" ]; then
+  FLAGS+=("--preset=${INPUT_PRESET}")
+fi
+if [ -n "${INPUT_ONLY}" ]; then
+  FLAGS+=("--only=${INPUT_ONLY}")
+fi
+if [ -n "${INPUT_EXCLUDE}" ]; then
+  FLAGS+=("--exclude=${INPUT_EXCLUDE}")
+fi
+if [ -n "${INPUT_BASELINE}" ]; then
+  FLAGS+=("--baseline=$(native_path "${INPUT_BASELINE}")")
+fi
+if [ -n "${INPUT_CONFIG}" ]; then
+  FLAGS+=("--config=$(native_path "${INPUT_CONFIG}")")
 fi
 
 parse_findings_count() {

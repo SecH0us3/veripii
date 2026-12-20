@@ -82,9 +82,16 @@ The composite GitHub Action downloads the release for the runner's OS/architectu
 | Input | Default | Description |
 | :--- | :--- | :--- |
 | `version` | `v0.18.0` | Release tag to download and verify |
-| `ai` | `false` | Enable built-in offline heuristic verifier (`--ai`) |
+| `ai` | `false` | Enable built-in offline heuristic verifier (`--ai`); ignored when `ai-model` is set |
+| `ai-model` | empty | Path to local ONNX NER model bundle directory or `.tar`/`.tar.gz` archive (`--ai-model`, implies `--ai`) |
 | `format` | `human` | Output format (`human`, `jsonl`, `json`, `sarif`, `markdown`, `html`, `github`, `gitlab-codequality`; `github` and `gitlab-codequality` require a supporting release) |
+| `preset` | empty | Named compliance/strictness scan preset (`pci-dss`, `gdpr`, `hipaa`, `strict`; cannot be combined with `only`) |
+| `only` | empty | Comma-separated list of analyzers to run (categories, rule IDs, region groups, or short aliases; cannot be combined with `preset`) |
+| `exclude` | empty | Comma-separated list of analyzers to exclude (categories, rule IDs, region groups, or short aliases) |
+| `baseline` | empty | Path to a baseline JSON file to suppress known findings (`--baseline`) |
+| `config` | empty | Path to TOML config file (`--config`) |
 | `warn-exit-code` | `false` | Return exit code `3` when `WARN` findings are present |
+| `fail-on-skipped` | `false` | Return exit code `2` if any files were skipped (`--fail-on-skipped`) |
 | `upload-sarif` | `false` | Upload SARIF report to GitHub Code Scanning (requires `format: sarif` and `security-events: write`) |
 | `sarif-file` | `veripii.sarif` | Path to write SARIF output when `format: sarif` |
 | `comment-pr` | `false` | Post or update a single zero-leak PR summary comment (requires `pull-requests: write` and a supporting release; never use `pull_request_target`) |

@@ -1835,4 +1835,207 @@ set -e
 [ "${rc}" -ne 0 ] || fail "update-package-manifests: unrelated diff on existing branch must fail"
 pass "update-package-manifests: rejects existing branch with unrelated diff to main"
 
+# --- New Action inputs: preset, only, exclude, baseline, fail-on-skipped, ai-model, config ---
+for input in preset only exclude baseline fail-on-skipped ai-model config; do
+  grep -qE "^  ${input}:\$" "${ACTION_FILE}" || fail "action.yml must define the ${input} input"
+done
+for pair in \
+  "INPUT_PRESET:inputs.preset" \
+  "INPUT_ONLY:inputs.only" \
+  "INPUT_EXCLUDE:inputs.exclude" \
+  "INPUT_BASELINE:inputs.baseline" \
+  "INPUT_FAIL_ON_SKIPPED:inputs.fail-on-skipped" \
+  "INPUT_AI_MODEL:inputs.ai-model" \
+  "INPUT_CONFIG:inputs.config"; do
+  env_k="${pair%%:*}"
+  inp_k="${pair#*:}"
+  grep -qF "${env_k}: \${{ ${inp_k} }}" "${ACTION_FILE}" || fail "action.yml must pass ${inp_k} through env ${env_k}"
+done
+if grep -nE 'run:.*\$\{\{ *inputs\.' "${ACTION_FILE}"; then
+  fail "action.yml must not expand inputs inside run scripts"
+fi
+pass "action.yml: new inputs reach the wrapper only through env"
+
+# Mock veripii binary that supports all new flags in --help and logs exact argv
+NEW_ARGS_BIN="${WORK}/new_args_veripii"
+NEW_ARGS_LOG="${WORK}/new_args.log"
+cat > "${NEW_ARGS_BIN}" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [ "\${arg}" = "--help" ] || [ "\${arg}" = "-h" ]; then
+    cat <<'HELP'
+Usage: veripii [OPTIONS] [COMMAND]
+
+Options:
+      --format <FORMAT>
+      --ai
+      --ai-model <PATH>
+      --no-ai
+      --preset <PRESET>
+      --only <LIST>
+      --exclude <LIST>
+      --fail-on-skipped
+      --baseline <PATH>
+      --config <PATH>
+  -h, --help
+HELP
+    exit 0
+  fi
+done
+printf '%s\n' "\$@" > "${NEW_ARGS_LOG}"
+echo "Summary: units=1 bytes=1 hard_block=0 block=0 warn=0 ai_checked=0 ai_confirmed=0 suppressed_ai=0 ignored=0 inline_allow=0 duration=1ms"
+exit 0
+EOF
+chmod +x "${NEW_ARGS_BIN}"
+
+TEST_BASELINE="${WORK}/baseline.json"
+TEST_CFG="${WORK}/veripii.toml"
+TEST_MODEL="${WORK}/model-dir"
+printf '{}\n' > "${TEST_BASELINE}"
+printf '[scan]\n' > "${TEST_CFG}"
+mkdir -p "${TEST_MODEL}"
+
+# 1. Forwarding preset, exclude, baseline, config, fail-on-skipped as --flag=value
+GH_NEW="${WORK}/gh_new_inputs.txt"
+: > "${GH_NEW}"
+: > "${NEW_ARGS_LOG}"
+env VERIPII_BIN="${NEW_ARGS_BIN}" \
+  INPUT_FORMAT="human" \
+  INPUT_PRESET="  pci-dss  " \
+  INPUT_EXCLUDE="contact.email" \
+  INPUT_BASELINE="${TEST_BASELINE}" \
+  INPUT_CONFIG="${TEST_CFG}" \
+  INPUT_FAIL_ON_SKIPPED="true" \
+  GITHUB_OUTPUT="${GH_NEW}" \
+  "${SCAN_WRAPPER}" scan fs "${SCAN_FILE}" >/dev/null
+[ "$(output_of "${GH_NEW}" exit_code)" = "0" ] || fail "new inputs (preset+exclude+baseline+config+fail-on-skipped): expected exit_code=0"
+grep -qxF -- "--fail-on-skipped" "${NEW_ARGS_LOG}" || fail "new inputs: missing --fail-on-skipped"
+grep -qxF -- "--preset=pci-dss" "${NEW_ARGS_LOG}" || fail "new inputs: missing --preset=pci-dss"
+grep -qxF -- "--exclude=contact.email" "${NEW_ARGS_LOG}" || fail "new inputs: missing --exclude=contact.email"
+grep -qxF -- "--baseline=$(native "${TEST_BASELINE}")" "${NEW_ARGS_LOG}" || fail "new inputs: missing --baseline="
+grep -qxF -- "--config=$(native "${TEST_CFG}")" "${NEW_ARGS_LOG}" || fail "new inputs: missing --config="
+pass "scan wrapper: forwards preset, exclude, baseline, config, fail-on-skipped as --flag=value"
+
+# 2. only without preset passes; preset + only together -> exit_code=2
+: > "${GH_NEW}"
+: > "${NEW_ARGS_LOG}"
+env VERIPII_BIN="${NEW_ARGS_BIN}" \
+  INPUT_FORMAT="human" \
+  INPUT_ONLY="pci,ssn" \
+  GITHUB_OUTPUT="${GH_NEW}" \
+  "${SCAN_WRAPPER}" scan fs "${SCAN_FILE}" >/dev/null
+[ "$(output_of "${GH_NEW}" exit_code)" = "0" ] || fail "only without preset: expected exit_code=0"
+grep -qxF -- "--only=pci,ssn" "${NEW_ARGS_LOG}" || fail "only without preset: missing --only=pci,ssn"
+
+: > "${GH_NEW}"
+env VERIPII_BIN="${NEW_ARGS_BIN}" \
+  INPUT_FORMAT="human" \
+  INPUT_PRESET="gdpr" \
+  INPUT_ONLY="pci" \
+  GITHUB_OUTPUT="${GH_NEW}" \
+  "${SCAN_WRAPPER}" scan fs "${SCAN_FILE}" >/dev/null 2>"${GH_NEW}.err"
+[ "$(output_of "${GH_NEW}" exit_code)" = "2" ] || fail "preset + only: expected exit_code=2"
+grep -qF "cannot be used together" "${GH_NEW}.err" || fail "preset + only: expected conflict error message"
+pass "scan wrapper: only works alone and conflicts with preset (exit 2)"
+
+# 3. ai-model with default INPUT_AI=false -> passes --ai-model=... and does NOT pass --no-ai
+: > "${GH_NEW}"
+: > "${NEW_ARGS_LOG}"
+env VERIPII_BIN="${NEW_ARGS_BIN}" \
+  INPUT_FORMAT="human" \
+  INPUT_AI="false" \
+  INPUT_AI_MODEL="${TEST_MODEL}" \
+  GITHUB_OUTPUT="${GH_NEW}" \
+  "${SCAN_WRAPPER}" scan fs "${SCAN_FILE}" >/dev/null
+[ "$(output_of "${GH_NEW}" exit_code)" = "0" ] || fail "ai-model: expected exit_code=0"
+grep -qxF -- "--ai-model=$(native "${TEST_MODEL}")" "${NEW_ARGS_LOG}" || fail "ai-model: missing --ai-model="
+if grep -qxF -- "--no-ai" "${NEW_ARGS_LOG}"; then
+  fail "ai-model: must not pass --no-ai when ai-model is set"
+fi
+pass "scan wrapper: ai-model passes --ai-model=... without --no-ai"
+
+# 4. Nonexistent baseline, config, ai-model -> exit_code=2
+for bad_path_pair in \
+  "INPUT_BASELINE=${WORK}/missing-baseline.json" \
+  "INPUT_CONFIG=${WORK}/missing-config.toml" \
+  "INPUT_AI_MODEL=${WORK}/missing-model"; do
+  : > "${GH_NEW}"
+  env VERIPII_BIN="${NEW_ARGS_BIN}" \
+    INPUT_FORMAT="human" \
+    "${bad_path_pair}" \
+    GITHUB_OUTPUT="${GH_NEW}" \
+    "${SCAN_WRAPPER}" scan fs "${SCAN_FILE}" >/dev/null 2>&1
+  [ "$(output_of "${GH_NEW}" exit_code)" = "2" ] || fail "missing path (${bad_path_pair}): expected exit_code=2"
+done
+pass "scan wrapper: missing baseline, config, ai-model -> exit_code=2"
+
+# 5. Newline injection in preset, only, exclude, baseline, config, ai-model -> exit_code=2
+for nl_var in INPUT_PRESET INPUT_ONLY INPUT_EXCLUDE INPUT_BASELINE INPUT_CONFIG INPUT_AI_MODEL; do
+  : > "${GH_NEW}"
+  env VERIPII_BIN="${NEW_ARGS_BIN}" \
+    INPUT_FORMAT="human" \
+    "${nl_var}"=$'val\n--evil' \
+    GITHUB_OUTPUT="${GH_NEW}" \
+    "${SCAN_WRAPPER}" scan fs "${SCAN_FILE}" >/dev/null 2>&1
+  [ "$(output_of "${GH_NEW}" exit_code)" = "2" ] || fail "newline injection (${nl_var}): expected exit_code=2"
+done
+for bad_val_pair in \
+  "INPUT_PRESET=invalid-preset" \
+  "INPUT_FAIL_ON_SKIPPED=yes"; do
+  : > "${GH_NEW}"
+  env VERIPII_BIN="${NEW_ARGS_BIN}" \
+    INPUT_FORMAT="human" \
+    "${bad_val_pair}" \
+    GITHUB_OUTPUT="${GH_NEW}" \
+    "${SCAN_WRAPPER}" scan fs "${SCAN_FILE}" >/dev/null 2>&1
+  [ "$(output_of "${GH_NEW}" exit_code)" = "2" ] || fail "invalid enum/bool (${bad_val_pair}): expected exit_code=2"
+done
+pass "scan wrapper: rejects newline injection and invalid preset/fail-on-skipped values"
+
+# 6. Values starting with '-' are passed as --flag=-value
+DASH_DIR="${WORK}/dash_inputs"
+mkdir -p "${DASH_DIR}"
+printf '{}\n' > "${DASH_DIR}/-baseline.json"
+printf '[scan]\n' > "${DASH_DIR}/-cfg.toml"
+: > "${GH_NEW}"
+: > "${NEW_ARGS_LOG}"
+(
+  cd "${DASH_DIR}"
+  env VERIPII_BIN="${NEW_ARGS_BIN}" \
+    INPUT_FORMAT="human" \
+    INPUT_BASELINE="-baseline.json" \
+    INPUT_CONFIG="-cfg.toml" \
+    GITHUB_OUTPUT="${GH_NEW}" \
+    "${SCAN_WRAPPER}" scan fs "${SCAN_FILE}" >/dev/null
+)
+[ "$(output_of "${GH_NEW}" exit_code)" = "0" ] || fail "leading-dash paths: expected exit_code=0"
+grep -qxF -- "--baseline=-baseline.json" "${NEW_ARGS_LOG}" || fail "leading-dash baseline: expected --baseline=-baseline.json"
+grep -qxF -- "--config=-cfg.toml" "${NEW_ARGS_LOG}" || fail "leading-dash config: expected --config=-cfg.toml"
+pass "scan wrapper: leading-dash values passed safely as --flag=-value"
+
+# 7. Capability probing: old binary without new flags returns exit_code=2, but legacy runs still work
+for cap_pair in \
+  "INPUT_PRESET=pci-dss" \
+  "INPUT_EXCLUDE=contact.email" \
+  "INPUT_BASELINE=${TEST_BASELINE}" \
+  "INPUT_AI_MODEL=${TEST_MODEL}" \
+  "INPUT_FAIL_ON_SKIPPED=true"; do
+  : > "${GH_NEW}"
+  env VERIPII_BIN="${OLD_BIN}" \
+    INPUT_FORMAT="human" \
+    "${cap_pair}" \
+    GITHUB_OUTPUT="${GH_NEW}" \
+    "${SCAN_WRAPPER}" scan fs "${SCAN_FILE}" >/dev/null 2>"${GH_NEW}.err"
+  [ "$(output_of "${GH_NEW}" exit_code)" = "2" ] || fail "capability probe (${cap_pair} on old binary): expected exit_code=2"
+  grep -qi "does not support" "${GH_NEW}.err" || fail "capability probe (${cap_pair} on old binary): expected unsupported message"
+done
+
+: > "${GH_NEW}"
+env VERIPII_BIN="${OLD_BIN}" \
+  INPUT_FORMAT="human" \
+  GITHUB_OUTPUT="${GH_NEW}" \
+  "${SCAN_WRAPPER}" scan fs "${SCAN_FILE}" >/dev/null
+[ "$(output_of "${GH_NEW}" exit_code)" = "0" ] || fail "legacy run without new flags on old binary: expected exit_code=0"
+pass "scan wrapper: capability probing rejects unsupported new flags on old binary while keeping legacy runs working"
+
 echo "All ${PASS} action script tests passed."
