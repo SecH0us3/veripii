@@ -705,14 +705,16 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 Generate a commented starter `veripii.toml` tailored to your project (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `pom.xml`/`build.gradle`) and validate it anytime:
 
 ```bash
-veripii config init             # writes ./veripii.toml (fails with exit 2 if it exists; pass --force to overwrite)
-veripii config init --stdout    # preview generated TOML without writing a file
-veripii config check            # validate veripii.toml, baseline, and run rule self-tests
+veripii config init                 # writes ./veripii.toml (fails with exit 2 if it exists; pass --force to overwrite)
+veripii config init --preset gdpr   # initialize veripii.toml with a named preset (pci-dss, gdpr, hipaa, or strict)
+veripii config init --stdout        # preview generated TOML without writing a file
+veripii config check                # validate veripii.toml, baseline, and run rule self-tests
 ```
 
 ```toml
 [scan]
 ai_enabled = false
+# preset = "gdpr"            # optional: "pci-dss", "gdpr", "hipaa", or "strict"
 # ai_model = "/path/to/ner-model-bundle"
 ai_threshold = 0.85          # 0.0..=1.0
 decode_base64 = false
@@ -722,6 +724,7 @@ scan_filenames = true        # scan file, directory, and archive entry names
 max_findings_per_file = 100  # findings of one rule listed per file; 0 lists all
 warn_exit_code = false
 fail_on_inline_allow = false
+fail_on_skipped = false
 exclude_paths = ["tests/fixtures/**", "docs/*.md"]
 # baseline = ".veripii-baseline.json"
 
@@ -904,6 +907,8 @@ Options:
           Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
       --ai-threshold <FLOAT>
           Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --preset <PRESET>
+          Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
@@ -1001,6 +1006,8 @@ Options:
           Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
       --ai-threshold <FLOAT>
           Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --preset <PRESET>
+          Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
@@ -1086,6 +1093,8 @@ Options:
           Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
       --ai-threshold <FLOAT>
           Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --preset <PRESET>
+          Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
@@ -1166,6 +1175,8 @@ Options:
           Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
       --ai-threshold <FLOAT>
           Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --preset <PRESET>
+          Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
@@ -1246,6 +1257,8 @@ Options:
           Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
       --ai-threshold <FLOAT>
           Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --preset <PRESET>
+          Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
@@ -1327,6 +1340,8 @@ Options:
           Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
       --ai-threshold <FLOAT>
           Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --preset <PRESET>
+          Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
@@ -1404,6 +1419,8 @@ Options:
           Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
       --ai-threshold <FLOAT>
           Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --preset <PRESET>
+          Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
@@ -1482,6 +1499,8 @@ Options:
           Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
       --ai-threshold <FLOAT>
           Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --preset <PRESET>
+          Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
@@ -1561,6 +1580,8 @@ Options:
           Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
       --ai-threshold <FLOAT>
           Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --preset <PRESET>
+          Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
@@ -1638,6 +1659,8 @@ Options:
           Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
       --ai-threshold <FLOAT>
           Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --preset <PRESET>
+          Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
@@ -1715,6 +1738,8 @@ Options:
           Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
       --ai-threshold <FLOAT>
           Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --preset <PRESET>
+          Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
@@ -1794,6 +1819,8 @@ Options:
           Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
       --ai-threshold <FLOAT>
           Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --preset <PRESET>
+          Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
@@ -1876,6 +1903,8 @@ Options:
           Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
       --ai-threshold <FLOAT>
           Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --preset <PRESET>
+          Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
@@ -1952,6 +1981,8 @@ Options:
           Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
       --ai-threshold <FLOAT>
           Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --preset <PRESET>
+          Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
@@ -2005,6 +2036,8 @@ Options:
           Heatmap of findings by category and file at the end of the human report ('auto' shows it when stdout is a terminal) [default: auto] [possible values: auto, always, never]
       --stdout
           Print generated configuration to stdout instead of writing a file
+      --preset <PRESET>
+          Initialize veripii.toml with a named scan preset (pci-dss, gdpr, hipaa, or strict) [possible values: pci-dss, gdpr, hipaa, strict]
       --quiet
           Suppress live progress output on stderr
       --ai
@@ -2102,6 +2135,8 @@ Options:
           Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
       --ai-threshold <FLOAT>
           Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --preset <PRESET>
+          Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>

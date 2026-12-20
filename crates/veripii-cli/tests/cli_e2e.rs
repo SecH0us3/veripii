@@ -9388,3 +9388,318 @@ S7654321F
     );
     assert_eq!(jp_non_attached_json["findings"][0]["verdict"], "Warn");
 }
+
+#[test]
+fn preset_pci_dss_gdpr_hipaa_filter_expected_rules() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("mixed.txt"),
+        concat!(
+            "card=4532015112830366\n",
+            "email=alice.smith@acme-corp.org\n",
+            "ssn=123-45-6780\n",
+            "npi=1234567893\n",
+            "steuer_id=86095742719\n",
+            "полис омс 1234 5678 9012 3452\n",
+        ),
+    )
+    .unwrap();
+
+    // 1. pci-dss catches card, skips email and US SSN
+    let pci_out = veripii_cmd()
+        .args(["--format", "json", "--preset", "pci-dss", "scan", "fs"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(pci_out.status.code(), Some(1));
+    let pci_json: serde_json::Value = serde_json::from_slice(&pci_out.stdout).unwrap();
+    let pci_ids: Vec<&str> = pci_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["rule_id"].as_str())
+        .collect();
+    assert!(pci_ids.contains(&"pci.pan"), "{pci_ids:?}");
+    assert!(!pci_ids.contains(&"contact.email"), "{pci_ids:?}");
+    assert!(!pci_ids.contains(&"us.ssn_dashed"), "{pci_ids:?}");
+
+    // 2. gdpr + --exclude contact.email combines preset with --exclude
+    let gdpr_out = veripii_cmd()
+        .args([
+            "--format",
+            "json",
+            "--preset",
+            "gdpr",
+            "--exclude",
+            "contact.email",
+            "scan",
+            "fs",
+        ])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(gdpr_out.status.code(), Some(1));
+    let gdpr_json: serde_json::Value = serde_json::from_slice(&gdpr_out.stdout).unwrap();
+    let gdpr_ids: Vec<&str> = gdpr_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["rule_id"].as_str())
+        .collect();
+    assert!(gdpr_ids.contains(&"eu.de_steuer_id"), "{gdpr_ids:?}");
+    assert!(gdpr_ids.contains(&"pci.pan"), "{gdpr_ids:?}");
+    assert!(!gdpr_ids.contains(&"contact.email"), "{gdpr_ids:?}");
+    assert!(!gdpr_ids.contains(&"us.ssn_dashed"), "{gdpr_ids:?}");
+
+    // 3. hipaa catches US NPI/SSN, skips RU/EU ID
+    let hipaa_out = veripii_cmd()
+        .args(["--format", "json", "--preset", "hipaa", "scan", "fs"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(hipaa_out.status.code(), Some(1));
+    let hipaa_json: serde_json::Value = serde_json::from_slice(&hipaa_out.stdout).unwrap();
+    let hipaa_ids: Vec<&str> = hipaa_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["rule_id"].as_str())
+        .collect();
+    assert!(hipaa_ids.contains(&"us.npi"), "{hipaa_ids:?}");
+    assert!(hipaa_ids.contains(&"us.ssn_dashed"), "{hipaa_ids:?}");
+    assert!(!hipaa_ids.contains(&"eu.de_steuer_id"), "{hipaa_ids:?}");
+    assert!(!hipaa_ids.contains(&"ru.oms"), "{hipaa_ids:?}");
+}
+
+#[test]
+fn preset_strict_enables_defaults_and_respects_config_overrides() {
+    // warn_exit_code=true -> exit 3 on WARN (email without context)
+    let warn_dir = tempdir().unwrap();
+    std::fs::write(
+        warn_dir.path().join("warn.txt"),
+        "alice.smith@acme-corp.org\n",
+    )
+    .unwrap();
+    let warn_out = veripii_cmd()
+        .args(["--preset", "strict", "scan", "fs"])
+        .arg(warn_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        warn_out.status.code(),
+        Some(3),
+        "strict should exit 3 on WARN: stderr={}",
+        String::from_utf8_lossy(&warn_out.stderr)
+    );
+    let warn_stderr = String::from_utf8_lossy(&warn_out.stderr);
+    assert!(warn_stderr.contains("preset=strict"), "{warn_stderr}");
+    assert!(warn_stderr.contains("only=preset:strict"), "{warn_stderr}");
+
+    // Config override: warn_exit_code = false overrides strict default
+    let cfg_warn = warn_dir.path().join("override.toml");
+    std::fs::write(&cfg_warn, "[scan]\nwarn_exit_code = false\n").unwrap();
+    let warn_override_out = veripii_cmd()
+        .args(["--config"])
+        .arg(&cfg_warn)
+        .args(["--preset", "strict", "scan", "fs"])
+        .arg(warn_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(warn_override_out.status.code(), Some(0));
+
+    // fail_on_inline_allow=true -> exit 1 on veripii:allow
+    let allow_dir = tempdir().unwrap();
+    std::fs::write(
+        allow_dir.path().join("allow.txt"),
+        "card=4532015112830366 # veripii:allow\n",
+    )
+    .unwrap();
+    let allow_out = veripii_cmd()
+        .args(["--preset", "strict", "scan", "fs"])
+        .arg(allow_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(allow_out.status.code(), Some(1));
+
+    // decode_base64=true -> catches base64-encoded card ("card=4532015112830366")
+    let b64_dir = tempdir().unwrap();
+    std::fs::write(
+        b64_dir.path().join("b64.txt"),
+        "payload=Y2FyZD00NTMyMDE1MTEyODMwMzY2\n",
+    )
+    .unwrap();
+    let b64_out = veripii_cmd()
+        .args(["--format", "json", "--preset", "strict", "scan", "fs"])
+        .arg(b64_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(b64_out.status.code(), Some(1));
+    let b64_json: serde_json::Value = serde_json::from_slice(&b64_out.stdout).unwrap();
+    assert!(
+        b64_json["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "pci.pan"),
+        "{b64_json}"
+    );
+
+    // fail_on_skipped=true -> exit 2 on skipped binary file, overridden by fail_on_skipped = false
+    let skip_dir = tempdir().unwrap();
+    std::fs::write(skip_dir.path().join("blob.bin"), b"\x00\x01\x02\xff\xfe").unwrap();
+    let skip_out = veripii_cmd()
+        .args(["--preset", "strict", "scan", "fs"])
+        .arg(skip_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(skip_out.status.code(), Some(2));
+
+    let cfg_skip = skip_dir.path().join("override-skip.toml");
+    std::fs::write(&cfg_skip, "[scan]\nfail_on_skipped = false\n").unwrap();
+    let skip_override_out = veripii_cmd()
+        .args(["--config"])
+        .arg(&cfg_skip)
+        .args(["--preset", "strict", "scan", "fs"])
+        .arg(skip_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(skip_override_out.status.code(), Some(0));
+}
+
+#[test]
+fn preset_and_only_conflict_and_config_preset_interactions() {
+    // CLI --preset + --only conflict before and after subcommand
+    for args in [
+        vec!["--preset", "pci-dss", "--only", "email", "scan", "fs", "."],
+        vec!["--preset", "pci-dss", "scan", "fs", ".", "--only", "email"],
+        vec!["--only", "email", "scan", "fs", ".", "--preset", "pci-dss"],
+    ] {
+        let out = veripii_cmd().args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+    }
+
+    // scan.preset = "pci-dss" in veripii.toml + custom [[rules]] preserves custom rule;
+    // CLI --only overrides scan.preset cleanly.
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("veripii.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[scan]
+preset = "pci-dss"
+
+[[rules]]
+id = "custom.token_id"
+category = "contact"
+pattern = '\bTOK-[0-9]{6}\b'
+base_verdict = "hard_block"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("data.txt"),
+        "TOK-123456\nemail=alice.smith@acme-corp.org\n",
+    )
+    .unwrap();
+
+    let custom_out = veripii_cmd()
+        .args(["--config"])
+        .arg(&cfg_path)
+        .args(["--format", "json", "scan", "fs"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(custom_out.status.code(), Some(1));
+    let custom_json: serde_json::Value = serde_json::from_slice(&custom_out.stdout).unwrap();
+    let custom_ids: Vec<&str> = custom_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["rule_id"].as_str())
+        .collect();
+    assert!(custom_ids.contains(&"custom.token_id"), "{custom_ids:?}");
+    assert!(!custom_ids.contains(&"contact.email"), "{custom_ids:?}");
+
+    let cli_only_out = veripii_cmd()
+        .args(["--config"])
+        .arg(&cfg_path)
+        .args(["--format", "json", "--only", "email", "scan", "fs"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(cli_only_out.status.code(), Some(0));
+    let cli_only_json: serde_json::Value = serde_json::from_slice(&cli_only_out.stdout).unwrap();
+    let cli_only_ids: Vec<&str> = cli_only_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["rule_id"].as_str())
+        .collect();
+    assert!(cli_only_ids.contains(&"contact.email"), "{cli_only_ids:?}");
+    assert!(
+        !cli_only_ids.contains(&"custom.token_id"),
+        "{cli_only_ids:?}"
+    );
+}
+
+#[test]
+fn config_init_presets_redact_and_rules_list() {
+    let dir = tempdir().unwrap();
+    for preset in ["pci-dss", "gdpr", "hipaa", "strict"] {
+        let init_out = veripii_cmd()
+            .args(["config", "init", "--preset", preset, "--stdout"])
+            .output()
+            .unwrap();
+        assert_eq!(init_out.status.code(), Some(0));
+        let rendered = String::from_utf8_lossy(&init_out.stdout);
+        assert!(
+            rendered.contains(&format!("preset = \"{preset}\"")),
+            "{rendered}"
+        );
+
+        let cfg_path = dir.path().join(format!("{preset}.toml"));
+        std::fs::write(&cfg_path, rendered.as_ref()).unwrap();
+        let check_out = veripii_cmd()
+            .args(["--config"])
+            .arg(&cfg_path)
+            .args(["config", "check"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            check_out.status.code(),
+            Some(0),
+            "config check failed for {preset}: {}",
+            String::from_utf8_lossy(&check_out.stderr)
+        );
+    }
+
+    // veripii --preset pci-dss redact redacts card but leaves email untouched
+    let mut redact_cmd = veripii_cmd();
+    redact_cmd.args(["--preset", "pci-dss", "redact"]);
+    redact_cmd.stdin(std::process::Stdio::piped());
+    redact_cmd.stdout(std::process::Stdio::piped());
+    let mut child = redact_cmd.spawn().unwrap();
+    {
+        use std::io::Write as _;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"card=4532015112830366\nemail=alice.smith@acme-corp.org\n")
+            .unwrap();
+    }
+    let redact_out = child.wait_with_output().unwrap();
+    assert_eq!(redact_out.status.code(), Some(0));
+    let redacted = String::from_utf8_lossy(&redact_out.stdout);
+    assert!(redacted.contains("[veripii:pci.pan]"), "{redacted}");
+    assert!(redacted.contains("alice.smith@acme-corp.org"), "{redacted}");
+
+    // veripii rules list includes Presets (--preset):
+    let list_out = veripii_cmd().args(["rules", "list"]).output().unwrap();
+    assert_eq!(list_out.status.code(), Some(0));
+    let list_stdout = String::from_utf8_lossy(&list_out.stdout);
+    assert!(list_stdout.contains("Presets (--preset):"), "{list_stdout}");
+    for preset in ["pci-dss", "gdpr", "hipaa", "strict"] {
+        assert!(list_stdout.contains(preset), "{list_stdout}");
+    }
+}

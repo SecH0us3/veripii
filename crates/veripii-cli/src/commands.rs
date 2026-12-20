@@ -99,7 +99,12 @@ pub(crate) fn run_config_check(explicit_config: Option<&std::path::Path>) -> i32
     }
 }
 
-pub(crate) fn run_config_init(output: Option<&Path>, force: bool, to_stdout: bool) -> i32 {
+pub(crate) fn run_config_init(
+    output: Option<&Path>,
+    force: bool,
+    to_stdout: bool,
+    preset: Option<veripii_rules::ScanPreset>,
+) -> i32 {
     let cwd = match std::env::current_dir() {
         Ok(dir) => dir,
         Err(e) => {
@@ -107,7 +112,7 @@ pub(crate) fn run_config_init(output: Option<&Path>, force: bool, to_stdout: boo
             return 2;
         }
     };
-    let rendered = render_init_config(&cwd);
+    let rendered = render_init_config(&cwd, preset);
     if to_stdout {
         print!("{rendered}");
         return 0;
@@ -126,7 +131,7 @@ pub(crate) fn run_config_init(output: Option<&Path>, force: bool, to_stdout: boo
     }
 }
 
-pub(crate) fn render_init_config(cwd: &Path) -> String {
+pub(crate) fn render_init_config(cwd: &Path, preset: Option<veripii_rules::ScanPreset>) -> String {
     let mut ecosystems: Vec<&'static str> = Vec::new();
     let mut excludes: Vec<&'static str> = Vec::new();
     let mut push_exclude = |pat: &'static str| {
@@ -178,6 +183,14 @@ pub(crate) fn render_init_config(cwd: &Path) -> String {
     }
     out.push('\n');
     out.push_str("[scan]\n");
+    if let Some(p) = preset {
+        out.push_str(&format!("# Preset '{}': {}\n", p.as_str(), p.description()));
+        out.push_str(&format!("preset = \"{}\"\n", p.as_str()));
+    } else {
+        out.push_str(
+            "# preset = \"gdpr\" # optional: \"pci-dss\", \"gdpr\", \"hipaa\", or \"strict\"\n",
+        );
+    }
     if excludes.is_empty() {
         out.push_str("# exclude_paths = [\"**/testdata/**\", \"**/fixtures/**\"]\n");
     } else {
@@ -250,7 +263,11 @@ pub(crate) fn run_rules_list(explicit_config: Option<&std::path::Path>) -> i32 {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     let write_all = || -> std::io::Result<()> {
-        writeln!(out, "Categories:")?;
+        writeln!(out, "Presets (--preset):")?;
+        for p in veripii_rules::ScanPreset::ALL {
+            writeln!(out, "  {:<14} {}", p.as_str(), p.description())?;
+        }
+        writeln!(out, "\nCategories:")?;
         for c in cats.all() {
             writeln!(out, "  {:<14} {}", c.id.as_str(), c.display_name)?;
         }
@@ -519,7 +536,7 @@ mod tests {
         std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
         std::fs::write(dir.path().join("package.json"), "{}").unwrap();
 
-        let toml_text = render_init_config(dir.path());
+        let toml_text = render_init_config(dir.path(), None);
         assert!(toml_text.contains("Rust, Node.js"));
         assert!(toml_text.contains("\"target/**\""));
         assert!(toml_text.contains("\"node_modules/**\""));
@@ -539,7 +556,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join(marker), "").unwrap();
 
-            let toml_text = render_init_config(dir.path());
+            let toml_text = render_init_config(dir.path(), None);
             assert!(
                 toml_text.contains("Python"),
                 "expected Python marker for {marker}: {toml_text}"

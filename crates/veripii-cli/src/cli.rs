@@ -95,6 +95,10 @@ pub(crate) struct GlobalOpts {
     #[arg(long, value_name = "FLOAT", global = true)]
     pub(crate) ai_threshold: Option<f32>,
 
+    /// Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset
+    #[arg(long, value_enum, global = true, conflicts_with = "only")]
+    pub(crate) preset: Option<CliPreset>,
+
     /// Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
     #[arg(long, value_name = "LIST", value_delimiter = ',', global = true)]
     pub(crate) only: Vec<String>,
@@ -146,6 +150,26 @@ pub(crate) struct GlobalOpts {
     /// Ignore scan.baseline configured in veripii.toml for this run
     #[arg(long, global = true, conflicts_with = "baseline")]
     pub(crate) no_baseline: bool,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliPreset {
+    #[value(name = "pci-dss")]
+    PciDss,
+    Gdpr,
+    Hipaa,
+    Strict,
+}
+
+impl From<CliPreset> for veripii_rules::ScanPreset {
+    fn from(value: CliPreset) -> Self {
+        match value {
+            CliPreset::PciDss => veripii_rules::ScanPreset::PciDss,
+            CliPreset::Gdpr => veripii_rules::ScanPreset::Gdpr,
+            CliPreset::Hipaa => veripii_rules::ScanPreset::Hipaa,
+            CliPreset::Strict => veripii_rules::ScanPreset::Strict,
+        }
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
@@ -489,6 +513,9 @@ pub(crate) enum ConfigAction {
         /// Print generated configuration to stdout instead of writing a file
         #[arg(long, conflicts_with_all = ["output", "force"])]
         stdout: bool,
+        /// Initialize veripii.toml with a named scan preset (pci-dss, gdpr, hipaa, or strict)
+        #[arg(long, value_enum)]
+        preset: Option<CliPreset>,
     },
     /// Load config, compile custom + built-in rules, and run self-tests
     Check,
