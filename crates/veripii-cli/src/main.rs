@@ -14,6 +14,7 @@ mod redact;
 mod reports;
 mod scanner;
 mod source;
+mod triage;
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -71,6 +72,12 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Some(msg) = baseline_flag_conflict(&cli.global) {
         eprintln!("error: {msg}");
+        return ExitCode::from(2);
+    }
+    if matches!(cli.command, Some(Commands::Triage { .. })) && cli.global.write_baseline.is_some() {
+        eprintln!(
+            "error: --write-baseline cannot be used with 'triage'; use --baseline-out instead"
+        );
         return ExitCode::from(2);
     }
     let is_agent_hook = matches!(cli.command, Some(Commands::Hook { action: None, .. }));
@@ -204,6 +211,21 @@ fn run(cli: Cli) -> i32 {
             *block_only,
             cli.global.quiet,
             cli.global.config.as_deref(),
+            overrides,
+        );
+    }
+
+    if let Some(Commands::Triage {
+        path,
+        baseline_out,
+        config_out,
+    }) = &cli.command
+    {
+        return triage::run(
+            path,
+            baseline_out.as_deref(),
+            config_out.as_deref(),
+            &cli.global,
             overrides,
         );
     }

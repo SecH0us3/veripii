@@ -2881,6 +2881,7 @@ dependencies = [
  "cfb 0.17.0",
  "clap",
  "clap_complete",
+ "console",
  "flate2",
  "hex",
  "ruzstd",

@@ -936,7 +936,7 @@ fn git_history_exposes_commit_date_progress_label() {
     let status = Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["commit", "-m", "dated commit"])
+        .args(["commit", "--no-gpg-sign", "-m", "dated commit"])
         .env("GIT_AUTHOR_DATE", "2021-07-14T12:00:00Z")
         .env("GIT_COMMITTER_DATE", "2021-07-14T12:00:00Z")
         .status()
