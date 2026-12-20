@@ -66,7 +66,7 @@ pub(crate) fn run_hook(
     cli: Cli,
     hook: HookArgs,
     reporter_registry: &DefaultReporterRegistry,
-    staged_reports: &mut [StagedReport],
+    staged_reports: &mut Vec<StagedReport>,
 ) -> i32 {
     // Hook output reaches terminals and server logs of other people.
     if cli.global.unsafe_unredacted {

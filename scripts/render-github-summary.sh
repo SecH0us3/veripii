@@ -54,7 +54,7 @@ for arg in "$@"; do
         EXPECT_VAL=1
         continue
         ;;
-      --mode=*|--max-bytes=*|--existing-bytes=*|--count-findings|-h|--help)
+      --mode=*|--max-bytes=*|--existing-bytes=*|--count-findings|--check-skipped|--sarif|-h|--help)
         ARGS+=("${arg}")
         continue
         ;;
@@ -357,10 +357,26 @@ def main() -> int:
     parser.add_argument("--existing-bytes", type=int, default=0)
     parser.add_argument("--base-dir", default=os.getcwd(), help="Base working directory for path normalization")
     parser.add_argument("--count-findings", action="store_true", help="Print active findings count and exit")
+    parser.add_argument("--check-skipped", action="store_true", help="Require a complete report with skips and no scan errors")
+    parser.add_argument("--sarif", help="Also validate the SARIF output for a skipped-file failure")
     args = parser.parse_args()
 
     with open(args.json_report, "r", encoding="utf-8") as fh:
         data = json.load(fh)
+
+    if args.check_skipped:
+        summary = data["summary"]
+        for key in ("hard_blocks", "blocks", "warns", "skipped", "scan_errors"):
+            if type(summary[key]) is not int or summary[key] < 0:
+                return 2
+        if not summary["skipped"] or summary["scan_errors"] or not isinstance(data["findings"], list):
+            return 2
+        if args.sarif:
+            with open(args.sarif, encoding="utf-8") as fh:
+                runs = json.load(fh)["runs"]
+            if not isinstance(runs, list) or len(runs) != 1 or not isinstance(runs[0]["results"], list):
+                return 2
+        return 0
 
     if args.count_findings:
         _, hb, b, w = active_findings_and_counts(data, args.base_dir)

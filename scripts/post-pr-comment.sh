@@ -68,7 +68,8 @@ if [ "${GITHUB_EVENT_NAME}" = "pull_request_target" ]; then
   exit 0
 fi
 
-if [ "${SCAN_EXIT_CODE}" = "2" ]; then
+if [ "${SCAN_EXIT_CODE}" = "2" ] &&
+  ! "${RENDER_SCRIPT}" --check-skipped "${SUMMARY_JSON_PATH}" 2>/dev/null; then
   echo "::warning::veripii exited with code 2 (scan or report error); skipping PR comment update." >&2
   exit 0
 fi

@@ -31,6 +31,13 @@ INPUT_COMMENT_PR="${INPUT_COMMENT_PR:-false}"
 INPUT_IMAGE="${INPUT_IMAGE:-}"
 INPUT_BASE_IMAGE="${INPUT_BASE_IMAGE:-}"
 INPUT_PLATFORM="${INPUT_PLATFORM:-}"
+INPUT_PRESET="${INPUT_PRESET:-}"
+INPUT_ONLY="${INPUT_ONLY:-}"
+INPUT_EXCLUDE="${INPUT_EXCLUDE:-}"
+INPUT_BASELINE="${INPUT_BASELINE:-}"
+INPUT_FAIL_ON_SKIPPED="${INPUT_FAIL_ON_SKIPPED:-false}"
+INPUT_AI_MODEL="${INPUT_AI_MODEL:-}"
+INPUT_CONFIG="${INPUT_CONFIG:-}"
 
 NEEDS_GITHUB_FMT=0
 NEEDS_CQ_FMT=0
@@ -95,6 +102,56 @@ case "${INPUT_SARIF_FILE}" in
   *$'\n'*|*$'\r'*) config_error "'sarif-file' must be a single line." ;;
 esac
 
+for _pair in \
+  "preset:INPUT_PRESET" \
+  "only:INPUT_ONLY" \
+  "exclude:INPUT_EXCLUDE" \
+  "baseline:INPUT_BASELINE" \
+  "ai-model:INPUT_AI_MODEL" \
+  "config:INPUT_CONFIG"; do
+  _name="${_pair%%:*}"
+  _var="${_pair#*:}"
+  _val="${!_var}"
+  case "${_val}" in
+    *$'\n'*|*$'\r'*) config_error "'${_name}' must be a single line." ;;
+  esac
+  printf -v "${_var}" '%s' "$(trim "${_val}")"
+done
+
+if [ -n "${INPUT_ONLY}" ] && [[ ! "${INPUT_ONLY}" =~ [^,[:space:]] ]]; then
+  config_error "'only' must contain at least one rule."
+fi
+
+case "${INPUT_FAIL_ON_SKIPPED}" in
+  "") INPUT_FAIL_ON_SKIPPED="false" ;;
+  true|false) ;;
+  *$'\n'*|*$'\r'*) config_error "'fail-on-skipped' must be 'true' or 'false'." ;;
+  *) config_error "'fail-on-skipped' must be 'true' or 'false', got '${INPUT_FAIL_ON_SKIPPED}'." ;;
+esac
+
+if [ -n "${INPUT_PRESET}" ]; then
+  case "${INPUT_PRESET}" in
+    pci-dss|gdpr|hipaa|strict) ;;
+    *) config_error "invalid 'preset' value '${INPUT_PRESET}'; expected one of: pci-dss, gdpr, hipaa, strict." ;;
+  esac
+fi
+
+if [ -n "${INPUT_PRESET}" ] && [ -n "${INPUT_ONLY}" ]; then
+  config_error "'preset' and 'only' cannot be used together; use 'exclude' to refine a preset."
+fi
+
+if [ -n "${INPUT_BASELINE}" ] && [ ! -f "${INPUT_BASELINE}" ]; then
+  config_error "baseline file '${INPUT_BASELINE}' not found."
+fi
+
+if [ -n "${INPUT_CONFIG}" ] && [ ! -f "${INPUT_CONFIG}" ]; then
+  config_error "config file '${INPUT_CONFIG}' not found."
+fi
+
+if [ -n "${INPUT_AI_MODEL}" ] && [ ! -e "${INPUT_AI_MODEL}" ]; then
+  config_error "ai-model path '${INPUT_AI_MODEL}' not found."
+fi
+
 # Arguments after the script name replace the scan command (used by tests and
 # verify-release.yml). Otherwise the Action scans the image named by the `image`
 # input, or the pull request range with `scan ci`.
@@ -147,9 +204,23 @@ else
   fi
 fi
 
-# Only probe capabilities when Stage 3 features are requested so legacy binaries
-# (e.g. v0.1.0) with default or legacy formats continue behaving identically.
-if [ "${NEEDS_GITHUB_FMT}" -eq 1 ] || [ "${NEEDS_CQ_FMT}" -eq 1 ] || [ "${NEEDS_REPORT_FLAG}" -eq 1 ]; then
+NEEDS_PRESET_FLAG=0
+NEEDS_EXCLUDE_FLAG=0
+NEEDS_BASELINE_FLAG=0
+NEEDS_AI_MODEL_FLAG=0
+NEEDS_FAIL_SKIPPED_FLAG=0
+[ -n "${INPUT_PRESET}" ] && NEEDS_PRESET_FLAG=1
+[ -n "${INPUT_EXCLUDE}" ] && NEEDS_EXCLUDE_FLAG=1
+[ -n "${INPUT_BASELINE}" ] && NEEDS_BASELINE_FLAG=1
+[ -n "${INPUT_AI_MODEL}" ] && NEEDS_AI_MODEL_FLAG=1
+[ "${INPUT_FAIL_ON_SKIPPED}" = "true" ] && NEEDS_FAIL_SKIPPED_FLAG=1
+
+# Only probe capabilities when newer features are requested so legacy binaries
+# (e.g. v0.1.0) with default or legacy options continue behaving identically.
+if [ "${NEEDS_GITHUB_FMT}" -eq 1 ] || [ "${NEEDS_CQ_FMT}" -eq 1 ] || [ "${NEEDS_REPORT_FLAG}" -eq 1 ] \
+  || [ "${NEEDS_PRESET_FLAG}" -eq 1 ] || [ "${NEEDS_EXCLUDE_FLAG}" -eq 1 ] \
+  || [ "${NEEDS_BASELINE_FLAG}" -eq 1 ] || [ "${NEEDS_AI_MODEL_FLAG}" -eq 1 ] \
+  || [ "${NEEDS_FAIL_SKIPPED_FLAG}" -eq 1 ]; then
   HELP_OUT="$("${VERIPII_BIN}" --help 2>&1 || true)"
   HELP_FLAT="$(printf '%s' "${HELP_OUT}" | tr '\r\n\t' '   ' | tr -s ' ')"
 
@@ -170,16 +241,56 @@ if [ "${NEEDS_GITHUB_FMT}" -eq 1 ] || [ "${NEEDS_CQ_FMT}" -eq 1 ] || [ "${NEEDS_
     write_outputs 2 "" "" ""
     exit 0
   fi
+
+  if [ "${NEEDS_PRESET_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq '(^| )--preset([ =<,]|$)'; then
+    config_error "selected veripii binary does not support '--preset'. Upgrade Action 'version' to a release with preset support."
+  fi
+
+  if [ "${NEEDS_EXCLUDE_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq '(^| )--exclude([ =<,]|$)'; then
+    config_error "selected veripii binary does not support '--exclude'. Upgrade Action 'version' to a release with '--exclude' support."
+  fi
+
+  if [ "${NEEDS_BASELINE_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq '(^| )--baseline([ =<,]|$)'; then
+    config_error "selected veripii binary does not support '--baseline'. Upgrade Action 'version' to a release with baseline support."
+  fi
+
+  if [ "${NEEDS_AI_MODEL_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq '(^| )--ai-model([ =<,]|$)'; then
+    config_error "selected veripii binary does not support '--ai-model'. Upgrade Action 'version' to a release with '--ai-model' support."
+  fi
+
+  if [ "${NEEDS_FAIL_SKIPPED_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq '(^| )--fail-on-skipped([ =<,]|$)'; then
+    config_error "selected veripii binary does not support '--fail-on-skipped'. Upgrade Action 'version' to a release with '--fail-on-skipped' support."
+  fi
 fi
 
 FLAGS=(--format "${INPUT_FORMAT}")
-if [ "${INPUT_AI}" = "true" ]; then
+if [ -n "${INPUT_AI_MODEL}" ]; then
+  FLAGS+=("--ai-model=$(native_path "${INPUT_AI_MODEL}")")
+elif [ "${INPUT_AI}" = "true" ]; then
   FLAGS+=(--ai)
 else
   FLAGS+=(--no-ai)
 fi
 if [ "${INPUT_WARN_EXIT_CODE}" = "true" ]; then
   FLAGS+=(--warn-exit-code)
+fi
+if [ "${INPUT_FAIL_ON_SKIPPED}" = "true" ]; then
+  FLAGS+=(--fail-on-skipped)
+fi
+if [ -n "${INPUT_PRESET}" ]; then
+  FLAGS+=("--preset=${INPUT_PRESET}")
+fi
+if [ -n "${INPUT_ONLY}" ]; then
+  FLAGS+=("--only=${INPUT_ONLY}")
+fi
+if [ -n "${INPUT_EXCLUDE}" ]; then
+  FLAGS+=("--exclude=${INPUT_EXCLUDE}")
+fi
+if [ -n "${INPUT_BASELINE}" ]; then
+  FLAGS+=("--baseline=$(native_path "${INPUT_BASELINE}")")
+fi
+if [ -n "${INPUT_CONFIG}" ]; then
+  FLAGS+=("--config=$(native_path "${INPUT_CONFIG}")")
 fi
 
 parse_findings_count() {
@@ -327,54 +438,57 @@ if [ "${NEEDS_REPORT_FLAG}" -eq 1 ]; then
   FLAGS+=(--report "json=${JSON_REPORT_ARG}")
 fi
 
+SCAN_OUTPUT="${OUT_TMP}"
+CHECK_ARGS=(--check-skipped)
 if [ "${INPUT_FORMAT}" = "sarif" ]; then
-  if ! (: > "${INPUT_SARIF_FILE}") 2>/dev/null; then
-    echo "Failed to open SARIF report path for writing: ${INPUT_SARIF_FILE}" >&2
-    EXIT_CODE=2
-  else
-    "${VERIPII_BIN}" "${FLAGS[@]}" "${SCAN_ARGS[@]}" > "${INPUT_SARIF_FILE}"
-    EXIT_CODE=$?
-    if [ "${EXIT_CODE}" -ne 2 ] && [ -s "${INPUT_SARIF_FILE}" ]; then
-      REPORT_PATH="${INPUT_SARIF_FILE}"
-      if [ -n "${JSON_TMP}" ] && [ -s "${JSON_TMP}" ]; then
-        FINDINGS="$("${SCRIPT_DIR}/render-github-summary.sh" --count-findings "${JSON_TMP}" 2>/dev/null || true)"
-      else
-        FINDINGS="$(parse_findings_count "sarif" "${INPUT_SARIF_FILE}")"
-      fi
-    else
-      if [ "${EXIT_CODE}" -eq 0 ] || [ "${EXIT_CODE}" -eq 1 ] || [ "${EXIT_CODE}" -eq 3 ]; then
-        EXIT_CODE=2
-      fi
-      REPORT_PATH=""
-      FINDINGS=""
-    fi
+  SCAN_OUTPUT="${INPUT_SARIF_FILE}"
+  if ! (: > "${SCAN_OUTPUT}") 2>/dev/null; then
+    config_error "Failed to open SARIF report path for writing: ${SCAN_OUTPUT}"
   fi
-else
-  "${VERIPII_BIN}" "${FLAGS[@]}" "${SCAN_ARGS[@]}" > "${OUT_TMP}"
-  EXIT_CODE=$?
-  cat "${OUT_TMP}"
-  if [ -n "${JSON_TMP}" ] && [ -s "${JSON_TMP}" ]; then
-    if [ "${EXIT_CODE}" -ne 2 ]; then
-      FINDINGS="$("${SCRIPT_DIR}/render-github-summary.sh" --count-findings "${JSON_TMP}" 2>/dev/null || true)"
-    fi
-    if [ "${NEEDS_GITHUB_FMT}" -eq 1 ] && [ "${EXIT_CODE}" -ne 2 ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-      EXISTING_BYTES=0
-      if [ -f "${GITHUB_STEP_SUMMARY}" ]; then
-        EXISTING_BYTES="$(wc -c < "${GITHUB_STEP_SUMMARY}" | tr -d '[:space:]')"
-      fi
-      if ! "${SCRIPT_DIR}/render-github-summary.sh" --mode summary --existing-bytes "${EXISTING_BYTES}" "${JSON_TMP}" >> "${GITHUB_STEP_SUMMARY}"; then
-        echo "Failed to write GitHub step summary to ${GITHUB_STEP_SUMMARY}" >&2
-        EXIT_CODE=2
-        FINDINGS=""
-      fi
-    fi
-  elif [ "${EXIT_CODE}" -ne 2 ]; then
-    FINDINGS="$(parse_findings_count "${INPUT_FORMAT}" "${OUT_TMP}")"
-  fi
+  CHECK_ARGS+=(--sarif "${SCAN_OUTPUT}")
 fi
 
-if [ "${INPUT_COMMENT_PR}" = "true" ] && [ "${EXIT_CODE}" -ne 2 ] && [ -n "${JSON_TMP}" ] && [ -s "${JSON_TMP}" ]; then
-  SUMMARY_JSON_OUT="${JSON_TMP}"
+"${VERIPII_BIN}" "${FLAGS[@]}" "${SCAN_ARGS[@]}" > "${SCAN_OUTPUT}"
+EXIT_CODE=$?
+RENDER="${SCRIPT_DIR}/render-github-summary.sh"
+if [ "${INPUT_FORMAT}" != "sarif" ]; then
+  cat "${OUT_TMP}"
+elif [ ! -s "${SCAN_OUTPUT}" ]; then
+  case "${EXIT_CODE}" in 0|1|3) EXIT_CODE=2 ;; esac
+  write_outputs "${EXIT_CODE}" "" "" ""
+  exit 0
+fi
+
+# Exit 2 also enforces the skipped-file policy, including the strict preset.
+if [ "${EXIT_CODE}" -eq 2 ]; then
+  if [ ! -s "${JSON_TMP}" ] || ! "${RENDER}" "${CHECK_ARGS[@]}" "${JSON_TMP}" 2>/dev/null; then
+    write_outputs 2 "" "" ""
+    exit 0
+  fi
+  echo "veripii exited with code 2 because files were skipped." >&2
+fi
+
+if [ "${INPUT_FORMAT}" = "sarif" ]; then
+  REPORT_PATH="${SCAN_OUTPUT}"
+fi
+if [ -s "${JSON_TMP}" ]; then
+  FINDINGS="$("${RENDER}" --count-findings "${JSON_TMP}" 2>/dev/null || true)"
+  if [ "${NEEDS_GITHUB_FMT}" -eq 1 ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    EXISTING_BYTES=0
+    if [ -f "${GITHUB_STEP_SUMMARY}" ]; then
+      EXISTING_BYTES="$(wc -c < "${GITHUB_STEP_SUMMARY}" | tr -d '[:space:]')"
+    fi
+    if ! "${RENDER}" --mode summary --existing-bytes "${EXISTING_BYTES}" "${JSON_TMP}" >> "${GITHUB_STEP_SUMMARY}"; then
+      echo "Failed to write GitHub step summary to ${GITHUB_STEP_SUMMARY}" >&2
+      write_outputs 2 "" "" ""
+      exit 0
+    fi
+  fi
+  if [ "${INPUT_COMMENT_PR}" = "true" ] || [ "${EXIT_CODE}" -eq 2 ]; then
+    SUMMARY_JSON_OUT="${JSON_TMP}"
+  fi
+else
+  FINDINGS="$(parse_findings_count "${INPUT_FORMAT}" "${SCAN_OUTPUT}")"
 fi
 
 write_outputs "${EXIT_CODE}" "${FINDINGS}" "${REPORT_PATH}" "${SUMMARY_JSON_OUT}"

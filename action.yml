@@ -49,6 +49,34 @@ inputs:
     description: "Platform to read from a multi-platform image, as os/arch[/variant] (only with image; default: the first)"
     required: false
     default: ""
+  preset:
+    description: "Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict; cannot be combined with 'only')"
+    required: false
+    default: ""
+  only:
+    description: "Comma-separated list of analyzers to run (categories, rule IDs, region groups, or short aliases; cannot be combined with 'preset')"
+    required: false
+    default: ""
+  exclude:
+    description: "Comma-separated list of analyzers to exclude (categories, rule IDs, region groups, or short aliases)"
+    required: false
+    default: ""
+  baseline:
+    description: "Path to a baseline JSON file to suppress known findings (--baseline)"
+    required: false
+    default: ""
+  fail-on-skipped:
+    description: "Return exit code 2 if any files were skipped (--fail-on-skipped)"
+    required: false
+    default: "false"
+  ai-model:
+    description: "Path to local ONNX NER model bundle directory or .tar/.tar.gz archive (implies --ai)"
+    required: false
+    default: ""
+  config:
+    description: "Path to TOML config file (--config)"
+    required: false
+    default: ""
 
 outputs:
   exit-code:
@@ -93,6 +121,13 @@ runs:
         INPUT_IMAGE: ${{ inputs.image }}
         INPUT_BASE_IMAGE: ${{ inputs.base-image }}
         INPUT_PLATFORM: ${{ inputs.platform }}
+        INPUT_PRESET: ${{ inputs.preset }}
+        INPUT_ONLY: ${{ inputs.only }}
+        INPUT_EXCLUDE: ${{ inputs.exclude }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_FAIL_ON_SKIPPED: ${{ inputs.fail-on-skipped }}
+        INPUT_AI_MODEL: ${{ inputs.ai-model }}
+        INPUT_CONFIG: ${{ inputs.config }}
         RUNNER_TEMP: ${{ runner.temp }}
       run: '"${ACTION_PATH}/scripts/run-action-scan.sh"'
 
