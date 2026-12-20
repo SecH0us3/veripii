@@ -1234,6 +1234,59 @@ done
 [ "$(grep -c '<!-- veripii-pr-comment -->' "${MAL_CMT}")" -eq 1 ] || fail "PR comment marker count must be 1"
 pass "summary & comment renderer: enforces 1 MiB cap, escapes HTML/Markdown/newlines, zero PII leak"
 
+# A skipped file takes precedence over a hard block in the CLI exit code.
+SKIP_BIN="${WORK}/skip-bin"
+cat > "${SKIP_BIN}" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "--help" ]; then
+  echo '--report --preset --fail-on-skipped [possible values: human, github, sarif]'
+  exit 0
+fi
+while [ "$1" != "--report" ]; do shift || exit 1; done
+report="${2#json=}"
+case "${FAULT:-}" in
+  incomplete) echo '{"summary":{"skipped":1,"scan_errors":0}}' > "$report" ;;
+  broken) echo '{"summary":' > "$report" ;;
+  *)
+    errors=0
+    [ "${FAULT:-}" = errors ] && errors=1
+    echo '{"summary":{"skipped":1,"scan_errors":'$errors',"hard_blocks":1,"blocks":0,"warns":0},"findings":[{"verdict":"HardBlock","rule_id":"test"}]}' > "$report"
+    ;;
+esac
+if [ "${FAULT:-}" = sarif ]; then echo '{"runs":'; else echo '{"runs":[{"results":[{}]}]}'; fi
+exit 2
+EOF
+chmod +x "${SKIP_BIN}"
+skip_case() {
+  : > "${WORK}/skip.out"
+  env VERIPII_BIN="${SKIP_BIN}" INPUT_FORMAT="$1" INPUT_SARIF_FILE="${WORK}/skip.sarif" \
+    INPUT_COMMENT_PR="$2" FAULT="$3" "$4" RUNNER_TEMP="${WORK}" GITHUB_OUTPUT="${WORK}/skip.out" \
+    GITHUB_STEP_SUMMARY="${WORK}/step.md" "${SCAN_WRAPPER}" >/dev/null 2>"${WORK}/skip.err"
+  [ "$(output_of "${WORK}/skip.out" exit_code)" = 2 ] || fail "expected exit 2 for $1 $3"
+}
+for fmt in sarif github human; do
+  comment=false
+  policy=INPUT_FAIL_ON_SKIPPED=true
+  [ "$fmt" = human ] && comment=true
+  [ "$fmt" = github ] && policy=INPUT_PRESET=strict
+  skip_case "$fmt" "$comment" "" "$policy"
+  [ "$(output_of "${WORK}/skip.out" findings)" = 1 ] || fail "lost finding for $fmt"
+  skip_json="$(output_of "${WORK}/skip.out" summary_json_path)"
+  [ -s "$skip_json" ] || fail "missing skipped summary for $fmt"
+  if [ "$fmt" = sarif ]; then
+    [ -s "$(output_of "${WORK}/skip.out" report_path)" ] || fail "missing skipped SARIF"
+    grep -q skipped "${WORK}/skip.err" || fail "missing SARIF exit reason"
+  fi
+done
+grep -q HARD_BLOCK "${WORK}/step.md" || fail "missing skipped GitHub summary"
+for fault in errors incomplete broken sarif; do
+  skip_case sarif true "$fault" INPUT_FAIL_ON_SKIPPED=true
+  for key in findings report_path summary_json_path; do
+    [ -z "$(output_of "${WORK}/skip.out" "$key")" ] || fail "$fault exposed $key"
+  done
+done
+pass "skipped files preserve findings and reports, while scan and report errors suppress them"
+
 # PR comment tests against local Python mock HTTP server
 MOCK_DIR="${WORK}/mock_github_api"
 mkdir -p "${MOCK_DIR}"
@@ -1340,7 +1393,7 @@ cleanup_stage3() {
 }
 trap cleanup_stage3 EXIT
 
-for _ in $(seq 1 50); do
+for _ in $(seq 1 600); do
   [ -s "${MOCK_PORT_FILE}" ] && break
   sleep 0.1
 done
@@ -1413,6 +1466,10 @@ if grep -qE '"method": "(POST|PATCH)"' "${MOCK_LOG_FILE}"; then
   fail "must not POST or PATCH PR comment when scanner exit_code=2"
 fi
 grep -qF '::warning::' "${MOCK_DIR}/stderr5.log" || fail "exit_code=2 must warn cleanly"
+
+: > "${MOCK_LOG_FILE}"
+run_comment_case 2 "${skip_json}" 2>"${MOCK_DIR}/stderr-skip.log"
+grep -q HARD_BLOCK "${MOCK_LOG_FILE}" || fail "skipped file must not hide PR findings"
 
 # 6. Fork PR read-only token (HTTP 403) -> warning emitted, script still exits 0
 : > "${MOCK_LOG_FILE}"
@@ -1980,6 +2037,8 @@ for nl_var in INPUT_PRESET INPUT_ONLY INPUT_EXCLUDE INPUT_BASELINE INPUT_CONFIG 
   [ "$(output_of "${GH_NEW}" exit_code)" = "2" ] || fail "newline injection (${nl_var}): expected exit_code=2"
 done
 for bad_val_pair in \
+  "INPUT_ONLY=," \
+  "INPUT_ONLY= , , " \
   "INPUT_PRESET=invalid-preset" \
   "INPUT_FAIL_ON_SKIPPED=yes"; do
   : > "${GH_NEW}"

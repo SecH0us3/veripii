@@ -85,11 +85,11 @@ The composite GitHub Action downloads the release for the runner's OS/architectu
 | `ai` | `false` | Enable built-in offline heuristic verifier (`--ai`); ignored when `ai-model` is set |
 | `ai-model` | empty | Path to local ONNX NER model bundle directory or `.tar`/`.tar.gz` archive (`--ai-model`, implies `--ai`) |
 | `format` | `human` | Output format (`human`, `jsonl`, `json`, `sarif`, `markdown`, `html`, `github`, `gitlab-codequality`; `github` and `gitlab-codequality` require a supporting release) |
-| `preset` | empty | Named compliance/strictness scan preset (`pci-dss`, `gdpr`, `hipaa`, `strict`; cannot be combined with `only`) |
+| `preset` | empty | Requires a release newer than `v0.18.0`. Named compliance/strictness scan preset (`pci-dss`, `gdpr`, `hipaa`, `strict`; cannot be combined with `only`) |
 | `only` | empty | Comma-separated list of analyzers to run (categories, rule IDs, region groups, or short aliases; cannot be combined with `preset`) |
 | `exclude` | empty | Comma-separated list of analyzers to exclude (categories, rule IDs, region groups, or short aliases) |
 | `baseline` | empty | Path to a baseline JSON file to suppress known findings (`--baseline`) |
-| `config` | empty | Path to TOML config file (`--config`) |
+| `config` | empty | Path to TOML config file (`--config`). Enable AI with `ai: true` or `ai-model`. With the default `ai: false` and no model, the Action passes `--no-ai`, overriding `ai_enabled = true` in the file. |
 | `warn-exit-code` | `false` | Return exit code `3` when `WARN` findings are present |
 | `fail-on-skipped` | `false` | Return exit code `2` if any files were skipped (`--fail-on-skipped`) |
 | `upload-sarif` | `false` | Upload SARIF report to GitHub Code Scanning (requires `format: sarif` and `security-events: write`) |
@@ -850,6 +850,7 @@ Select the primary output format written to `stdout` via `--format <FORMAT>` (li
 
 > **Notes on `--report` and filenames:**
 > - `--report` rejects symlink targets (neither the symlink nor its target is replaced or deleted) and rejects duplicate destinations resolved by file identity (including case-insensitive aliases and hardlinks or symlinks).
+> - A completed scan keeps its reports when skipped files alone cause exit code `2` under `--fail-on-skipped` or the `strict` preset.
 > - After CLI argument parsing, any error exiting with code `2` removes stale pre-existing files at valid, non-duplicate `--report` destinations while leaving invalid destinations (directories, symlinks, duplicates, or unwritable paths) untouched.
 > - Consistent with all existing formats, PII embedded in filenames themselves is not redacted, while control characters and format markup are escaped.
 

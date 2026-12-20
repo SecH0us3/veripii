@@ -855,7 +855,11 @@ fn p1_1_skipped_binary_reports_count_and_fail_on_skipped_exits_2() {
     assert_eq!(ok_out.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&ok_out.stdout).contains("skipped=1"));
 
+    let reports = tempfile::tempdir().unwrap();
+    let report = reports.path().join("summary.json");
     let fail_out = veripii_cmd()
+        .arg("--report")
+        .arg(format!("json={}", report.display()))
         .args([
             "--fail-on-skipped",
             "scan",
@@ -865,6 +869,9 @@ fn p1_1_skipped_binary_reports_count_and_fail_on_skipped_exits_2() {
         .output()
         .unwrap();
     assert_eq!(fail_out.status.code(), Some(2));
+    let data: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+    assert_eq!(data["summary"]["skipped"], 1);
+    assert_eq!(data["summary"]["scan_errors"], 0);
 }
 
 #[test]

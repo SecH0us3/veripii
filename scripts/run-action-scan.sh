@@ -118,6 +118,10 @@ for _pair in \
   printf -v "${_var}" '%s' "$(trim "${_val}")"
 done
 
+if [ -n "${INPUT_ONLY}" ] && [[ ! "${INPUT_ONLY}" =~ [^,[:space:]] ]]; then
+  config_error "'only' must contain at least one rule."
+fi
+
 case "${INPUT_FAIL_ON_SKIPPED}" in
   "") INPUT_FAIL_ON_SKIPPED="false" ;;
   true|false) ;;
@@ -434,54 +438,57 @@ if [ "${NEEDS_REPORT_FLAG}" -eq 1 ]; then
   FLAGS+=(--report "json=${JSON_REPORT_ARG}")
 fi
 
+SCAN_OUTPUT="${OUT_TMP}"
+CHECK_ARGS=(--check-skipped)
 if [ "${INPUT_FORMAT}" = "sarif" ]; then
-  if ! (: > "${INPUT_SARIF_FILE}") 2>/dev/null; then
-    echo "Failed to open SARIF report path for writing: ${INPUT_SARIF_FILE}" >&2
-    EXIT_CODE=2
-  else
-    "${VERIPII_BIN}" "${FLAGS[@]}" "${SCAN_ARGS[@]}" > "${INPUT_SARIF_FILE}"
-    EXIT_CODE=$?
-    if [ "${EXIT_CODE}" -ne 2 ] && [ -s "${INPUT_SARIF_FILE}" ]; then
-      REPORT_PATH="${INPUT_SARIF_FILE}"
-      if [ -n "${JSON_TMP}" ] && [ -s "${JSON_TMP}" ]; then
-        FINDINGS="$("${SCRIPT_DIR}/render-github-summary.sh" --count-findings "${JSON_TMP}" 2>/dev/null || true)"
-      else
-        FINDINGS="$(parse_findings_count "sarif" "${INPUT_SARIF_FILE}")"
-      fi
-    else
-      if [ "${EXIT_CODE}" -eq 0 ] || [ "${EXIT_CODE}" -eq 1 ] || [ "${EXIT_CODE}" -eq 3 ]; then
-        EXIT_CODE=2
-      fi
-      REPORT_PATH=""
-      FINDINGS=""
-    fi
+  SCAN_OUTPUT="${INPUT_SARIF_FILE}"
+  if ! (: > "${SCAN_OUTPUT}") 2>/dev/null; then
+    config_error "Failed to open SARIF report path for writing: ${SCAN_OUTPUT}"
   fi
-else
-  "${VERIPII_BIN}" "${FLAGS[@]}" "${SCAN_ARGS[@]}" > "${OUT_TMP}"
-  EXIT_CODE=$?
-  cat "${OUT_TMP}"
-  if [ -n "${JSON_TMP}" ] && [ -s "${JSON_TMP}" ]; then
-    if [ "${EXIT_CODE}" -ne 2 ]; then
-      FINDINGS="$("${SCRIPT_DIR}/render-github-summary.sh" --count-findings "${JSON_TMP}" 2>/dev/null || true)"
-    fi
-    if [ "${NEEDS_GITHUB_FMT}" -eq 1 ] && [ "${EXIT_CODE}" -ne 2 ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-      EXISTING_BYTES=0
-      if [ -f "${GITHUB_STEP_SUMMARY}" ]; then
-        EXISTING_BYTES="$(wc -c < "${GITHUB_STEP_SUMMARY}" | tr -d '[:space:]')"
-      fi
-      if ! "${SCRIPT_DIR}/render-github-summary.sh" --mode summary --existing-bytes "${EXISTING_BYTES}" "${JSON_TMP}" >> "${GITHUB_STEP_SUMMARY}"; then
-        echo "Failed to write GitHub step summary to ${GITHUB_STEP_SUMMARY}" >&2
-        EXIT_CODE=2
-        FINDINGS=""
-      fi
-    fi
-  elif [ "${EXIT_CODE}" -ne 2 ]; then
-    FINDINGS="$(parse_findings_count "${INPUT_FORMAT}" "${OUT_TMP}")"
-  fi
+  CHECK_ARGS+=(--sarif "${SCAN_OUTPUT}")
 fi
 
-if [ "${INPUT_COMMENT_PR}" = "true" ] && [ "${EXIT_CODE}" -ne 2 ] && [ -n "${JSON_TMP}" ] && [ -s "${JSON_TMP}" ]; then
-  SUMMARY_JSON_OUT="${JSON_TMP}"
+"${VERIPII_BIN}" "${FLAGS[@]}" "${SCAN_ARGS[@]}" > "${SCAN_OUTPUT}"
+EXIT_CODE=$?
+RENDER="${SCRIPT_DIR}/render-github-summary.sh"
+if [ "${INPUT_FORMAT}" != "sarif" ]; then
+  cat "${OUT_TMP}"
+elif [ ! -s "${SCAN_OUTPUT}" ]; then
+  case "${EXIT_CODE}" in 0|1|3) EXIT_CODE=2 ;; esac
+  write_outputs "${EXIT_CODE}" "" "" ""
+  exit 0
+fi
+
+# Exit 2 also enforces the skipped-file policy, including the strict preset.
+if [ "${EXIT_CODE}" -eq 2 ]; then
+  if [ ! -s "${JSON_TMP}" ] || ! "${RENDER}" "${CHECK_ARGS[@]}" "${JSON_TMP}" 2>/dev/null; then
+    write_outputs 2 "" "" ""
+    exit 0
+  fi
+  echo "veripii exited with code 2 because files were skipped." >&2
+fi
+
+if [ "${INPUT_FORMAT}" = "sarif" ]; then
+  REPORT_PATH="${SCAN_OUTPUT}"
+fi
+if [ -s "${JSON_TMP}" ]; then
+  FINDINGS="$("${RENDER}" --count-findings "${JSON_TMP}" 2>/dev/null || true)"
+  if [ "${NEEDS_GITHUB_FMT}" -eq 1 ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    EXISTING_BYTES=0
+    if [ -f "${GITHUB_STEP_SUMMARY}" ]; then
+      EXISTING_BYTES="$(wc -c < "${GITHUB_STEP_SUMMARY}" | tr -d '[:space:]')"
+    fi
+    if ! "${RENDER}" --mode summary --existing-bytes "${EXISTING_BYTES}" "${JSON_TMP}" >> "${GITHUB_STEP_SUMMARY}"; then
+      echo "Failed to write GitHub step summary to ${GITHUB_STEP_SUMMARY}" >&2
+      write_outputs 2 "" "" ""
+      exit 0
+    fi
+  fi
+  if [ "${INPUT_COMMENT_PR}" = "true" ] || [ "${EXIT_CODE}" -eq 2 ]; then
+    SUMMARY_JSON_OUT="${JSON_TMP}"
+  fi
+else
+  FINDINGS="$(parse_findings_count "${INPUT_FORMAT}" "${SCAN_OUTPUT}")"
 fi
 
 write_outputs "${EXIT_CODE}" "${FINDINGS}" "${REPORT_PATH}" "${SUMMARY_JSON_OUT}"
