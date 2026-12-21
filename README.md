@@ -11,28 +11,31 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, 
 1. **Install** (macOS / Linux via Homebrew — or see [Package Managers](#package-managers), [Desktop App](#desktop-app), [Prebuilt Binaries](#prebuilt-binaries-github-releases), or [Docker](#docker-github-container-registry)):
 
    ```bash
+   brew tap SecH0us3/veripii https://github.com/SecH0us3/veripii
    brew install SecH0us3/veripii/veripii
    ```
 
 2. **First scan** (all built-in rules, or a compliance/strictness preset):
 
    ```bash
-   # Scan current directory with all built-in rules
+   # Scan current directory with all built-in rules (works on v0.17.0 / v0.18.0 and newer)
    veripii scan fs .
 
-   # Or pick a compliance / strictness preset (pci-dss, gdpr, hipaa, strict)
+   # Or pick a compliance / strictness preset (pci-dss, gdpr, hipaa, strict; requires a release newer than v0.18.0)
    veripii --preset gdpr scan fs .
    ```
 
-3. **Review & resolve findings interactively:**
+3. **Configure & resolve findings interactively:**
 
    ```bash
-   # Walk through findings: [b]aseline, [i]gnore (path_ignores), [a]llow, or [r]edact
-   veripii triage .
-
-   # Generate a starter veripii.toml for your project
+   # Generate a starter veripii.toml for your project (on v0.17.0 / v0.18.0, omit --preset gdpr)
    veripii config init --preset gdpr
+
+   # Walk through findings: [b]aseline, [i]gnore (path_ignores), [a]llow, or [r]edact (requires a release newer than v0.18.0)
+   veripii triage .
    ```
+
+   > **Version note:** `--preset` (including `config init --preset`) and `veripii triage` require a release newer than `v0.18.0`. On `v0.17.0` / `v0.18.0`, use `veripii scan fs .` and `veripii config init` (or build from `main`).
 
 ### Choose Your Workflow
 
