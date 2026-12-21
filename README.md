@@ -6,6 +6,50 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, 
 
 **Website:** <https://veripii.secmy.app/> (what it is for, console usage, downloads).
 
+## Quick Start
+
+1. **Install** (macOS / Linux via Homebrew — or see [Package Managers](#package-managers), [Desktop App](#desktop-app), [Prebuilt Binaries](#prebuilt-binaries-github-releases), or [Docker](#docker-github-container-registry)):
+
+   ```bash
+   brew tap SecH0us3/veripii https://github.com/SecH0us3/veripii
+   brew install SecH0us3/veripii/veripii
+   ```
+
+2. **First scan** (all built-in rules, or a compliance/strictness preset):
+
+   ```bash
+   # Scan current directory with all built-in rules (works on v0.17.0 / v0.18.0 and newer)
+   veripii scan fs .
+
+   # Or pick a compliance / strictness preset (pci-dss, gdpr, hipaa, strict; requires a release newer than v0.18.0)
+   veripii --preset gdpr scan fs .
+   ```
+
+3. **Configure & resolve findings interactively:**
+
+   ```bash
+   # Generate a starter veripii.toml for your project (on v0.17.0 / v0.18.0, omit --preset gdpr)
+   veripii config init --preset gdpr
+
+   # Walk through findings: [b]aseline, [i]gnore (path_ignores), [a]llow, or [r]edact (requires a release newer than v0.18.0)
+   veripii triage .
+   ```
+
+   > **Version note:** `--preset` (including `config init --preset`) and `veripii triage` require a release newer than `v0.18.0`. On `v0.17.0` / `v0.18.0`, use `veripii scan fs .` and `veripii config init` (or build from `main`).
+
+### Choose Your Workflow
+
+| Goal | Where to go |
+| :--- | :--- |
+| Local files, Git history & interactive triage | [Usage Examples](#usage-examples), [Interactive triage](#interactive-triage), [Redacting Text & Files](#redacting-text--files) |
+| CI/CD pipelines (GitHub Actions, GitLab CI) | [GitHub Action](#github-action), [Documentation & Integrations](#documentation--integrations) |
+| Git hooks (`pre-push`, `pre-receive`, `pre-commit`) | [Git Hooks](#git-hooks-pre-push-and-pre-receive) |
+| AI coding agents & MCP | [AI Agents (Claude Code, Codex, Cursor)](#ai-agents-claude-code-codex-cursor), [MCP Server](#mcp-server) |
+| Container images | [Container Images](#container-images) |
+| Desktop GUI | [Desktop App](#desktop-app) |
+| Archives, Office, PDF+OCR & databases | [Archives, Office Files and Databases](#archives-office-files-and-databases) |
+| Rules, presets & `veripii.toml` | [Detected Data Types & Rules](#detected-data-types--rules), [Configuration & Inline Suppressions](#configuration-veripiitoml--inline-suppressions-veripiiallow) |
+
 ## Key Capabilities
 
 * **Zero-Leak by Construction (with Explicit Scope):** raw PII/PCI values are wrapped in `SensitiveText` (zeroized on drop, never serialized or logged). `ScanUnit::Text` file/diff buffers and Base64-decoded buffers are also zeroized on drop. Output only contains file, line, rule ID, length, and a **keyed BLAKE3** fingerprint (using an ephemeral random key per run by default; set `VERIPII_FINGERPRINT_KEY` for stable cross-run fingerprints; `--unsafe-unredacted` is strictly opt-in). In `sarif`, `github`, `gitlab-codequality`, step summaries, and PR comments, raw values, lengths, and short fingerprints are never emitted even when `--unsafe-unredacted` is set.
@@ -18,38 +62,6 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, 
 * **Live Progress (`stderr`):** single-screen colored dashboard in interactive TTYs; throttled line-by-line progress with `NO_COLOR` by default in CI/non-TTY (`--color auto|always|never`).
 
 ## Installation
-
-### Prebuilt Binaries (GitHub Releases)
-
-Download the archive for your OS and architecture from [GitHub Releases](https://github.com/SecH0us3/veripii/releases):
-
-* **Linux (glibc):** `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` (`.tar.gz`)
-* **Linux (static musl / Alpine, available in `v0.2.0+`):** `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` (`.tar.gz`)
-* **macOS:** `aarch64-apple-darwin` (Apple Silicon) (`.tar.gz`)
-* **Windows:** `x86_64-pc-windows-msvc` (`.zip`). Windows on ARM is not supported.
-* **`veripii-net`** (from `v0.5.0`): `veripii-net-<version>-<target>` archives for the same targets hold the `veripii-net` binary, which can also download container images from a registry ([Container Images](#from-a-registry-veripii-net-build)). The `veripii` binary has no network code.
-
-Each archive holds the binary, `LICENSE`, `README.md` and, from `v0.8.0` on, `THIRD-PARTY-LICENSES.txt`: the licence texts of the Rust crates built into `veripii` and `veripii-net` (Apache-2.0, MIT, BSD, ISC and other permissive licences, no copyleft). The Docker image keeps both licence files in `/usr/share/doc/veripii/`, the Claude Desktop extension (`.mcpb`) next to `LICENSE`. The file is made for each release by `scripts/third-party-licenses.sh` with [`cargo-about`](https://github.com/EmbarkStudios/cargo-about).
-
-Verify the Cosign keyless OIDC signature on `SHA256SUMS.txt` first (pinning the exact workflow and release tag), then verify the archive's SHA-256 checksum:
-
-```bash
-VERSION="v0.18.0"
-ARCHIVE="veripii-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
-
-cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json \
-  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  --certificate-identity "https://github.com/SecH0us3/veripii/.github/workflows/release.yml@refs/tags/${VERSION}" \
-  SHA256SUMS.txt
-
-EXPECTED_SHA="$(awk -v f="${ARCHIVE}" 'NF >= 2 && $2 == f { print $1; exit }' SHA256SUMS.txt)"
-test -n "${EXPECTED_SHA}"
-echo "${EXPECTED_SHA}  ${ARCHIVE}" | sha256sum -c -
-```
-
-### Desktop App
-
-An optional window over the same scanner, with the scanner included: [macOS (Apple Silicon)](https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-macos-arm64.dmg), [Windows x64](https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-windows-x64-setup.exe), [Debian/Ubuntu x64](https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-linux-x64.deb). It shows found values unredacted, and the installers have no paid publisher certificate, so the system warns on first start. See [`desktop/README.md`](desktop/README.md) for that and for signature checks.
 
 ### Package Managers
 
@@ -73,7 +85,44 @@ scoop install veripii/veripii
 mise use --global github:SecH0us3/veripii
 ```
 
-Intel Macs and Windows on ARM are not supported. Homebrew and Scoop check the SHA-256 of the archive. The hashes in [`Formula/veripii.rb`](Formula/veripii.rb) and [`bucket/veripii.json`](bucket/veripii.json) come from the Cosign-verified `SHA256SUMS.txt` (see [`scripts/update-package-manifests.sh`](scripts/update-package-manifests.sh)). mise does not check the Cosign signature; to verify it yourself, use the steps above. Homebrew and Scoop clone this whole repository when you add the tap or bucket.
+Intel Macs and Windows on ARM are not supported. Homebrew and Scoop check the SHA-256 of the archive. The hashes in [`Formula/veripii.rb`](Formula/veripii.rb) and [`bucket/veripii.json`](bucket/veripii.json) come from the Cosign-verified `SHA256SUMS.txt` (see [`scripts/update-package-manifests.sh`](scripts/update-package-manifests.sh)). mise does not check the Cosign signature; to verify it yourself, use [the Cosign verification steps below](#prebuilt-binaries-github-releases). Homebrew and Scoop clone this whole repository when you add the tap or bucket.
+
+### Desktop App
+
+An optional window over the same scanner, with the scanner included: [macOS (Apple Silicon)](https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-macos-arm64.dmg), [Windows x64](https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-windows-x64-setup.exe), [Debian/Ubuntu x64](https://github.com/SecH0us3/veripii/releases/latest/download/veripii-desktop-linux-x64.deb). It shows found values unredacted, and the installers have no paid publisher certificate, so the system warns on first start. See [`desktop/README.md`](desktop/README.md) for that and for signature checks.
+
+### Prebuilt Binaries (GitHub Releases)
+
+Download the archive for your OS and architecture from [GitHub Releases](https://github.com/SecH0us3/veripii/releases):
+
+* **Linux (glibc):** `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` (`.tar.gz`)
+* **Linux (static musl / Alpine, available in `v0.2.0+`):** `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` (`.tar.gz`)
+* **macOS:** `aarch64-apple-darwin` (Apple Silicon) (`.tar.gz`)
+* **Windows:** `x86_64-pc-windows-msvc` (`.zip`). Windows on ARM is not supported.
+* **`veripii-net`** (from `v0.5.0`): `veripii-net-<version>-<target>` archives for the same targets hold the `veripii-net` binary, which can also download container images from a registry ([Container Images](#from-a-registry-veripii-net-build)). The `veripii` binary has no network code.
+
+Each archive holds the binary, `LICENSE`, `README.md` and, from `v0.8.0` on, `THIRD-PARTY-LICENSES.txt`: the licence texts of the Rust crates built into `veripii` and `veripii-net` (Apache-2.0, MIT, BSD, ISC and other permissive licences, no copyleft). The Docker image keeps both licence files in `/usr/share/doc/veripii/`, the Claude Desktop extension (`.mcpb`) next to `LICENSE`. The file is made for each release by `scripts/third-party-licenses.sh` with [`cargo-about`](https://github.com/EmbarkStudios/cargo-about).
+
+<details>
+<summary>Verify release signature and SHA-256 checksum (Cosign)</summary>
+
+Verify the Cosign keyless OIDC signature on `SHA256SUMS.txt` first (pinning the exact workflow and release tag), then verify the archive's SHA-256 checksum:
+
+```bash
+VERSION="v0.18.0"
+ARCHIVE="veripii-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+
+cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  --certificate-identity "https://github.com/SecH0us3/veripii/.github/workflows/release.yml@refs/tags/${VERSION}" \
+  SHA256SUMS.txt
+
+EXPECTED_SHA="$(awk -v f="${ARCHIVE}" 'NF >= 2 && $2 == f { print $1; exit }' SHA256SUMS.txt)"
+test -n "${EXPECTED_SHA}"
+echo "${EXPECTED_SHA}  ${ARCHIVE}" | sha256sum -c -
+```
+
+</details>
 
 ### GitHub Action
 
@@ -91,7 +140,7 @@ The composite GitHub Action downloads the release for the runner's OS/architectu
 | `baseline` | empty | Path to a baseline JSON file to suppress known findings (`--baseline`) |
 | `config` | empty | Path to TOML config file (`--config`). Enable AI with `ai: true` or `ai-model`. With the default `ai: false` and no model, the Action passes `--no-ai`, overriding `ai_enabled = true` in the file. |
 | `warn-exit-code` | `false` | Return exit code `3` when `WARN` findings are present |
-| `fail-on-skipped` | `false` | Return exit code `2` if any files were skipped (`--fail-on-skipped`) |
+| `fail-on-skipped` | `false` | Return exit code `2` if any files were skipped (`--fail-on-skipped`). Keeping `findings`, SARIF, and the PR comment when skipped files alone cause exit code `2` requires a release newer than `v0.18.0`. |
 | `upload-sarif` | `false` | Upload SARIF report to GitHub Code Scanning (requires `format: sarif` and `security-events: write`) |
 | `sarif-file` | `veripii.sarif` | Path to write SARIF output when `format: sarif` |
 | `comment-pr` | `false` | Post or update a single zero-leak PR summary comment (requires `pull-requests: write` and a supporting release; never use `pull_request_target`) |
@@ -159,6 +208,26 @@ jobs:
           format: sarif
           upload-sarif: "true"
           sarif-file: veripii.sarif
+```
+
+Example with a compliance preset and `fail-on-skipped` (requires a release newer than `v0.18.0`; pin the action to a full 40-character commit SHA in production):
+
+```yaml
+permissions:
+  contents: read
+
+jobs:
+  gdpr-scan:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@<40-char-sha>
+        with:
+          fetch-depth: 0
+      - uses: SecH0us3/veripii@<40-char-sha>
+        with:
+          version: <release-newer-than-v0.18.0>
+          preset: gdpr
+          fail-on-skipped: "true"
 ```
 
 Example that scans the image a workflow builds (see [Container Images](#container-images); the image is saved to a file, so the scan needs no registry access or credentials):
@@ -513,7 +582,7 @@ The checks are those of the Claude Code hook. What each agent lets a hook do dif
 
 `veripii mcp` is an [MCP](https://modelcontextprotocol.io) server over stdio. It gives an AI agent tools to check text, files and diffs before it writes, commits or sends them. It works with clients that have no hooks: the chat in Claude Desktop, Cursor, Codex and others.
 
-It is a convenience, not a guard: the model decides whether to call a tool. To stop data reaching the model, use the [Claude Code hook](#ai-agents-claude-code).
+It is a convenience, not a guard: the model decides whether to call a tool. To stop data reaching the model, use the [Claude Code hook](#ai-agents-claude-code-codex-cursor).
 
 With the Claude Code hook installed, the server is rarely needed there: the hook checks the arguments of every MCP call too, so a `scan_text` or `redact_text` call that carries personal data is denied like any other call. Use the server in clients without hooks.
 
@@ -885,7 +954,10 @@ veripii redact --block-only --only email,card export.csv -o export.clean.csv
 
 ## CLI Reference (`--help`)
 
-> Keep this section synchronized with the output of `veripii --help`, `veripii triage --help`, `veripii redact --help`, `veripii scan --help`, `veripii scan git --help`, `veripii scan image --help`, `veripii scan pre-push --help`, `veripii scan pre-receive --help`, `veripii config --help`, `veripii config init --help`, `veripii doctor --help`, `veripii hook --help`, `veripii hook install --help`, `veripii mcp --help`, `veripii mcp install --help`, and `veripii models --help`, plus `veripii scan image --help` of the `veripii-net` build (`--features net`) (see [AGENTS.md](AGENTS.md)).
+> Keep this section synchronized with the output of `veripii --help`, `veripii triage --help`, `veripii redact --help`, `veripii scan --help`, `veripii scan git --help`, `veripii scan image --help`, `veripii scan pre-push --help`, `veripii scan pre-receive --help`, `veripii config --help`, `veripii config init --help`, `veripii doctor --help`, `veripii hook --help`, `veripii hook install --help`, `veripii mcp --help`, `veripii mcp install --help`, `veripii models --help`, and `veripii rules list`, plus `veripii scan image --help` of the `veripii-net` build (`--features net`) (see [AGENTS.md](AGENTS.md)).
+
+<details>
+<summary><code>veripii --help</code></summary>
 
 ```text
 Autonomous offline PII/PCI scanner for Git & CI/CD
@@ -983,6 +1055,8 @@ Examples:
   veripii --ai --warn-exit-code scan ci
 ```
 
+</details>
+
 <details>
 <summary><code>veripii triage --help</code></summary>
 
@@ -1060,6 +1134,7 @@ Options:
   -h, --help
           Print help
 ```
+
 </details>
 
 <details>
@@ -2273,6 +2348,113 @@ Options:
           Ignore scan.baseline configured in veripii.toml for this run
   -h, --help
           Print help
+```
+
+</details>
+
+<details>
+<summary><code>veripii rules list</code></summary>
+
+```text
+Presets (--preset):
+  pci-dss        Payment card & bank account identifiers (PCI + binary dumps)
+  gdpr           EU/UK personal data, MRZ, PCI, contact/composite, and binary dumps
+  hipaa          US healthcare & Safe Harbor identifiers (US, PCI, contact, MRZ, binary dumps)
+  strict         All rules + strict defaults (warn_exit_code, fail_on_inline_allow, fail_on_skipped, decode_base64, trailers, name_email_line=block)
+
+Categories:
+  pci            PCI / Payment
+  national_id    National IDs (Global)
+  contact        Contacts & Personal Fields
+  binary_dump    Binary Dumps & Databases
+
+Short aliases (--only):
+  Regions (--only/--exclude): us, eu, uk, br, cis/ru, ca, in, au, sg, jp, apac
+  Aliases: email, phone, name, full_name/person_name, imei, imsi, mac, ip, gps/geo, dob, address, security_qa/maiden_name, gdpr_special/health, phi/medical, vin, card/pan, track/track1/track2, iban, swift/bic, cvv, pin/banking_pin, aba, ssn, itin, npi, mbi/medicare, dea, nir, siren/siret, cf, piva, steuer, rvnr, kvnr, pesel, bsn, btw, nino, dni/nie, nuss/naf, personnummer, mrz/passport, ehic, snils, inn, oms/enp, rnokpp, iin, sin, cpf, cns, cnh, pis/pasep/nit, cnpj, titulo, aadhaar, ahv/avs, nhs, dvla, utr, chi, uk_vat, composite, binary
+
+Rules:
+  pci.pan                    [pci] Payment card Primary Account Number (PAN) validated with Luhn
+  pci.iban                   [pci] International Bank Account Number (IBAN) validated with ISO 7064 mod 97
+  pci.swift_bic              [pci] SWIFT / BIC bank identifier code (ISO 9362, context required)
+  pci.cvv                    [pci] Card verification value (CVV/CVC) with explicit context
+  pci.us_aba                 [pci] US ABA Routing Transit Number (context required)
+  pci.track1                 [pci] Payment card Track 1 magnetic stripe data (ISO/IEC 7813)
+  pci.track2                 [pci] Payment card Track 2 magnetic stripe data (ISO/IEC 7813)
+  pci.banking_pin            [pci] Banking / card PIN with explicit context
+  us.ssn_dashed              [national_id] US Social Security Number (dashed)
+  us.ssn_plain               [national_id] US SSN without dashes (context required)
+  us.itin                    [national_id] US Individual Taxpayer Identification Number (ITIN)
+  eu.fr_nir                  [national_id] French NIR / INSEE number (mod 97)
+  eu.it_cf                   [national_id] Italian Codice Fiscale
+  eu.de_steuer_id            [national_id] German Steuer-IdNr (context required)
+  eu.de_rvnr                 [national_id] German Rentenversicherungsnummer (RVNR, context required)
+  eu.pl_pesel                [national_id] Polish PESEL (context required)
+  eu.nl_bsn                  [national_id] Dutch BSN (context required)
+  eu.uk_nino                 [national_id] UK National Insurance Number (NINO)
+  eu.es_dni_nie              [national_id] Spanish DNI / NIE / NIF (K/L/M)
+  eu.se_personnummer         [national_id] Swedish Personnummer (Luhn)
+  id.mrz_td3                 [national_id] ICAO 9303 TD3 passport machine-readable zone (line 2)
+  ru.snils                   [national_id] Russian SNILS (mod 101, context required)
+  ru.inn                     [national_id] Russian individual INN (12 digits, context required)
+  ru.oms                     [national_id] Russian OMS medical insurance policy (16-digit ENP with checksum)
+  ua.rnokpp                  [national_id] Ukrainian RNOKPP / IPN (10 digits, context required)
+  kz.iin                     [national_id] Kazakhstan IIN (12 digits, context required)
+  ca.sin                     [national_id] Canadian Social Insurance Number (Luhn, context required)
+  br.cpf                     [national_id] Brazilian CPF (mod 11, context required)
+  in.aadhaar                 [national_id] Indian Aadhaar (Verhoeff, context required)
+  au.tfn                     [national_id] Australian Tax File Number (TFN, mod 11, context required)
+  au.medicare                [national_id] Australian Medicare card number (mod 10, context required)
+  in.pan                     [national_id] Indian Permanent Account Number (PAN, context required)
+  sg.nric                    [national_id] Singapore NRIC / FIN (mod 11, context required)
+  jp.my_number               [national_id] Japanese My Number / Individual Number (mod 11, context required)
+  eu.ch_ahv                  [national_id] Swiss AHV / AVS number (756.XXXX.XXXX.XX, EAN-13)
+  uk.nhs                     [national_id] UK NHS / NI H&C number (mod 11, context required)
+  eu.ehic                    [national_id] European Health Insurance Card (EHIC, ISO 7812 Luhn)
+  id.mrz_td1                 [national_id] ICAO 9303 TD1 ID card machine-readable zone (line 2)
+  eu.de_kvnr                 [national_id] German Krankenversichertennummer (KVNR / eGK, context required)
+  eu.es_nuss                 [national_id] Spanish Social Security Number (NUSS / NAF, context required)
+  eu.nl_btw                  [national_id] Dutch BTW-identificatienummer (mod 97)
+  eu.it_piva                 [national_id] Italian Partita IVA (Luhn, context required)
+  eu.fr_siren                [national_id] French SIREN / SIRET (Luhn, context required)
+  uk.driving_licence         [national_id] UK DVLA driving licence number (context required)
+  uk.utr                     [national_id] UK HMRC Unique Taxpayer Reference (mod 11, context required)
+  uk.chi                     [national_id] UK Scotland CHI number (mod 11, context required)
+  us.npi                     [national_id] US National Provider Identifier (NPI, Luhn 80840, context required)
+  us.mbi                     [national_id] US Medicare Beneficiary Identifier (MBI, context required)
+  us.dea                     [national_id] US DEA registration number (checksum, context required)
+  br.cns                     [national_id] Brazilian Cartao Nacional de Saude (CNS, mod 11, context required)
+  br.cnh                     [national_id] Brazilian Driver Licence (CNH, mod 11, context required)
+  br.pis                     [national_id] Brazilian PIS / PASEP / NIT (mod 11, context required)
+  br.cnpj                    [national_id] Brazilian CNPJ (mod 11, context required)
+  br.titulo_eleitor          [national_id] Brazilian Titulo de Eleitor (mod 11, context required)
+  uk.vat                     [national_id] UK VAT registration number (GB + mod 97)
+  contact.email              [contact] Email address (uncertain without AI verification)
+  contact.phone_e164         [contact] International phone number (E.164)
+  contact.person_name_field  [contact] Structured personal name / cardholder / FIO field
+  contact.imei               [contact] Mobile device IMEI (Luhn, context required)
+  contact.vin                [contact] Vehicle Identification Number (VIN, ISO 3779, context required)
+  contact.imsi               [contact] Subscriber IMSI (15 digits, valid MCC, context required)
+  contact.mac_address        [contact] Device MAC address (context required)
+  contact.user_ip            [contact] Routable public IPv4 address with user/client context
+  contact.gps_location       [contact] Precise GPS coordinates (latitude/longitude)
+  contact.dob                [contact] Date of birth field (DOB)
+  contact.physical_address   [contact] Structured physical / home / billing address field
+  contact.security_qa        [contact] Mother's maiden name / security question answer
+  contact.special_category_gdpr [contact] GDPR Art. 9 special category personal data (health, biometric, ethnicity, religion)
+  contact.person_full_name   [contact] Popular US & European full name (Latin, Cyrillic, Greek; diacritics, hyphens, apostrophes)
+
+Composite rules (--only/--exclude composite or exact ID):
+  composite.multi_pii_line   [contact] Escalation when >= 2 distinct non-overlapping uncertain PII rules match on one line
+  composite.pii_table_dump   [contact] CSV/TSV dump with >= 3 PII header columns and >= 3 data rows
+  composite.bulk_emails      [contact] > 50 distinct emails in a built-in path-ignored metadata file
+
+Binary detectors (--only binary or binary.<kind>):
+  binary.sqlite_db           [binary_dump] SQLite 3 database (magic bytes)
+  binary.pg_dump             [binary_dump] PostgreSQL custom dump (magic bytes)
+  binary.parquet             [binary_dump] Apache Parquet file (magic bytes)
+  binary.excel               [binary_dump] Excel OOXML spreadsheet (.xlsx)
+  binary.archive             [binary_dump] Archive / compressed dump (.zip/.tar/.gz/.7z/.rar/.bak/.dump)
+  binary.database_backup     [binary_dump] Binary database/backup file (.sqlite/.db/.dump/.bak/.rdb/.ldb/.pkl/.arrow/.h5/.hprof/.mdmp, core dumps)
 ```
 
 </details>
