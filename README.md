@@ -854,6 +854,17 @@ Select the primary output format written to `stdout` via `--format <FORMAT>` (li
 > - After CLI argument parsing, any error exiting with code `2` removes stale pre-existing files at valid, non-duplicate `--report` destinations while leaving invalid destinations (directories, symlinks, duplicates, or unwritable paths) untouched.
 > - Consistent with all existing formats, PII embedded in filenames themselves is not redacted, while control characters and format markup are escaped.
 
+## Interactive triage
+
+Run `veripii triage [PATH]` to review active findings in a file or directory. The default path is the current directory. Press `?` for help, `s` to skip a finding, or `q` to quit. Quitting keeps changes already applied.
+
+* `b` adds the finding to the baseline. Use `--baseline-out` to choose the JSON file (even with `--no-baseline`, `b` still updates the target baseline file).
+* `i` adds a path ignore for the rule to the configuration selected by `--config-out`. This can suppress future findings for that rule on the same path.
+* `a` inserts a `veripii:allow` comment in the source file.
+* `r` redacts the entire text file in place. Review the diff before committing.
+
+By default, triage hides source lines. With `--unsafe-unredacted`, previews and surrounding text can expose sensitive values, including those outside the selected rules.
+
 ## Redacting Text & Files
 
 Use `veripii redact` to scrub detected PII/PCI from UTF-8 text files or stdin streams:
@@ -874,7 +885,7 @@ veripii redact --block-only --only email,card export.csv -o export.clean.csv
 
 ## CLI Reference (`--help`)
 
-> Keep this section synchronized with the output of `veripii --help`, `veripii redact --help`, `veripii scan --help`, `veripii scan git --help`, `veripii scan image --help`, `veripii scan pre-push --help`, `veripii scan pre-receive --help`, `veripii config --help`, `veripii config init --help`, `veripii doctor --help`, `veripii hook --help`, `veripii hook install --help`, `veripii mcp --help`, `veripii mcp install --help`, and `veripii models --help`, plus `veripii scan image --help` of the `veripii-net` build (`--features net`) (see [AGENTS.md](AGENTS.md)).
+> Keep this section synchronized with the output of `veripii --help`, `veripii triage --help`, `veripii redact --help`, `veripii scan --help`, `veripii scan git --help`, `veripii scan image --help`, `veripii scan pre-push --help`, `veripii scan pre-receive --help`, `veripii config --help`, `veripii config init --help`, `veripii doctor --help`, `veripii hook --help`, `veripii hook install --help`, `veripii mcp --help`, `veripii mcp install --help`, and `veripii models --help`, plus `veripii scan image --help` of the `veripii-net` build (`--features net`) (see [AGENTS.md](AGENTS.md)).
 
 ```text
 Autonomous offline PII/PCI scanner for Git & CI/CD
@@ -889,6 +900,7 @@ Commands:
   hook         Hook for AI coding agents: keep personal data away from the model
   mcp          MCP server over stdio: tools for AI agents to check text, files and diffs
   redact       Redact PII/PCI in a text file or stdin stream
+  triage       Interactively review findings: add to baseline, path_ignores, inline veripii:allow, or redact
   completions  Generate shell autocompletion script for fish, zsh, bash, elvish, or powershell
   doctor       Check local environment, configuration, Git, OCR, and AI agent integrations
   help         Print this message or the help of the given subcommand(s)
@@ -970,6 +982,85 @@ Examples:
   veripii scan git --base origin/main --head HEAD
   veripii --ai --warn-exit-code scan ci
 ```
+
+<details>
+<summary><code>veripii triage --help</code></summary>
+
+```text
+Interactively review findings: add to baseline, path_ignores, inline veripii:allow, or redact
+
+Usage: veripii triage [OPTIONS] [PATH]
+
+Arguments:
+  [PATH]  Path to file or directory to scan and triage [default: .]
+
+Options:
+      --baseline-out <PATH>
+          Baseline JSON file to read and update when choosing [b]aseline (default: --baseline, scan.baseline in veripii.toml, or .veripii-baseline.json)
+      --format <FORMAT>
+          Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
+      --color <COLOR>
+          Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --config-out <PATH>
+          Config file to update when choosing [i]gnore (default: --config or ./veripii.toml)
+      --chart <CHART>
+          Heatmap of findings by category and file at the end of the human report ('auto' shows it when stdout is a terminal) [default: auto] [possible values: auto, always, never]
+      --quiet
+          Suppress live progress output on stderr
+      --ai
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
+      --ai-model <PATH>
+          Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
+      --no-ai
+          Force-disable AI verification even if enabled in veripii.toml or via --ai-model
+      --warn-exit-code
+          Exit with code 3 instead of 0 when WARN findings remain
+      --fail-on-inline-allow
+          Exit with code 1 if any inline `veripii:allow` suppression is used
+      --unsafe-unredacted
+          LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF, github, and gitlab-codequality always stay redacted
+      --report <FORMAT=PATH>
+          Write an additional report to a file (FORMAT=PATH; repeatable, does not affect stdout --format)
+      --decode-base64
+          Decode Base64 tokens (recursion depth = 1) and scan decoded text
+      --config <PATH>
+          Path to TOML config file (auto-loads ./veripii.toml if present)
+      --max-ai-calls <N>
+          Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>
+          Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --preset <PRESET>
+          Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
+      --only <LIST>
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+      --exclude <LIST>
+          Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
+      --show-ai-unconfirmed
+          Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
+      --fail-on-skipped
+          Exit with code 2 if any files were skipped (e.g. non-text binary files)
+      --scan-commit-trailers
+          Scan names and emails in Git commit/tag trailers (Signed-off-by, Co-authored-by, etc.)
+      --no-path-ignores
+          Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
+      --name-email-line <NAME_EMAIL_LINE>
+          Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+      --max-findings-per-file <N>
+          Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
+      --no-ocr
+          Disable offline OCR on images and scanned PDF pages
+      --no-scan-filenames
+          Disable PII/PCI scanning of file and directory names
+      --baseline <PATH>
+          Path to a baseline JSON file to suppress known findings (overrides scan.baseline in veripii.toml)
+      --write-baseline <PATH>
+          Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
+      --no-baseline
+          Ignore scan.baseline configured in veripii.toml for this run
+  -h, --help
+          Print help
+```
+</details>
 
 <details>
 <summary><code>veripii scan --help</code></summary>

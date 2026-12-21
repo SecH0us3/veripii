@@ -168,6 +168,9 @@ impl BaselineFile {
     /// Atomically writes the baseline JSON file via a temporary file in the target directory.
     pub fn save(&self, path: &Path) -> Result<(), BaselineError> {
         Self::check_target(path)?;
+        let existing_perms = std::fs::symlink_metadata(path)
+            .ok()
+            .map(|m| m.permissions());
         let content = self.to_json_pretty()?;
         let parent = path
             .parent()
@@ -186,6 +189,9 @@ impl BaselineFile {
             {
                 Ok(mut file) => {
                     let write_res = (|| -> std::io::Result<()> {
+                        if let Some(perms) = existing_perms.clone() {
+                            file.set_permissions(perms)?;
+                        }
                         file.write_all(content.as_bytes())?;
                         file.sync_all()?;
                         Ok(())

@@ -309,6 +309,20 @@ pub(crate) enum Commands {
         #[arg(long)]
         block_only: bool,
     },
+    /// Interactively review findings: add to baseline, path_ignores, inline veripii:allow, or redact
+    Triage {
+        /// Path to file or directory to scan and triage
+        #[arg(default_value = ".")]
+        path: PathBuf,
+
+        /// Baseline JSON file to read and update when choosing [b]aseline (default: --baseline, scan.baseline in veripii.toml, or .veripii-baseline.json)
+        #[arg(long, value_name = "PATH")]
+        baseline_out: Option<PathBuf>,
+
+        /// Config file to update when choosing [i]gnore (default: --config or ./veripii.toml)
+        #[arg(long, value_name = "PATH")]
+        config_out: Option<PathBuf>,
+    },
     /// Generate shell autocompletion script for fish, zsh, bash, elvish, or powershell
     Completions {
         #[arg(value_enum)]

@@ -7800,6 +7800,7 @@ fn baseline_handles_over_100_findings_and_cross_source_git() {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
     git(&["init"]);
+    git(&["config", "commit.gpgsign", "false"]);
     git(&["config", "user.name", "Test User"]);
     git(&["config", "user.email", "test@example.com"]);
     std::fs::write(repo.path().join("README.md"), "# init\n").unwrap();
@@ -7865,6 +7866,7 @@ fn baseline_notices_replaced_and_staged_values_and_needs_its_key() {
     let known = "owner=alice@acme-corp.io\n";
     std::fs::write(&users, known).unwrap();
     git(&["init"]);
+    git(&["config", "commit.gpgsign", "false"]);
     git(&["config", "user.name", "Test User"]);
     git(&["config", "user.email", "test@example.com"]);
     git(&["add", "users.txt"]);
@@ -9817,4 +9819,697 @@ base_verdict = "hard_block"
         .collect();
     assert!(pci_excl_ids.contains(&"pci.pan"), "{pci_excl_ids:?}");
     assert!(!pci_excl_ids.contains(&"Contact.Email"), "{pci_excl_ids:?}");
+}
+
+fn run_triage_piped(
+    cwd: &std::path::Path,
+    args: &[&str],
+    stdin_keys: &str,
+    extra_env: &[(&str, &str)],
+) -> std::process::Output {
+    let mut cmd = veripii_cmd();
+    cmd.current_dir(cwd)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(stdin_keys.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn triage_hides_filtered_values_on_the_same_line() {
+    let dir = tempdir().unwrap();
+    let email = "alice.triage@acme-corp.org";
+    std::fs::write(
+        dir.path().join("card.txt"),
+        format!("card=4532015112830366 email={email}\n"),
+    )
+    .unwrap();
+    let out = run_triage_piped(dir.path(), &["triage", "--only", "pan", "."], "q\n", &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("pci.pan"));
+    assert!(!stderr.contains(email));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(email));
+}
+
+#[test]
+fn triage_baseline_action_updates_baseline_and_suppresses_rescan() {
+    let dir = tempdir().unwrap();
+    let raw_pan = "4532015112830366";
+    std::fs::write(dir.path().join("card.txt"), format!("card={raw_pan}\n")).unwrap();
+    let baseline = dir.path().join("my-baseline.json");
+    let key = "0123456789abcdef0123456789abcdef";
+
+    let out = run_triage_piped(
+        dir.path(),
+        &["triage", "--baseline-out", baseline.to_str().unwrap(), "."],
+        "b\n",
+        &[("VERIPII_FINGERPRINT_KEY", key)],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stderr.contains(raw_pan), "raw PAN leaked to stderr!");
+    assert!(!stdout.contains(raw_pan), "raw PAN leaked to stdout!");
+    assert!(
+        stderr.contains(
+            "Triage summary: total=1 baselined=1 ignored=0 allowed=0 redacted=0 remaining=0"
+        ),
+        "unexpected summary: {stderr}"
+    );
+    assert!(baseline.exists());
+
+    let rescan = veripii_cmd()
+        .current_dir(dir.path())
+        .env("VERIPII_FINGERPRINT_KEY", key)
+        .args(["--baseline", baseline.to_str().unwrap(), "scan", "fs", "."])
+        .output()
+        .unwrap();
+    assert_eq!(
+        rescan.status.code(),
+        Some(0),
+        "rescan with baseline should pass: {}",
+        String::from_utf8_lossy(&rescan.stderr)
+    );
+}
+
+#[test]
+fn triage_ignore_action_writes_path_ignores_and_suppresses_rescan() {
+    let dir = tempdir().unwrap();
+    let raw_email = "alice.triage@acme-corp.org";
+    std::fs::write(
+        dir.path().join("notes.txt"),
+        format!("email={raw_email}\nsecond={raw_email}\n"),
+    )
+    .unwrap();
+    let cfg = dir.path().join("veripii.toml");
+
+    let out = run_triage_piped(
+        dir.path(),
+        &["triage", "--config-out", cfg.to_str().unwrap(), "."],
+        "i\n",
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains(raw_email), "raw email leaked to stderr!");
+    assert!(
+        stderr.contains(
+            "Triage summary: total=2 baselined=0 ignored=2 allowed=0 redacted=0 remaining=0"
+        ),
+        "unexpected summary: {stderr}"
+    );
+    let cfg_text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(cfg_text.contains("[[scan.path_ignores]]"));
+    assert!(cfg_text.contains("contact.email"));
+
+    let rescan = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["--config", cfg.to_str().unwrap(), "scan", "fs", "."])
+        .output()
+        .unwrap();
+    assert_eq!(
+        rescan.status.code(),
+        Some(0),
+        "rescan with path_ignores should pass: {}",
+        String::from_utf8_lossy(&rescan.stderr)
+    );
+}
+
+#[test]
+fn triage_inline_allow_inserts_comment_and_refuses_json() {
+    let dir = tempdir().unwrap();
+    let raw_email = "bob.triage@acme-corp.org";
+    let rs_file = dir.path().join("sample.rs");
+    std::fs::write(&rs_file, format!("let e = \"{raw_email}\";\n")).unwrap();
+
+    let out = run_triage_piped(
+        dir.path(),
+        &["triage", rs_file.to_str().unwrap()],
+        "a\n",
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rs_content = std::fs::read_to_string(&rs_file).unwrap();
+    assert!(
+        rs_content.contains("// veripii:allow contact.email"),
+        "expected inline allow comment, got: {rs_content}"
+    );
+    let rescan = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["scan", "fs", rs_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(rescan.status.code(), Some(0));
+
+    let json_file = dir.path().join("data.json");
+    let json_orig = "{\"card\": \"4532015112830366\"}\n";
+    std::fs::write(&json_file, json_orig).unwrap();
+    let json_out = run_triage_piped(
+        dir.path(),
+        &["triage", json_file.to_str().unwrap()],
+        "a\ns\n",
+        &[],
+    );
+    assert_eq!(json_out.status.code(), Some(1));
+    let json_stderr = String::from_utf8_lossy(&json_out.stderr);
+    assert!(
+        json_stderr.contains("does not support inline comments"),
+        "expected inline-comment refusal message, got: {json_stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&json_file).unwrap(), json_orig);
+}
+
+#[test]
+fn triage_redact_action_redacts_file_in_place() {
+    let dir = tempdir().unwrap();
+    let raw_pan = "4532015112830366";
+    let raw_email = "carol.triage@acme-corp.org";
+    let file = dir.path().join("secrets.txt");
+    std::fs::write(&file, format!("card={raw_pan}\nemail={raw_email}\n")).unwrap();
+
+    let out = run_triage_piped(dir.path(), &["triage", file.to_str().unwrap()], "r\n", &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "Triage summary: total=2 baselined=0 ignored=0 allowed=0 redacted=2 remaining=0"
+        ),
+        "unexpected summary: {stderr}"
+    );
+    let updated = std::fs::read_to_string(&file).unwrap();
+    assert!(!updated.contains(raw_pan));
+    assert!(!updated.contains(raw_email));
+
+    let rescan = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["scan", "fs", file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(rescan.status.code(), Some(0));
+}
+
+#[test]
+fn triage_skip_and_quit_exit_1_with_remaining_findings() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("two.txt"),
+        "card=4532015112830366\nemail=dave.triage@acme-corp.org\n",
+    )
+    .unwrap();
+
+    let out = run_triage_piped(dir.path(), &["triage", "."], "s\nq\n", &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "Triage summary: total=2 baselined=0 ignored=0 allowed=0 redacted=0 remaining=2"
+        ),
+        "unexpected summary: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn triage_refuses_symlink_on_write() {
+    let dir = tempdir().unwrap();
+    let real = dir.path().join("real.rs");
+    let orig = "let email = \"eve.triage@acme-corp.org\";\n";
+    std::fs::write(&real, orig).unwrap();
+    let link = dir.path().join("link.rs");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let out = run_triage_piped(dir.path(), &["triage", link.to_str().unwrap()], "a\n", &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&real).unwrap(), orig);
+}
+
+#[test]
+fn triage_respects_preset_and_rejects_write_baseline() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("mixed.txt"),
+        "card=4532015112830366\nemail=frank.triage@acme-corp.org\n",
+    )
+    .unwrap();
+
+    let out = run_triage_piped(
+        dir.path(),
+        &["--preset", "pci-dss", "triage", "."],
+        "s\n",
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "Triage summary: total=1 baselined=0 ignored=0 allowed=0 redacted=0 remaining=1"
+        ),
+        "pci-dss preset should only surface the PAN finding: {stderr}"
+    );
+
+    let conflict = veripii_cmd()
+        .current_dir(dir.path())
+        .args(["--write-baseline", "b.json", "triage", "."])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+    let conflict_err = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        conflict_err
+            .contains("--write-baseline cannot be used with 'triage'; use --baseline-out instead"),
+        "unexpected error: {conflict_err}"
+    );
+}
+
+#[test]
+fn triage_ignore_refuses_unsupported_binary_rule_without_breaking_config() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("db.sqlite");
+    std::fs::write(&db_path, b"SQLite format 3\0dummy-sqlite-header").unwrap();
+    let cfg = dir.path().join("veripii.toml");
+
+    // Pressing 'i' on binary.sqlite_db must refuse with a [b]aseline hint and re-prompt; 's' skips.
+    let out = run_triage_piped(
+        dir.path(),
+        &["triage", "--config-out", cfg.to_str().unwrap(), "."],
+        "i\ns\n",
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("does not support rule 'binary.sqlite_db'")
+            && stderr.contains("[b]aseline"),
+        "expected unsupported rule hint, got: {stderr}"
+    );
+    assert!(!cfg.exists(), "invalid config must not be written");
+}
+
+#[test]
+fn triage_ignore_escapes_glob_metacharacters_and_rescan_matches_only_target() {
+    let dir = tempdir().unwrap();
+    let cfg = dir.path().join("veripii.toml");
+    let raw_pan = "4532015112830366";
+
+    let bracket_file = dir.path().join("[id].tsx");
+    let sibling_file = dir.path().join("i.tsx");
+    let brace_file = dir.path().join("a{b");
+    let star_file = dir.path().join("*.txt");
+    let other_txt = dir.path().join("foo.txt");
+
+    for f in [
+        &bracket_file,
+        &sibling_file,
+        &brace_file,
+        &star_file,
+        &other_txt,
+    ] {
+        std::fs::write(f, format!("card={raw_pan}\n")).unwrap();
+    }
+
+    for target in [&bracket_file, &brace_file, &star_file] {
+        let out = run_triage_piped(
+            dir.path(),
+            &[
+                "triage",
+                "--config-out",
+                cfg.to_str().unwrap(),
+                target.to_str().unwrap(),
+            ],
+            "i\n",
+            &[],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "triage failed for {}: {}",
+            target.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Target files must now pass scan (exit 0).
+    for target in [&bracket_file, &brace_file, &star_file] {
+        let rescan = veripii_cmd()
+            .current_dir(dir.path())
+            .args([
+                "--config",
+                cfg.to_str().unwrap(),
+                "scan",
+                "fs",
+                target.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            rescan.status.code(),
+            Some(0),
+            "ignored target {} should pass rescan: {}",
+            target.display(),
+            String::from_utf8_lossy(&rescan.stderr)
+        );
+    }
+
+    // Sibling files must NOT be ignored by unescaped globs (exit 1).
+    for sibling in [&sibling_file, &other_txt] {
+        let rescan = veripii_cmd()
+            .current_dir(dir.path())
+            .args([
+                "--config",
+                cfg.to_str().unwrap(),
+                "scan",
+                "fs",
+                sibling.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            rescan.status.code(),
+            Some(1),
+            "sibling {} should NOT be ignored: {}",
+            sibling.display(),
+            String::from_utf8_lossy(&rescan.stderr)
+        );
+    }
+}
+
+#[test]
+fn triage_inline_allow_multiple_rules_same_line_and_prefix_collision() {
+    let dir = tempdir().unwrap();
+    let cfg = dir.path().join("veripii.toml");
+    std::fs::write(
+        &cfg,
+        r#"
+[categories.corp]
+display_name = "Corp IDs"
+default_severity = "block"
+
+[[rules]]
+id = "corp.id"
+category = "corp"
+description = "Corp ID"
+pattern = 'CORP-[0-9]{4}'
+base_verdict = "hard_block"
+
+[[rules]]
+id = "corp.id_card"
+category = "corp"
+description = "Corp ID Card"
+pattern = 'CARD-[0-9]{4}'
+base_verdict = "hard_block"
+"#,
+    )
+    .unwrap();
+
+    let rs_file = dir.path().join("sample.rs");
+    std::fs::write(&rs_file, "let x = \"CARD-1234 CORP-5678\";\n").unwrap();
+
+    let out = run_triage_piped(
+        dir.path(),
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "--only",
+            "corp",
+            "triage",
+            rs_file.to_str().unwrap(),
+        ],
+        "a\na\n",
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "Triage summary: total=2 baselined=0 ignored=0 allowed=2 redacted=0 remaining=0"
+        ),
+        "expected both rules allowed, got: {stderr}"
+    );
+
+    let rescan = veripii_cmd()
+        .current_dir(dir.path())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--only",
+            "corp",
+            "scan",
+            "fs",
+            rs_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        rescan.status.code(),
+        Some(0),
+        "rescan should exit 0 after allowing both rules: {}",
+        String::from_utf8_lossy(&rescan.stderr)
+    );
+}
+
+#[test]
+fn triage_inline_allow_refuses_non_comment_formats_without_corruption() {
+    let dir = tempdir().unwrap();
+    let cases = [
+        ("events.jsonl", "{\"card\":\"4532015112830366\"}\n"),
+        ("users.csv", "name,card\nalice,4532015112830366\n"),
+        ("Dockerfile", "FROM scratch\nENV CARD=4532015112830366\n"),
+        ("app.properties", "card=4532015112830366\n"),
+        ("config.ini", "[section]\ncard=4532015112830366\n"),
+        ("settings.cfg", "card=4532015112830366\n"),
+        ("app.conf", "card=4532015112830366\n"),
+    ];
+
+    for (name, content) in cases {
+        let path = dir.path().join(name);
+        std::fs::write(&path, content).unwrap();
+        let out = run_triage_piped(
+            dir.path(),
+            &["triage", path.to_str().unwrap()],
+            "a\ns\n",
+            &[],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected exit 1 for {name}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("does not support inline comments"),
+            "expected refusal message for {name}, got: {stderr}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            content,
+            "{name} must not be modified"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn triage_preserves_0600_permissions_on_config_and_baseline() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("secrets.txt"),
+        "card=4532015112830366\nemail=perm.triage@acme-corp.org\n",
+    )
+    .unwrap();
+
+    let cfg = dir.path().join("veripii.toml");
+    std::fs::write(&cfg, "").unwrap();
+    std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let baseline = dir.path().join("my-baseline.json");
+    let key = "0123456789abcdef0123456789abcdef";
+    let parsed_key = veripii_core::BaselineKey::from_secret(key).unwrap();
+    veripii_core::BaselineFile::new(parsed_key.key_id(), Vec::new())
+        .save(&baseline)
+        .unwrap();
+    std::fs::set_permissions(&baseline, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let out = run_triage_piped(
+        dir.path(),
+        &[
+            "triage",
+            "--config-out",
+            cfg.to_str().unwrap(),
+            "--baseline-out",
+            baseline.to_str().unwrap(),
+            ".",
+        ],
+        "i\nb\n",
+        &[("VERIPII_FINGERPRINT_KEY", key)],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let cfg_mode = std::fs::metadata(&cfg).unwrap().permissions().mode() & 0o777;
+    let base_mode = std::fs::metadata(&baseline).unwrap().permissions().mode() & 0o777;
+    assert_eq!(cfg_mode, 0o600, "veripii.toml permissions must stay 0600");
+    assert_eq!(base_mode, 0o600, "baseline permissions must stay 0600");
+}
+
+#[test]
+fn triage_strict_preset_reports_skipped_and_exits_2_after_triaging() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("blob.bin"), b"\x00\x01\x02\x03").unwrap();
+    std::fs::write(dir.path().join("card.txt"), "card=4532015112830366\n").unwrap();
+
+    let out = run_triage_piped(
+        dir.path(),
+        &["--preset", "strict", "triage", "."],
+        "r\n",
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--fail-on-skipped"),
+        "expected skipped reason on stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("redacted=1 remaining=0"),
+        "active finding should still be triaged before exit 2: {stderr}"
+    );
+}
+
+#[test]
+fn triage_fail_on_inline_allow_refuses_allow_action() {
+    let dir = tempdir().unwrap();
+    let rs_file = dir.path().join("sample.rs");
+    let orig = "let card = \"4532015112830366\";\n";
+    std::fs::write(&rs_file, orig).unwrap();
+
+    let out = run_triage_piped(
+        dir.path(),
+        &[
+            "--fail-on-inline-allow",
+            "triage",
+            rs_file.to_str().unwrap(),
+        ],
+        "a\ns\n",
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--fail-on-inline-allow"),
+        "expected refusal explanation, got: {stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&rs_file).unwrap(), orig);
+}
+
+#[test]
+fn triage_skip_then_redact_or_ignore_resolves_earlier_skipped_findings() {
+    let dir = tempdir().unwrap();
+    let f1 = dir.path().join("two.txt");
+    std::fs::write(
+        &f1,
+        "card=4532015112830366\nemail=dave.triage@acme-corp.org\n",
+    )
+    .unwrap();
+
+    let out = run_triage_piped(dir.path(), &["triage", f1.to_str().unwrap()], "s\nr\n", &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("total=2 baselined=0 ignored=0 allowed=0 redacted=2 remaining=0"),
+        "expected both findings resolved, got: {stderr}"
+    );
+
+    let f2 = dir.path().join("emails.txt");
+    std::fs::write(
+        &f2,
+        "a=alice.triage@acme-corp.org\nb=bob.triage@acme-corp.org\n",
+    )
+    .unwrap();
+    let cfg = dir.path().join("veripii.toml");
+    let out2 = run_triage_piped(
+        dir.path(),
+        &[
+            "triage",
+            "--config-out",
+            cfg.to_str().unwrap(),
+            f2.to_str().unwrap(),
+        ],
+        "s\ni\n",
+        &[],
+    );
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        stderr2.contains("total=2 baselined=0 ignored=2 allowed=0 redacted=0 remaining=0"),
+        "expected both findings ignored, got: {stderr2}"
+    );
 }

@@ -134,6 +134,7 @@ pub(crate) fn resolve_source(
             | Commands::Hook { .. }
             | Commands::Mcp { .. }
             | Commands::Redact { .. }
+            | Commands::Triage { .. }
             | Commands::Completions { .. }
             | Commands::Doctor { .. },
         ) => {
