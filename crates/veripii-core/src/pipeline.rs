@@ -1187,11 +1187,7 @@ impl ScanEngine {
                     .and_then(parse_inline_allows)
             });
             if let Some(ref allow) = inline_allow
-                && allow
-                    .0
-                    .iter()
-                    .filter_map(|a| a.rule_id.as_ref())
-                    .any(|rid| !self.known_rule_ids.contains(rid))
+                && allow.has_unknown_rule(&self.known_rule_ids)
             {
                 eprintln!(
                     "WARNING: {}:{} unknown rule in veripii:allow",
@@ -1337,11 +1333,7 @@ impl ScanEngine {
                     .and_then(parse_inline_allows)
             });
             if let Some(ref allow) = inline_allow
-                && allow
-                    .0
-                    .iter()
-                    .filter_map(|a| a.rule_id.as_ref())
-                    .any(|rid| !self.known_rule_ids.contains(rid))
+                && allow.has_unknown_rule(&self.known_rule_ids)
             {
                 eprintln!(
                     "WARNING: {}:{} unknown rule in veripii:allow",
@@ -2087,15 +2079,6 @@ struct InlineAllow {
     reason: Option<String>,
 }
 
-impl InlineAllow {
-    fn matches_rule(&self, id: &str) -> bool {
-        match &self.rule_id {
-            None => true,
-            Some(target) => target == id,
-        }
-    }
-}
-
 fn has_directive_prefix(before: &str) -> bool {
     let trimmed = before.trim_end();
     trimmed.is_empty()
@@ -2108,15 +2091,61 @@ fn has_directive_prefix(before: &str) -> bool {
         || trimmed == "*"
 }
 
-struct InlineAllows(Vec<InlineAllow>);
+struct IndexedAllow {
+    index: usize,
+    allow: InlineAllow,
+}
+
+struct InlineAllows {
+    by_rule: HashMap<String, IndexedAllow>,
+    wildcard: Option<IndexedAllow>,
+}
 
 impl InlineAllows {
+    fn from_directives(directives: Vec<InlineAllow>) -> Option<Self> {
+        if directives.is_empty() {
+            return None;
+        }
+        let mut by_rule: HashMap<String, IndexedAllow> = HashMap::new();
+        let mut wildcard: Option<IndexedAllow> = None;
+        for (index, allow) in directives.into_iter().enumerate() {
+            match allow.rule_id.as_ref() {
+                None => {
+                    if wildcard.is_none() {
+                        wildcard = Some(IndexedAllow { index, allow });
+                    }
+                }
+                Some(rid) => {
+                    by_rule
+                        .entry(rid.clone())
+                        .or_insert(IndexedAllow { index, allow });
+                }
+            }
+        }
+        Some(Self { by_rule, wildcard })
+    }
+
     fn for_rule(&self, id: &str) -> Option<&InlineAllow> {
-        self.0.iter().find(|a| a.matches_rule(id))
+        match (self.by_rule.get(id), self.wildcard.as_ref()) {
+            (Some(r), Some(w)) => {
+                if r.index < w.index {
+                    Some(&r.allow)
+                } else {
+                    Some(&w.allow)
+                }
+            }
+            (Some(r), None) => Some(&r.allow),
+            (None, Some(w)) => Some(&w.allow),
+            (None, None) => None,
+        }
     }
 
     fn matches_rule(&self, id: &str) -> bool {
-        self.for_rule(id).is_some()
+        self.by_rule.contains_key(id) || self.wildcard.is_some()
+    }
+
+    fn has_unknown_rule(&self, known_rule_ids: &HashSet<String>) -> bool {
+        self.by_rule.keys().any(|rid| !known_rule_ids.contains(rid))
     }
 }
 
@@ -2157,7 +2186,7 @@ fn parse_inline_allows(line: &[u8]) -> Option<InlineAllows> {
     if let Some(a) = parse_inline_allow(&text.as_bytes()[from..]) {
         directives.push(a);
     }
-    (!directives.is_empty()).then_some(InlineAllows(directives))
+    InlineAllows::from_directives(directives)
 }
 
 fn parse_inline_allow(line: &[u8]) -> Option<InlineAllow> {
@@ -3991,12 +4020,59 @@ mod tests {
         let start = std::time::Instant::now();
         let parsed = parse_inline_allows(line.as_bytes()).expect("should parse initial directive");
         let elapsed = start.elapsed();
-        assert_eq!(parsed.0.len(), 1);
+        assert_eq!(parsed.by_rule.len(), 1);
+        assert!(parsed.wildcard.is_none());
         assert!(parsed.matches_rule("corp.id"));
         assert!(!parsed.matches_rule("other.rule"));
         assert!(
             elapsed < std::time::Duration::from_secs(1),
             "parse_inline_allows took too long ({elapsed:?}), expected linear time"
+        );
+    }
+
+    #[test]
+    fn inline_allows_for_rule_prefers_earlier_directive_and_scales_linearly() {
+        let mut line = String::new();
+        // Put thousands of distinct rules first, then a rule-before-wildcard pair,
+        // then a wildcard, then a rule-after-wildcard pair, and a duplicate rule.
+        for i in 0..5_000 {
+            line.push_str(&format!("# veripii:allow custom.rule_{i} reason=\"r{i}\" "));
+        }
+        line.push_str("# veripii:allow contact.email reason=\"specific first\" ");
+        line.push_str("# veripii:allow reason=\"wildcard\" ");
+        line.push_str("# veripii:allow contact.phone_e164 reason=\"specific after wildcard\" ");
+        line.push_str("# veripii:allow contact.email reason=\"specific duplicate\" ");
+
+        let parsed = parse_inline_allows(line.as_bytes()).expect("should parse directives");
+        assert_eq!(
+            parsed
+                .for_rule("contact.email")
+                .and_then(|a| a.reason.as_deref()),
+            Some("specific first")
+        );
+        assert_eq!(
+            parsed
+                .for_rule("contact.phone_e164")
+                .and_then(|a| a.reason.as_deref()),
+            Some("wildcard")
+        );
+        assert_eq!(
+            parsed
+                .for_rule("unlisted.rule")
+                .and_then(|a| a.reason.as_deref()),
+            Some("wildcard")
+        );
+
+        let start = std::time::Instant::now();
+        for i in 0..5_000 {
+            let rid = format!("custom.rule_{i}");
+            let found = parsed.for_rule(&rid).expect("custom rule must match");
+            assert_eq!(found.reason.as_deref(), Some(format!("r{i}").as_str()));
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "InlineAllows::for_rule took too long ({elapsed:?}), expected O(1) lookup"
         );
     }
 
