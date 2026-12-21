@@ -10321,6 +10321,10 @@ fn triage_inline_allow_refuses_non_comment_formats_without_corruption() {
         ("events.jsonl", "{\"card\":\"4532015112830366\"}\n"),
         ("users.csv", "name,card\nalice,4532015112830366\n"),
         ("Dockerfile", "FROM scratch\nENV CARD=4532015112830366\n"),
+        ("app.properties", "card=4532015112830366\n"),
+        ("config.ini", "[section]\ncard=4532015112830366\n"),
+        ("settings.cfg", "card=4532015112830366\n"),
+        ("app.conf", "card=4532015112830366\n"),
     ];
 
     for (name, content) in cases {

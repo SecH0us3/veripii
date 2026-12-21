@@ -986,9 +986,10 @@ pub(crate) fn inline_allow_comment(path: &Path, rule_id: &str) -> Option<String>
     }
 
     match ext.as_str() {
-        "py" | "sh" | "bash" | "zsh" | "fish" | "rb" | "yml" | "yaml" | "toml" | "env" | "ini"
-        | "cfg" | "conf" | "pl" | "pm" | "r" | "tf" | "tfvars" | "hcl" | "mk" | "ps1" | "psm1"
-        | "properties" => Some(format!("# veripii:allow {rule_id}")),
+        "py" | "sh" | "bash" | "zsh" | "fish" | "rb" | "yml" | "yaml" | "toml" | "env" | "pl"
+        | "pm" | "r" | "tf" | "tfvars" | "hcl" | "mk" | "ps1" | "psm1" => {
+            Some(format!("# veripii:allow {rule_id}"))
+        }
         "html" | "htm" | "xml" | "svg" | "md" | "markdown" | "xhtml" => {
             Some(format!("<!-- veripii:allow {rule_id} -->"))
         }
@@ -1199,6 +1200,13 @@ mod tests {
             inline_allow_comment(Path::new("README"), "contact.email"),
             None
         );
+        for unsupported in ["app.properties", "config.ini", "settings.cfg", "app.conf"] {
+            assert_eq!(
+                inline_allow_comment(Path::new(unsupported), "contact.email"),
+                None,
+                "{unsupported} must not support inline comments"
+            );
+        }
     }
 
     #[test]

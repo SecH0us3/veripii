@@ -2128,26 +2128,31 @@ pub fn line_allows_rule(line: &str, id: &str) -> bool {
 fn parse_inline_allows(line: &[u8]) -> Option<InlineAllows> {
     let text = line.to_str().ok()?;
     let mut markers = text.match_indices("veripii:allow");
-    let (mut start, _) = markers.next()?;
+    let (mut prev, _) = markers.next()?;
     let mut directives = Vec::new();
     let mut from = 0;
+    let mut in_quotes = false;
     for (next, _) in markers {
-        // Only a new comment prefix starts another directive. A marker
-        // inside a quoted reason is part of the reason.
-        let between = &text[start..next];
-        let prefix = between.trim_end();
-        if !has_directive_prefix(prefix) || between.matches('"').count() % 2 != 0 {
-            continue;
+        // Only a new comment prefix outside a quoted reason starts another
+        // directive. Track quote parity incrementally so skipped markers
+        // do not re-scan the prefix (O(n) total).
+        let chunk = &text[prev..next];
+        if chunk.matches('"').count() % 2 != 0 {
+            in_quotes = !in_quotes;
         }
-        let split = start
+        let prefix = chunk.trim_end();
+        let split = prev
             + prefix
                 .trim_end_matches(['/', '#', '*', '<', '!', '-', ';'])
                 .len();
+        prev = next;
+        if in_quotes || !has_directive_prefix(prefix) {
+            continue;
+        }
         if let Some(a) = parse_inline_allow(&text.as_bytes()[from..split]) {
             directives.push(a);
         }
         from = split;
-        start = next;
     }
     if let Some(a) = parse_inline_allow(&text.as_bytes()[from..]) {
         directives.push(a);
@@ -3975,6 +3980,24 @@ mod tests {
                 String::from_utf8_lossy(prose)
             );
         }
+    }
+
+    #[test]
+    fn parse_inline_allows_is_linear_on_many_markers_after_unclosed_quote() {
+        let mut line = String::from("MRN-12345 # veripii:allow corp.id reason=\"");
+        for _ in 0..25_000 {
+            line.push_str("#veripii:allow ");
+        }
+        let start = std::time::Instant::now();
+        let parsed = parse_inline_allows(line.as_bytes()).expect("should parse initial directive");
+        let elapsed = start.elapsed();
+        assert_eq!(parsed.0.len(), 1);
+        assert!(parsed.matches_rule("corp.id"));
+        assert!(!parsed.matches_rule("other.rule"));
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "parse_inline_allows took too long ({elapsed:?}), expected linear time"
+        );
     }
 
     #[test]
