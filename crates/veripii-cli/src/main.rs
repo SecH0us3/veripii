@@ -291,7 +291,7 @@ fn run(cli: Cli) -> i32 {
 fn run_scan_with_reports(
     cli: Cli,
     reporter_registry: &DefaultReporterRegistry,
-    staged_reports: &mut [StagedReport],
+    staged_reports: &mut Vec<StagedReport>,
     hook_state: Option<&Arc<HookState>>,
 ) -> i32 {
     let resolved_cfg_path = resolve_effective_config_path(cli.global.config.as_deref());
@@ -724,6 +724,11 @@ fn run_scan_with_reports(
             if let Err(msg) = commit_staged_reports(staged_reports) {
                 eprintln!("report error: {msg}");
                 return 2;
+            }
+            // A skipped-file policy failure also returns 2. Keep the completed
+            // reports out of the caller's error cleanup in that case.
+            if fail_on_skipped && summary.skipped > 0 && summary.scan_errors == 0 {
+                staged_reports.clear();
             }
             summary.effective_exit_code(warn_exit_code, fail_on_inline_allow, fail_on_skipped)
         }
