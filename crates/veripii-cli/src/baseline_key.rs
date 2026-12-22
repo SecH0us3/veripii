@@ -96,6 +96,29 @@ pub(crate) fn key_for_writing(path: &Path) -> Result<WriteKey, String> {
     Ok(WriteKey { key, new_secret })
 }
 
+/// Resolves or creates a [`WriteKey`] for `allowlist.value_hashes` in global
+/// config. When `existing_key_id` is `Some`, loads that exact key; otherwise
+/// reads `VERIPII_FINGERPRINT_KEY` or generates a new random secret.
+pub(crate) fn allowlist_write_key(existing_key_id: Option<&str>) -> Result<WriteKey, String> {
+    if let Some(kid) = existing_key_id {
+        return Ok(WriteKey {
+            key: find_key(kid)?,
+            new_secret: None,
+        });
+    }
+    let (secret, new_secret) = match env_secret() {
+        Some(secret) => (secret, None),
+        None => {
+            let secret = generate_baseline_secret();
+            (secret.clone(), Some(secret))
+        }
+    };
+    let key = BaselineKey::from_secret(&secret).map_err(|_| {
+        format!("{BASELINE_KEY_VAR} must be at least {BASELINE_KEY_MIN_LEN} characters")
+    })?;
+    Ok(WriteKey { key, new_secret })
+}
+
 /// Stores a generated secret, readable by its owner only. Returns its path, or
 /// `None` when the key was not generated here.
 pub(crate) fn store_new_key(write_key: &WriteKey) -> Result<Option<PathBuf>, String> {

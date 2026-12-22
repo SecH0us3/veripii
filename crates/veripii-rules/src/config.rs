@@ -58,6 +58,12 @@ pub enum ConfigError {
     InvalidPreset(String),
     #[error("invalid scan.theme '{0}' (expected 'auto', 'dark', or 'light')")]
     InvalidTheme(String),
+    #[error("allowlist.value_hashes requires allowlist.key_id to be set")]
+    MissingAllowlistKeyId,
+    #[error("invalid allowlist.key_id '{0}' (expected 16 lowercase hex characters)")]
+    InvalidAllowlistKeyId(String),
+    #[error("invalid allowlist.value_hashes entry '{0}' (expected 64 lowercase hex characters)")]
+    InvalidAllowlistValueHash(String),
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -117,6 +123,8 @@ pub struct PathIgnoreConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct AllowlistSection {
     pub synthetic_values: Vec<String>,
+    pub key_id: Option<String>,
+    pub value_hashes: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -190,6 +198,23 @@ pub fn validate_config_and_apply(
         && !matches!(raw_theme.as_str(), "auto" | "dark" | "light")
     {
         return Err(ConfigError::InvalidTheme(raw_theme.clone()));
+    }
+
+    let is_lower_hex = |s: &str, expected_len: usize| -> bool {
+        s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    if let Some(ref kid) = cfg.allowlist.key_id
+        && !is_lower_hex(kid, 16)
+    {
+        return Err(ConfigError::InvalidAllowlistKeyId(kid.clone()));
+    }
+    if !cfg.allowlist.value_hashes.is_empty() && cfg.allowlist.key_id.is_none() {
+        return Err(ConfigError::MissingAllowlistKeyId);
+    }
+    for h in &cfg.allowlist.value_hashes {
+        if !is_lower_hex(h, 64) {
+            return Err(ConfigError::InvalidAllowlistValueHash(h.clone()));
+        }
     }
 
     if let Some(thr) = cfg.scan.ai_threshold

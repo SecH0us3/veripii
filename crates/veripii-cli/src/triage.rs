@@ -411,6 +411,14 @@ pub(crate) fn run(
         },
     };
 
+    let allowlist_key = match crate::global_config::load_allowlist_key(&file_cfg.allowlist) {
+        Ok(key) => key,
+        Err(msg) => {
+            eprintln!("config error: {msg}");
+            return 2;
+        }
+    };
+
     let scan_cfg = ScanConfig {
         ai_enabled,
         block_threshold: ai_threshold,
@@ -418,6 +426,8 @@ pub(crate) fn run(
         decode_base64,
         exclude_paths: file_cfg.scan.exclude_paths,
         custom_synthetic_values: file_cfg.allowlist.synthetic_values,
+        custom_synthetic_hashes: file_cfg.allowlist.value_hashes.into_iter().collect(),
+        allowlist_key,
         max_ai_calls: global.max_ai_calls,
         scan_binaries,
         enabled_binary_rules: Some(analyzers.enabled_binary_rules),

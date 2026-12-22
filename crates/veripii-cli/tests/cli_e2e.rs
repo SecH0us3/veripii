@@ -11078,8 +11078,9 @@ fn interactive_screen2_per_item_baseline_allow_redact_and_batch_baseline() {
     assert_eq!(bl_json["entries"].as_array().unwrap().len(), 1);
     std::fs::remove_file(dir.path().join(".veripii-baseline.json")).unwrap();
 
-    // 2. `enter down a y q`: adds second email to global synthetic_values, then `u` removes it.
+    // 2. `enter down a y q`: adds second email's keyed BLAKE3 hash to global allowlist, then `u` removes it.
     let mut c_a = veripii_cmd()
+        .env("XDG_CONFIG_HOME", &xdg_dir)
         .env_remove("VERIPII_NO_GLOBAL_CONFIG")
         .env("VERIPII_GLOBAL_CONFIG", &global_cfg)
         .args([
@@ -11102,19 +11103,32 @@ fn interactive_screen2_per_item_baseline_allow_redact_and_batch_baseline() {
     let out_a = c_a.wait_with_output().unwrap();
     assert_eq!(out_a.status.code(), Some(3));
     let log_a = String::from_utf8_lossy(&out_a.stderr);
-    assert!(
-        log_a.contains("Allow 'alice.two@acme-corp.org' in ALL files (current & future)"),
-        "{log_a}"
-    );
+    assert!(log_a.contains("via zero-leak hash in"), "{log_a}");
+    assert!(!log_a.contains("alice.two@acme-corp.org"), "{log_a}");
     assert!(log_a.contains("remaining=1"), "{log_a}");
     let g_cfg_content = std::fs::read_to_string(&global_cfg).unwrap();
     assert!(
-        g_cfg_content.contains("alice.two@acme-corp.org"),
+        !g_cfg_content.contains("alice.two@acme-corp.org"),
         "{g_cfg_content}"
     );
+    assert!(g_cfg_content.contains("key_id"), "{g_cfg_content}");
+    assert!(g_cfg_content.contains("value_hashes"), "{g_cfg_content}");
 
-    // Next scan with global config sees only bob.one@acme-corp.org; undo via `enter a y u q` restores both.
+    // Rescan with global config suppresses alice.two@acme-corp.org while keeping bob.one@acme-corp.org.
+    let out_rescan_two = veripii_cmd()
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &global_cfg)
+        .args(["--format", "json", "scan", "fs", f.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let json_two: serde_json::Value = serde_json::from_slice(&out_rescan_two.stdout).unwrap();
+    assert_eq!(json_two["summary"]["warns"], 1);
+    assert_eq!(json_two["summary"]["ignored"], 1);
+
+    // Next scan with global config sees only bob.one@acme-corp.org; undo via `enter a y u q` removes hash.
     let mut c_undo = veripii_cmd()
+        .env("XDG_CONFIG_HOME", &xdg_dir)
         .env_remove("VERIPII_NO_GLOBAL_CONFIG")
         .env("VERIPII_GLOBAL_CONFIG", &global_cfg)
         .args([
@@ -11138,7 +11152,7 @@ fn interactive_screen2_per_item_baseline_allow_redact_and_batch_baseline() {
     let out_undo = c_undo.wait_with_output().unwrap();
     let log_undo = String::from_utf8_lossy(&out_undo.stderr);
     assert!(
-        log_undo.contains("removed value from synthetic_values"),
+        log_undo.contains("removed value hash from allowlist"),
         "{log_undo}"
     );
     assert!(log_undo.contains("remaining=1"), "{log_undo}");
@@ -11218,7 +11232,9 @@ fn interactive_fresh_machine_creates_missing_global_config_for_allow_and_exclude
         .join("config.toml");
     assert!(!fresh_allow_cfg.exists());
 
+    let xdg_fresh = dir.path().join("xdg_fresh");
     let mut c_allow = veripii_cmd()
+        .env("XDG_CONFIG_HOME", &xdg_fresh)
         .env_remove("VERIPII_NO_GLOBAL_CONFIG")
         .env("VERIPII_GLOBAL_CONFIG", &fresh_allow_cfg)
         .args(["--interactive", "scan", "fs", scan_dir.to_str().unwrap()])
@@ -11248,12 +11264,15 @@ fn interactive_fresh_machine_creates_missing_global_config_for_allow_and_exclude
     }
     let allow_toml = std::fs::read_to_string(&fresh_allow_cfg).unwrap();
     assert!(
-        allow_toml.contains("fresh.fake@acme-corp.org"),
+        !allow_toml.contains("fresh.fake@acme-corp.org"),
         "{allow_toml}"
     );
+    assert!(allow_toml.contains("key_id"), "{allow_toml}");
+    assert!(allow_toml.contains("value_hashes"), "{allow_toml}");
 
     // Subsequent scan suppresses the allowed value.
     let out_rescan_allow = veripii_cmd()
+        .env("XDG_CONFIG_HOME", &xdg_fresh)
         .env_remove("VERIPII_NO_GLOBAL_CONFIG")
         .env("VERIPII_GLOBAL_CONFIG", &fresh_allow_cfg)
         .args(["--format", "json", "scan", "fs", scan_dir.to_str().unwrap()])

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use console::{Color, Key, Style, Term, measure_text_width};
 use veripii_core::{
     BaselineEntry, BaselineFile, BaselineFingerprintTracker, CategoryRegistry, Finding,
-    ReportError, Reporter, ScanSummary, Verdict,
+    RedactedMatch, ReportError, Reporter, ScanSummary, SensitiveText, Verdict,
 };
 use veripii_reporters::{should_display_finding, should_use_color};
 use zeroize::Zeroizing;
@@ -217,7 +217,7 @@ impl FindingStatus {
 struct DetailFinding {
     finding: Finding,
     status: FindingStatus,
-    allowed_value: Option<String>,
+    allowed_hash: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -231,8 +231,10 @@ enum ConfirmAction {
         column: u32,
     },
     AllowValue {
+        rule_id: String,
+        len: usize,
+        fp_short: String,
         raw_value: Zeroizing<String>,
-        sanitized_display: String,
         cfg_path: PathBuf,
     },
 }
@@ -539,7 +541,7 @@ fn group_findings(findings: &[Finding], filesystem_source: bool) -> Vec<FileGrou
         entry.findings.push(DetailFinding {
             finding: f.clone(),
             status: FindingStatus::Active,
-            allowed_value: None,
+            allowed_hash: None,
         });
     }
     map.into_values().collect()
@@ -1134,11 +1136,13 @@ fn build_footer_confirm_or_status(
                 "CONFIRM: Redact {rule_id} at line {line}:{column} in '{selected_path}'? [y/N]"
             ),
             ConfirmAction::AllowValue {
-                sanitized_display,
+                rule_id,
+                len,
+                fp_short,
                 cfg_path,
                 ..
             } => format!(
-                "CONFIRM: Allow '{sanitized_display}' in ALL files (current & future) via {} synthetic_values? Fake/example values only! [y/N]",
+                "CONFIRM: Allow this {rule_id} value (len={len}, fp={fp_short}) in ALL files via zero-leak hash in {}? [y/N]",
                 sanitize_terminal(&cfg_path.display().to_string())
             ),
         };
@@ -1995,37 +1999,55 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                                 }
                             }
                             ConfirmAction::AllowValue {
+                                rule_id,
+                                fp_short,
                                 raw_value,
-                                sanitized_display,
                                 cfg_path,
-                            } => match global_config::append_synthetic_value(&cfg_path, &raw_value)
-                            {
-                                Ok(_) => {
+                                ..
+                            } => {
+                                let res = (|| -> Result<usize, String> {
+                                    let existing_kid =
+                                        global_config::read_allowlist_key_id(&cfg_path)?;
+                                    let write_key =
+                                        baseline_key::allowlist_write_key(existing_kid.as_deref())?;
+                                    let _ = baseline_key::store_new_key(&write_key)?;
+                                    let key = write_key.key;
+                                    let hash = key.allowlist_value_hash(&raw_value);
+                                    global_config::append_allowlist_hash(
+                                        &cfg_path,
+                                        &key.key_id(),
+                                        &hash,
+                                    )?;
                                     let mut count = 0usize;
                                     for grp in &mut groups {
                                         for df in &mut grp.findings {
                                             if df.status == FindingStatus::Active
                                                 && extract_raw_value_from_file(&df.finding)
                                                     .is_some_and(|v| {
-                                                        v.as_str() == raw_value.as_str()
+                                                        key.allowlist_value_hash(&v) == hash
                                                     })
                                             {
                                                 df.status = FindingStatus::Allowed;
-                                                df.allowed_value = Some(raw_value.to_string());
+                                                df.allowed_hash = Some(hash.clone());
                                                 count += 1;
                                             }
                                         }
                                     }
-                                    status_msg = Some((
-                                        StatusKind::Success,
-                                        format!(
-                                            "added '{sanitized_display}' to synthetic_values in {} ({count} finding(s) marked [ALLOWED])",
-                                            cfg_path.display()
-                                        ),
-                                    ));
+                                    Ok(count)
+                                })();
+                                match res {
+                                    Ok(count) => {
+                                        status_msg = Some((
+                                            StatusKind::Success,
+                                            format!(
+                                                "allowed {rule_id} (fp={fp_short}) via zero-leak hash in {} ({count} finding(s) marked [ALLOWED])",
+                                                cfg_path.display()
+                                            ),
+                                        ));
+                                    }
+                                    Err(msg) => status_msg = Some((StatusKind::Error, msg)),
                                 }
-                                Err(msg) => status_msg = Some((StatusKind::Error, msg)),
-                            },
+                            }
                         }
                     }
                 }
@@ -2190,24 +2212,24 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                         && let Some(fi) =
                             selected_detail_finding_idx(&groups[idx], ctx.categories, detail_cursor)
                         && groups[idx].findings[fi].status == FindingStatus::Allowed
-                        && let Some(val) = groups[idx].findings[fi].allowed_value.clone()
+                        && let Some(hash) = groups[idx].findings[fi].allowed_hash.clone()
                     {
                         if let Some(cfg_path) = global_config::writable_path() {
-                            match global_config::remove_synthetic_value(&cfg_path, &val) {
+                            match global_config::remove_allowlist_hash(&cfg_path, &hash) {
                                 Ok(_) => {
                                     for grp in &mut groups {
                                         for df in &mut grp.findings {
                                             if df.status == FindingStatus::Allowed
-                                                && df.allowed_value.as_deref() == Some(val.as_str())
+                                                && df.allowed_hash.as_deref() == Some(hash.as_str())
                                             {
                                                 df.status = FindingStatus::Active;
-                                                df.allowed_value = None;
+                                                df.allowed_hash = None;
                                             }
                                         }
                                     }
                                     status_msg = Some((
                                         StatusKind::Success,
-                                        "removed value from synthetic_values".to_string(),
+                                        "removed value hash from allowlist".to_string(),
                                     ));
                                 }
                                 Err(msg) => status_msg = Some((StatusKind::Error, msg)),
@@ -2420,10 +2442,13 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                             "selected finding is already resolved".to_string(),
                         ));
                     } else if let Some(raw_value) = extract_raw_value_from_file(&df.finding) {
-                        let sanitized_display = sanitize_terminal(&raw_value);
+                        let fp = &df.finding.redacted.fingerprint;
+                        let fp_short = fp[..fp.len().min(8)].to_string();
                         confirm = Some(ConfirmAction::AllowValue {
+                            rule_id: sanitize_terminal(&df.finding.rule_id),
+                            len: df.finding.redacted.length,
+                            fp_short,
                             raw_value,
-                            sanitized_display,
                             cfg_path,
                         });
                     } else {
@@ -2468,20 +2493,16 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                 if w > 0 {
                     has_remaining_warn = true;
                 }
-                if active == 0 && !g.findings.is_empty() {
-                    if g.findings
-                        .iter()
-                        .all(|df| df.status == FindingStatus::Redacted)
-                    {
-                        redacted += 1;
-                    } else if g
-                        .findings
-                        .iter()
-                        .all(|df| df.status == FindingStatus::Baselined)
-                    {
-                        baselined += 1;
-                    }
-                }
+                baselined += g
+                    .findings
+                    .iter()
+                    .filter(|df| df.status == FindingStatus::Baselined)
+                    .count();
+                redacted += g
+                    .findings
+                    .iter()
+                    .filter(|df| df.status == FindingStatus::Redacted)
+                    .count();
             }
         }
     }
@@ -2520,7 +2541,7 @@ fn redact_single_finding_in_place(group: &mut FileGroup, finding_idx: usize) -> 
         return Err(format!("'{}' is not a regular file", group.path.display()));
     }
 
-    let (line_no, col_no, len, rule_id) = {
+    let (line_no, col_no, len, rule_id, expected_fp) = {
         let f = &group.findings[finding_idx].finding;
         let line_no = f
             .location
@@ -2533,7 +2554,13 @@ fn redact_single_finding_in_place(group: &mut FileGroup, finding_idx: usize) -> 
         if line_no == 0 || col_no == 0 || f.redacted.length == 0 {
             return Err("invalid finding span".to_string());
         }
-        (line_no, col_no, f.redacted.length, f.rule_id.clone())
+        (
+            line_no,
+            col_no,
+            f.redacted.length,
+            f.rule_id.clone(),
+            f.redacted.fingerprint.clone(),
+        )
     };
 
     let raw = Zeroizing::new(
@@ -2558,6 +2585,13 @@ fn redact_single_finding_in_place(group: &mut FileGroup, finding_idx: usize) -> 
         return Err("finding byte range does not align with UTF-8 boundaries".to_string());
     }
 
+    let current_match = &line_slice[start_in_line..end_in_line];
+    let current_fp =
+        RedactedMatch::from_raw(&rule_id, &SensitiveText::new(current_match), false).fingerprint;
+    if current_fp != expected_fp {
+        return Err("file changed since scan; refusing to redact stale span".to_string());
+    }
+
     let replacement = format!("[veripii:{rule_id}]");
     let mut new_text = Zeroizing::new(String::with_capacity(
         text.len() + replacement.len().saturating_sub(len),
@@ -2570,7 +2604,8 @@ fn redact_single_finding_in_place(group: &mut FileGroup, finding_idx: usize) -> 
         .map_err(|e| e.to_string())?;
 
     let delta = replacement.len() as isize - len as isize;
-    let old_end_col = (col_no as usize) + len;
+    let old_start_col = col_no as usize;
+    let old_end_col = old_start_col + len;
     group.findings[finding_idx].status = FindingStatus::Redacted;
     for (idx, df) in group.findings.iter_mut().enumerate() {
         if idx == finding_idx {
@@ -2578,9 +2613,14 @@ fn redact_single_finding_in_place(group: &mut FileGroup, finding_idx: usize) -> 
         }
         if df.finding.location.line == Some(line_no)
             && let Some(c) = df.finding.location.column
-            && (c as usize) >= old_end_col
         {
-            df.finding.location.column = Some((c as isize + delta).max(1) as u32);
+            let other_start = c as usize;
+            let other_end = other_start + df.finding.redacted.length;
+            if other_start < old_end_col && other_end > old_start_col {
+                df.status = FindingStatus::Redacted;
+            } else if other_start >= old_end_col {
+                df.finding.location.column = Some((c as isize + delta).max(1) as u32);
+            }
         }
     }
     Ok(())
@@ -2854,7 +2894,7 @@ mod tests {
                             "synthetic-test-value",
                         ),
                         status: FindingStatus::Active,
-                        allowed_value: None,
+                        allowed_hash: None,
                     })
                     .collect();
                 FileGroup {
@@ -2973,7 +3013,7 @@ mod tests {
                     &format!("val_\x1b[31m_{i}"),
                 ),
                 status: FindingStatus::Active,
-                allowed_value: None,
+                allowed_hash: None,
             })
             .collect();
         let group2 = FileGroup {
@@ -3123,12 +3163,12 @@ mod tests {
                 DetailFinding {
                     finding: f1,
                     status: FindingStatus::Active,
-                    allowed_value: None,
+                    allowed_hash: None,
                 },
                 DetailFinding {
                     finding: f2,
                     status: FindingStatus::Active,
-                    allowed_value: None,
+                    allowed_hash: None,
                 },
             ],
             status: FileStatus::Active,
@@ -3155,5 +3195,94 @@ mod tests {
             std::fs::read_to_string(&file).unwrap(),
             "a=[veripii:contact.email] b=[veripii:contact.email]\n"
         );
+    }
+
+    #[test]
+    fn single_redact_marks_overlapping_findings_and_rejects_stale_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("overlap.txt");
+        std::fs::write(&file, "MRN-12345 end\n").unwrap();
+
+        let mut f1 = make_test_finding(
+            file.to_str().unwrap(),
+            "custom.mrn",
+            Verdict::Block,
+            Some(1),
+            "MRN-12345",
+        );
+        f1.location.column = Some(1);
+        f1.redacted =
+            RedactedMatch::from_raw("custom.mrn", &SensitiveText::new("MRN-12345"), false);
+
+        let mut f2 = make_test_finding(
+            file.to_str().unwrap(),
+            "custom.suffix",
+            Verdict::Warn,
+            Some(1),
+            "12345 end",
+        );
+        f2.location.column = Some(5);
+        f2.redacted =
+            RedactedMatch::from_raw("custom.suffix", &SensitiveText::new("12345 end"), false);
+
+        let mut group = FileGroup {
+            filesystem_source: true,
+            path: file.clone(),
+            display_path: file.display().to_string(),
+            container: None,
+            commit_oid: None,
+            findings: vec![
+                DetailFinding {
+                    finding: f1,
+                    status: FindingStatus::Active,
+                    allowed_hash: None,
+                },
+                DetailFinding {
+                    finding: f2,
+                    status: FindingStatus::Active,
+                    allowed_hash: None,
+                },
+            ],
+            status: FileStatus::Active,
+        };
+
+        redact_single_finding_in_place(&mut group, 0).unwrap();
+        assert_eq!(group.findings[0].status, FindingStatus::Redacted);
+        assert_eq!(group.findings[1].status, FindingStatus::Redacted);
+        assert_eq!(group.active_counts(), (0, 0, 0));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "[veripii:custom.mrn] end\n"
+        );
+
+        // Stale file modification is rejected before writing.
+        let file2 = dir.path().join("stale.txt");
+        std::fs::write(&file2, "email=bob@x.io\n").unwrap();
+        let mut f_stale = make_test_finding(
+            file2.to_str().unwrap(),
+            "contact.email",
+            Verdict::Warn,
+            Some(1),
+            "bob@x.io",
+        );
+        f_stale.location.column = Some(7);
+        f_stale.redacted =
+            RedactedMatch::from_raw("contact.email", &SensitiveText::new("bob@x.io"), false);
+        let mut group_stale = FileGroup {
+            filesystem_source: true,
+            path: file2.clone(),
+            display_path: file2.display().to_string(),
+            container: None,
+            commit_oid: None,
+            findings: vec![DetailFinding {
+                finding: f_stale,
+                status: FindingStatus::Active,
+                allowed_hash: None,
+            }],
+            status: FileStatus::Active,
+        };
+        std::fs::write(&file2, "email=cat@x.io\n").unwrap();
+        let err = redact_single_finding_in_place(&mut group_stale, 0).unwrap_err();
+        assert!(err.contains("file changed since scan"), "{err}");
     }
 }

@@ -154,6 +154,27 @@ pub(crate) fn merge_configs(
         push_unique(&mut synthetic_values, val);
     }
 
+    let mut value_hashes = Vec::with_capacity(
+        global.allowlist.value_hashes.len() + project.allowlist.value_hashes.len(),
+    );
+    for h in global
+        .allowlist
+        .value_hashes
+        .into_iter()
+        .chain(project.allowlist.value_hashes)
+    {
+        push_unique(&mut value_hashes, h);
+    }
+
+    let key_id = match (global.allowlist.key_id, project.allowlist.key_id) {
+        (Some(g_id), Some(p_id)) if g_id != p_id && !value_hashes.is_empty() => {
+            return Err(format!(
+                "conflicting allowlist.key_id between global ('{g_id}') and project ('{p_id}') configs"
+            ));
+        }
+        (g_opt, p_opt) => p_opt.or(g_opt),
+    };
+
     let mut categories = global.categories;
     for (k, v) in project.categories {
         categories.insert(k, v);
@@ -201,7 +222,11 @@ pub(crate) fn merge_configs(
             interactive: project.scan.interactive.or(global.scan.interactive),
             theme: project.scan.theme.or(global.scan.theme),
         },
-        allowlist: veripii_rules::config::AllowlistSection { synthetic_values },
+        allowlist: veripii_rules::config::AllowlistSection {
+            synthetic_values,
+            key_id,
+            value_hashes,
+        },
         categories,
         rules,
     })
@@ -410,9 +435,41 @@ pub(crate) fn remove_exclude_path(path: &Path, pattern: &str) -> Result<bool, St
     Ok(true)
 }
 
-/// Appends `value` to `allowlist.synthetic_values` in `path` (creating the
-/// file if missing). Returns `Ok(true)` if added, `Ok(false)` if already present.
-pub(crate) fn append_synthetic_value(path: &Path, value: &str) -> Result<bool, String> {
+/// Loads the [`veripii_core::BaselineKey`] required by `allowlist.value_hashes`
+/// (fail-closed if hashes are present without a key ID or matching secret).
+pub(crate) fn load_allowlist_key(
+    allowlist: &veripii_rules::config::AllowlistSection,
+) -> Result<Option<veripii_core::BaselineKey>, String> {
+    if allowlist.value_hashes.is_empty() {
+        return Ok(None);
+    }
+    let kid = allowlist
+        .key_id
+        .as_deref()
+        .ok_or_else(|| "allowlist.value_hashes requires allowlist.key_id to be set".to_string())?;
+    crate::baseline_key::find_key(kid).map(Some)
+}
+
+/// Reads `allowlist.key_id` from `path` if the file exists and defines it.
+pub(crate) fn read_allowlist_key_id(path: &Path) -> Result<Option<String>, String> {
+    let existing_perms = ensure_safe_config_target(path)?;
+    if existing_perms.is_none() {
+        return Ok(None);
+    }
+    let existing_str = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
+    if existing_str.trim().is_empty() {
+        return Ok(None);
+    }
+    let cfg = VeripiiConfig::from_toml_str(&existing_str)
+        .map_err(|e| format!("invalid TOML in '{}': {e}", path.display()))?;
+    Ok(cfg.allowlist.key_id)
+}
+
+/// Appends `hash` (and sets `key_id` if unset) to `allowlist` in `path`
+/// (creating the file if missing). Returns `Ok(true)` if added, `Ok(false)`
+/// if already present.
+pub(crate) fn append_allowlist_hash(path: &Path, key_id: &str, hash: &str) -> Result<bool, String> {
     let existing_perms = ensure_safe_config_target(path)?;
     let existing_str = match existing_perms {
         Some(_) => std::fs::read_to_string(path)
@@ -434,28 +491,45 @@ pub(crate) fn append_synthetic_value(path: &Path, value: &str) -> Result<bool, S
         .as_table_mut()
         .ok_or_else(|| format!("'allowlist' in '{}' must be a TOML table", path.display()))?;
 
-    let values_entry = allow_table
-        .entry("synthetic_values")
+    match allow_table.get("key_id") {
+        Some(existing) => {
+            if existing.as_str() != Some(key_id) {
+                return Err(format!(
+                    "conflicting 'allowlist.key_id' in '{}'",
+                    path.display()
+                ));
+            }
+        }
+        None => {
+            allow_table.insert(
+                "key_id".to_string(),
+                toml::Value::String(key_id.to_string()),
+            );
+        }
+    }
+
+    let hashes_entry = allow_table
+        .entry("value_hashes")
         .or_insert_with(|| toml::Value::Array(Vec::new()));
-    let values_arr = values_entry.as_array_mut().ok_or_else(|| {
+    let hashes_arr = hashes_entry.as_array_mut().ok_or_else(|| {
         format!(
-            "'allowlist.synthetic_values' in '{}' must be an array",
+            "'allowlist.value_hashes' in '{}' must be an array",
             path.display()
         )
     })?;
 
-    if values_arr.iter().any(|v| v.as_str() == Some(value)) {
+    if hashes_arr.iter().any(|v| v.as_str() == Some(hash)) {
         return Ok(false);
     }
-    values_arr.push(toml::Value::String(value.to_string()));
+    hashes_arr.push(toml::Value::String(hash.to_string()));
 
     write_validated_config_table(path, &root, existing_perms)?;
     Ok(true)
 }
 
-/// Removes `value` from `allowlist.synthetic_values` in `path`.
+/// Removes `hash` from `allowlist.value_hashes` in `path`.
 /// Returns `Ok(true)` if removed, `Ok(false)` if not found.
-pub(crate) fn remove_synthetic_value(path: &Path, value: &str) -> Result<bool, String> {
+pub(crate) fn remove_allowlist_hash(path: &Path, hash: &str) -> Result<bool, String> {
     let existing_perms = ensure_safe_config_target(path)?;
     if existing_perms.is_none() {
         return Ok(false);
@@ -470,16 +544,16 @@ pub(crate) fn remove_synthetic_value(path: &Path, value: &str) -> Result<bool, S
     let Some(allow_table) = root.get_mut("allowlist").and_then(|v| v.as_table_mut()) else {
         return Ok(false);
     };
-    let Some(values_arr) = allow_table
-        .get_mut("synthetic_values")
+    let Some(hashes_arr) = allow_table
+        .get_mut("value_hashes")
         .and_then(|v| v.as_array_mut())
     else {
         return Ok(false);
     };
 
-    let before = values_arr.len();
-    values_arr.retain(|v| v.as_str() != Some(value));
-    if values_arr.len() == before {
+    let before = hashes_arr.len();
+    hashes_arr.retain(|v| v.as_str() != Some(hash));
+    if hashes_arr.len() == before {
         return Ok(false);
     }
 
@@ -607,19 +681,22 @@ pattern = "abc"
     }
 
     #[test]
-    fn append_and_remove_synthetic_value_roundtrip() {
+    fn append_and_remove_allowlist_hash_roundtrip() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg_path = tmp.path().join("veripii").join("config.toml");
+        let kid = "0123456789abcdef";
+        let hash = "a".repeat(64);
 
-        assert!(append_synthetic_value(&cfg_path, "fake@example.com").unwrap());
-        assert!(!append_synthetic_value(&cfg_path, "fake@example.com").unwrap());
+        assert!(append_allowlist_hash(&cfg_path, kid, &hash).unwrap());
+        assert!(!append_allowlist_hash(&cfg_path, kid, &hash).unwrap());
 
         let loaded = VeripiiConfig::from_file(&cfg_path).unwrap();
-        assert_eq!(loaded.allowlist.synthetic_values, vec!["fake@example.com"]);
+        assert_eq!(loaded.allowlist.key_id.as_deref(), Some(kid));
+        assert_eq!(loaded.allowlist.value_hashes, vec![hash.clone()]);
 
-        assert!(remove_synthetic_value(&cfg_path, "fake@example.com").unwrap());
-        assert!(!remove_synthetic_value(&cfg_path, "fake@example.com").unwrap());
+        assert!(remove_allowlist_hash(&cfg_path, &hash).unwrap());
+        assert!(!remove_allowlist_hash(&cfg_path, &hash).unwrap());
         let loaded2 = VeripiiConfig::from_file(&cfg_path).unwrap();
-        assert!(loaded2.allowlist.synthetic_values.is_empty());
+        assert!(loaded2.allowlist.value_hashes.is_empty());
     }
 }

@@ -10,7 +10,7 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
 use regex::bytes::{Regex, RegexSet};
 
-use crate::baseline::{Baseline, BaselineFingerprintTracker};
+use crate::baseline::{Baseline, BaselineFingerprintTracker, BaselineKey};
 use crate::category::CategoryId;
 use crate::model::{
     BaseVerdict, Finding, Location, OmittedFindings, Rule, ScanSummary, ScanUnit,
@@ -41,6 +41,8 @@ pub struct ScanConfig {
     pub decode_base64: bool,
     pub exclude_paths: Vec<String>,
     pub custom_synthetic_values: Vec<String>,
+    pub custom_synthetic_hashes: HashSet<String>,
+    pub allowlist_key: Option<BaselineKey>,
     pub block_threshold: f32,
     pub suppress_threshold: f32,
     pub max_ai_calls: usize,
@@ -70,6 +72,8 @@ impl Default for ScanConfig {
             decode_base64: false,
             exclude_paths: Vec::new(),
             custom_synthetic_values: Vec::new(),
+            custom_synthetic_hashes: HashSet::new(),
+            allowlist_key: None,
             block_threshold: 0.85,
             suppress_threshold: 0.10,
             max_ai_calls: 500,
@@ -473,7 +477,11 @@ impl ScanEngine {
         let mut file_caps = FileCaps::new(config.max_findings_per_file);
         let exclude_set = build_exclude_globset(&config.exclude_paths)?;
         let compiled_path_ignores = build_compiled_path_ignores(&config.path_ignores)?;
-        let allowlist = PreparedAllowlist::new(&config.custom_synthetic_values);
+        let allowlist = PreparedAllowlist::new(
+            &config.custom_synthetic_values,
+            &config.custom_synthetic_hashes,
+            config.allowlist_key.as_ref(),
+        );
         let mut baseline = config
             .baseline
             .as_deref()
@@ -3469,28 +3477,41 @@ impl ScanEngine {
 struct PreparedAllowlist {
     raw: HashSet<String>,
     normalized: HashSet<String>,
+    hashes: HashSet<String>,
+    key: Option<BaselineKey>,
 }
 
 impl PreparedAllowlist {
-    fn new(values: &[String]) -> Self {
+    fn new(values: &[String], hashes: &HashSet<String>, key: Option<&BaselineKey>) -> Self {
         let mut raw = HashSet::with_capacity(values.len());
         let mut normalized = HashSet::with_capacity(values.len());
         for item in values {
             raw.insert(item.clone());
             normalized.insert(normalize_allowlist_token(item));
         }
-        Self { raw, normalized }
+        Self {
+            raw,
+            normalized,
+            hashes: hashes.clone(),
+            key: key.cloned(),
+        }
     }
 
     fn contains(&self, candidate: &str) -> bool {
-        if self.raw.is_empty() {
-            return false;
-        }
-        if self.raw.contains(candidate) {
+        if !self.raw.is_empty()
+            && (self.raw.contains(candidate)
+                || self
+                    .normalized
+                    .contains(&normalize_allowlist_token(candidate)))
+        {
             return true;
         }
-        self.normalized
-            .contains(&normalize_allowlist_token(candidate))
+        if !self.hashes.is_empty()
+            && let Some(ref key) = self.key
+        {
+            return self.hashes.contains(&key.allowlist_value_hash(candidate));
+        }
+        false
     }
 }
 
