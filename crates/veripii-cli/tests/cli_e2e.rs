@@ -10562,6 +10562,9 @@ fn interactive_scripted_navigation_toggle_exclude_and_undo() {
     std::fs::write(&f2, "contact=alice.explorer@acme-corp.org\n").unwrap();
     let global_cfg = dir.path().join("global").join("config.toml");
 
+    std::fs::create_dir_all(global_cfg.parent().unwrap()).unwrap();
+    std::fs::write(&global_cfg, "[scan]\n").unwrap();
+
     // Enter first file (a_card.txt), verify Zero-Leak by default, toggle `v` to reveal,
     // go back, move down, exclude `b_email.txt` with `-`, then quit.
     let mut child = veripii_cmd()
@@ -10590,7 +10593,11 @@ fn interactive_scripted_navigation_toggle_exclude_and_undo() {
         ),
         "{stderr}"
     );
-    assert!(global_cfg.exists(), "global config should be created");
+    assert!(
+        std::fs::read_to_string(&global_cfg)
+            .unwrap()
+            .contains("b_email.txt")
+    );
 
     // Subsequent scan with global config excludes b_email.txt, leaving only a_card.txt (1 finding).
     let out_after = veripii_cmd()
@@ -10813,6 +10820,38 @@ fn interactive_redact_and_baseline() {
         String::from_utf8_lossy(&out_rescan.stdout),
         String::from_utf8_lossy(&out_rescan.stderr)
     );
+    // Extend the explicit baseline with a second file. Neither the status
+    // message nor the final summary should suggest configuring it again.
+    std::fs::copy(&f_base, dir.path().join("second.txt")).unwrap();
+    let mut child = veripii_cmd()
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .args([
+            "--interactive",
+            "--baseline",
+            ".veripii-baseline.json",
+            "scan",
+            "fs",
+            "second.txt",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"enter b q\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{log}");
+    assert!(
+        log.contains("baselined=1") && !log.contains("Use --baseline"),
+        "{log}"
+    );
 }
 
 #[test]
@@ -10887,6 +10926,7 @@ fn interactive_staged_protects_index_and_worktree_and_ignores_global_exclusions(
     }
     let cfg = repo.join("user.toml");
     std::fs::write(&cfg, "[scan]\nexclude_paths = [\"**\"]\n").unwrap();
+    let original_config = std::fs::read(&cfg).unwrap();
     let mut child = veripii_cmd()
         .current_dir(repo)
         .env_remove("VERIPII_NO_GLOBAL_CONFIG")
@@ -10901,18 +10941,21 @@ fn interactive_staged_protects_index_and_worktree_and_ignores_global_exclusions(
         .stdin
         .take()
         .unwrap()
-        .write_all(b"d y enter r y q\n")
+        .write_all(b"- d y enter r y q\n")
         .unwrap();
     let out = child.wait_with_output().unwrap();
     let log = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{log}");
     assert!(
-        log.contains("cannot delete")
+        log.contains("cannot exclude")
+            && log.contains("excluded=0")
+            && log.contains("cannot delete")
             && log.contains("cannot redact")
             && log.contains("staged files")
             && log.contains("remaining=1"),
         "{log}"
     );
+    assert_eq!(std::fs::read(&cfg).unwrap(), original_config);
     assert_eq!(std::fs::read(&file).unwrap(), staged);
     assert_eq!(
         git_cmd(repo)

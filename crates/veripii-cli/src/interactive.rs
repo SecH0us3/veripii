@@ -766,9 +766,9 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
     };
 
     let baseline_path = sanitize_terminal(&ctx.baseline_target.display().to_string());
-    let baseline_hint = format!(
+    let baseline_hint = (!ctx.baseline_configured).then(|| format!(
         r#"Use --baseline {baseline_path} or set baseline = {baseline_path:?} under [scan] in veripii.toml"#
-    );
+    ));
     let mut wrote_baseline = false;
     let mut groups = group_findings(&ctx.findings, ctx.filesystem_source);
     let mut sort = SortMode::Severity;
@@ -971,10 +971,10 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
             }
             InputEvent::Exclude => {
                 if let Some(&idx) = visible.get(cursor) {
-                    if let Some(cfg_path) = global_config::global_config_path() {
+                    if let Some(cfg_path) = global_config::applied_path() {
                         let g = &mut groups[idx];
                         let pattern = build_exclude_pattern(&g.path, g.container.as_deref());
-                        match global_config::append_exclude_path(&cfg_path, &pattern) {
+                        match global_config::append_exclude_path(cfg_path, &pattern) {
                             Ok(_) => {
                                 g.status = FileStatus::Excluded {
                                     pattern: pattern.clone(),
@@ -984,7 +984,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                             Err(msg) => status_msg = Some(msg),
                         }
                     } else {
-                        status_msg = Some("cannot resolve global config path".to_string());
+                        status_msg = Some("cannot exclude: global configuration is disabled or was not loaded for this scan".to_string());
                     }
                 }
             }
@@ -992,8 +992,8 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                 if let Some(&idx) = visible.get(cursor) {
                     let g = &mut groups[idx];
                     if let FileStatus::Excluded { ref pattern } = g.status {
-                        if let Some(cfg_path) = global_config::global_config_path() {
-                            match global_config::remove_exclude_path(&cfg_path, pattern) {
+                        if let Some(cfg_path) = global_config::applied_path() {
+                            match global_config::remove_exclude_path(cfg_path, pattern) {
                                 Ok(_) => {
                                     g.status = FileStatus::Active;
                                     status_msg = Some("removed exclusion".to_string());
@@ -1051,9 +1051,13 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                     {
                         Ok(added) => {
                             wrote_baseline = true;
-                            status_msg = Some(format!(
-                                "baselined {added} entries to {baseline_path}. {baseline_hint}"
-                            ));
+                            let mut message =
+                                format!("baselined {added} entries to {baseline_path}.");
+                            if let Some(hint) = &baseline_hint {
+                                message.push(' ');
+                                message.push_str(hint);
+                            }
+                            status_msg = Some(message);
                         }
                         Err(msg) => status_msg = Some(msg),
                     }
@@ -1098,7 +1102,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
         "Interactive session: excluded={excluded} deleted={deleted} redacted={redacted} baselined={baselined} remaining={remaining}"
     );
 
-    if wrote_baseline && !ctx.baseline_configured {
+    if wrote_baseline && let Some(baseline_hint) = baseline_hint {
         eprintln!("{baseline_hint}");
     }
 

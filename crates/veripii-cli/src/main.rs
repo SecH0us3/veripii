@@ -663,9 +663,8 @@ fn run_scan_with_reports(
                     global_opts: &cli.global,
                     config_path: cli.global.config.as_deref(),
                     baseline_target,
-                    baseline_configured: file_cfg.scan.baseline.is_some()
-                        && !cli.global.no_baseline
-                        && cli.global.baseline.is_none(),
+                    baseline_configured: cli.global.baseline.is_some()
+                        || (file_cfg.scan.baseline.is_some() && !cli.global.no_baseline),
                     filesystem_source: source.name() == "fs",
                     scanner_overrides,
                     warn_exit_code,
