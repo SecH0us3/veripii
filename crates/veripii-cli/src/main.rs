@@ -311,6 +311,7 @@ fn run_scan_with_reports(
         }
     };
     let effective_interactive = file_cfg.scan.interactive.unwrap_or(true);
+    let effective_theme = file_cfg.scan.theme.clone();
 
     let parsed_cfg_preset = file_cfg
         .scan
@@ -667,6 +668,7 @@ fn run_scan_with_reports(
                         || (file_cfg.scan.baseline.is_some() && !cli.global.no_baseline),
                     filesystem_source: source.name() == "fs",
                     scanner_overrides,
+                    theme: effective_theme.as_deref(),
                     warn_exit_code,
                     fail_on_inline_allow,
                     fail_on_skipped,

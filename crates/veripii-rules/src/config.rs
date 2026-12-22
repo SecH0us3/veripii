@@ -56,6 +56,8 @@ pub enum ConfigError {
     InvalidAiModel(String),
     #[error("invalid scan.preset '{0}' (expected 'pci-dss', 'gdpr', 'hipaa', or 'strict')")]
     InvalidPreset(String),
+    #[error("invalid scan.theme '{0}' (expected 'auto', 'dark', or 'light')")]
+    InvalidTheme(String),
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -98,6 +100,8 @@ pub struct ScanSection {
     pub baseline: Option<String>,
     /// Enable or disable interactive post-scan explorer on TTY (default: true).
     pub interactive: Option<bool>,
+    /// Color theme for the interactive post-scan explorer ("auto", "dark", or "light").
+    pub theme: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
@@ -180,6 +184,12 @@ pub fn validate_config_and_apply(
         && crate::ScanPreset::parse(raw_preset).is_none()
     {
         return Err(ConfigError::InvalidPreset(raw_preset.clone()));
+    }
+
+    if let Some(ref raw_theme) = cfg.scan.theme
+        && !matches!(raw_theme.as_str(), "auto" | "dark" | "light")
+    {
+        return Err(ConfigError::InvalidTheme(raw_theme.clone()));
     }
 
     if let Some(thr) = cfg.scan.ai_threshold
@@ -548,6 +558,25 @@ checksum = "luhn"
         assert!(matches!(
             apply_config(&cfg_bad, &mut cats, &mut rules),
             Err(ConfigError::InvalidPreset(_))
+        ));
+    }
+
+    #[test]
+    fn scan_theme_validates_and_rejects_unknown() {
+        for theme in ["auto", "dark", "light"] {
+            let raw = format!("[scan]\ntheme = \"{theme}\"\n");
+            let cfg = VeripiiConfig::from_toml_str(&raw).unwrap();
+            assert_eq!(cfg.scan.theme.as_deref(), Some(theme));
+            let (mut cats, mut rules) = load_default_rules_and_categories();
+            apply_config(&cfg, &mut cats, &mut rules).unwrap();
+        }
+
+        let bad = "[scan]\ntheme = \"neon\"\n";
+        let cfg_bad = VeripiiConfig::from_toml_str(bad).unwrap();
+        let (mut cats, mut rules) = load_default_rules_and_categories();
+        assert!(matches!(
+            apply_config(&cfg_bad, &mut cats, &mut rules),
+            Err(ConfigError::InvalidTheme(ref v)) if v == "neon"
         ));
     }
 }

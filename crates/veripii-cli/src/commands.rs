@@ -220,6 +220,7 @@ pub(crate) fn render_init_config(cwd: &Path, preset: Option<veripii_rules::ScanP
 # ocr = true
 # scan_filenames = true
 # name_email_line = \"warn\" # \"block\", \"warn\", or \"off\"
+# theme = \"auto\" # \"auto\", \"dark\", or \"light\"
 
 # [allowlist]
 # synthetic_values = [\"example@example.com\"]

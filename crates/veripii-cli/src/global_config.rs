@@ -188,6 +188,7 @@ pub(crate) fn merge_configs(
                 .or(global.scan.max_findings_per_file),
             baseline: project.scan.baseline.or(global.scan.baseline),
             interactive: project.scan.interactive.or(global.scan.interactive),
+            theme: project.scan.theme.or(global.scan.theme),
         },
         allowlist: veripii_rules::config::AllowlistSection { synthetic_values },
         categories,
@@ -502,5 +503,18 @@ pattern = "abc"
         assert!(!remove_exclude_path(&cfg_path, "/tmp/secret.txt").unwrap());
         let loaded2 = VeripiiConfig::from_file(&cfg_path).unwrap();
         assert!(loaded2.scan.exclude_paths.is_empty());
+    }
+
+    #[test]
+    fn merge_configs_overrides_scan_theme() {
+        let global = VeripiiConfig::from_toml_str("[scan]\ntheme = \"dark\"\n").unwrap();
+        let project = VeripiiConfig::from_toml_str("[scan]\ntheme = \"light\"\n").unwrap();
+        let merged = merge_configs(global, project).unwrap();
+        assert_eq!(merged.scan.theme.as_deref(), Some("light"));
+
+        let global2 = VeripiiConfig::from_toml_str("[scan]\ntheme = \"light\"\n").unwrap();
+        let project2 = VeripiiConfig::from_toml_str("[scan]\n").unwrap();
+        let merged2 = merge_configs(global2, project2).unwrap();
+        assert_eq!(merged2.scan.theme.as_deref(), Some("light"));
     }
 }

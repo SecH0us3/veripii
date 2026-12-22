@@ -10966,3 +10966,74 @@ fn interactive_staged_protects_index_and_worktree_and_ignores_global_exclusions(
         staged
     );
 }
+
+#[test]
+fn interactive_color_never_theme_toggle_and_invalid_theme_config() {
+    let dir = tempdir().unwrap();
+    let f = dir.path().join("leak.txt");
+    std::fs::write(&f, "card=4532015112830366\n").unwrap();
+
+    // --interactive --color never produces zero ANSI escape sequences in explorer output.
+    let mut child_never = veripii_cmd()
+        .args([
+            "--interactive",
+            "--color",
+            "never",
+            "scan",
+            "fs",
+            f.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child_never
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"enter back q\n")
+        .unwrap();
+    let out_never = child_never.wait_with_output().unwrap();
+    assert_eq!(out_never.status.code(), Some(1));
+    let stderr_never = String::from_utf8_lossy(&out_never.stderr);
+    assert!(!stderr_never.contains("\x1b["), "{stderr_never}");
+
+    // VERIPII_THEME=light + `t` toggles theme from light to dark.
+    let mut child_theme = veripii_cmd()
+        .env("VERIPII_THEME", "light")
+        .args(["--interactive", "scan", "fs", f.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child_theme
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"t q\n")
+        .unwrap();
+    let out_theme = child_theme.wait_with_output().unwrap();
+    assert_eq!(out_theme.status.code(), Some(1));
+    let stderr_theme = String::from_utf8_lossy(&out_theme.stderr);
+    assert!(stderr_theme.contains("theme: light"), "{stderr_theme}");
+    assert!(stderr_theme.contains("theme: dark"), "{stderr_theme}");
+
+    // Invalid scan.theme = "neon" fails with exit 2.
+    let bad_cfg = dir.path().join("bad_theme.toml");
+    std::fs::write(&bad_cfg, "[scan]\ntheme = \"neon\"\n").unwrap();
+    let out_bad = veripii_cmd()
+        .args([
+            "--config",
+            bad_cfg.to_str().unwrap(),
+            "scan",
+            "fs",
+            f.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_bad.status.code(), Some(2));
+    let stderr_bad = String::from_utf8_lossy(&out_bad.stderr);
+    assert!(stderr_bad.contains("invalid scan.theme"), "{stderr_bad}");
+}

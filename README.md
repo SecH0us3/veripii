@@ -803,6 +803,7 @@ fail_on_inline_allow = false
 fail_on_skipped = false
 exclude_paths = ["tests/fixtures/**", "docs/*.md"]
 # baseline = ".veripii-baseline.json"
+# theme = "auto"            # "auto", "dark", or "light" (interactive explorer)
 
 [allowlist]
 synthetic_values = ["4111-1111-1111-1111"]
@@ -927,7 +928,9 @@ Select the primary output format written to `stdout` via `--format <FORMAT>` (li
 
 After a local human-format scan of files, Git history or an image, the explorer opens when active findings remain and stdin, stdout and stderr are terminals. CI, stdin scans, hooks, baseline generation and machine-readable output skip automatic review. Use `--no-interactive` for a single run or set `interactive = false` under `[scan]`. Use `--interactive` to force review on eligible scans, including scripted input such as `printf 'enter back q\n' | veripii --interactive scan fs .`.
 
-Use the arrow keys to select a file, `/` to filter, `s` to sort and Enter to inspect findings by category. Values are hidden by default. Pressing `v` can expose sensitive data on stderr. Press Esc to go back or `q` to quit. Use `-` to add an exclusion to the global configuration loaded for this scan and `u` to undo it. If the file is missing or disabled, `-` leaves the finding active and writes nothing. Press `d` to delete a file, or use `r` to redact and `b` to baseline from the details screen. Deletion and in-place redaction are available only for local files. Git scans, including staged changes, leave the working tree and index untouched. The default baseline file is `.veripii-baseline.json`. To reuse it, pass `--baseline .veripii-baseline.json` or set `baseline = ".veripii-baseline.json"` under `[scan]` in `veripii.toml`. Applied changes persist after quitting. The exit code reflects remaining findings and scan errors.
+Use the arrow keys (`PgUp`/`PgDn`/`Home`/`End`) to select a file, `/` to filter, `s` to sort, `t` to toggle the Dark/Light color theme, and Enter (or `→`) to inspect findings by category. Values are hidden by default. Pressing `v` can expose sensitive data on stderr. Press Esc to go back or `q` to quit. Use `-` to add an exclusion to the global configuration loaded for this scan and `u` to undo it. If the file is missing or disabled, `-` leaves the finding active and writes nothing. Press `d` to delete a file, or use `r` to redact and `b` to baseline from the details screen. Deletion and in-place redaction are available only for local files. Git scans, including staged changes, leave the working tree and index untouched. The default baseline file is `.veripii-baseline.json`. To reuse it, pass `--baseline .veripii-baseline.json` or set `baseline = ".veripii-baseline.json"` under `[scan]` in `veripii.toml`. Applied changes persist after quitting. The exit code reflects remaining findings and scan errors.
+
+The interactive theme defaults to `auto` (detecting light backgrounds via `COLORFGBG`, otherwise dark) and can be configured with `scan.theme = "auto" | "dark" | "light"` or `VERIPII_THEME=light|dark|auto` (or toggled live with `t`). `--color never` and `NO_COLOR=1` disable all ANSI styling.
 
 ### Global configuration
 

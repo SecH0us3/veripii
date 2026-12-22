@@ -7,12 +7,12 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use console::{Key, Term};
+use console::{Color, Key, Style, Term, measure_text_width};
 use veripii_core::{
     BaselineEntry, BaselineFile, BaselineFingerprintTracker, CategoryRegistry, Finding,
     ReportError, Reporter, ScanSummary, Verdict,
 };
-use veripii_reporters::should_display_finding;
+use veripii_reporters::{should_display_finding, should_use_color};
 use zeroize::Zeroizing;
 
 use crate::baseline_key;
@@ -246,6 +246,7 @@ pub(crate) struct InteractiveContext<'a> {
     pub(crate) baseline_configured: bool,
     pub(crate) filesystem_source: bool,
     pub(crate) scanner_overrides: ScannerOverrides,
+    pub(crate) theme: Option<&'a str>,
     pub(crate) warn_exit_code: bool,
     pub(crate) fail_on_inline_allow: bool,
     pub(crate) fail_on_skipped: bool,
@@ -280,6 +281,10 @@ impl Drop for AltScreenGuard {
 enum InputEvent {
     Up,
     Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
     Enter,
     Back,
     Exclude,
@@ -288,6 +293,7 @@ enum InputEvent {
     Redact,
     Baseline,
     ToggleValue,
+    ToggleTheme,
     Sort,
     StartFilter,
     SetFilter(String),
@@ -340,7 +346,11 @@ impl InputSource {
                 return match key {
                     Key::ArrowUp | Key::Char('k') => Some(InputEvent::Up),
                     Key::ArrowDown | Key::Char('j') => Some(InputEvent::Down),
-                    Key::Enter => Some(InputEvent::Enter),
+                    Key::PageUp => Some(InputEvent::PageUp),
+                    Key::PageDown => Some(InputEvent::PageDown),
+                    Key::Home => Some(InputEvent::Home),
+                    Key::End => Some(InputEvent::End),
+                    Key::Enter | Key::ArrowRight => Some(InputEvent::Enter),
                     Key::Escape | Key::ArrowLeft | Key::Backspace => Some(InputEvent::Back),
                     Key::Char('-') => Some(InputEvent::Exclude),
                     Key::Char('u' | 'U') => Some(InputEvent::UndoExclude),
@@ -348,6 +358,7 @@ impl InputSource {
                     Key::Char('r' | 'R') => Some(InputEvent::Redact),
                     Key::Char('b' | 'B') => Some(InputEvent::Baseline),
                     Key::Char('v' | 'V') => Some(InputEvent::ToggleValue),
+                    Key::Char('t' | 'T') => Some(InputEvent::ToggleTheme),
                     Key::Char('s' | 'S') => Some(InputEvent::Sort),
                     Key::Char('/') => Some(InputEvent::StartFilter),
                     Key::Char('?') => Some(InputEvent::Help),
@@ -367,7 +378,11 @@ impl InputSource {
                 match tok.to_ascii_lowercase().as_str() {
                     "up" | "k" => Some(InputEvent::Up),
                     "down" | "j" => Some(InputEvent::Down),
-                    "enter" => Some(InputEvent::Enter),
+                    "pgup" | "pageup" => Some(InputEvent::PageUp),
+                    "pgdn" | "pagedown" => Some(InputEvent::PageDown),
+                    "home" => Some(InputEvent::Home),
+                    "end" => Some(InputEvent::End),
+                    "enter" | "right" => Some(InputEvent::Enter),
                     "back" | "esc" | "left" | "backspace" => Some(InputEvent::Back),
                     "-" => Some(InputEvent::Exclude),
                     "u" => Some(InputEvent::UndoExclude),
@@ -375,6 +390,7 @@ impl InputSource {
                     "r" => Some(InputEvent::Redact),
                     "b" => Some(InputEvent::Baseline),
                     "v" => Some(InputEvent::ToggleValue),
+                    "t" | "theme" => Some(InputEvent::ToggleTheme),
                     "s" => Some(InputEvent::Sort),
                     "?" => Some(InputEvent::Help),
                     "y" => Some(InputEvent::Yes),
@@ -540,8 +556,296 @@ fn delete_regular_file(path: &Path) -> Result<(), String> {
     std::fs::remove_file(path).map_err(|e| format!("cannot delete '{}': {e}", path.display()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolvedTheme {
+    Dark,
+    Light,
+}
+
+impl ResolvedTheme {
+    fn toggle(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::Dark,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+}
+
+pub(crate) fn resolve_theme(cfg_theme: Option<&str>) -> ResolvedTheme {
+    let env_theme = std::env::var("VERIPII_THEME").ok();
+    let colorfgbg = std::env::var("COLORFGBG").ok();
+    resolve_theme_from(cfg_theme, env_theme.as_deref(), colorfgbg.as_deref())
+}
+
+pub(crate) fn resolve_theme_from(
+    cfg_theme: Option<&str>,
+    env_theme: Option<&str>,
+    colorfgbg: Option<&str>,
+) -> ResolvedTheme {
+    let selected = if let Some(raw) = env_theme.map(str::trim).filter(|s| !s.is_empty()) {
+        match raw.to_ascii_lowercase().as_str() {
+            "light" => return ResolvedTheme::Light,
+            "dark" => return ResolvedTheme::Dark,
+            _ => "auto",
+        }
+    } else if let Some(raw) = cfg_theme.map(str::trim).filter(|s| !s.is_empty()) {
+        match raw.to_ascii_lowercase().as_str() {
+            "light" => return ResolvedTheme::Light,
+            "dark" => return ResolvedTheme::Dark,
+            _ => "auto",
+        }
+    } else {
+        "auto"
+    };
+
+    debug_assert_eq!(selected, "auto");
+    if let Some(raw_fgbg) = colorfgbg
+        && let Some(bg) = raw_fgbg
+            .rsplit(';')
+            .next()
+            .and_then(|seg| seg.trim().parse::<u16>().ok())
+        && (bg == 7 || (9..=15).contains(&bg))
+    {
+        return ResolvedTheme::Light;
+    }
+    ResolvedTheme::Dark
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusKind {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Clone)]
+struct UiPalette {
+    title: Style,
+    separator: Style,
+    hard_block: Style,
+    block: Style,
+    warn: Style,
+    zero_count: Style,
+    category: Style,
+    rule_id: Style,
+    line_num: Style,
+    dir_path: Style,
+    file_name: Style,
+    status_excluded: Style,
+    status_deleted: Style,
+    status_redacted: Style,
+    status_baselined: Style,
+    masked_value: Style,
+    revealed_value: Style,
+    keycap: Style,
+    keycap_action: Style,
+    keycap_danger: Style,
+    confirm_banner: Style,
+    status_success: Style,
+    status_info: Style,
+    status_error: Style,
+    muted: Style,
+    selected_bg: Option<u8>,
+}
+
+impl UiPalette {
+    fn plain() -> Self {
+        let plain = Style::new().force_styling(false);
+        Self {
+            title: plain.clone(),
+            separator: plain.clone(),
+            hard_block: plain.clone(),
+            block: plain.clone(),
+            warn: plain.clone(),
+            zero_count: plain.clone(),
+            category: plain.clone(),
+            rule_id: plain.clone(),
+            line_num: plain.clone(),
+            dir_path: plain.clone(),
+            file_name: plain.clone(),
+            status_excluded: plain.clone(),
+            status_deleted: plain.clone(),
+            status_redacted: plain.clone(),
+            status_baselined: plain.clone(),
+            masked_value: plain.clone(),
+            revealed_value: plain.clone(),
+            keycap: plain.clone(),
+            keycap_action: plain.clone(),
+            keycap_danger: plain.clone(),
+            confirm_banner: plain.clone(),
+            status_success: plain.clone(),
+            status_info: plain.clone(),
+            status_error: plain.clone(),
+            muted: plain,
+            selected_bg: None,
+        }
+    }
+
+    fn dark() -> Self {
+        let c = |code: u8| Style::new().fg(Color::Color256(code)).force_styling(true);
+        let cb = |code: u8| {
+            Style::new()
+                .fg(Color::Color256(code))
+                .bold()
+                .force_styling(true)
+        };
+        let key = |fg: u8| {
+            Style::new()
+                .bg(Color::Color256(237))
+                .fg(Color::Color256(fg))
+                .bold()
+                .force_styling(true)
+        };
+        Self {
+            title: cb(81),
+            separator: c(240),
+            hard_block: cb(203),
+            block: cb(208),
+            warn: cb(220),
+            zero_count: c(242),
+            category: cb(177),
+            rule_id: cb(81),
+            line_num: c(111),
+            dir_path: c(246),
+            file_name: Style::new().bold().force_styling(true),
+            status_excluded: cb(75),
+            status_deleted: cb(203),
+            status_redacted: cb(114),
+            status_baselined: cb(177),
+            masked_value: c(244),
+            revealed_value: cb(213),
+            keycap: key(81),
+            keycap_action: key(214),
+            keycap_danger: key(203),
+            confirm_banner: Style::new()
+                .bg(Color::Color256(160))
+                .fg(Color::Color256(231))
+                .bold()
+                .force_styling(true),
+            status_success: cb(114),
+            status_info: cb(81),
+            status_error: cb(203),
+            muted: c(246),
+            selected_bg: Some(236),
+        }
+    }
+
+    fn light() -> Self {
+        let c = |code: u8| Style::new().fg(Color::Color256(code)).force_styling(true);
+        let cb = |code: u8| {
+            Style::new()
+                .fg(Color::Color256(code))
+                .bold()
+                .force_styling(true)
+        };
+        let key = |fg: u8| {
+            Style::new()
+                .bg(Color::Color256(254))
+                .fg(Color::Color256(fg))
+                .bold()
+                .force_styling(true)
+        };
+        Self {
+            title: cb(25),
+            separator: c(248),
+            hard_block: cb(160),
+            block: cb(166),
+            warn: cb(136),
+            zero_count: c(245),
+            category: cb(127),
+            rule_id: cb(30),
+            line_num: c(25),
+            dir_path: c(242),
+            file_name: Style::new().bold().force_styling(true),
+            status_excluded: cb(26),
+            status_deleted: cb(160),
+            status_redacted: cb(28),
+            status_baselined: cb(90),
+            masked_value: c(244),
+            revealed_value: cb(125),
+            keycap: key(25),
+            keycap_action: key(166),
+            keycap_danger: key(160),
+            confirm_banner: Style::new()
+                .bg(Color::Color256(160))
+                .fg(Color::Color256(231))
+                .bold()
+                .force_styling(true),
+            status_success: cb(28),
+            status_info: cb(25),
+            status_error: cb(160),
+            muted: c(242),
+            selected_bg: Some(254),
+        }
+    }
+
+    fn for_theme(theme: ResolvedTheme, use_color: bool) -> Self {
+        if !use_color {
+            Self::plain()
+        } else {
+            match theme {
+                ResolvedTheme::Dark => Self::dark(),
+                ResolvedTheme::Light => Self::light(),
+            }
+        }
+    }
+}
+
+fn style_with_bg(style: &Style, bg: Option<u8>, text: &str) -> String {
+    match bg {
+        Some(code) => style
+            .clone()
+            .bg(Color::Color256(code))
+            .apply_to(text)
+            .to_string(),
+        None => style.apply_to(text).to_string(),
+    }
+}
+
+fn split_dir_and_basename(path: &str) -> (&str, &str) {
+    if let Some(pos) = path.rfind(['/', '\\']) {
+        (&path[..=pos], &path[pos + 1..])
+    } else {
+        ("", path)
+    }
+}
+
+fn format_styled_path(path: &str, palette: &UiPalette, bg: Option<u8>) -> String {
+    let (dir, base) = split_dir_and_basename(path);
+    let mut out = String::new();
+    if !dir.is_empty() {
+        out.push_str(&style_with_bg(&palette.dir_path, bg, dir));
+    }
+    if !base.is_empty() {
+        out.push_str(&style_with_bg(&palette.file_name, bg, base));
+    }
+    out
+}
+
+fn truncate_path_start(path: &str, max_width: usize) -> String {
+    let len = path.chars().count();
+    if len <= max_width {
+        return path.to_string();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let tail: String = path.chars().skip(len - (max_width - 1)).collect();
+    format!("…{tail}")
+}
+
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
-    let w = width.max(20);
+    let w = width.max(12);
     let mut lines = Vec::new();
     let mut cur = String::new();
     for ch in text.chars() {
@@ -556,101 +860,416 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+fn pack_segments(segments: &[String], sep: &str, max_width: usize) -> Vec<String> {
+    let sep_w = measure_text_width(sep);
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+    for seg in segments {
+        let seg_w = measure_text_width(seg);
+        if cur.is_empty() {
+            cur.push_str(seg);
+            cur_w = seg_w;
+        } else if cur_w + sep_w + seg_w <= max_width {
+            cur.push_str(sep);
+            cur.push_str(seg);
+            cur_w += sep_w + seg_w;
+        } else {
+            lines.push(std::mem::take(&mut cur));
+            cur.push_str(seg);
+            cur_w = seg_w;
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+fn format_count_badge(
+    prefix: &str,
+    count: usize,
+    active_style: &Style,
+    palette: &UiPalette,
+    bg: Option<u8>,
+    padded: bool,
+) -> String {
+    let text = if padded {
+        format!("{prefix}:{count:<3}")
+    } else {
+        format!("{prefix}:{count}")
+    };
+    let style = if count > 0 {
+        active_style
+    } else {
+        &palette.zero_count
+    };
+    style_with_bg(style, bg, &text)
+}
+
+fn format_status_tag(status: &FileStatus, palette: &UiPalette, bg: Option<u8>) -> String {
+    let tag = status.tag();
+    if tag.is_empty() {
+        return String::new();
+    }
+    let style = match status {
+        FileStatus::Active => return String::new(),
+        FileStatus::Excluded { .. } => &palette.status_excluded,
+        FileStatus::Deleted => &palette.status_deleted,
+        FileStatus::Redacted => &palette.status_redacted,
+        FileStatus::Baselined => &palette.status_baselined,
+    };
+    style_with_bg(style, bg, tag)
+}
+
+fn format_keycap(key: &str, label: &str, style: &Style) -> String {
+    let cap = style.apply_to(format!("[{key}]"));
+    if label.is_empty() {
+        cap.to_string()
+    } else {
+        format!("{cap} {label}")
+    }
+}
+
 struct ViewState<'a> {
     in_filter: bool,
     is_tty: bool,
-    width: usize,
+    rows: usize,
+    cols: usize,
+    theme: ResolvedTheme,
+    palette: &'a UiPalette,
     confirm: Option<ConfirmAction>,
     show_help: bool,
-    status_msg: Option<&'a str>,
+    status_msg: Option<(StatusKind, &'a str)>,
 }
 
+fn write_frame(out: &mut impl Write, is_tty: bool, lines: &[String]) -> std::io::Result<()> {
+    if is_tty {
+        write!(out, "\x1b[2J\x1b[H")?;
+        for (i, line) in lines.iter().enumerate() {
+            if i + 1 < lines.len() {
+                writeln!(out, "{line}")?;
+            } else {
+                write!(out, "{line}")?;
+            }
+        }
+    } else {
+        for line in lines {
+            writeln!(out, "{line}")?;
+        }
+    }
+    out.flush()
+}
+
+fn build_footer_confirm_or_status(
+    view: &ViewState,
+    selected_path: &str,
+    cols: usize,
+    footer: &mut Vec<String>,
+) {
+    if let Some(action) = view.confirm {
+        let verb = match action {
+            ConfirmAction::Delete => "Delete file",
+            ConfirmAction::Redact => "Redact file in place",
+        };
+        let msg = format!("CONFIRM: {verb} '{selected_path}'? [y/N]");
+        for line in wrap_text(&msg, cols) {
+            footer.push(view.palette.confirm_banner.apply_to(line).to_string());
+        }
+    } else if let Some((kind, msg)) = view.status_msg {
+        let style = match kind {
+            StatusKind::Success => &view.palette.status_success,
+            StatusKind::Info => &view.palette.status_info,
+            StatusKind::Error => &view.palette.status_error,
+        };
+        let text = format!("Status: {}", sanitize_terminal(msg));
+        for line in wrap_text(&text, cols) {
+            footer.push(style.apply_to(line).to_string());
+        }
+    }
+}
+
+fn build_screen_1_footer(view: &ViewState, selected_path: Option<&str>) -> Vec<String> {
+    let cols = view.cols.max(40);
+    let p = view.palette;
+    let mut footer = Vec::new();
+    footer.push(p.separator.apply_to("─".repeat(cols)).to_string());
+
+    if let Some(path) = selected_path {
+        let wrapped = wrap_text(path, cols.saturating_sub(6));
+        let (dir, base) = split_dir_and_basename(path);
+        let dir_chars = dir.chars().count();
+        let mut offset = 0usize;
+        for (i, chunk) in wrapped.iter().enumerate() {
+            let chunk_chars = chunk.chars().count();
+            let prefix = if i == 0 {
+                p.muted.apply_to("Path: ").to_string()
+            } else {
+                "      ".to_string()
+            };
+            let chunk_end = offset + chunk_chars;
+            let styled_chunk = if chunk_end <= dir_chars {
+                p.dir_path.apply_to(chunk).to_string()
+            } else if offset >= dir_chars {
+                p.file_name.apply_to(chunk).to_string()
+            } else {
+                let split_at = dir_chars - offset;
+                let part_dir: String = chunk.chars().take(split_at).collect();
+                let part_base: String = chunk.chars().skip(split_at).collect();
+                format!(
+                    "{}{}",
+                    p.dir_path.apply_to(part_dir),
+                    p.file_name.apply_to(part_base)
+                )
+            };
+            let _ = base;
+            offset = chunk_end;
+            footer.push(format!("{prefix}{styled_chunk}"));
+        }
+    }
+
+    build_footer_confirm_or_status(view, selected_path.unwrap_or(""), cols, &mut footer);
+
+    if view.show_help {
+        let help_items = vec![
+            format_keycap("↑/↓", "move", &p.keycap),
+            format_keycap("PgUp/PgDn", "page", &p.keycap),
+            format_keycap("Home/End", "jump", &p.keycap),
+            format_keycap("Enter/→", "details", &p.keycap),
+            format_keycap("-", "exclude", &p.keycap_action),
+            format_keycap("u", "undo", &p.keycap),
+            format_keycap("d", "delete", &p.keycap_danger),
+            format_keycap("/", "filter", &p.keycap),
+            format_keycap("s", "sort", &p.keycap),
+            format_keycap("t", "theme", &p.keycap),
+            format_keycap("q/Esc", "quit", &p.keycap),
+        ];
+        footer.extend(pack_segments(&help_items, "  ", cols));
+    } else {
+        let key_items = vec![
+            format_keycap("↑/↓", "move", &p.keycap),
+            format_keycap("Enter", "details", &p.keycap),
+            format_keycap("-", "exclude", &p.keycap_action),
+            format_keycap("u", "undo", &p.keycap),
+            format_keycap("d", "delete", &p.keycap_danger),
+            format_keycap("/", "filter", &p.keycap),
+            format_keycap("s", "sort", &p.keycap),
+            format_keycap("t", "theme", &p.keycap),
+            format_keycap("?", "help", &p.keycap),
+            format_keycap("q", "quit", &p.keycap),
+        ];
+        footer.extend(pack_segments(&key_items, "  ", cols));
+    }
+
+    footer
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_screen_1(
     out: &mut impl Write,
     view: &ViewState,
     groups: &[FileGroup],
     visible: &[usize],
     cursor: usize,
+    list_scroll: &mut usize,
     sort: SortMode,
     filter: &str,
-) -> std::io::Result<()> {
-    let in_filter = view.in_filter;
-    let ViewState {
-        is_tty,
-        width,
-        confirm,
-        show_help,
-        status_msg,
-        ..
-    } = *view;
-    if is_tty {
-        write!(out, "\x1b[2J\x1b[H")?;
+) -> std::io::Result<usize> {
+    let rows = view.rows.max(10);
+    let cols = view.cols.max(40);
+    let p = view.palette;
+
+    let selected_path = visible
+        .get(cursor)
+        .map(|&i| groups[i].display_path.as_str());
+    let footer = build_screen_1_footer(view, selected_path);
+
+    let mut total_hb = 0usize;
+    let mut total_b = 0usize;
+    let mut total_w = 0usize;
+    for &idx in visible {
+        total_hb += groups[idx].hard_blocks;
+        total_b += groups[idx].blocks;
+        total_w += groups[idx].warns;
     }
-    writeln!(
-        out,
-        "veripii interactive explorer  [files: {}/{}  sort: {}  filter: {}]",
-        visible.len(),
-        groups.len(),
-        sort.label(),
-        if in_filter {
-            format!("/{filter}_")
-        } else if filter.is_empty() {
-            "(none)".to_string()
-        } else {
-            format!("/{filter}")
-        }
-    )?;
-    writeln!(out, "{}", "-".repeat(width.min(120)))?;
+
+    let filter_disp = if view.in_filter {
+        format!("/{filter}_")
+    } else if filter.is_empty() {
+        "(none)".to_string()
+    } else {
+        format!("/{filter}")
+    };
+
+    // Estimate header lines (with scroll indicator computed after body_height).
+    let make_header = |scroll_text: String| -> Vec<String> {
+        let segments = vec![
+            p.title.apply_to("veripii").to_string(),
+            p.muted
+                .apply_to(format!("files: {}/{}", visible.len(), groups.len()))
+                .to_string(),
+            format!(
+                "{} {} {}",
+                format_count_badge("HB", total_hb, &p.hard_block, p, None, false),
+                format_count_badge("B", total_b, &p.block, p, None, false),
+                format_count_badge("W", total_w, &p.warn, p, None, false),
+            ),
+            p.muted
+                .apply_to(format!("sort: {}", sort.label()))
+                .to_string(),
+            p.muted
+                .apply_to(format!("filter: {filter_disp}"))
+                .to_string(),
+            p.muted
+                .apply_to(format!("theme: {}", view.theme.label()))
+                .to_string(),
+            p.muted.apply_to(scroll_text).to_string(),
+        ];
+        let mut h = pack_segments(&segments, "  ", cols);
+        h.push(p.separator.apply_to("━".repeat(cols)).to_string());
+        h
+    };
+
+    // Initial pass to determine header line count and body_height.
+    let placeholder_scroll = if visible.is_empty() {
+        "0/0".to_string()
+    } else {
+        format!("1–{} / {}", visible.len(), visible.len())
+    };
+    let est_header_len = make_header(placeholder_scroll).len();
+    let body_height = rows.saturating_sub(est_header_len + footer.len()).max(1);
 
     if visible.is_empty() {
-        writeln!(out, "  (no files match filter)")?;
+        *list_scroll = 0;
     } else {
-        for (pos, &idx) in visible.iter().enumerate() {
+        if cursor < *list_scroll {
+            *list_scroll = cursor;
+        } else if cursor >= *list_scroll + body_height {
+            *list_scroll = cursor + 1 - body_height;
+        }
+        let max_scroll = visible.len().saturating_sub(body_height);
+        *list_scroll = (*list_scroll).min(max_scroll);
+    }
+
+    let scroll_text = if visible.is_empty() {
+        "0/0".to_string()
+    } else {
+        let start = *list_scroll + 1;
+        let end = (*list_scroll + body_height).min(visible.len());
+        format!("{start}–{end} / {}", visible.len())
+    };
+    let header = make_header(scroll_text);
+    let body_height = rows.saturating_sub(header.len() + footer.len()).max(1);
+
+    let mut frame = Vec::with_capacity(header.len() + body_height + footer.len());
+    frame.extend(header);
+
+    let mut rendered_body = 0usize;
+    if visible.is_empty() {
+        frame.push(p.muted.apply_to("  (no files match filter)").to_string());
+        rendered_body += 1;
+    } else {
+        let end = (*list_scroll + body_height).min(visible.len());
+        for (pos, &idx) in visible[*list_scroll..end].iter().enumerate() {
+            let actual_pos = *list_scroll + pos;
+            let selected = actual_pos == cursor;
+            let bg = if selected { p.selected_bg } else { None };
             let g = &groups[idx];
-            let marker = if pos == cursor { ">" } else { " " };
-            let tag = g.status.tag();
-            let tag_part = if tag.is_empty() {
-                String::new()
-            } else {
-                format!(" {tag}")
-            };
-            writeln!(
-                out,
-                "{marker} HB:{:<3} B:{:<3} W:{:<3}{tag_part} {}",
-                g.hard_blocks, g.blocks, g.warns, g.display_path
-            )?;
+            let marker = if selected { "▸" } else { " " };
+            let mut line = String::new();
+            let marker_style = if selected { &p.title } else { &p.muted };
+            line.push_str(&style_with_bg(marker_style, bg, marker));
+            line.push_str(&style_with_bg(&p.muted, bg, " "));
+            line.push_str(&format_count_badge(
+                "HB",
+                g.hard_blocks,
+                &p.hard_block,
+                p,
+                bg,
+                true,
+            ));
+            line.push_str(&style_with_bg(&p.muted, bg, " "));
+            line.push_str(&format_count_badge("B", g.blocks, &p.block, p, bg, true));
+            line.push_str(&style_with_bg(&p.muted, bg, " "));
+            line.push_str(&format_count_badge("W", g.warns, &p.warn, p, bg, true));
+            let tag_str = format_status_tag(&g.status, p, bg);
+            if !tag_str.is_empty() {
+                line.push_str(&style_with_bg(&p.muted, bg, " "));
+                line.push_str(&tag_str);
+            }
+            line.push_str(&style_with_bg(&p.muted, bg, " "));
+            let prefix_w = measure_text_width(&line);
+            let rem_w = cols.saturating_sub(prefix_w);
+            let disp_path = truncate_path_start(&g.display_path, rem_w);
+            line.push_str(&format_styled_path(&disp_path, p, bg));
+            if let Some(bg_code) = bg {
+                let vis_w = measure_text_width(&line);
+                if vis_w < cols {
+                    let pad = " ".repeat(cols - vis_w);
+                    line.push_str(
+                        &Style::new()
+                            .bg(Color::Color256(bg_code))
+                            .force_styling(true)
+                            .apply_to(&pad)
+                            .to_string(),
+                    );
+                }
+            }
+            frame.push(line);
+            rendered_body += 1;
         }
     }
 
-    writeln!(out, "{}", "-".repeat(width.min(120)))?;
-    if let Some(&idx) = visible.get(cursor) {
-        writeln!(out, "Path: {}", groups[idx].display_path)?;
+    while rendered_body < body_height {
+        frame.push(String::new());
+        rendered_body += 1;
     }
-    if let Some(action) = confirm {
-        let selected_path = visible
-            .get(cursor)
-            .map(|&i| groups[i].display_path.as_str())
-            .unwrap_or("");
-        let verb = match action {
-            ConfirmAction::Delete => "Delete file",
-            ConfirmAction::Redact => "Redact file in place",
-        };
-        writeln!(out, "CONFIRM: {verb} '{selected_path}'? [y/N]")?;
-    } else if show_help {
-        writeln!(
-            out,
-            "Help: Up/Down move | Enter details | - exclude globally | u undo exclude | d delete | / filter | s sort | q/Esc quit"
-        )?;
+
+    frame.extend(footer);
+    write_frame(out, view.is_tty, &frame)?;
+    Ok(body_height)
+}
+
+fn build_screen_2_footer(view: &ViewState, group: &FileGroup) -> Vec<String> {
+    let cols = view.cols.max(40);
+    let p = view.palette;
+    let mut footer = Vec::new();
+    footer.push(p.separator.apply_to("─".repeat(cols)).to_string());
+    build_footer_confirm_or_status(view, &group.display_path, cols, &mut footer);
+
+    if view.show_help {
+        let help_items = vec![
+            format_keycap("Esc/←/Bksp", "back", &p.keycap),
+            format_keycap("↑/↓", "scroll", &p.keycap),
+            format_keycap("PgUp/PgDn", "page", &p.keycap),
+            format_keycap("Home/End", "jump", &p.keycap),
+            format_keycap("v", "values", &p.keycap),
+            format_keycap("-", "exclude", &p.keycap_action),
+            format_keycap("u", "undo", &p.keycap),
+            format_keycap("d", "delete", &p.keycap_danger),
+            format_keycap("r", "redact", &p.keycap_action),
+            format_keycap("b", "baseline", &p.keycap),
+            format_keycap("t", "theme", &p.keycap),
+            format_keycap("q", "quit", &p.keycap),
+        ];
+        footer.extend(pack_segments(&help_items, "  ", cols));
     } else {
-        writeln!(
-            out,
-            "Keys: [Up/Down] move  [Enter] details  [-] exclude  [u] undo  [d] delete  [/] filter  [s] sort  [?] help  [q] quit"
-        )?;
+        let key_items = vec![
+            format_keycap("Esc/←", "back", &p.keycap),
+            format_keycap("v", "values", &p.keycap),
+            format_keycap("-", "exclude", &p.keycap_action),
+            format_keycap("u", "undo", &p.keycap),
+            format_keycap("d", "delete", &p.keycap_danger),
+            format_keycap("r", "redact", &p.keycap_action),
+            format_keycap("b", "baseline", &p.keycap),
+            format_keycap("t", "theme", &p.keycap),
+            format_keycap("?", "help", &p.keycap),
+            format_keycap("q", "quit", &p.keycap),
+        ];
+        footer.extend(pack_segments(&key_items, "  ", cols));
     }
-    if let Some(msg) = status_msg {
-        writeln!(out, "Status: {}", sanitize_terminal(msg))?;
-    }
-    out.flush()
+
+    footer
 }
 
 fn render_screen_2(
@@ -658,44 +1277,14 @@ fn render_screen_2(
     view: &ViewState,
     group: &FileGroup,
     categories: &dyn CategoryRegistry,
+    detail_scroll: &mut usize,
     show_values: bool,
-) -> std::io::Result<()> {
-    let ViewState {
-        is_tty,
-        width,
-        confirm,
-        show_help,
-        status_msg,
-        ..
-    } = *view;
-    if is_tty {
-        write!(out, "\x1b[2J\x1b[H")?;
-    }
-    for (i, line) in wrap_text(&group.display_path, width.saturating_sub(6))
-        .iter()
-        .enumerate()
-    {
-        if i == 0 {
-            writeln!(out, "File: {line}")?;
-        } else {
-            writeln!(out, "      {line}")?;
-        }
-    }
-    let tag = group.status.tag();
-    writeln!(
-        out,
-        "Summary: HB:{} B:{} W:{}  values: {}{}",
-        group.hard_blocks,
-        group.blocks,
-        group.warns,
-        if show_values { "VISIBLE" } else { "REDACTED" },
-        if tag.is_empty() {
-            String::new()
-        } else {
-            format!("  status: {tag}")
-        }
-    )?;
-    writeln!(out, "{}", "-".repeat(width.min(120)))?;
+) -> std::io::Result<usize> {
+    let rows = view.rows.max(10);
+    let cols = view.cols.max(40);
+    let p = view.palette;
+
+    let footer = build_screen_2_footer(view, group);
 
     let mut by_cat: BTreeMap<String, Vec<&Finding>> = BTreeMap::new();
     for f in &group.findings {
@@ -706,64 +1295,211 @@ fn render_screen_2(
         by_cat.entry(cat_name).or_default().push(f);
     }
 
-    for (cat_name, items) in by_cat {
-        writeln!(out, "[{}] ({})", sanitize_terminal(&cat_name), items.len())?;
+    let mut sorted_cats: Vec<(u8, usize, String, Vec<&Finding>)> = by_cat
+        .into_iter()
+        .map(|(cat_name, items)| {
+            let max_sev = items
+                .iter()
+                .map(|f| match f.verdict {
+                    Verdict::HardBlock => 0,
+                    Verdict::Block => 1,
+                    _ => 2,
+                })
+                .min()
+                .unwrap_or(2);
+            (max_sev, items.len(), cat_name, items)
+        })
+        .collect();
+    sorted_cats.sort_by(|a, b| {
+        (a.0, std::cmp::Reverse(a.1), &a.2).cmp(&(b.0, std::cmp::Reverse(b.1), &b.2))
+    });
+
+    let mut body_lines = Vec::new();
+    for (_, _, cat_name, items) in sorted_cats {
+        let cat_header = format!(
+            "{} {}",
+            p.category
+                .apply_to(format!("[{}]", sanitize_terminal(&cat_name))),
+            p.muted.apply_to(format!("({})", items.len()))
+        );
+        body_lines.push(cat_header);
         for f in items {
-            let verdict = match f.verdict {
-                Verdict::HardBlock => "HARD_BLOCK",
-                Verdict::Block => "BLOCK",
-                Verdict::Warn => "WARN",
-                Verdict::SuppressedByAi => "SUPPRESSED_BY_AI",
-                Verdict::Ignored => "IGNORED",
+            let (verdict_label, verdict_style) = match f.verdict {
+                Verdict::HardBlock => ("HARD_BLOCK", &p.hard_block),
+                Verdict::Block => ("BLOCK", &p.block),
+                Verdict::Warn => ("WARN", &p.warn),
+                Verdict::SuppressedByAi => ("SUPPRESSED_BY_AI", &p.muted),
+                Verdict::Ignored => ("IGNORED", &p.muted),
             };
-            let line_str = f.location.line.map(|l| format!(":{l}")).unwrap_or_default();
+            let line_str = f
+                .location
+                .line
+                .map(|l| p.line_num.apply_to(format!(":{l}")).to_string())
+                .unwrap_or_default();
             let rule_id = sanitize_terminal(&f.rule_id);
-            let val_display = if show_values {
+            let styled_rule = p.rule_id.apply_to(&rule_id);
+            let (val_display, val_style) = if show_values {
                 match extract_raw_value_from_file(f) {
-                    Some(raw) => format!("{:?}", sanitize_terminal(&raw)),
-                    None => format!(
-                        "[REDACTED:{rule_id} fp={} len={}]",
-                        f.redacted.fingerprint, f.redacted.length
+                    Some(raw) => (format!("{:?}", sanitize_terminal(&raw)), &p.revealed_value),
+                    None => (
+                        format!(
+                            "[REDACTED:{rule_id} fp={} len={}]",
+                            f.redacted.fingerprint, f.redacted.length
+                        ),
+                        &p.masked_value,
                     ),
                 }
             } else {
-                format!("[REDACTED:{rule_id}]")
+                (format!("[REDACTED:{rule_id}]"), &p.masked_value)
             };
-            writeln!(out, "  [{verdict}] {rule_id}{line_str} -> {val_display}")?;
+            let prefix = format!(
+                "  {} {}{} {} ",
+                verdict_style.apply_to(format!("[{verdict_label}]")),
+                styled_rule,
+                line_str,
+                p.muted.apply_to("->"),
+            );
+            let prefix_w = measure_text_width(&prefix);
+            let avail_w = cols.saturating_sub(prefix_w);
+            if avail_w >= 12 && val_display.chars().count() > avail_w {
+                let chunks = wrap_text(&val_display, avail_w);
+                for (ci, chunk) in chunks.into_iter().enumerate() {
+                    if ci == 0 {
+                        body_lines.push(format!("{prefix}{}", val_style.apply_to(chunk)));
+                    } else {
+                        body_lines.push(format!(
+                            "{}{}",
+                            " ".repeat(prefix_w),
+                            val_style.apply_to(chunk)
+                        ));
+                    }
+                }
+            } else {
+                body_lines.push(format!("{prefix}{}", val_style.apply_to(val_display)));
+            }
         }
     }
 
-    writeln!(out, "{}", "-".repeat(width.min(120)))?;
-    if let Some(action) = confirm {
-        let verb = match action {
-            ConfirmAction::Delete => "Delete file",
-            ConfirmAction::Redact => "Redact file in place",
-        };
-        writeln!(out, "CONFIRM: {verb} '{}'? [y/N]", group.display_path)?;
-    } else if show_help {
-        writeln!(
-            out,
-            "Help: Esc/Left/Backspace back | v toggle values | - exclude globally | u undo exclude | d delete | r redact | b baseline"
-        )?;
+    let build_header = |scroll_text: String| -> Vec<String> {
+        let mut header = Vec::new();
+        let wrapped = wrap_text(&group.display_path, cols.saturating_sub(6));
+        let (dir, _) = split_dir_and_basename(&group.display_path);
+        let dir_chars = dir.chars().count();
+        let mut offset = 0usize;
+        for (i, chunk) in wrapped.iter().enumerate() {
+            let chunk_chars = chunk.chars().count();
+            let prefix = if i == 0 {
+                p.title.apply_to("File: ").to_string()
+            } else {
+                "      ".to_string()
+            };
+            let chunk_end = offset + chunk_chars;
+            let styled_chunk = if chunk_end <= dir_chars {
+                p.dir_path.apply_to(chunk).to_string()
+            } else if offset >= dir_chars {
+                p.file_name.apply_to(chunk).to_string()
+            } else {
+                let split_at = dir_chars - offset;
+                let part_dir: String = chunk.chars().take(split_at).collect();
+                let part_base: String = chunk.chars().skip(split_at).collect();
+                format!(
+                    "{}{}",
+                    p.dir_path.apply_to(part_dir),
+                    p.file_name.apply_to(part_base)
+                )
+            };
+            offset = chunk_end;
+            header.push(format!("{prefix}{styled_chunk}"));
+        }
+
+        let mut summary_segs = vec![
+            format!(
+                "{} {} {}",
+                format_count_badge("HB", group.hard_blocks, &p.hard_block, p, None, false),
+                format_count_badge("B", group.blocks, &p.block, p, None, false),
+                format_count_badge("W", group.warns, &p.warn, p, None, false),
+            ),
+            if show_values {
+                format!(
+                    "{}{}",
+                    p.muted.apply_to("values: "),
+                    p.revealed_value.apply_to("VISIBLE")
+                )
+            } else {
+                format!(
+                    "{}{}",
+                    p.muted.apply_to("values: "),
+                    p.masked_value.apply_to("MASKED")
+                )
+            },
+        ];
+        let tag_str = format_status_tag(&group.status, p, None);
+        if !tag_str.is_empty() {
+            summary_segs.push(format!("{}{tag_str}", p.muted.apply_to("status: ")));
+        }
+        summary_segs.push(
+            p.muted
+                .apply_to(format!("theme: {}", view.theme.label()))
+                .to_string(),
+        );
+        summary_segs.push(p.muted.apply_to(scroll_text).to_string());
+        header.extend(pack_segments(&summary_segs, "  ", cols));
+        header.push(p.separator.apply_to("━".repeat(cols)).to_string());
+        header
+    };
+
+    let placeholder_scroll = if body_lines.is_empty() {
+        "lines 0/0".to_string()
     } else {
-        writeln!(
-            out,
-            "Keys: [Esc/Left/Backspace] back  [v] values  [-] exclude  [u] undo  [d] delete  [r] redact  [b] baseline  [?] help  [q] quit"
-        )?;
+        format!("lines 1–{} / {}", body_lines.len(), body_lines.len())
+    };
+    let est_header_len = build_header(placeholder_scroll).len();
+    let body_height = rows.saturating_sub(est_header_len + footer.len()).max(1);
+
+    let max_scroll = body_lines.len().saturating_sub(body_height);
+    *detail_scroll = (*detail_scroll).min(max_scroll);
+
+    let scroll_text = if body_lines.is_empty() {
+        "lines 0/0".to_string()
+    } else {
+        let start = *detail_scroll + 1;
+        let end = (*detail_scroll + body_height).min(body_lines.len());
+        format!("lines {start}–{end} / {}", body_lines.len())
+    };
+    let header = build_header(scroll_text);
+    let body_height = rows.saturating_sub(header.len() + footer.len()).max(1);
+
+    let mut frame = Vec::with_capacity(header.len() + body_height + footer.len());
+    frame.extend(header);
+
+    let end = (*detail_scroll + body_height).min(body_lines.len());
+    let mut rendered = 0usize;
+    for line in &body_lines[*detail_scroll..end] {
+        frame.push(line.clone());
+        rendered += 1;
     }
-    if let Some(msg) = status_msg {
-        writeln!(out, "Status: {}", sanitize_terminal(msg))?;
+    while rendered < body_height {
+        frame.push(String::new());
+        rendered += 1;
     }
-    out.flush()
+    frame.extend(footer);
+    write_frame(out, view.is_tty, &frame)?;
+    Ok(body_height)
+}
+
+fn terminal_dimensions(is_tty: bool) -> (usize, usize) {
+    if is_tty {
+        let (r, c) = Term::stderr().size();
+        (usize::from(r).max(10), usize::from(c).max(40))
+    } else {
+        (24, 100)
+    }
 }
 
 pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
     let is_tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-    let width = if is_tty {
-        usize::from(Term::stderr().size().1).clamp(80, 220)
-    } else {
-        100
-    };
+    let use_color = should_use_color(ctx.global_opts.color.into(), is_tty);
+    let mut theme = resolve_theme(ctx.theme);
 
     let baseline_path = sanitize_terminal(&ctx.baseline_target.display().to_string());
     let baseline_hint = (!ctx.baseline_configured).then(|| format!(
@@ -775,12 +1511,15 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
     let mut filter = String::new();
     let mut visible = sort_indices(&groups, &filter, sort);
     let mut cursor = 0usize;
+    let mut list_scroll = 0usize;
+    let mut detail_scroll = 0usize;
+    let mut last_body_height: usize;
     let mut screen = Screen::FileList;
     let mut show_values = ctx.global_opts.unsafe_unredacted;
     let mut in_filter = false;
     let mut confirm: Option<ConfirmAction> = None;
     let mut show_help = false;
-    let mut status_msg: Option<String> = None;
+    let mut status_msg: Option<(StatusKind, String)> = None;
 
     let mut scanner_cache: Option<Scanner> = None;
     let mut input = InputSource::new(is_tty);
@@ -791,29 +1530,49 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
         if cursor >= visible.len() && !visible.is_empty() {
             cursor = visible.len() - 1;
         }
+        let (rows, cols) = terminal_dimensions(is_tty);
+        let palette = UiPalette::for_theme(theme, use_color);
         let view = ViewState {
             in_filter,
             is_tty,
-            width,
+            rows,
+            cols,
+            theme,
+            palette: &palette,
             confirm,
             show_help,
-            status_msg: status_msg.as_deref(),
+            status_msg: status_msg.as_ref().map(|(k, s)| (*k, s.as_str())),
         };
         let render_res = match screen {
-            Screen::FileList => {
-                render_screen_1(&mut err, &view, &groups, &visible, cursor, sort, &filter)
-            }
+            Screen::FileList => render_screen_1(
+                &mut err,
+                &view,
+                &groups,
+                &visible,
+                cursor,
+                &mut list_scroll,
+                sort,
+                &filter,
+            ),
             Screen::FileDetails => {
                 if let Some(&idx) = visible.get(cursor) {
-                    render_screen_2(&mut err, &view, &groups[idx], ctx.categories, show_values)
+                    render_screen_2(
+                        &mut err,
+                        &view,
+                        &groups[idx],
+                        ctx.categories,
+                        &mut detail_scroll,
+                        show_values,
+                    )
                 } else {
                     screen = Screen::FileList;
                     continue;
                 }
             }
         };
-        if render_res.is_err() {
-            break;
+        match render_res {
+            Ok(bh) => last_body_height = bh.max(1),
+            Err(_) => break,
         }
 
         let Some(event) = input.next_event(in_filter, confirm.is_some()) else {
@@ -830,11 +1589,13 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                     filter.push(c);
                     visible = sort_indices(&groups, &filter, sort);
                     cursor = 0;
+                    list_scroll = 0;
                 }
                 InputEvent::FilterBackspace => {
                     filter.pop();
                     visible = sort_indices(&groups, &filter, sort);
                     cursor = 0;
+                    list_scroll = 0;
                 }
                 _ => {}
             }
@@ -850,28 +1611,32 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                             ConfirmAction::Delete => {
                                 let g = &mut groups[idx];
                                 if g.protected_source() {
-                                    status_msg = Some(
+                                    status_msg = Some((
+                                        StatusKind::Error,
                                         "cannot delete container entries or Git sources (including staged files)"
                                             .to_string(),
-                                    );
+                                    ));
                                 } else {
                                     match delete_regular_file(&g.path) {
                                         Ok(()) => {
                                             g.status = FileStatus::Deleted;
-                                            status_msg =
-                                                Some(format!("deleted {}", g.display_path));
+                                            status_msg = Some((
+                                                StatusKind::Success,
+                                                format!("deleted {}", g.display_path),
+                                            ));
                                         }
-                                        Err(msg) => status_msg = Some(msg),
+                                        Err(msg) => status_msg = Some((StatusKind::Error, msg)),
                                     }
                                 }
                             }
                             ConfirmAction::Redact => {
                                 let g = &mut groups[idx];
                                 if g.protected_source() {
-                                    status_msg = Some(
+                                    status_msg = Some((
+                                        StatusKind::Error,
                                         "cannot redact container entries or Git sources (including staged files)"
                                             .to_string(),
-                                    );
+                                    ));
                                 } else {
                                     if scanner_cache.is_none() {
                                         let cwd = std::env::current_dir()
@@ -883,7 +1648,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                                         ) {
                                             Ok(s) => scanner_cache = Some(s),
                                             Err(msg) => {
-                                                status_msg = Some(msg);
+                                                status_msg = Some((StatusKind::Error, msg));
                                                 continue;
                                             }
                                         }
@@ -892,16 +1657,19 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                                         match redact_file_in_place(scanner, &g.path) {
                                             Ok(true) => {
                                                 g.status = FileStatus::Redacted;
-                                                status_msg =
-                                                    Some(format!("redacted {}", g.display_path));
+                                                status_msg = Some((
+                                                    StatusKind::Success,
+                                                    format!("redacted {}", g.display_path),
+                                                ));
                                             }
                                             Ok(false) => {
-                                                status_msg = Some(
+                                                status_msg = Some((
+                                                    StatusKind::Info,
                                                     "skipped non-text file during redact"
                                                         .to_string(),
-                                                );
+                                                ));
                                             }
-                                            Err(msg) => status_msg = Some(msg),
+                                            Err(msg) => status_msg = Some((StatusKind::Error, msg)),
                                         }
                                     }
                                 }
@@ -910,7 +1678,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                     }
                 }
                 _ => {
-                    status_msg = Some("cancelled".to_string());
+                    status_msg = Some((StatusKind::Info, "cancelled".to_string()));
                 }
             }
             continue;
@@ -926,19 +1694,65 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                     break;
                 }
             }
-            InputEvent::Up => {
-                if screen == Screen::FileList && cursor > 0 {
-                    cursor -= 1;
+            InputEvent::Up => match screen {
+                Screen::FileList => {
+                    cursor = cursor.saturating_sub(1);
                 }
-            }
-            InputEvent::Down => {
-                if screen == Screen::FileList && cursor + 1 < visible.len() {
-                    cursor += 1;
+                Screen::FileDetails => {
+                    detail_scroll = detail_scroll.saturating_sub(1);
                 }
-            }
+            },
+            InputEvent::Down => match screen {
+                Screen::FileList => {
+                    if cursor + 1 < visible.len() {
+                        cursor += 1;
+                    }
+                }
+                Screen::FileDetails => {
+                    detail_scroll = detail_scroll.saturating_add(1);
+                }
+            },
+            InputEvent::PageUp => match screen {
+                Screen::FileList => {
+                    cursor = cursor.saturating_sub(last_body_height);
+                }
+                Screen::FileDetails => {
+                    detail_scroll = detail_scroll.saturating_sub(last_body_height);
+                }
+            },
+            InputEvent::PageDown => match screen {
+                Screen::FileList => {
+                    if !visible.is_empty() {
+                        cursor = (cursor + last_body_height).min(visible.len() - 1);
+                    }
+                }
+                Screen::FileDetails => {
+                    detail_scroll = detail_scroll.saturating_add(last_body_height);
+                }
+            },
+            InputEvent::Home => match screen {
+                Screen::FileList => {
+                    cursor = 0;
+                    list_scroll = 0;
+                }
+                Screen::FileDetails => {
+                    detail_scroll = 0;
+                }
+            },
+            InputEvent::End => match screen {
+                Screen::FileList => {
+                    if !visible.is_empty() {
+                        cursor = visible.len() - 1;
+                    }
+                }
+                Screen::FileDetails => {
+                    detail_scroll = usize::MAX;
+                }
+            },
             InputEvent::Enter => {
                 if screen == Screen::FileList && !visible.is_empty() {
                     screen = Screen::FileDetails;
+                    detail_scroll = 0;
                     show_help = false;
                 }
             }
@@ -947,6 +1761,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                     sort = sort.next();
                     visible = sort_indices(&groups, &filter, sort);
                     cursor = 0;
+                    list_scroll = 0;
                 }
             }
             InputEvent::StartFilter => {
@@ -959,6 +1774,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                     filter = q;
                     visible = sort_indices(&groups, &filter, sort);
                     cursor = 0;
+                    list_scroll = 0;
                 }
             }
             InputEvent::Help => {
@@ -968,6 +1784,10 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                 if screen == Screen::FileDetails {
                     show_values = !show_values;
                 }
+            }
+            InputEvent::ToggleTheme => {
+                theme = theme.toggle();
+                status_msg = Some((StatusKind::Info, format!("theme: {}", theme.label())));
             }
             InputEvent::Exclude => {
                 if let Some(&idx) = visible.get(cursor) {
@@ -979,12 +1799,19 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                                 g.status = FileStatus::Excluded {
                                     pattern: pattern.clone(),
                                 };
-                                status_msg = Some(format!("excluded in {}", cfg_path.display()));
+                                status_msg = Some((
+                                    StatusKind::Success,
+                                    format!("excluded in {}", cfg_path.display()),
+                                ));
                             }
-                            Err(msg) => status_msg = Some(msg),
+                            Err(msg) => status_msg = Some((StatusKind::Error, msg)),
                         }
                     } else {
-                        status_msg = Some("cannot exclude: global configuration is disabled or was not loaded for this scan".to_string());
+                        status_msg = Some((
+                            StatusKind::Error,
+                            "cannot exclude: global configuration is disabled or was not loaded for this scan"
+                                .to_string(),
+                        ));
                     }
                 }
             }
@@ -996,13 +1823,19 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                             match global_config::remove_exclude_path(cfg_path, pattern) {
                                 Ok(_) => {
                                     g.status = FileStatus::Active;
-                                    status_msg = Some("removed exclusion".to_string());
+                                    status_msg = Some((
+                                        StatusKind::Success,
+                                        "removed exclusion".to_string(),
+                                    ));
                                 }
-                                Err(msg) => status_msg = Some(msg),
+                                Err(msg) => status_msg = Some((StatusKind::Error, msg)),
                             }
                         }
                     } else {
-                        status_msg = Some("file is not excluded in this session".to_string());
+                        status_msg = Some((
+                            StatusKind::Info,
+                            "file is not excluded in this session".to_string(),
+                        ));
                     }
                 }
             }
@@ -1010,8 +1843,11 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                 if let Some(&idx) = visible.get(cursor) {
                     let g = &groups[idx];
                     if g.protected_source() {
-                        status_msg =
-                            Some("cannot delete container entries or Git sources (including staged files)".to_string());
+                        status_msg = Some((
+                            StatusKind::Error,
+                            "cannot delete container entries or Git sources (including staged files)"
+                                .to_string(),
+                        ));
                     } else if let Err(msg) = std::fs::symlink_metadata(&g.path).and_then(|m| {
                         if m.file_type().is_symlink() || m.is_dir() || !m.file_type().is_file() {
                             Err(std::io::Error::new(
@@ -1022,7 +1858,10 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                             Ok(())
                         }
                     }) {
-                        status_msg = Some(format!("cannot delete '{}': {msg}", g.display_path));
+                        status_msg = Some((
+                            StatusKind::Error,
+                            format!("cannot delete '{}': {msg}", g.display_path),
+                        ));
                     } else {
                         confirm = Some(ConfirmAction::Delete);
                     }
@@ -1034,10 +1873,11 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                 {
                     let g = &groups[idx];
                     if g.protected_source() {
-                        status_msg = Some(
+                        status_msg = Some((
+                            StatusKind::Error,
                             "cannot redact container entries or Git sources (including staged files)"
                                 .to_string(),
-                        );
+                        ));
                     } else {
                         confirm = Some(ConfirmAction::Redact);
                     }
@@ -1057,9 +1897,9 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                                 message.push(' ');
                                 message.push_str(hint);
                             }
-                            status_msg = Some(message);
+                            status_msg = Some((StatusKind::Success, message));
                         }
-                        Err(msg) => status_msg = Some(msg),
+                        Err(msg) => status_msg = Some((StatusKind::Error, msg)),
                     }
                 }
             }
@@ -1217,5 +2057,249 @@ mod tests {
             }),
             raw_target: None,
         })));
+    }
+
+    #[test]
+    fn resolve_theme_respects_priority_and_colorfgbg() {
+        assert_eq!(resolve_theme_from(None, None, None), ResolvedTheme::Dark);
+        assert_eq!(
+            resolve_theme_from(Some("light"), None, None),
+            ResolvedTheme::Light
+        );
+        assert_eq!(
+            resolve_theme_from(Some("light"), Some("DARK"), None),
+            ResolvedTheme::Dark
+        );
+        assert_eq!(
+            resolve_theme_from(Some("dark"), Some("Light"), None),
+            ResolvedTheme::Light
+        );
+        // Invalid VERIPII_THEME falls back to auto (COLORFGBG) without panic.
+        assert_eq!(
+            resolve_theme_from(Some("dark"), Some("neon"), Some("0;15")),
+            ResolvedTheme::Light
+        );
+        assert_eq!(
+            resolve_theme_from(Some("auto"), None, Some("15;7")),
+            ResolvedTheme::Light
+        );
+        assert_eq!(
+            resolve_theme_from(Some("auto"), None, Some("0;default;11")),
+            ResolvedTheme::Light
+        );
+        assert_eq!(
+            resolve_theme_from(Some("auto"), None, Some("15;0")),
+            ResolvedTheme::Dark
+        );
+        assert_eq!(
+            resolve_theme_from(Some("auto"), None, Some("15;8")),
+            ResolvedTheme::Dark
+        );
+        assert_eq!(
+            resolve_theme_from(Some("auto"), None, Some("invalid")),
+            ResolvedTheme::Dark
+        );
+    }
+
+    fn make_test_finding(
+        path: &str,
+        rule_id: &str,
+        verdict: Verdict,
+        line: Option<u32>,
+        raw_val: &str,
+    ) -> Finding {
+        use veripii_core::{CategoryId, Location, RedactedMatch, SensitiveText};
+        Finding {
+            rule_id: rule_id.to_string(),
+            category: CategoryId::new("pci"),
+            verdict,
+            location: Location {
+                path: PathBuf::from(path),
+                line,
+                column: Some(1),
+                container: None,
+                commit_oid: None,
+                is_binary: false,
+            },
+            redacted: RedactedMatch::from_raw(rule_id, &SensitiveText::new(raw_val), true),
+            ai_decision: None,
+            suppression_reason: None,
+            inline_allowed: None,
+            redacted_line_hash: None,
+            rule_description: None,
+            rule_base_verdict: None,
+        }
+    }
+
+    #[test]
+    fn render_screen_1_and_2_plain_vs_colored_and_exact_height() {
+        let cats = veripii_core::DefaultCategoryRegistry::new();
+        let groups: Vec<FileGroup> = (0..55)
+            .map(|i| {
+                let path = format!("dir/sub/file_{i:02}.txt");
+                let mut findings = Vec::new();
+                for j in 0..3 {
+                    findings.push(make_test_finding(
+                        &path,
+                        "pci.pan",
+                        if i % 3 == 0 {
+                            Verdict::HardBlock
+                        } else if i % 3 == 1 {
+                            Verdict::Block
+                        } else {
+                            Verdict::Warn
+                        },
+                        Some((j + 1) as u32),
+                        "synthetic-test-value",
+                    ));
+                }
+                FileGroup {
+                    filesystem_source: true,
+                    path: PathBuf::from(&path),
+                    display_path: path,
+                    container: None,
+                    commit_oid: None,
+                    findings,
+                    hard_blocks: usize::from(i % 3 == 0) * 3,
+                    blocks: usize::from(i % 3 == 1) * 3,
+                    warns: usize::from(i % 3 == 2) * 3,
+                    status: FileStatus::Active,
+                }
+            })
+            .collect();
+        let visible: Vec<usize> = (0..groups.len()).collect();
+
+        // Plain mode: no ANSI escapes.
+        let plain = UiPalette::for_theme(ResolvedTheme::Dark, false);
+        let mut buf_plain = Vec::new();
+        let mut list_scroll = 0usize;
+        let view_plain = ViewState {
+            in_filter: false,
+            is_tty: false,
+            rows: 12,
+            cols: 80,
+            theme: ResolvedTheme::Dark,
+            palette: &plain,
+            confirm: None,
+            show_help: false,
+            status_msg: None,
+        };
+        render_screen_1(
+            &mut buf_plain,
+            &view_plain,
+            &groups,
+            &visible,
+            25,
+            &mut list_scroll,
+            SortMode::Severity,
+            "",
+        )
+        .unwrap();
+        let out_plain = String::from_utf8(buf_plain).unwrap();
+        assert!(!out_plain.contains("\x1b["), "{out_plain}");
+        assert_eq!(out_plain.lines().count(), 12);
+        assert!(list_scroll > 0);
+
+        // Exact height for 30 rows and 10x40.
+        for (r, c) in [(30, 100), (10, 40)] {
+            let dark = UiPalette::for_theme(ResolvedTheme::Dark, true);
+            let mut buf = Vec::new();
+            let mut scroll = 0usize;
+            let v = ViewState {
+                in_filter: false,
+                is_tty: false,
+                rows: r,
+                cols: c,
+                theme: ResolvedTheme::Dark,
+                palette: &dark,
+                confirm: None,
+                show_help: false,
+                status_msg: None,
+            };
+            render_screen_1(
+                &mut buf,
+                &v,
+                &groups,
+                &visible,
+                0,
+                &mut scroll,
+                SortMode::Severity,
+                "",
+            )
+            .unwrap();
+            let s = String::from_utf8(buf).unwrap();
+            assert_eq!(s.lines().count(), r, "rows={r} cols={c}\n{s}");
+            assert!(s.contains("\x1b["));
+        }
+
+        // Dark vs Light differ in ANSI codes.
+        let light = UiPalette::for_theme(ResolvedTheme::Light, true);
+        let mut buf_light = Vec::new();
+        let mut scroll_light = 0usize;
+        let view_light = ViewState {
+            in_filter: false,
+            is_tty: false,
+            rows: 12,
+            cols: 80,
+            theme: ResolvedTheme::Light,
+            palette: &light,
+            confirm: None,
+            show_help: false,
+            status_msg: None,
+        };
+        render_screen_1(
+            &mut buf_light,
+            &view_light,
+            &groups,
+            &visible,
+            0,
+            &mut scroll_light,
+            SortMode::Severity,
+            "",
+        )
+        .unwrap();
+        let out_light = String::from_utf8(buf_light).unwrap();
+        assert!(out_light.contains("\x1b[38;5;25m"), "{out_light}");
+
+        // Screen 2 with 55 findings + detail_scroll + ANSI sanitization.
+        let many_findings: Vec<Finding> = (0..55)
+            .map(|i| {
+                make_test_finding(
+                    "dir/evil\x1b[31mfile.txt",
+                    "pci.pan",
+                    Verdict::HardBlock,
+                    Some((i + 1) as u32),
+                    &format!("val_\x1b[31m_{i}"),
+                )
+            })
+            .collect();
+        let group2 = FileGroup {
+            filesystem_source: true,
+            path: PathBuf::from("dir/evilfile.txt"),
+            display_path: sanitize_terminal("dir/evil\x1b[31mfile.txt"),
+            container: None,
+            commit_oid: None,
+            findings: many_findings,
+            hard_blocks: 55,
+            blocks: 0,
+            warns: 0,
+            status: FileStatus::Active,
+        };
+        let mut buf2 = Vec::new();
+        let mut detail_scroll = 20usize;
+        render_screen_2(
+            &mut buf2,
+            &view_plain,
+            &group2,
+            &cats,
+            &mut detail_scroll,
+            true,
+        )
+        .unwrap();
+        let out2 = String::from_utf8(buf2).unwrap();
+        assert!(!out2.contains("\x1b["), "{out2}");
+        assert_eq!(out2.lines().count(), 12);
+        assert_eq!(detail_scroll, 20);
+        assert!(out2.contains("lines 21–"), "{out2}");
     }
 }
