@@ -150,6 +150,18 @@ pub(crate) struct GlobalOpts {
     /// Ignore scan.baseline configured in veripii.toml for this run
     #[arg(long, global = true, conflicts_with = "baseline")]
     pub(crate) no_baseline: bool,
+
+    /// Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+    #[arg(long, global = true, conflicts_with = "no_interactive")]
+    pub(crate) interactive: bool,
+
+    /// Disable the interactive post-scan explorer on TTY
+    #[arg(long, global = true, conflicts_with = "interactive")]
+    pub(crate) no_interactive: bool,
+
+    /// Disable reading the user's global config file (~/.config/veripii/config.toml)
+    #[arg(long, global = true)]
+    pub(crate) no_global_config: bool,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]

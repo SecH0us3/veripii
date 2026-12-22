@@ -9,6 +9,7 @@ use veripii_sources::{OcrBackendStatus, ocr_backend_status};
 use crate::commands::{
     load_effective_rules_exact, resolve_config_relative_path, resolve_effective_config_path,
 };
+use crate::global_config::{GlobalConfigStatus, inspect_global_config};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ConfigStatus {
@@ -74,11 +75,13 @@ pub(crate) fn run(explicit_config: Option<&Path>, json_out: bool) -> i32 {
     };
     let pdf_support = cfg!(feature = "pdf");
     let config_status = check_config(explicit_config);
+    let global_config_status = inspect_global_config();
     let git_status = check_git();
     let ocr_status = ocr_backend_status();
     let agents = check_agent_integrations();
 
-    let healthy = !matches!(config_status, ConfigStatus::Invalid { .. });
+    let healthy = !matches!(config_status, ConfigStatus::Invalid { .. })
+        && !matches!(global_config_status, GlobalConfigStatus::Invalid { .. });
 
     if json_out {
         let payload = build_json(
@@ -87,6 +90,7 @@ pub(crate) fn run(explicit_config: Option<&Path>, json_out: bool) -> i32 {
             build_flavor,
             pdf_support,
             &config_status,
+            &global_config_status,
             &git_status,
             &ocr_status,
             &agents,
@@ -105,6 +109,7 @@ pub(crate) fn run(explicit_config: Option<&Path>, json_out: bool) -> i32 {
             build_flavor,
             pdf_support,
             &config_status,
+            &global_config_status,
             &git_status,
             &ocr_status,
             &agents,
@@ -527,6 +532,7 @@ fn build_json(
     build_flavor: &str,
     pdf_support: bool,
     config: &ConfigStatus,
+    global_config: &GlobalConfigStatus,
     git: &GitStatus,
     ocr: &OcrBackendStatus,
     agents: &[AgentEntry],
@@ -595,12 +601,34 @@ fn build_json(
         })
         .collect();
 
+    let global_config_json = match global_config {
+        GlobalConfigStatus::Disabled => json!({ "status": "disabled" }),
+        GlobalConfigStatus::NotFound { path } => json!({
+            "status": "not_found",
+            "path": path.as_ref().map(|p| p.display().to_string()),
+        }),
+        GlobalConfigStatus::Valid {
+            path,
+            exclude_count,
+        } => json!({
+            "status": "valid",
+            "path": path.display().to_string(),
+            "exclude_paths": exclude_count,
+        }),
+        GlobalConfigStatus::Invalid { path, error } => json!({
+            "status": "invalid",
+            "path": path.display().to_string(),
+            "error": error,
+        }),
+    };
+
     json!({
         "healthy": healthy,
         "version": version,
         "build_flavor": build_flavor,
         "pdf_support": pdf_support,
         "config": config_json,
+        "global_config": global_config_json,
         "git": {
             "available": git.available,
             "version": git.version,
@@ -623,6 +651,7 @@ fn print_human(
     build_flavor: &str,
     pdf_support: bool,
     config: &ConfigStatus,
+    global_config: &GlobalConfigStatus,
     git: &GitStatus,
     ocr: &OcrBackendStatus,
     agents: &[AgentEntry],
@@ -657,6 +686,31 @@ fn print_human(
         }
         ConfigStatus::Invalid { path, error } => {
             println!("  [fail] config: {} ({error})", path.display());
+        }
+    }
+
+    match global_config {
+        GlobalConfigStatus::Disabled => {
+            println!("  [info] global config: disabled");
+        }
+        GlobalConfigStatus::NotFound { path } => {
+            if let Some(path) = path {
+                println!("  [info] global config: not found ({})", path.display());
+            } else {
+                println!("  [info] global config: not found");
+            }
+        }
+        GlobalConfigStatus::Valid {
+            path,
+            exclude_count,
+        } => {
+            println!(
+                "  [ok]   global config: {} ({exclude_count} exclude_paths)",
+                path.display()
+            );
+        }
+        GlobalConfigStatus::Invalid { path, error } => {
+            println!("  [fail] global config: {} ({error})", path.display());
         }
     }
 

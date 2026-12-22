@@ -7,8 +7,8 @@ use std::io::Write;
 
 use veripii_core::{Finding, ScanSummary, Verdict};
 
-/// Everything fits an 80 column terminal.
-const WIDTH: usize = 80;
+/// Default width for non-TTY terminals.
+pub(crate) const WIDTH: usize = 80;
 const BAR: usize = 46;
 const CELL: usize = 8;
 const MAX_FILES: usize = 12;
@@ -158,10 +158,16 @@ impl Heatmap {
         }
     }
 
-    pub(crate) fn render(&self, out: &mut impl Write, palette: Palette) -> std::io::Result<()> {
+    pub(crate) fn render(
+        &self,
+        out: &mut impl Write,
+        palette: Palette,
+        width: usize,
+    ) -> std::io::Result<()> {
         if self.categories.is_empty() {
             return Ok(());
         }
+        let width = width.clamp(80, 220);
         let mut categories: Vec<(&str, [usize; 3])> = self
             .categories
             .iter()
@@ -170,9 +176,9 @@ impl Heatmap {
         categories.sort_by_key(|(name, v)| (std::cmp::Reverse(v.iter().sum::<usize>()), *name));
         let total: usize = categories.iter().flat_map(|(_, v)| v).sum();
 
-        self.render_categories(out, palette, &categories, total)?;
-        self.render_files(out, palette, &categories, total)?;
-        writeln!(out, "{}", palette.dim(&"━".repeat(WIDTH)))
+        self.render_categories(out, palette, &categories, total, width)?;
+        self.render_files(out, palette, &categories, total, width)?;
+        writeln!(out, "{}", palette.dim(&"━".repeat(width)))
     }
 
     fn render_categories(
@@ -181,9 +187,10 @@ impl Heatmap {
         palette: Palette,
         categories: &[(&str, [usize; 3])],
         total: usize,
+        width: usize,
     ) -> std::io::Result<()> {
         let title = "━━━ PII HEATMAP ";
-        let rule = "━".repeat(WIDTH - title.chars().count());
+        let rule = "━".repeat(width.saturating_sub(title.chars().count()));
         writeln!(out, "\n{}", palette.bold(&format!("{title}{rule}")))?;
 
         let mut legend = format!(
@@ -258,6 +265,7 @@ impl Heatmap {
         palette: Palette,
         categories: &[(&str, [usize; 3])],
         total: usize,
+        width: usize,
     ) -> std::io::Result<()> {
         let named = if categories.len() > MAX_COLUMNS {
             MAX_COLUMNS - 1
@@ -266,7 +274,7 @@ impl Heatmap {
         };
         let has_other = categories.len() > named;
         let columns = named + usize::from(has_other);
-        let label = (WIDTH - 2 - CELL * columns - 8).min(44);
+        let label = width.saturating_sub(2 + CELL * columns + 8).max(20);
 
         let row_cells = |counts: &BTreeMap<String, usize>| -> Vec<usize> {
             let mut cells: Vec<usize> = categories[..named]
@@ -460,8 +468,12 @@ mod tests {
     use super::*;
 
     fn render(map: &Heatmap, palette: Palette) -> String {
+        render_with_width(map, palette, WIDTH)
+    }
+
+    fn render_with_width(map: &Heatmap, palette: Palette, width: usize) -> String {
         let mut buf = Vec::new();
-        map.render(&mut buf, palette).unwrap();
+        map.render(&mut buf, palette, width).unwrap();
         String::from_utf8(buf).unwrap()
     }
 
@@ -541,5 +553,20 @@ mod tests {
         let mut map = Heatmap::default();
         map.add("empty.csv", "contact.email", "contact", Verdict::Warn, 0);
         assert_eq!(render(&map, Palette::Plain), "");
+    }
+
+    #[test]
+    fn wide_terminal_shows_full_file_paths_without_44_char_cap() {
+        let mut map = Heatmap::default();
+        let long_path =
+            "org/platform/services/billing/europe/customers/2026/q1/exports/payments_export_v2.csv";
+        map.add(long_path, "pci.card", "pci", Verdict::HardBlock, 3);
+        let narrow = render_with_width(&map, Palette::Plain, 80);
+        assert!(!narrow.contains(long_path), "{narrow}");
+        let wide = render_with_width(&map, Palette::Plain, 160);
+        assert!(wide.contains(long_path), "{wide}");
+        for line in wide.lines() {
+            assert!(line.chars().count() <= 160, "{line}");
+        }
     }
 }

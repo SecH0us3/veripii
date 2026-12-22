@@ -503,6 +503,11 @@ impl ScanEngine {
         // can hand over many large ones at once.
         const PARALLEL_BATCH_BYTES: usize = 64 * 1024 * 1024;
         let scan_root = source.scan_root();
+        let cwd = std::env::current_dir().ok();
+        let canon_cwd = cwd
+            .as_ref()
+            .and_then(|d| d.canonicalize().ok())
+            .filter(|cd| cwd.as_ref() != Some(cd));
         let mut iter = source.stream()?;
         let mut batch: Vec<ScanUnit> = Vec::with_capacity(PARALLEL_BATCH_SIZE);
         let mut candidate_mask = vec![false; self.rules.len()];
@@ -535,7 +540,31 @@ impl ScanEngine {
                 let unit_path = &unit_location.path;
                 if let Some(ref set) = exclude_set {
                     let excluded = |path: &Path| {
-                        set.is_match(path) || set.is_match(normalize_path_for_glob(path))
+                        if set.is_match(path) || set.is_match(normalize_path_for_glob(path)) {
+                            return true;
+                        }
+                        let norm = lexical_normalize_path(path);
+                        if set.is_match(&norm) {
+                            return true;
+                        }
+                        if path.is_relative() {
+                            if let Some(ref d) = cwd
+                                && set.is_match(lexical_normalize_path(&d.join(path)))
+                            {
+                                return true;
+                            }
+                            if let Some(ref cd) = canon_cwd
+                                && set.is_match(lexical_normalize_path(&cd.join(path)))
+                            {
+                                return true;
+                            }
+                        } else if let (Some(d), Some(cd)) = (cwd.as_ref(), canon_cwd.as_ref())
+                            && let Ok(rel) = norm.strip_prefix(d)
+                            && set.is_match(cd.join(rel))
+                        {
+                            return true;
+                        }
+                        false
                     };
                     if excluded(unit_path)
                         || unit_location.container.as_deref().is_some_and(excluded)
@@ -2847,6 +2876,32 @@ fn normalize_path_for_glob(path: &Path) -> PathBuf {
     }
 }
 
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut comps: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(comps.last(), Some(Component::Normal(_))) {
+                    comps.pop();
+                } else if !matches!(
+                    comps.last(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    comps.push(comp);
+                }
+            }
+            _ => comps.push(comp),
+        }
+    }
+    if comps.is_empty() {
+        path.to_path_buf()
+    } else {
+        comps.iter().collect()
+    }
+}
+
 fn build_exclude_globset(patterns: &[String]) -> Result<Option<GlobSet>, globset::Error> {
     if patterns.is_empty() {
         return Ok(None);
@@ -4465,6 +4520,67 @@ mod tests {
             "./tests/a.rs must be excluded by tests/**"
         );
         assert_eq!(sum.hard_blocks, 0);
+    }
+
+    #[test]
+    fn absolute_exclude_paths_matches_relative_unit_only_in_matching_dir() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let abs_sub_file = cwd.join("sub").join("file.txt");
+        let src = VecSource(vec![
+            ScanUnit::Text {
+                location: Location {
+                    path: PathBuf::from("./sub/file.txt"),
+                    line: None,
+                    column: None,
+                    commit_oid: None,
+                    is_binary: false,
+                    container: None,
+                },
+                content: b"tok=TOK-1111".to_vec(),
+                added_lines: None,
+                csv_header: None,
+            },
+            ScanUnit::Text {
+                location: Location {
+                    path: PathBuf::from("./other/file.txt"),
+                    line: None,
+                    column: None,
+                    commit_oid: None,
+                    is_binary: false,
+                    container: None,
+                },
+                content: b"tok=TOK-2222".to_vec(),
+                added_lines: None,
+                csv_header: None,
+            },
+        ]);
+        let rule = Rule {
+            id: "test.tok".to_string(),
+            category: CategoryId::PCI,
+            description: String::new(),
+            prefilter_literals: vec!["TOK-".to_string()],
+            pattern: Regex::new(r"TOK-[0-9]{4}").unwrap(),
+            validator_id: None,
+            context_keywords: vec![],
+            base_verdict: BaseVerdict::HardBlockIfValid,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let engine = ScanEngine::new(vec![rule], HashMap::new());
+        let mut rep = VecReporter::default();
+        let cfg = ScanConfig {
+            exclude_paths: vec![abs_sub_file.to_string_lossy().replace('\\', "/")],
+            ..ScanConfig::default()
+        };
+        let sum = engine
+            .run(&src, &NoopVerifier, &SilentProgressSink, &mut rep, &cfg)
+            .unwrap();
+        assert_eq!(sum.units_scanned, 1);
+        assert_eq!(sum.hard_blocks, 1);
+        assert_eq!(rep.0.len(), 1);
+        assert_eq!(rep.0[0].location.path, PathBuf::from("./other/file.txt"));
     }
 
     #[test]
