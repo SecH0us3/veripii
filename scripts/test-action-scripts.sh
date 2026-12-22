@@ -790,8 +790,8 @@ HELP
   fi
 done
 for arg in "$@"; do
-  if [ "$arg" = "--report" ]; then
-    echo "error: unexpected argument '--report'" >&2
+  if [ "$arg" = "--report" ] || [ "$arg" = "--no-global-config" ]; then
+    echo "error: unexpected argument '$arg'" >&2
     exit 2
   fi
 done
@@ -1934,6 +1934,7 @@ Options:
       --fail-on-skipped
       --baseline <PATH>
       --config <PATH>
+      --no-global-config
   -h, --help
 HELP
     exit 0
@@ -1970,6 +1971,7 @@ grep -qxF -- "--fail-on-skipped" "${NEW_ARGS_LOG}" || fail "new inputs: missing 
 grep -qxF -- "--preset=pci-dss" "${NEW_ARGS_LOG}" || fail "new inputs: missing --preset=pci-dss"
 grep -qxF -- "--exclude=contact.email" "${NEW_ARGS_LOG}" || fail "new inputs: missing --exclude=contact.email"
 grep -qxF -- "--baseline=$(native "${TEST_BASELINE}")" "${NEW_ARGS_LOG}" || fail "new inputs: missing --baseline="
+grep -qxF -- "--no-global-config" "${NEW_ARGS_LOG}" || fail "new inputs: missing --no-global-config"
 grep -qxF -- "--config=$(native "${TEST_CFG}")" "${NEW_ARGS_LOG}" || fail "new inputs: missing --config="
 pass "scan wrapper: forwards preset, exclude, baseline, config, fail-on-skipped as --flag=value"
 

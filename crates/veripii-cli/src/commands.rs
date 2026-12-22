@@ -52,10 +52,7 @@ pub(crate) fn load_effective_rules_exact(
     ),
     String,
 > {
-    let cfg = match config_path {
-        Some(path) => VeripiiConfig::from_file(path).map_err(|e| e.to_string())?,
-        None => VeripiiConfig::default(),
-    };
+    let cfg = crate::global_config::load_merged_config(config_path)?;
     let (cats, rules) = validate_rules(&cfg)?;
     Ok((cfg, cats, rules))
 }

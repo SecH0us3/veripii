@@ -44,7 +44,7 @@ flowchart TD
 3. **Find candidates.** A fast keyword search picks the rules worth running on each line, metadata/OCR output and normalized filename or directory path; only those regular expressions run.
 4. **Check.** Checksums (Luhn, IBAN, national IDs), words around the value, the CSV header, inline `veripii:allow`, allowlists and known test values decide the verdict.
 5. **Verify.** With `--ai`, findings the rules are not sure about get a score from a small built-in model (no network, no neural network). Without it they stay `WARN`.
-6. **Report.** Reports carry a length and a keyed fingerprint instead of the value. The exit code tells CI or the hook what to do.
+6. **Report.** Reports carry a length and a keyed fingerprint instead of the value. Local human-format scans can open an interactive explorer to review active findings and update global exclusions. The exit code tells CI or the hook what to do.
 
 ## Detailed pages
 

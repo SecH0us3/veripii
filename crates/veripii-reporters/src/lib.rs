@@ -67,7 +67,7 @@ pub fn create_progress_sink(
     }
 }
 
-pub(crate) fn should_display_finding(
+pub fn should_display_finding(
     verdict: veripii_core::Verdict,
     ai_enabled: bool,
     show_ai_unconfirmed: bool,

@@ -12,9 +12,12 @@ const GIT_NULL_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 fn veripii_cmd() -> Command {
     let mut cmd = Command::new(veripii_bin());
     cmd.env("GIT_CONFIG_GLOBAL", GIT_NULL_CONFIG)
+        .env("VERIPII_NO_GLOBAL_CONFIG", "1")
+        .env_remove("VERIPII_GLOBAL_CONFIG")
         .env_remove("VERIPII_FINGERPRINT_KEY")
         .env_remove("VERIPII_AI_MODEL")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("CI")
         .env_remove("GITHUB_ACTIONS")
         .env_remove("GITLAB_CI")
         .env_remove("GITHUB_EVENT_PATH")
@@ -10511,5 +10514,455 @@ fn triage_skip_then_redact_or_ignore_resolves_earlier_skipped_findings() {
     assert!(
         stderr2.contains("total=2 baselined=0 ignored=2 allowed=0 redacted=0 remaining=0"),
         "expected both findings ignored, got: {stderr2}"
+    );
+}
+
+#[test]
+fn interactive_auto_disabled_in_non_tty_ci_and_no_interactive() {
+    let dir = tempdir().unwrap();
+    let f = dir.path().join("leak.txt");
+    std::fs::write(&f, "card=4532015112830366\n").unwrap();
+
+    // Non-TTY without --interactive does not enter interactive explorer.
+    let out = veripii_cmd()
+        .args(["scan", "fs", f.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("Interactive session:"), "{stderr}");
+
+    // CI=true without --interactive does not enter interactive explorer.
+    let out_ci = veripii_cmd()
+        .env("CI", "true")
+        .args(["scan", "fs", f.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out_ci.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&out_ci.stderr).contains("Interactive session:"));
+
+    // --no-interactive explicitly disables it.
+    let out_no = veripii_cmd()
+        .args(["--no-interactive", "scan", "fs", f.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out_no.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&out_no.stderr).contains("Interactive session:"));
+}
+
+#[test]
+fn interactive_scripted_navigation_toggle_exclude_and_undo() {
+    let dir = tempdir().unwrap();
+    let scan_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&scan_dir).unwrap();
+    let f1 = scan_dir.join("a_card.txt");
+    let f2 = scan_dir.join("b_email.txt");
+    let raw_pan = "4532015112830366";
+    std::fs::write(&f1, format!("card={raw_pan}\n")).unwrap();
+    std::fs::write(&f2, "contact=alice.explorer@acme-corp.org\n").unwrap();
+    let global_cfg = dir.path().join("global").join("config.toml");
+
+    std::fs::create_dir_all(global_cfg.parent().unwrap()).unwrap();
+    std::fs::write(&global_cfg, "[scan]\n").unwrap();
+
+    // Enter first file (a_card.txt), verify Zero-Leak by default, toggle `v` to reveal,
+    // go back, move down, exclude `b_email.txt` with `-`, then quit.
+    let mut child = veripii_cmd()
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &global_cfg)
+        .args(["--interactive", "scan", "fs", scan_dir.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"enter v back down - q\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("[REDACTED:pci.pan]"), "{stderr}");
+    assert!(stderr.contains(raw_pan), "{stderr}");
+    assert!(
+        stderr.contains(
+            "Interactive session: excluded=1 deleted=0 redacted=0 baselined=0 remaining=1"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        std::fs::read_to_string(&global_cfg)
+            .unwrap()
+            .contains("b_email.txt")
+    );
+
+    // Subsequent scan with global config excludes b_email.txt, leaving only a_card.txt (1 finding).
+    let out_after = veripii_cmd()
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &global_cfg)
+        .args(["--format", "json", "scan", "fs", scan_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out_after.status.code(), Some(1));
+    let json_after: serde_json::Value = serde_json::from_slice(&out_after.stdout).unwrap();
+    assert_eq!(json_after["findings"].as_array().unwrap().len(), 1);
+
+    // --no-global-config ignores global exclusions and finds both.
+    let out_no_global = veripii_cmd()
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &global_cfg)
+        .args([
+            "--no-global-config",
+            "--format",
+            "json",
+            "scan",
+            "fs",
+            scan_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let json_no_global: serde_json::Value = serde_json::from_slice(&out_no_global.stdout).unwrap();
+    assert_eq!(json_no_global["findings"].as_array().unwrap().len(), 2);
+
+    // Undo exclusion (`-` then `u`) in a fresh session leaves file active.
+    let mut child_undo = veripii_cmd()
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &global_cfg)
+        .args(["--interactive", "scan", "fs", f1.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child_undo
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"- u q\n")
+        .unwrap();
+    let out_undo = child_undo.wait_with_output().unwrap();
+    assert_eq!(out_undo.status.code(), Some(1));
+    let stderr_undo = String::from_utf8_lossy(&out_undo.stderr);
+    assert!(
+        stderr_undo.contains(
+            "Interactive session: excluded=0 deleted=0 redacted=0 baselined=0 remaining=1"
+        ),
+        "{stderr_undo}"
+    );
+}
+
+#[test]
+fn interactive_delete_confirm_cancel_and_refuse_symlink_and_zip() {
+    let dir = tempdir().unwrap();
+    let f = dir.path().join("deleteme.txt");
+    std::fs::write(&f, "card=4532015112830366\n").unwrap();
+
+    // `d` + `n` cancels deletion.
+    let mut c_cancel = veripii_cmd()
+        .args(["--interactive", "scan", "fs", f.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c_cancel
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"d n q\n")
+        .unwrap();
+    let out_cancel = c_cancel.wait_with_output().unwrap();
+    assert_eq!(out_cancel.status.code(), Some(1));
+    assert!(f.exists(), "file should still exist after `d n`");
+
+    // `d` + `y` deletes the file and exits 0.
+    let mut c_del = veripii_cmd()
+        .args(["--interactive", "scan", "fs", f.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c_del.stdin.as_mut().unwrap().write_all(b"d y q\n").unwrap();
+    let out_del = c_del.wait_with_output().unwrap();
+    assert_eq!(out_del.status.code(), Some(0));
+    assert!(!f.exists(), "file should be deleted after `d y`");
+    let stderr_del = String::from_utf8_lossy(&out_del.stderr);
+    assert!(
+        stderr_del.contains(
+            "Interactive session: excluded=0 deleted=1 redacted=0 baselined=0 remaining=0"
+        ),
+        "{stderr_del}"
+    );
+
+    // Refuses `d` on a ZIP container entry.
+    let zip_path = dir.path().join("bundle.zip");
+    {
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("inner.txt", opts).unwrap();
+        zw.write_all(b"card=4532015112830366\n").unwrap();
+        zw.finish().unwrap();
+    }
+    let mut c_zip = veripii_cmd()
+        .args(["--interactive", "scan", "fs", zip_path.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c_zip.stdin.as_mut().unwrap().write_all(b"d y q\n").unwrap();
+    let out_zip = c_zip.wait_with_output().unwrap();
+    assert_eq!(out_zip.status.code(), Some(1));
+    assert!(zip_path.exists(), "zip archive must not be deleted");
+    assert!(String::from_utf8_lossy(&out_zip.stderr).contains("cannot delete container entries"));
+
+    // Refuses `d` on a symlink (Unix).
+    #[cfg(unix)]
+    {
+        let target = dir.path().join("real.txt");
+        let link = dir.path().join("link.txt");
+        std::fs::write(&target, "card=4532015112830366\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut c_sym = veripii_cmd()
+            .args(["--interactive", "scan", "fs", link.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c_sym.stdin.as_mut().unwrap().write_all(b"d y q\n").unwrap();
+        let out_sym = c_sym.wait_with_output().unwrap();
+        assert_eq!(out_sym.status.code(), Some(1));
+        assert!(link.exists() && target.exists());
+    }
+}
+
+#[test]
+fn interactive_redact_and_baseline() {
+    let dir = tempdir().unwrap();
+    let f_redact = dir.path().join("redact_me.txt");
+    std::fs::write(&f_redact, "card=4532015112830366\n").unwrap();
+
+    // `enter r y q` redacts in place and exits 0.
+    let mut c_red = veripii_cmd()
+        .args(["--interactive", "scan", "fs", f_redact.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c_red
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"enter r y q\n")
+        .unwrap();
+    let out_red = c_red.wait_with_output().unwrap();
+    assert_eq!(out_red.status.code(), Some(0));
+    let content = std::fs::read_to_string(&f_redact).unwrap();
+    assert!(!content.contains("4532015112830366"), "{content}");
+    assert!(content.contains("[veripii:pci.pan]"), "{content}");
+
+    // `enter b q` writes baseline + key, and subsequent `--baseline` scan exits 0.
+    let f_base = dir.path().join("base_me.txt");
+    std::fs::write(&f_base, "card=4532015112830366\n").unwrap();
+    let baseline_path = dir.path().join(".veripii-baseline.json");
+    let xdg_dir = dir.path().join("xdg");
+    let mut c_base = veripii_cmd()
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .current_dir(dir.path())
+        .args(["--interactive", "scan", "fs", "base_me.txt"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c_base
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"enter b q\n")
+        .unwrap();
+    let out_base = c_base.wait_with_output().unwrap();
+    assert_eq!(out_base.status.code(), Some(0));
+    assert!(baseline_path.exists());
+    let log = String::from_utf8_lossy(&out_base.stderr);
+    assert!(
+        log.matches("--baseline .veripii-baseline.json").count() >= 2,
+        "{log}"
+    );
+    assert!(
+        log.contains(r#"baseline = ".veripii-baseline.json""#),
+        "{log}"
+    );
+
+    let out_rescan = veripii_cmd()
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .args([
+            "--baseline",
+            baseline_path.to_str().unwrap(),
+            "scan",
+            "fs",
+            "base_me.txt",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_rescan.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out_rescan.stdout),
+        String::from_utf8_lossy(&out_rescan.stderr)
+    );
+    // Extend the explicit baseline with a second file. Neither the status
+    // message nor the final summary should suggest configuring it again.
+    std::fs::copy(&f_base, dir.path().join("second.txt")).unwrap();
+    let mut child = veripii_cmd()
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .args([
+            "--interactive",
+            "--baseline",
+            ".veripii-baseline.json",
+            "scan",
+            "fs",
+            "second.txt",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"enter b q\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{log}");
+    assert!(
+        log.contains("baselined=1") && !log.contains("Use --baseline"),
+        "{log}"
+    );
+}
+
+#[test]
+fn global_exclusions_are_local_only() {
+    let dir = tempdir().unwrap();
+    let cfg = dir.path().join("user.toml");
+    std::fs::write(&cfg, "[scan]\nexclude_paths = [\"**\"]\n").unwrap();
+    let input = "card=4532015112830366\n";
+    std::fs::write(dir.path().join("a.txt"), input).unwrap();
+    let command = || {
+        let mut cmd = veripii_cmd();
+        cmd.current_dir(dir.path())
+            .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+            .env("VERIPII_GLOBAL_CONFIG", &cfg);
+        cmd
+    };
+    let args = ["scan", "fs", "a.txt"];
+    let local = command().args(args).output().unwrap();
+    assert!(local.status.success());
+    assert!(
+        String::from_utf8_lossy(&local.stderr)
+            .contains(&format!("global_config={}", cfg.display()))
+    );
+    let ci = command().env("CI", "true").args(args).output().unwrap();
+    assert_eq!(ci.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&ci.stderr).contains("global_config="));
+    for args in [&["scan", "stdin"][..], &["scan", "-"], &[]] {
+        let mut child = command()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        assert_eq!(child.wait_with_output().unwrap().status.code(), Some(1));
+    }
+    let mut child = command()
+        .args(["hook", "--agent", "claude"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let event =
+        serde_json::json!({"cwd":dir.path(),"hook_event_name":"UserPromptSubmit","prompt":input});
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(event.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let response: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(response["decision"], "block");
+}
+
+#[test]
+fn interactive_staged_protects_index_and_worktree_and_ignores_global_exclusions() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    let file = repo.join("a.txt");
+    let staged = b"card=4532015112830366\n";
+    std::fs::write(&file, staged).unwrap();
+    for args in [["init", "-q"], ["add", "a.txt"]] {
+        assert!(git_cmd(repo).args(args).status().unwrap().success());
+    }
+    let cfg = repo.join("user.toml");
+    std::fs::write(&cfg, "[scan]\nexclude_paths = [\"**\"]\n").unwrap();
+    let original_config = std::fs::read(&cfg).unwrap();
+    let mut child = veripii_cmd()
+        .current_dir(repo)
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &cfg)
+        .args(["--interactive", "scan", "git", "--mode", "staged"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"- d y enter r y q\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{log}");
+    assert!(
+        log.contains("cannot exclude")
+            && log.contains("excluded=0")
+            && log.contains("cannot delete")
+            && log.contains("cannot redact")
+            && log.contains("staged files")
+            && log.contains("remaining=1"),
+        "{log}"
+    );
+    assert_eq!(std::fs::read(&cfg).unwrap(), original_config);
+    assert_eq!(std::fs::read(&file).unwrap(), staged);
+    assert_eq!(
+        git_cmd(repo)
+            .args(["show", ":a.txt"])
+            .output()
+            .unwrap()
+            .stdout,
+        staged
     );
 }

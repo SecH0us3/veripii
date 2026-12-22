@@ -52,7 +52,7 @@ flowchart LR
 
 | Command | Source | Used by |
 | :--- | :--- | :--- |
-| `veripii scan fs <path>` | `FsSource`: walks a directory, respects `.gitignore` | Local checks, any CI |
+| `veripii scan fs <path>` | `FsSource`: walks a directory, respects `.gitignore` | Local checks (opens the interactive post-scan explorer on a live TTY when findings remain, unless `--no-interactive`), any CI |
 | `veripii scan stdin`, `veripii scan -`, a pipe | `StdinSource` | Shell pipelines |
 | `veripii redact [PATH]` | `StdinSource` (file or stdin) | Redacting PII/PCI in text files or shell pipelines (`--output`, `--in-place`) |
 | `veripii triage [PATH]` | `FsSource` | Interactive review of findings (`[b]aseline`, `[i]gnore`, `veripii:allow`, or `[r]edact`) |
@@ -66,8 +66,10 @@ flowchart LR
 | `veripii hook` | Units built from the agent's event | Claude Code, Codex, Cursor (`veripii hook install --agent claude\|codex\|cursor`) |
 | `veripii mcp` | Units built from a tool call or a prompt: text (`StdinSource`), a file inside the chosen folders, or a patch (`units_from_patch`) | Any MCP client: Claude Code, Claude Desktop (also as the `veripii.mcpb` extension), Cursor, Codex |
 | `veripii mcp install` | none: adds the server to the configuration of Claude Desktop, Cursor or Codex | People |
-| `veripii rules`, `config`, `models`, `completions`, `doctor` | none: rule lists and self-tests, configuration init/check, verifier metadata, shell completion, environment diagnostics | People and CI setup |
+| `veripii rules`, `config`, `models`, `completions`, `doctor` | none: rule lists and self-tests, configuration init/check (merges `~/.config/veripii/config.toml` unless `--no-global-config`), verifier metadata, shell completion, environment diagnostics | People and CI setup |
 | `veripii Desktop` (`desktop/`) | Any of `scan fs`, `scan git`, `scan image --input` via the local `veripii` binary | People who prefer a desktop GUI over a terminal |
+
+CI environments, agent hooks, pre-push and pre-receive hooks, staged Git scans and stdin scans skip user configuration. The Action checks `--help` and passes `--no-global-config` when supported. The explorer permits deletion and in-place redaction only for filesystem sources. Git review leaves both the working tree and the index unchanged.
 
 Git is read through the `git` command (`CliGitBackend`), not a library: it handles shallow and partial clones, LFS and every pack format. Blobs are read with one `git cat-file --batch` process and each blob is scanned once.
 

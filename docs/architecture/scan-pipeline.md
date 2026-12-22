@@ -43,6 +43,7 @@ flowchart TD
     SKIP --> FINISH
     SOURCE -.->|"stream ended"| SUMMARIZE["Source.summarize()<br/>image: layers left out<br/>for --base-image"]
     SUMMARIZE --> FINISH
+    FINISH -.->|"live TTY, human format,<br/>findings > 0, not CI"| EXPLORER["Interactive explorer<br/>exclude, delete, redact, baseline"]
 
     classDef block stroke:#cf222e,stroke-width:2px
     classDef warn stroke:#bf8700,stroke-width:2px

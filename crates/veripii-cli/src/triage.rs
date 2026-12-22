@@ -1104,7 +1104,7 @@ fn insert_inline_allow(
     Ok(outcome)
 }
 
-fn redact_file_in_place(scanner: &Scanner, path: &Path) -> Result<bool, String> {
+pub(crate) fn redact_file_in_place(scanner: &Scanner, path: &Path) -> Result<bool, String> {
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| format!("cannot inspect '{}': {e}", path.display()))?;
     if meta.file_type().is_symlink() {

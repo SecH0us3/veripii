@@ -904,7 +904,7 @@ Select the primary output format written to `stdout` via `--format <FORMAT>` (li
 
 | Format | `--format` Value | Description |
 | :--- | :--- | :--- |
-| **Human** | `human` *(default)* | Colorized terminal report with file, line, rule ID, length, BLAKE3 fingerprint, a heatmap in a terminal (see below), summary, and outcome |
+| **Human** | `human` *(default)* | Colorized terminal report with file, line, rule ID, length, BLAKE3 fingerprint, a terminal heatmap with full paths when space permits, summary, outcome and an optional interactive explorer |
 | **JSON Lines** | `jsonl` | Newline-delimited JSON objects (streaming-friendly for log pipelines) |
 | **JSON** | `json` | Single structured JSON document containing findings and summary |
 | **SARIF** | `sarif` | SARIF 2.1.0 for GitHub Code Scanning / IDE integration (always redacted, even with `--unsafe-unredacted`) |
@@ -922,6 +922,18 @@ Select the primary output format written to `stdout` via `--format <FORMAT>` (li
 > - A completed scan keeps its reports when skipped files alone cause exit code `2` under `--fail-on-skipped` or the `strict` preset.
 > - After CLI argument parsing, any error exiting with code `2` removes stale pre-existing files at valid, non-duplicate `--report` destinations while leaving invalid destinations (directories, symlinks, duplicates, or unwritable paths) untouched.
 > - Consistent with all existing formats, PII embedded in filenames themselves is not redacted, while control characters and format markup are escaped.
+
+## Interactive explorer
+
+After a local human-format scan of files, Git history or an image, the explorer opens when active findings remain and stdin, stdout and stderr are terminals. CI, stdin scans, hooks, baseline generation and machine-readable output skip automatic review. Use `--no-interactive` for a single run or set `interactive = false` under `[scan]`. Use `--interactive` to force review on eligible scans, including scripted input such as `printf 'enter back q\n' | veripii --interactive scan fs .`.
+
+Use the arrow keys to select a file, `/` to filter, `s` to sort and Enter to inspect findings by category. Values are hidden by default. Pressing `v` can expose sensitive data on stderr. Press Esc to go back or `q` to quit. Use `-` to add an exclusion to the global configuration loaded for this scan and `u` to undo it. If the file is missing or disabled, `-` leaves the finding active and writes nothing. Press `d` to delete a file, or use `r` to redact and `b` to baseline from the details screen. Deletion and in-place redaction are available only for local files. Git scans, including staged changes, leave the working tree and index untouched. The default baseline file is `.veripii-baseline.json`. To reuse it, pass `--baseline .veripii-baseline.json` or set `baseline = ".veripii-baseline.json"` under `[scan]` in `veripii.toml`. Applied changes persist after quitting. The exit code reflects remaining findings and scan errors.
+
+### Global configuration
+
+Scan settings load from `~/.config/veripii/config.toml` by default. An absolute `XDG_CONFIG_HOME` takes precedence over the default config directory, followed on Windows by `APPDATA`. Set `VERIPII_GLOBAL_CONFIG` to choose a specific file. Project settings override global scalars and categories. Exclusions, path ignores and synthetic allowlists combine without duplicates. Project rules override global rules with the same ID. Repeated rule IDs within either file are errors. Run `veripii doctor` to inspect the global file. Use `--no-global-config` or `VERIPII_NO_GLOBAL_CONFIG=1` to skip reading it.
+
+The `[Config]` line includes `global_config=PATH` when the user file applies. CI environments, agent and Git hooks, `scan ci`, `scan git --mode staged` and stdin scans ignore the user file. The GitHub Action also passes `--no-global-config` when the binary supports it.
 
 ## Interactive triage
 
@@ -1036,6 +1048,12 @@ Options:
           Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
       --no-baseline
           Ignore scan.baseline configured in veripii.toml for this run
+      --interactive
+          Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+      --no-interactive
+          Disable the interactive post-scan explorer on TTY
+      --no-global-config
+          Disable reading the user's global config file (~/.config/veripii/config.toml)
   -h, --help
           Print help
   -V, --version
@@ -1131,6 +1149,12 @@ Options:
           Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
       --no-baseline
           Ignore scan.baseline configured in veripii.toml for this run
+      --interactive
+          Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+      --no-interactive
+          Disable the interactive post-scan explorer on TTY
+      --no-global-config
+          Disable reading the user's global config file (~/.config/veripii/config.toml)
   -h, --help
           Print help
 ```
@@ -1217,6 +1241,12 @@ Options:
           Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
       --no-baseline
           Ignore scan.baseline configured in veripii.toml for this run
+      --interactive
+          Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+      --no-interactive
+          Disable the interactive post-scan explorer on TTY
+      --no-global-config
+          Disable reading the user's global config file (~/.config/veripii/config.toml)
   -h, --help
           Print help
 ```
@@ -1304,6 +1334,12 @@ Options:
           Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
       --no-baseline
           Ignore scan.baseline configured in veripii.toml for this run
+      --interactive
+          Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+      --no-interactive
+          Disable the interactive post-scan explorer on TTY
+      --no-global-config
+          Disable reading the user's global config file (~/.config/veripii/config.toml)
   -h, --help
           Print help
 ```
@@ -1386,6 +1422,12 @@ Options:
           Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
       --no-baseline
           Ignore scan.baseline configured in veripii.toml for this run
+      --interactive
+          Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+      --no-interactive
+          Disable the interactive post-scan explorer on TTY
+      --no-global-config
+          Disable reading the user's global config file (~/.config/veripii/config.toml)
   -h, --help
           Print help
 ```
@@ -1468,6 +1510,12 @@ Options:
           Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
       --no-baseline
           Ignore scan.baseline configured in veripii.toml for this run
+      --interactive
+          Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+      --no-interactive
+          Disable the interactive post-scan explorer on TTY
+      --no-global-config
+          Disable reading the user's global config file (~/.config/veripii/config.toml)
   -h, --help
           Print help
 ```
@@ -1551,6 +1599,12 @@ Options:
           Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
       --no-baseline
           Ignore scan.baseline configured in veripii.toml for this run
+      --interactive
+          Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+      --no-interactive
+          Disable the interactive post-scan explorer on TTY
+      --no-global-config
+          Disable reading the user's global config file (~/.config/veripii/config.toml)
   -h, --help
           Print help
 ```
@@ -1630,6 +1684,12 @@ Options:
           Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
       --no-baseline
           Ignore scan.baseline configured in veripii.toml for this run
+      --interactive
+          Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+      --no-interactive
+          Disable the interactive post-scan explorer on TTY
+      --no-global-config
+          Disable reading the user's global config file (~/.config/veripii/config.toml)
   -h, --help
           Print help
 ```
@@ -1710,6 +1770,12 @@ Options:
           Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
       --no-baseline
           Ignore scan.baseline configured in veripii.toml for this run
+      --interactive
+          Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+      --no-interactive
+          Disable the interactive post-scan explorer on TTY
+      --no-global-config
+          Disable reading the user's global config file (~/.config/veripii/config.toml)
   -h, --help
           Print help
 ```
@@ -1791,6 +1857,12 @@ Options:
           Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
       --no-baseline
           Ignore scan.baseline configured in veripii.toml for this run
+      --interactive
+          Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+      --no-interactive
+          Disable the interactive post-scan explorer on TTY
+      --no-global-config
+          Disable reading the user's global config file (~/.config/veripii/config.toml)
   -h, --help
           Print help
 ```
@@ -1870,6 +1942,12 @@ Options:
           Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
       --no-baseline
           Ignore scan.baseline configured in veripii.toml for this run
+      --interactive
+          Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+      --no-interactive
+          Disable the interactive post-scan explorer on TTY
+      --no-global-config
+          Disable reading the user's global config file (~/.config/veripii/config.toml)
   -h, --help
           Print help
 ```
@@ -1949,6 +2027,12 @@ Options:
           Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
       --no-baseline
           Ignore scan.baseline configured in veripii.toml for this run
+      --interactive
+          Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+      --no-interactive
+          Disable the interactive post-scan explorer on TTY
+      --no-global-config
+          Disable reading the user's global config file (~/.config/veripii/config.toml)
   -h, --help
           Print help
 ```
@@ -2030,6 +2114,12 @@ Options:
           Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
       --no-baseline
           Ignore scan.baseline configured in veripii.toml for this run
+      --interactive
+          Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+      --no-interactive
+          Disable the interactive post-scan explorer on TTY
+      --no-global-config
+          Disable reading the user's global config file (~/.config/veripii/config.toml)
   -h, --help
           Print help
 ```
@@ -2114,6 +2204,12 @@ Options:
           Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
       --no-baseline
           Ignore scan.baseline configured in veripii.toml for this run
+      --interactive
+          Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+      --no-interactive
+          Disable the interactive post-scan explorer on TTY
+      --no-global-config
+          Disable reading the user's global config file (~/.config/veripii/config.toml)
   -h, --help
           Print help
 ```
@@ -2192,6 +2288,12 @@ Options:
           Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
       --no-baseline
           Ignore scan.baseline configured in veripii.toml for this run
+      --interactive
+          Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+      --no-interactive
+          Disable the interactive post-scan explorer on TTY
+      --no-global-config
+          Disable reading the user's global config file (~/.config/veripii/config.toml)
   -h, --help
           Print help
 ```
@@ -2271,6 +2373,12 @@ Options:
           Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
       --no-baseline
           Ignore scan.baseline configured in veripii.toml for this run
+      --interactive
+          Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+      --no-interactive
+          Disable the interactive post-scan explorer on TTY
+      --no-global-config
+          Disable reading the user's global config file (~/.config/veripii/config.toml)
   -h, --help
           Print help
 ```
@@ -2346,6 +2454,12 @@ Options:
           Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
       --no-baseline
           Ignore scan.baseline configured in veripii.toml for this run
+      --interactive
+          Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+      --no-interactive
+          Disable the interactive post-scan explorer on TTY
+      --no-global-config
+          Disable reading the user's global config file (~/.config/veripii/config.toml)
   -h, --help
           Print help
 ```

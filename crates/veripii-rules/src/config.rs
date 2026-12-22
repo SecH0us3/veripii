@@ -96,9 +96,11 @@ pub struct ScanSection {
     pub max_findings_per_file: Option<usize>,
     /// Path to baseline JSON file for suppressing known findings.
     pub baseline: Option<String>,
+    /// Enable or disable interactive post-scan explorer on TTY (default: true).
+    pub interactive: Option<bool>,
 }
 
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PathIgnoreConfig {
     pub paths: Vec<String>,

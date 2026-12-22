@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 
 use owo_colors::OwoColorize;
 use veripii_core::{Finding, ReportError, Reporter, ScanSummary, Verdict};
@@ -216,7 +216,12 @@ impl<W: Write> Reporter for HumanReporter<W> {
             heatmap.collect(&buffered, summary, |verdict| {
                 crate::should_display_finding(verdict, ai, unconfirmed)
             });
-            heatmap.render(&mut self.writer, Palette::detect(self.use_color))?;
+            let width = if std::io::stdout().is_terminal() {
+                usize::from(console::Term::stdout().size().1).clamp(80, 220)
+            } else {
+                crate::heatmap::WIDTH
+            };
+            heatmap.render(&mut self.writer, Palette::detect(self.use_color), width)?;
         }
         if let Some(line) = crate::base_image_line(summary) {
             writeln!(self.writer, "base_image: {line}")?;
