@@ -72,7 +72,7 @@ fn main() -> ExitCode {
     }));
 
     let cli = Cli::parse();
-    global_config::configure(cli.global.no_global_config);
+    global_config::configure(cli.global.no_global_config, &cli.command);
     if let Some(msg) = baseline_flag_conflict(&cli.global) {
         eprintln!("error: {msg}");
         return ExitCode::from(2);
@@ -504,8 +504,16 @@ fn run_scan_with_reports(
     } else {
         String::new()
     };
+    let global_label = global_config::applied_path()
+        .map(|p| {
+            format!(
+                " global_config={}",
+                triage::sanitize_terminal(&p.display().to_string())
+            )
+        })
+        .unwrap_or_default();
     let effective_flags_summary = format!(
-        "format={format_label}{preset_label} only={only_label} ai={}{} base64={} warn_exit_code={} fail_on_inline_allow={} redacted={} config={config_label}{baseline_label}",
+        "format={format_label}{preset_label} only={only_label} ai={}{} base64={} warn_exit_code={} fail_on_inline_allow={} redacted={} config={config_label}{global_label}{baseline_label}",
         if ai_enabled { "on" } else { "off" },
         ai_budget_label,
         if decode_base64 { "on" } else { "off" },
@@ -622,6 +630,53 @@ fn run_scan_with_reports(
     let collected_interactive_findings: Option<Arc<Mutex<Vec<Finding>>>> =
         collect_for_interactive.then(|| Arc::new(Mutex::new(Vec::new())));
 
+    let finish_scan = |summary: &ScanSummary| {
+        if let Some(ref findings_arc) = collected_interactive_findings {
+            let findings = findings_arc
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default();
+            if interactive::should_run_interactive(
+                &cli.global,
+                &cli.command,
+                effective_interactive,
+                findings.len(),
+            ) {
+                let baseline_target = effective_baseline_path
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(".veripii-baseline.json"));
+                let scanner_overrides = scanner::ScannerOverrides {
+                    no_ocr: cli.global.no_ocr,
+                    no_scan_filenames: cli.global.no_scan_filenames,
+                    no_extract_containers: false,
+                    decode_base64: cli.global.decode_base64,
+                    preset: cli.global.preset.map(Into::into),
+                    only: cli.global.only.clone(),
+                    exclude: cli.global.exclude.clone(),
+                    no_path_ignores: cli.global.no_path_ignores,
+                    name_email_line: cli.global.name_email_line.map(Into::into),
+                };
+                return interactive::run(interactive::InteractiveContext {
+                    findings,
+                    summary,
+                    categories: &cats,
+                    global_opts: &cli.global,
+                    config_path: cli.global.config.as_deref(),
+                    baseline_target,
+                    baseline_configured: file_cfg.scan.baseline.is_some()
+                        && !cli.global.no_baseline
+                        && cli.global.baseline.is_none(),
+                    filesystem_source: source.name() == "fs",
+                    scanner_overrides,
+                    warn_exit_code,
+                    fail_on_inline_allow,
+                    fail_on_skipped,
+                });
+            }
+        }
+        summary.effective_exit_code(warn_exit_code, fail_on_inline_allow, fail_on_skipped)
+    };
+
     if staged_reports.is_empty() {
         let reporter =
             match reporter_registry.create(format_label, Box::new(stdout.lock()), &reporter_opts) {
@@ -671,43 +726,7 @@ fn run_scan_with_reports(
                         cli.global.quiet,
                     );
                 }
-                if let Some(ref findings_arc) = collected_interactive_findings {
-                    let findings = findings_arc.lock().map(|g| g.clone()).unwrap_or_default();
-                    if interactive::should_run_interactive(
-                        &cli.global,
-                        &cli.command,
-                        effective_interactive,
-                        findings.len(),
-                    ) {
-                        let baseline_target = effective_baseline_path
-                            .clone()
-                            .unwrap_or_else(|| PathBuf::from("veripii-baseline.json"));
-                        let scanner_overrides = scanner::ScannerOverrides {
-                            no_ocr: cli.global.no_ocr,
-                            no_scan_filenames: cli.global.no_scan_filenames,
-                            no_extract_containers: false,
-                            decode_base64: cli.global.decode_base64,
-                            preset: cli.global.preset.map(Into::into),
-                            only: cli.global.only.clone(),
-                            exclude: cli.global.exclude.clone(),
-                            no_path_ignores: cli.global.no_path_ignores,
-                            name_email_line: cli.global.name_email_line.map(Into::into),
-                        };
-                        return interactive::run(interactive::InteractiveContext {
-                            findings,
-                            summary: &summary,
-                            categories: &cats,
-                            global_opts: &cli.global,
-                            config_path: cli.global.config.as_deref(),
-                            baseline_target,
-                            scanner_overrides,
-                            warn_exit_code,
-                            fail_on_inline_allow,
-                            fail_on_skipped,
-                        });
-                    }
-                }
-                summary.effective_exit_code(warn_exit_code, fail_on_inline_allow, fail_on_skipped)
+                finish_scan(&summary)
             }
             Err(e) => {
                 eprintln!("scan error: {e}");
@@ -793,43 +812,7 @@ fn run_scan_with_reports(
             if fail_on_skipped && summary.skipped > 0 && summary.scan_errors == 0 {
                 staged_reports.clear();
             }
-            if let Some(ref findings_arc) = collected_interactive_findings {
-                let findings = findings_arc.lock().map(|g| g.clone()).unwrap_or_default();
-                if interactive::should_run_interactive(
-                    &cli.global,
-                    &cli.command,
-                    effective_interactive,
-                    findings.len(),
-                ) {
-                    let baseline_target = effective_baseline_path
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from("veripii-baseline.json"));
-                    let scanner_overrides = scanner::ScannerOverrides {
-                        no_ocr: cli.global.no_ocr,
-                        no_scan_filenames: cli.global.no_scan_filenames,
-                        no_extract_containers: false,
-                        decode_base64: cli.global.decode_base64,
-                        preset: cli.global.preset.map(Into::into),
-                        only: cli.global.only.clone(),
-                        exclude: cli.global.exclude.clone(),
-                        no_path_ignores: cli.global.no_path_ignores,
-                        name_email_line: cli.global.name_email_line.map(Into::into),
-                    };
-                    return interactive::run(interactive::InteractiveContext {
-                        findings,
-                        summary: &summary,
-                        categories: &cats,
-                        global_opts: &cli.global,
-                        config_path: cli.global.config.as_deref(),
-                        baseline_target,
-                        scanner_overrides,
-                        warn_exit_code,
-                        fail_on_inline_allow,
-                        fail_on_skipped,
-                    });
-                }
-            }
-            summary.effective_exit_code(warn_exit_code, fail_on_inline_allow, fail_on_skipped)
+            finish_scan(&summary)
         }
         Ok(Err(e)) => {
             eprintln!("scan error: {e}");

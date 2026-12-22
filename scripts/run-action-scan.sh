@@ -215,55 +215,53 @@ NEEDS_FAIL_SKIPPED_FLAG=0
 [ -n "${INPUT_AI_MODEL}" ] && NEEDS_AI_MODEL_FLAG=1
 [ "${INPUT_FAIL_ON_SKIPPED}" = "true" ] && NEEDS_FAIL_SKIPPED_FLAG=1
 
-# Only probe capabilities when newer features are requested so legacy binaries
-# (e.g. v0.1.0) with default or legacy options continue behaving identically.
-if [ "${NEEDS_GITHUB_FMT}" -eq 1 ] || [ "${NEEDS_CQ_FMT}" -eq 1 ] || [ "${NEEDS_REPORT_FLAG}" -eq 1 ] \
-  || [ "${NEEDS_PRESET_FLAG}" -eq 1 ] || [ "${NEEDS_EXCLUDE_FLAG}" -eq 1 ] \
-  || [ "${NEEDS_BASELINE_FLAG}" -eq 1 ] || [ "${NEEDS_AI_MODEL_FLAG}" -eq 1 ] \
-  || [ "${NEEDS_FAIL_SKIPPED_FLAG}" -eq 1 ]; then
-  HELP_OUT="$("${VERIPII_BIN}" --help 2>&1 || true)"
-  HELP_FLAT="$(printf '%s' "${HELP_OUT}" | tr '\r\n\t' '   ' | tr -s ' ')"
+# Legacy releases do not recognize --no-global-config. Probe even for
+# default inputs so supported binaries always isolate the Action.
+HELP_OUT="$("${VERIPII_BIN}" --help 2>&1 || true)"
+HELP_FLAT="$(printf '%s' "${HELP_OUT}" | tr '\r\n\t' '   ' | tr -s ' ')"
 
-  if [ "${NEEDS_GITHUB_FMT}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq 'possible values:[^]]*[:, ]github([],])'; then
-    echo "Error: selected veripii binary does not support '--format github'. Upgrade Action 'version' to a release with Stage 3 support." >&2
-    write_outputs 2 "" "" ""
-    exit 0
-  fi
+if [ "${NEEDS_GITHUB_FMT}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq 'possible values:[^]]*[:, ]github([],])'; then
+  echo "Error: selected veripii binary does not support '--format github'. Upgrade Action 'version' to a release with Stage 3 support." >&2
+  write_outputs 2 "" "" ""
+  exit 0
+fi
 
-  if [ "${NEEDS_CQ_FMT}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq 'possible values:[^]]*[:, ]gitlab-codequality([],])'; then
-    echo "Error: selected veripii binary does not support '--format gitlab-codequality'. Upgrade Action 'version' to a release with Stage 3 support." >&2
-    write_outputs 2 "" "" ""
-    exit 0
-  fi
+if [ "${NEEDS_CQ_FMT}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq 'possible values:[^]]*[:, ]gitlab-codequality([],])'; then
+  echo "Error: selected veripii binary does not support '--format gitlab-codequality'. Upgrade Action 'version' to a release with Stage 3 support." >&2
+  write_outputs 2 "" "" ""
+  exit 0
+fi
 
-  if [ "${NEEDS_REPORT_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -qF -- '--report'; then
-    echo "Error: selected veripii binary does not support '--report' required for step summary / PR comment. Upgrade Action 'version' to a release with Stage 3 support." >&2
-    write_outputs 2 "" "" ""
-    exit 0
-  fi
+if [ "${NEEDS_REPORT_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -qF -- '--report'; then
+  echo "Error: selected veripii binary does not support '--report' required for step summary / PR comment. Upgrade Action 'version' to a release with Stage 3 support." >&2
+  write_outputs 2 "" "" ""
+  exit 0
+fi
 
-  if [ "${NEEDS_PRESET_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq '(^| )--preset([ =<,]|$)'; then
-    config_error "selected veripii binary does not support '--preset'. Upgrade Action 'version' to a release with preset support."
-  fi
+if [ "${NEEDS_PRESET_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq '(^| )--preset([ =<,]|$)'; then
+  config_error "selected veripii binary does not support '--preset'. Upgrade Action 'version' to a release with preset support."
+fi
 
-  if [ "${NEEDS_EXCLUDE_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq '(^| )--exclude([ =<,]|$)'; then
-    config_error "selected veripii binary does not support '--exclude'. Upgrade Action 'version' to a release with '--exclude' support."
-  fi
+if [ "${NEEDS_EXCLUDE_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq '(^| )--exclude([ =<,]|$)'; then
+  config_error "selected veripii binary does not support '--exclude'. Upgrade Action 'version' to a release with '--exclude' support."
+fi
 
-  if [ "${NEEDS_BASELINE_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq '(^| )--baseline([ =<,]|$)'; then
-    config_error "selected veripii binary does not support '--baseline'. Upgrade Action 'version' to a release with baseline support."
-  fi
+if [ "${NEEDS_BASELINE_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq '(^| )--baseline([ =<,]|$)'; then
+  config_error "selected veripii binary does not support '--baseline'. Upgrade Action 'version' to a release with baseline support."
+fi
 
-  if [ "${NEEDS_AI_MODEL_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq '(^| )--ai-model([ =<,]|$)'; then
-    config_error "selected veripii binary does not support '--ai-model'. Upgrade Action 'version' to a release with '--ai-model' support."
-  fi
+if [ "${NEEDS_AI_MODEL_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq '(^| )--ai-model([ =<,]|$)'; then
+  config_error "selected veripii binary does not support '--ai-model'. Upgrade Action 'version' to a release with '--ai-model' support."
+fi
 
-  if [ "${NEEDS_FAIL_SKIPPED_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq '(^| )--fail-on-skipped([ =<,]|$)'; then
-    config_error "selected veripii binary does not support '--fail-on-skipped'. Upgrade Action 'version' to a release with '--fail-on-skipped' support."
-  fi
+if [ "${NEEDS_FAIL_SKIPPED_FLAG}" -eq 1 ] && ! printf '%s' "${HELP_FLAT}" | grep -Eq '(^| )--fail-on-skipped([ =<,]|$)'; then
+  config_error "selected veripii binary does not support '--fail-on-skipped'. Upgrade Action 'version' to a release with '--fail-on-skipped' support."
 fi
 
 FLAGS=(--format "${INPUT_FORMAT}")
+if printf '%s' "${HELP_FLAT}" | grep -Eq '(^| )--no-global-config( |$)'; then
+  FLAGS+=(--no-global-config)
+fi
 if [ -n "${INPUT_AI_MODEL}" ]; then
   FLAGS+=("--ai-model=$(native_path "${INPUT_AI_MODEL}")")
 elif [ "${INPUT_AI}" = "true" ]; then

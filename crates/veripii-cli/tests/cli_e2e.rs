@@ -17,6 +17,7 @@ fn veripii_cmd() -> Command {
         .env_remove("VERIPII_FINGERPRINT_KEY")
         .env_remove("VERIPII_AI_MODEL")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("CI")
         .env_remove("GITHUB_ACTIONS")
         .env_remove("GITLAB_CI")
         .env_remove("GITHUB_EVENT_PATH")
@@ -10711,10 +10712,7 @@ fn interactive_delete_confirm_cancel_and_refuse_symlink_and_zip() {
     let out_zip = c_zip.wait_with_output().unwrap();
     assert_eq!(out_zip.status.code(), Some(1));
     assert!(zip_path.exists(), "zip archive must not be deleted");
-    assert!(
-        String::from_utf8_lossy(&out_zip.stderr)
-            .contains("cannot delete container entry or git history object")
-    );
+    assert!(String::from_utf8_lossy(&out_zip.stderr).contains("cannot delete container entries"));
 
     // Refuses `d` on a symlink (Unix).
     #[cfg(unix)]
@@ -10766,12 +10764,12 @@ fn interactive_redact_and_baseline() {
     // `enter b q` writes baseline + key, and subsequent `--baseline` scan exits 0.
     let f_base = dir.path().join("base_me.txt");
     std::fs::write(&f_base, "card=4532015112830366\n").unwrap();
-    let baseline_path = dir.path().join("veripii-baseline.json");
+    let baseline_path = dir.path().join(".veripii-baseline.json");
     let xdg_dir = dir.path().join("xdg");
     let mut c_base = veripii_cmd()
         .env("XDG_CONFIG_HOME", &xdg_dir)
         .current_dir(dir.path())
-        .args(["--interactive", "scan", "fs", f_base.to_str().unwrap()])
+        .args(["--interactive", "scan", "fs", "base_me.txt"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -10786,17 +10784,142 @@ fn interactive_redact_and_baseline() {
     let out_base = c_base.wait_with_output().unwrap();
     assert_eq!(out_base.status.code(), Some(0));
     assert!(baseline_path.exists());
+    let log = String::from_utf8_lossy(&out_base.stderr);
+    assert!(
+        log.matches("--baseline .veripii-baseline.json").count() >= 2,
+        "{log}"
+    );
+    assert!(
+        log.contains(r#"baseline = ".veripii-baseline.json""#),
+        "{log}"
+    );
 
     let out_rescan = veripii_cmd()
+        .current_dir(dir.path())
         .env("XDG_CONFIG_HOME", &xdg_dir)
         .args([
             "--baseline",
             baseline_path.to_str().unwrap(),
             "scan",
             "fs",
-            f_base.to_str().unwrap(),
+            "base_me.txt",
         ])
         .output()
         .unwrap();
-    assert_eq!(out_rescan.status.code(), Some(0));
+    assert_eq!(
+        out_rescan.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out_rescan.stdout),
+        String::from_utf8_lossy(&out_rescan.stderr)
+    );
+}
+
+#[test]
+fn global_exclusions_are_local_only() {
+    let dir = tempdir().unwrap();
+    let cfg = dir.path().join("user.toml");
+    std::fs::write(&cfg, "[scan]\nexclude_paths = [\"**\"]\n").unwrap();
+    let input = "card=4532015112830366\n";
+    std::fs::write(dir.path().join("a.txt"), input).unwrap();
+    let command = || {
+        let mut cmd = veripii_cmd();
+        cmd.current_dir(dir.path())
+            .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+            .env("VERIPII_GLOBAL_CONFIG", &cfg);
+        cmd
+    };
+    let args = ["scan", "fs", "a.txt"];
+    let local = command().args(args).output().unwrap();
+    assert!(local.status.success());
+    assert!(
+        String::from_utf8_lossy(&local.stderr)
+            .contains(&format!("global_config={}", cfg.display()))
+    );
+    let ci = command().env("CI", "true").args(args).output().unwrap();
+    assert_eq!(ci.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&ci.stderr).contains("global_config="));
+    for args in [&["scan", "stdin"][..], &["scan", "-"], &[]] {
+        let mut child = command()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        assert_eq!(child.wait_with_output().unwrap().status.code(), Some(1));
+    }
+    let mut child = command()
+        .args(["hook", "--agent", "claude"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let event =
+        serde_json::json!({"cwd":dir.path(),"hook_event_name":"UserPromptSubmit","prompt":input});
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(event.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let response: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(response["decision"], "block");
+}
+
+#[test]
+fn interactive_staged_protects_index_and_worktree_and_ignores_global_exclusions() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    let file = repo.join("a.txt");
+    let staged = b"card=4532015112830366\n";
+    std::fs::write(&file, staged).unwrap();
+    for args in [["init", "-q"], ["add", "a.txt"]] {
+        assert!(git_cmd(repo).args(args).status().unwrap().success());
+    }
+    let cfg = repo.join("user.toml");
+    std::fs::write(&cfg, "[scan]\nexclude_paths = [\"**\"]\n").unwrap();
+    let mut child = veripii_cmd()
+        .current_dir(repo)
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &cfg)
+        .args(["--interactive", "scan", "git", "--mode", "staged"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"d y enter r y q\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{log}");
+    assert!(
+        log.contains("cannot delete")
+            && log.contains("cannot redact")
+            && log.contains("staged files")
+            && log.contains("remaining=1"),
+        "{log}"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), staged);
+    assert_eq!(
+        git_cmd(repo)
+            .args(["show", ":a.txt"])
+            .output()
+            .unwrap()
+            .stdout,
+        staged
+    );
 }

@@ -201,6 +201,7 @@ enum ConfirmAction {
 }
 
 struct FileGroup {
+    filesystem_source: bool,
     path: PathBuf,
     display_path: String,
     container: Option<PathBuf>,
@@ -214,7 +215,8 @@ struct FileGroup {
 
 impl FileGroup {
     fn protected_source(&self) -> bool {
-        self.container.is_some()
+        !self.filesystem_source
+            || self.container.is_some()
             || self.commit_oid.is_some()
             || self.findings.iter().any(|f| f.rule_id == "binary.archive")
     }
@@ -241,6 +243,8 @@ pub(crate) struct InteractiveContext<'a> {
     pub(crate) global_opts: &'a GlobalOpts,
     pub(crate) config_path: Option<&'a Path>,
     pub(crate) baseline_target: PathBuf,
+    pub(crate) baseline_configured: bool,
+    pub(crate) filesystem_source: bool,
     pub(crate) scanner_overrides: ScannerOverrides,
     pub(crate) warn_exit_code: bool,
     pub(crate) fail_on_inline_allow: bool,
@@ -431,11 +435,12 @@ pub(crate) fn build_exclude_pattern(path: &Path, container: Option<&Path>) -> St
     glob_escape(&abs)
 }
 
-fn group_findings(findings: &[Finding]) -> Vec<FileGroup> {
+fn group_findings(findings: &[Finding], filesystem_source: bool) -> Vec<FileGroup> {
     let mut map: BTreeMap<String, FileGroup> = BTreeMap::new();
     for f in findings {
         let key = f.location.path.display().to_string();
         let entry = map.entry(key.clone()).or_insert_with(|| FileGroup {
+            filesystem_source,
             path: f.location.path.clone(),
             display_path: sanitize_terminal(&key),
             container: f.location.container.clone(),
@@ -760,7 +765,12 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
         100
     };
 
-    let mut groups = group_findings(&ctx.findings);
+    let baseline_path = sanitize_terminal(&ctx.baseline_target.display().to_string());
+    let baseline_hint = format!(
+        r#"Use --baseline {baseline_path} or set baseline = {baseline_path:?} under [scan] in veripii.toml"#
+    );
+    let mut wrote_baseline = false;
+    let mut groups = group_findings(&ctx.findings, ctx.filesystem_source);
     let mut sort = SortMode::Severity;
     let mut filter = String::new();
     let mut visible = sort_indices(&groups, &filter, sort);
@@ -841,7 +851,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                                 let g = &mut groups[idx];
                                 if g.protected_source() {
                                     status_msg = Some(
-                                        "cannot delete container entry or git history object"
+                                        "cannot delete container entries or Git sources (including staged files)"
                                             .to_string(),
                                     );
                                 } else {
@@ -859,7 +869,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                                 let g = &mut groups[idx];
                                 if g.protected_source() {
                                     status_msg = Some(
-                                        "cannot redact container entry or git history object in place"
+                                        "cannot redact container entries or Git sources (including staged files)"
                                             .to_string(),
                                     );
                                 } else {
@@ -1001,7 +1011,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                     let g = &groups[idx];
                     if g.protected_source() {
                         status_msg =
-                            Some("cannot delete container entry or git history object".to_string());
+                            Some("cannot delete container entries or Git sources (including staged files)".to_string());
                     } else if let Err(msg) = std::fs::symlink_metadata(&g.path).and_then(|m| {
                         if m.file_type().is_symlink() || m.is_dir() || !m.file_type().is_file() {
                             Err(std::io::Error::new(
@@ -1025,7 +1035,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                     let g = &groups[idx];
                     if g.protected_source() {
                         status_msg = Some(
-                            "cannot redact container entry or git history object in place"
+                            "cannot redact container entries or Git sources (including staged files)"
                                 .to_string(),
                         );
                     } else {
@@ -1040,9 +1050,9 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                     match apply_file_baseline(&ctx.baseline_target, &ctx.findings, &mut groups[idx])
                     {
                         Ok(added) => {
+                            wrote_baseline = true;
                             status_msg = Some(format!(
-                                "baselined {added} entries to {}",
-                                ctx.baseline_target.display()
+                                "baselined {added} entries to {baseline_path}. {baseline_hint}"
                             ));
                         }
                         Err(msg) => status_msg = Some(msg),
@@ -1087,6 +1097,10 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
     eprintln!(
         "Interactive session: excluded={excluded} deleted={deleted} redacted={redacted} baselined={baselined} remaining={remaining}"
     );
+
+    if wrote_baseline && !ctx.baseline_configured {
+        eprintln!("{baseline_hint}");
+    }
 
     if ctx.summary.scan_errors > 0 || (ctx.fail_on_skipped && ctx.summary.skipped > 0) {
         2

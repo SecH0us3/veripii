@@ -2,6 +2,9 @@
 //! merging with project configuration, and safe atomic updates for interactive
 //! exclusions.
 
+use crate::cli::{CliGitMode, Commands, ScanTarget};
+use std::collections::HashSet;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use veripii_rules::config::VeripiiConfig;
@@ -35,8 +38,44 @@ pub(crate) fn global_config_path() -> Option<PathBuf> {
 // One CLI invocation can construct multiple scanners, including in MCP workers.
 static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-pub(crate) fn configure(disabled: bool) {
-    let _ = DISABLED.set(disabled);
+static APPLIED_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub(crate) fn applied_path() -> Option<&'static Path> {
+    APPLIED_PATH.get().map(PathBuf::as_path)
+}
+
+fn isolated_command(command: &Option<Commands>) -> bool {
+    match command {
+        Some(Commands::Hook { .. }) => true,
+        Some(Commands::Scan {
+            target:
+                Some(
+                    ScanTarget::Ci { .. }
+                    | ScanTarget::PrePush { .. }
+                    | ScanTarget::PreReceive { .. }
+                    | ScanTarget::Stdin { .. }
+                    | ScanTarget::Git {
+                        mode: Some(CliGitMode::Staged),
+                        ..
+                    },
+                ),
+            ..
+        }) => true,
+        Some(Commands::Scan {
+            target: None,
+            raw_target: Some(raw),
+        }) => raw == "-" || raw.starts_with("stdin://") || raw.starts_with("ci://"),
+        None
+        | Some(Commands::Scan {
+            target: None,
+            raw_target: None,
+        }) => !std::io::stdin().is_terminal(),
+        _ => false,
+    }
+}
+
+pub(crate) fn configure(disabled: bool, command: &Option<Commands>) {
+    let _ = DISABLED.set(disabled || crate::interactive::is_ci_env() || isolated_command(command));
 }
 
 fn is_global_config_disabled() -> bool {
@@ -53,7 +92,23 @@ fn push_unique<T: PartialEq>(dest: &mut Vec<T>, item: T) {
 }
 
 /// Merges `global` (base layer) with `project` (override layer).
-pub(crate) fn merge_configs(global: VeripiiConfig, project: VeripiiConfig) -> VeripiiConfig {
+pub(crate) fn merge_configs(
+    global: VeripiiConfig,
+    project: VeripiiConfig,
+) -> Result<VeripiiConfig, String> {
+    // Reject duplicates before shadowing, including a repeated global ID
+    // that the project also defines.
+    let rule_ids = |cfg: &VeripiiConfig| {
+        let mut ids = HashSet::new();
+        for rule in &cfg.rules {
+            if !ids.insert(rule.id.clone()) {
+                return Err(format!("duplicate rule id '{}'", rule.id));
+            }
+        }
+        Ok(ids)
+    };
+    rule_ids(&global)?;
+    let project_ids = rule_ids(&project)?;
     let mut exclude_paths =
         Vec::with_capacity(global.scan.exclude_paths.len() + project.scan.exclude_paths.len());
     for p in global
@@ -94,9 +149,10 @@ pub(crate) fn merge_configs(global: VeripiiConfig, project: VeripiiConfig) -> Ve
     }
 
     let mut rules = global.rules;
+    rules.retain(|rule| !project_ids.contains(&rule.id));
     rules.extend(project.rules);
 
-    VeripiiConfig {
+    Ok(VeripiiConfig {
         scan: veripii_rules::config::ScanSection {
             preset: project.scan.preset.or(global.scan.preset),
             ai_enabled: project.scan.ai_enabled.or(global.scan.ai_enabled),
@@ -136,7 +192,7 @@ pub(crate) fn merge_configs(global: VeripiiConfig, project: VeripiiConfig) -> Ve
         allowlist: veripii_rules::config::AllowlistSection { synthetic_values },
         categories,
         rules,
-    }
+    })
 }
 
 /// Loads the effective `VeripiiConfig` by merging the optional global config
@@ -162,7 +218,9 @@ pub(crate) fn load_merged_config(
 
     let global_cfg = VeripiiConfig::from_file(&global_path)
         .map_err(|e| format!("global config '{}': {e}", global_path.display()))?;
-    Ok(merge_configs(global_cfg, project_cfg))
+    let merged = merge_configs(global_cfg, project_cfg)?;
+    let _ = APPLIED_PATH.set(global_path);
+    Ok(merged)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -371,7 +429,7 @@ synthetic_values = ["global@example.com", "proj@example.com"]
         )
         .unwrap();
 
-        let merged = merge_configs(global, project);
+        let merged = merge_configs(global, project).unwrap();
         assert_eq!(merged.scan.interactive, Some(true));
         assert_eq!(merged.scan.warn_exit_code, Some(true));
         assert_eq!(
@@ -385,9 +443,11 @@ synthetic_values = ["global@example.com", "proj@example.com"]
     }
 
     #[test]
-    fn merge_configs_keeps_duplicate_rule_id_for_validation_error() {
+    fn project_rules_and_categories_override_global_ids() {
         let global = VeripiiConfig::from_toml_str(
             r#"
+[categories.local]
+display_name = "Global"
 [[rules]]
 id = "custom.dup"
 category = "contact"
@@ -401,12 +461,30 @@ pattern = "abc"
 id = "custom.dup"
 category = "contact"
 pattern = "def"
+[categories.local]
+display_name = "Project"
 "#,
         )
         .unwrap();
-        let merged = merge_configs(global, project);
-        let err = crate::commands::validate_rules(&merged).unwrap_err();
-        assert!(err.contains("duplicate rule id 'custom.dup'"), "{err}");
+        let merged = merge_configs(global, project).unwrap();
+        assert_eq!(merged.rules.len(), 1);
+        assert_eq!(merged.rules[0].pattern, "def");
+        assert_eq!(merged.categories["local"].display_name, "Project");
+        crate::commands::validate_rules(&merged).unwrap();
+    }
+
+    #[test]
+    fn rejects_duplicates_within_either_layer_even_when_shadowed() {
+        let single = r#"[[rules]]
+id = "custom.dup"
+category = "contact"
+pattern = "abc"
+"#;
+        let parse = |n| VeripiiConfig::from_toml_str(&single.repeat(n)).unwrap();
+        for (g, p) in [(2, 1), (1, 2)] {
+            let err = merge_configs(parse(g), parse(p)).unwrap_err();
+            assert!(err.contains("duplicate rule id 'custom.dup'"), "{err}");
+        }
     }
 
     #[test]

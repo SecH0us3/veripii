@@ -69,6 +69,8 @@ flowchart LR
 | `veripii rules`, `config`, `models`, `completions`, `doctor` | none: rule lists and self-tests, configuration init/check (merges `~/.config/veripii/config.toml` unless `--no-global-config`), verifier metadata, shell completion, environment diagnostics | People and CI setup |
 | `veripii Desktop` (`desktop/`) | Any of `scan fs`, `scan git`, `scan image --input` via the local `veripii` binary | People who prefer a desktop GUI over a terminal |
 
+CI environments, agent hooks, pre-push and pre-receive hooks, staged Git scans and stdin scans skip user configuration. The Action checks `--help` and passes `--no-global-config` when supported. The explorer permits deletion and in-place redaction only for filesystem sources. Git review leaves both the working tree and the index unchanged.
+
 Git is read through the `git` command (`CliGitBackend`), not a library: it handles shallow and partial clones, LFS and every pack format. Blobs are read with one `git cat-file --batch` process and each blob is scanned once.
 
 ## Container images in CI
