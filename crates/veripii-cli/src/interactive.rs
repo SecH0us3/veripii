@@ -2160,10 +2160,10 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
             }
             InputEvent::Exclude => {
                 if let Some(&idx) = visible.get(cursor) {
-                    if let Some(cfg_path) = global_config::applied_path() {
+                    if let Some(cfg_path) = global_config::writable_path() {
                         let g = &mut groups[idx];
                         let pattern = build_exclude_pattern(&g.path, g.container.as_deref());
-                        match global_config::append_exclude_path(cfg_path, &pattern) {
+                        match global_config::append_exclude_path(&cfg_path, &pattern) {
                             Ok(_) => {
                                 g.status = FileStatus::Excluded {
                                     pattern: pattern.clone(),
@@ -2192,8 +2192,8 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                         && groups[idx].findings[fi].status == FindingStatus::Allowed
                         && let Some(val) = groups[idx].findings[fi].allowed_value.clone()
                     {
-                        if let Some(cfg_path) = global_config::applied_path() {
-                            match global_config::remove_synthetic_value(cfg_path, &val) {
+                        if let Some(cfg_path) = global_config::writable_path() {
+                            match global_config::remove_synthetic_value(&cfg_path, &val) {
                                 Ok(_) => {
                                     for grp in &mut groups {
                                         for df in &mut grp.findings {
@@ -2227,8 +2227,8 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                     if !undone_allow {
                         let g = &mut groups[idx];
                         if let FileStatus::Excluded { ref pattern } = g.status {
-                            if let Some(cfg_path) = global_config::applied_path() {
-                                match global_config::remove_exclude_path(cfg_path, pattern) {
+                            if let Some(cfg_path) = global_config::writable_path() {
+                                match global_config::remove_exclude_path(&cfg_path, pattern) {
                                     Ok(_) => {
                                         g.status = FileStatus::Active;
                                         status_msg = Some((
@@ -2405,7 +2405,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                     && let Some(fi) =
                         selected_detail_finding_idx(&groups[idx], ctx.categories, detail_cursor)
                 {
-                    let Some(cfg_path) = global_config::applied_path() else {
+                    let Some(cfg_path) = global_config::writable_path() else {
                         status_msg = Some((
                             StatusKind::Error,
                             "cannot allow value: global configuration is disabled or was not loaded for this scan"
@@ -2424,7 +2424,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                         confirm = Some(ConfirmAction::AllowValue {
                             raw_value,
                             sanitized_display,
-                            cfg_path: cfg_path.to_path_buf(),
+                            cfg_path,
                         });
                     } else {
                         status_msg = Some((

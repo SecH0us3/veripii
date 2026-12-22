@@ -11201,3 +11201,186 @@ fn interactive_screen2_per_item_baseline_allow_redact_and_batch_baseline() {
     let bl_all_json: serde_json::Value = serde_json::from_str(&bl_all).unwrap();
     assert_eq!(bl_all_json["entries"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn interactive_fresh_machine_creates_missing_global_config_for_allow_and_exclude() {
+    let dir = tempdir().unwrap();
+    let scan_dir = dir.path().join("scan_repo");
+    std::fs::create_dir_all(&scan_dir).unwrap();
+    let f_allow = scan_dir.join("allow_fresh.txt");
+    std::fs::write(&f_allow, "contact=fresh.fake@acme-corp.org\n").unwrap();
+
+    // 1. Fresh machine: VERIPII_GLOBAL_CONFIG points to a non-existent file in a non-existent subdir.
+    let fresh_allow_cfg = dir
+        .path()
+        .join("fresh_allow")
+        .join("veripii")
+        .join("config.toml");
+    assert!(!fresh_allow_cfg.exists());
+
+    let mut c_allow = veripii_cmd()
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &fresh_allow_cfg)
+        .args(["--interactive", "scan", "fs", scan_dir.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c_allow
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"enter a y q\n")
+        .unwrap();
+    let out_allow = c_allow.wait_with_output().unwrap();
+    assert_eq!(out_allow.status.code(), Some(0));
+    assert!(fresh_allow_cfg.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&fresh_allow_cfg)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let allow_toml = std::fs::read_to_string(&fresh_allow_cfg).unwrap();
+    assert!(
+        allow_toml.contains("fresh.fake@acme-corp.org"),
+        "{allow_toml}"
+    );
+
+    // Subsequent scan suppresses the allowed value.
+    let out_rescan_allow = veripii_cmd()
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &fresh_allow_cfg)
+        .args(["--format", "json", "scan", "fs", scan_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let json_allow: serde_json::Value = serde_json::from_slice(&out_rescan_allow.stdout).unwrap();
+    assert_eq!(out_rescan_allow.status.code(), Some(0));
+    assert_eq!(json_allow["summary"]["warns"], 0);
+    assert_eq!(json_allow["summary"]["ignored"], 1);
+    assert_eq!(
+        json_allow["findings"][0]["suppression_reason"],
+        "config_allowlist"
+    );
+
+    // 2. Fresh machine exclude `- q` creates missing global config and suppresses on rescan.
+    let fresh_excl_cfg = dir
+        .path()
+        .join("fresh_excl")
+        .join("veripii")
+        .join("config.toml");
+    assert!(!fresh_excl_cfg.exists());
+    let mut c_excl = veripii_cmd()
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &fresh_excl_cfg)
+        .args(["--interactive", "scan", "fs", scan_dir.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c_excl.stdin.take().unwrap().write_all(b"- q\n").unwrap();
+    let out_excl = c_excl.wait_with_output().unwrap();
+    assert_eq!(out_excl.status.code(), Some(0));
+    assert!(fresh_excl_cfg.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&fresh_excl_cfg)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let out_rescan_excl = veripii_cmd()
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &fresh_excl_cfg)
+        .args(["--format", "json", "scan", "fs", scan_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let json_excl: serde_json::Value = serde_json::from_slice(&out_rescan_excl.stdout).unwrap();
+    assert_eq!(json_excl["findings"].as_array().unwrap().len(), 0);
+
+    // 3. Disabled contexts (CI=true, --no-global-config, staged) still refuse to create or write.
+    let disabled_cfg = dir
+        .path()
+        .join("disabled")
+        .join("veripii")
+        .join("config.toml");
+    for (extra_env, extra_args) in [
+        (
+            Some(("CI", "true")),
+            vec!["--interactive", "scan", "fs", f_allow.to_str().unwrap()],
+        ),
+        (
+            None,
+            vec![
+                "--no-global-config",
+                "--interactive",
+                "scan",
+                "fs",
+                f_allow.to_str().unwrap(),
+            ],
+        ),
+    ] {
+        let mut cmd = veripii_cmd();
+        cmd.env_remove("VERIPII_NO_GLOBAL_CONFIG")
+            .env("VERIPII_GLOBAL_CONFIG", &disabled_cfg)
+            .args(&extra_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some((k, v)) = extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"- enter a q\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(log.contains("cannot exclude"), "{log}");
+        assert!(log.contains("cannot allow value"), "{log}");
+        assert!(!disabled_cfg.exists());
+    }
+
+    // Staged git scan also refuses even with missing global config.
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let staged_file = repo.join("s.txt");
+    std::fs::write(&staged_file, "contact=fresh.fake@acme-corp.org\n").unwrap();
+    for args in [["init", "-q"], ["add", "s.txt"]] {
+        assert!(git_cmd(&repo).args(args).status().unwrap().success());
+    }
+    let mut c_staged = veripii_cmd()
+        .current_dir(&repo)
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &disabled_cfg)
+        .args(["--interactive", "scan", "git", "--mode", "staged"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c_staged
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"- enter a q\n")
+        .unwrap();
+    let out_staged = c_staged.wait_with_output().unwrap();
+    let log_staged = String::from_utf8_lossy(&out_staged.stderr);
+    assert!(log_staged.contains("cannot exclude"), "{log_staged}");
+    assert!(log_staged.contains("cannot allow value"), "{log_staged}");
+    assert!(!disabled_cfg.exists());
+}

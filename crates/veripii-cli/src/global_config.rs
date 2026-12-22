@@ -85,6 +85,17 @@ fn is_global_config_disabled() -> bool {
             .is_some_and(|v| v.trim() == "1")
 }
 
+/// Returns the target global config path for interactive writes even if the
+/// file does not exist yet on disk, unless global config is disabled
+/// (`--no-global-config`, `VERIPII_NO_GLOBAL_CONFIG=1`, CI, hooks, `staged`,
+/// or stdin).
+pub(crate) fn writable_path() -> Option<PathBuf> {
+    if is_global_config_disabled() {
+        return None;
+    }
+    global_config_path()
+}
+
 fn push_unique<T: PartialEq>(dest: &mut Vec<T>, item: T) {
     if !dest.contains(&item) {
         dest.push(item);
