@@ -399,6 +399,83 @@ pub(crate) fn remove_exclude_path(path: &Path, pattern: &str) -> Result<bool, St
     Ok(true)
 }
 
+/// Appends `value` to `allowlist.synthetic_values` in `path` (creating the
+/// file if missing). Returns `Ok(true)` if added, `Ok(false)` if already present.
+pub(crate) fn append_synthetic_value(path: &Path, value: &str) -> Result<bool, String> {
+    let existing_perms = ensure_safe_config_target(path)?;
+    let existing_str = match existing_perms {
+        Some(_) => std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read '{}': {e}", path.display()))?,
+        None => String::new(),
+    };
+
+    let mut root: toml::map::Map<String, toml::Value> = if existing_str.trim().is_empty() {
+        toml::map::Map::new()
+    } else {
+        toml::from_str(&existing_str)
+            .map_err(|e| format!("invalid TOML in '{}': {e}", path.display()))?
+    };
+
+    let allow_entry = root
+        .entry("allowlist")
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    let allow_table = allow_entry
+        .as_table_mut()
+        .ok_or_else(|| format!("'allowlist' in '{}' must be a TOML table", path.display()))?;
+
+    let values_entry = allow_table
+        .entry("synthetic_values")
+        .or_insert_with(|| toml::Value::Array(Vec::new()));
+    let values_arr = values_entry.as_array_mut().ok_or_else(|| {
+        format!(
+            "'allowlist.synthetic_values' in '{}' must be an array",
+            path.display()
+        )
+    })?;
+
+    if values_arr.iter().any(|v| v.as_str() == Some(value)) {
+        return Ok(false);
+    }
+    values_arr.push(toml::Value::String(value.to_string()));
+
+    write_validated_config_table(path, &root, existing_perms)?;
+    Ok(true)
+}
+
+/// Removes `value` from `allowlist.synthetic_values` in `path`.
+/// Returns `Ok(true)` if removed, `Ok(false)` if not found.
+pub(crate) fn remove_synthetic_value(path: &Path, value: &str) -> Result<bool, String> {
+    let existing_perms = ensure_safe_config_target(path)?;
+    if existing_perms.is_none() {
+        return Ok(false);
+    }
+    let existing_str = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
+    if existing_str.trim().is_empty() {
+        return Ok(false);
+    }
+    let mut root: toml::map::Map<String, toml::Value> = toml::from_str(&existing_str)
+        .map_err(|e| format!("invalid TOML in '{}': {e}", path.display()))?;
+    let Some(allow_table) = root.get_mut("allowlist").and_then(|v| v.as_table_mut()) else {
+        return Ok(false);
+    };
+    let Some(values_arr) = allow_table
+        .get_mut("synthetic_values")
+        .and_then(|v| v.as_array_mut())
+    else {
+        return Ok(false);
+    };
+
+    let before = values_arr.len();
+    values_arr.retain(|v| v.as_str() != Some(value));
+    if values_arr.len() == before {
+        return Ok(false);
+    }
+
+    write_validated_config_table(path, &root, existing_perms)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,5 +593,22 @@ pattern = "abc"
         let project2 = VeripiiConfig::from_toml_str("[scan]\n").unwrap();
         let merged2 = merge_configs(global2, project2).unwrap();
         assert_eq!(merged2.scan.theme.as_deref(), Some("light"));
+    }
+
+    #[test]
+    fn append_and_remove_synthetic_value_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("veripii").join("config.toml");
+
+        assert!(append_synthetic_value(&cfg_path, "fake@example.com").unwrap());
+        assert!(!append_synthetic_value(&cfg_path, "fake@example.com").unwrap());
+
+        let loaded = VeripiiConfig::from_file(&cfg_path).unwrap();
+        assert_eq!(loaded.allowlist.synthetic_values, vec!["fake@example.com"]);
+
+        assert!(remove_synthetic_value(&cfg_path, "fake@example.com").unwrap());
+        assert!(!remove_synthetic_value(&cfg_path, "fake@example.com").unwrap());
+        let loaded2 = VeripiiConfig::from_file(&cfg_path).unwrap();
+        assert!(loaded2.allowlist.synthetic_values.is_empty());
     }
 }

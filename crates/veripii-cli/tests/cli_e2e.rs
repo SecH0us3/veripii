@@ -11037,3 +11037,167 @@ fn interactive_color_never_theme_toggle_and_invalid_theme_config() {
     let stderr_bad = String::from_utf8_lossy(&out_bad.stderr);
     assert!(stderr_bad.contains("invalid scan.theme"), "{stderr_bad}");
 }
+
+#[test]
+fn interactive_screen2_per_item_baseline_allow_redact_and_batch_baseline() {
+    let dir = tempdir().unwrap();
+    let xdg_dir = dir.path().join("xdg");
+    let global_cfg = dir.path().join("global").join("config.toml");
+    std::fs::create_dir_all(global_cfg.parent().unwrap()).unwrap();
+    std::fs::write(&global_cfg, "[scan]\n").unwrap();
+
+    // Use a file with two emails on the same line (WARN) + --warn-exit-code so exit code reflects remaining WARNs.
+    let f = dir.path().join("emails.txt");
+    let original = "first=bob.one@acme-corp.org second=alice.two@acme-corp.org\n";
+    std::fs::write(&f, original).unwrap();
+
+    // 1. `enter b q`: baselines ONLY the first email, leaving 1 remaining finding.
+    let mut c_b = veripii_cmd()
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .current_dir(dir.path())
+        .args([
+            "--interactive",
+            "--warn-exit-code",
+            "scan",
+            "fs",
+            "emails.txt",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c_b.stdin.take().unwrap().write_all(b"enter b q\n").unwrap();
+    let out_b = c_b.wait_with_output().unwrap();
+    assert_eq!(out_b.status.code(), Some(3));
+    let log_b = String::from_utf8_lossy(&out_b.stderr);
+    assert!(log_b.contains("Ignored in this file only"), "{log_b}");
+    assert!(log_b.contains("remaining=1"), "{log_b}");
+    let bl = std::fs::read_to_string(dir.path().join(".veripii-baseline.json")).unwrap();
+    let bl_json: serde_json::Value = serde_json::from_str(&bl).unwrap();
+    assert_eq!(bl_json["entries"].as_array().unwrap().len(), 1);
+    std::fs::remove_file(dir.path().join(".veripii-baseline.json")).unwrap();
+
+    // 2. `enter down a y q`: adds second email to global synthetic_values, then `u` removes it.
+    let mut c_a = veripii_cmd()
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &global_cfg)
+        .args([
+            "--interactive",
+            "--warn-exit-code",
+            "scan",
+            "fs",
+            f.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c_a.stdin
+        .take()
+        .unwrap()
+        .write_all(b"enter down a y q\n")
+        .unwrap();
+    let out_a = c_a.wait_with_output().unwrap();
+    assert_eq!(out_a.status.code(), Some(3));
+    let log_a = String::from_utf8_lossy(&out_a.stderr);
+    assert!(
+        log_a.contains("Allow 'alice.two@acme-corp.org' in ALL files (current & future)"),
+        "{log_a}"
+    );
+    assert!(log_a.contains("remaining=1"), "{log_a}");
+    let g_cfg_content = std::fs::read_to_string(&global_cfg).unwrap();
+    assert!(
+        g_cfg_content.contains("alice.two@acme-corp.org"),
+        "{g_cfg_content}"
+    );
+
+    // Next scan with global config sees only bob.one@acme-corp.org; undo via `enter a y u q` restores both.
+    let mut c_undo = veripii_cmd()
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &global_cfg)
+        .args([
+            "--interactive",
+            "--warn-exit-code",
+            "scan",
+            "fs",
+            f.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c_undo
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"enter a y u q\n")
+        .unwrap();
+    let out_undo = c_undo.wait_with_output().unwrap();
+    let log_undo = String::from_utf8_lossy(&out_undo.stderr);
+    assert!(
+        log_undo.contains("removed value from synthetic_values"),
+        "{log_undo}"
+    );
+    assert!(log_undo.contains("remaining=1"), "{log_undo}");
+    std::fs::write(&global_cfg, "[scan]\n").unwrap();
+
+    // 3. `enter r y q`: redacts ONLY the first email in place, preserving the second email.
+    let f_red = dir.path().join("redact_one.txt");
+    std::fs::write(&f_red, original).unwrap();
+    let mut c_r = veripii_cmd()
+        .args([
+            "--interactive",
+            "--warn-exit-code",
+            "scan",
+            "fs",
+            f_red.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c_r.stdin
+        .take()
+        .unwrap()
+        .write_all(b"enter r y q\n")
+        .unwrap();
+    let out_r = c_r.wait_with_output().unwrap();
+    assert_eq!(out_r.status.code(), Some(3));
+    let redacted_content = std::fs::read_to_string(&f_red).unwrap();
+    assert_eq!(
+        redacted_content,
+        "first=[veripii:contact.email] second=alice.two@acme-corp.org\n"
+    );
+
+    // 4. `enter B q`: baselines all remaining active findings in the file.
+    let mut c_big_b = veripii_cmd()
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .current_dir(dir.path())
+        .args([
+            "--interactive",
+            "--warn-exit-code",
+            "scan",
+            "fs",
+            "emails.txt",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c_big_b
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"enter B q\n")
+        .unwrap();
+    let out_big_b = c_big_b.wait_with_output().unwrap();
+    assert_eq!(out_big_b.status.code(), Some(0));
+    let bl_all = std::fs::read_to_string(dir.path().join(".veripii-baseline.json")).unwrap();
+    let bl_all_json: serde_json::Value = serde_json::from_str(&bl_all).unwrap();
+    assert_eq!(bl_all_json["entries"].as_array().unwrap().len(), 2);
+}
