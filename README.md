@@ -771,6 +771,15 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 | `composite.pii_table_dump` | `contact` | *(auto)* | CSV/TSV dump with >= 3 PII header columns and >= 3 data rows | `BLOCK` |
 | `composite.bulk_emails` | `contact` | *(auto)* | > 50 distinct email addresses in a built-in path-ignored metadata file (except `AUTHORS`, `CONTRIBUTORS`, `MAINTAINERS`, `.mailmap`) | `WARN` |
 | `binary.sqlite_db`, `binary.pg_dump`, `binary.parquet`, `binary.excel`, `binary.archive`, `binary.database_backup` | `binary_dump` | `binary`, `binary.dump` | Magic-bytes binary DB/dump detection (`.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`, Redis `.rdb`, `.bson`, LevelDB/RocksDB, pickle, Arrow/Feather, HDF5, Java `.hprof`, Windows minidumps, ELF core dumps) | `HARD_BLOCK` |
+| `crypto.bip39_mnemonic` | `crypto` | `bip39`, `mnemonic`, `seed` | BIP-39 mnemonic seed phrase (12/15/18/21/24 English words, SHA-256 checksum + anti-FP) | `HARD_BLOCK` |
+| `crypto.btc_wif` | `crypto` | `wif`, `btc` | Bitcoin WIF private key (Base58Check `0x80`, uncompressed 51 / compressed 52, secp256k1 order check) | `HARD_BLOCK` |
+| `crypto.bip32_xprv` | `crypto` | `xprv`, `bip32` | BIP-32 extended private key (`xprv`/`yprv`/`zprv`, Base58Check 82 bytes, private key marker) | `HARD_BLOCK` |
+| `crypto.btc_address` | `crypto` | `btc` | Bitcoin address (Bech32 v0 / Bech32m v1..=16 `bc1`/`tb1`, or Base58Check P2PKH/P2SH `1`/`3`) | `WARN` (heuristic-verifiable) |
+| `crypto.eth_address` | `crypto` | `eth` | Ethereum address (EIP-55 mixed-case `0x` + 40 hex, Keccak-256 checksum) | `WARN` (heuristic-verifiable) |
+| `recovery.onepassword_secret_key` | `crypto` | `1password`, `onepassword`, `recovery` | 1Password Secret Key (`A3-` `6-6-5-5-5-5` or `6-11-5-5-5`, 31-char alphabet) | `HARD_BLOCK` |
+| `recovery.bitlocker_key` | `crypto` | `bitlocker`, `recovery` | Windows BitLocker 48-digit recovery key (8×6 digits, each `<= 720885` and divisible by 11) | `HARD_BLOCK` |
+| `recovery.age_secret_key` | `crypto` | `age`, `recovery` | `age` encryption secret key (`AGE-SECRET-KEY-1...`, Bech32 32-byte key) | `HARD_BLOCK` |
+| `recovery.apple_filevault_key` | `crypto` | `filevault`, `recovery` | Apple FileVault / iCloud recovery key (6×4 or 7×4 `[A-Z0-9]`, entropy + context required) | `HARD_BLOCK` (with context) |
 
 ## Configuration (`veripii.toml`) & Inline Suppressions (`veripii:allow`)
 
@@ -1024,7 +1033,7 @@ Options:
       --preset <PRESET>
           Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
-          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
           Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed
@@ -1125,7 +1134,7 @@ Options:
       --preset <PRESET>
           Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
-          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
           Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed
@@ -1217,7 +1226,7 @@ Options:
       --preset <PRESET>
           Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
-          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
           Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed
@@ -1310,7 +1319,7 @@ Options:
       --preset <PRESET>
           Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
-          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
           Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed
@@ -1398,7 +1407,7 @@ Options:
       --preset <PRESET>
           Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
-          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
           Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed
@@ -1486,7 +1495,7 @@ Options:
       --preset <PRESET>
           Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
-          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
           Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed
@@ -1575,7 +1584,7 @@ Options:
       --preset <PRESET>
           Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
-          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
           Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed
@@ -1660,7 +1669,7 @@ Options:
       --preset <PRESET>
           Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
-          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
           Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed
@@ -1746,7 +1755,7 @@ Options:
       --preset <PRESET>
           Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
-          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
           Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed
@@ -1833,7 +1842,7 @@ Options:
       --preset <PRESET>
           Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
-          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
           Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed
@@ -1918,7 +1927,7 @@ Options:
       --preset <PRESET>
           Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
-          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
           Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed
@@ -2003,7 +2012,7 @@ Options:
       --preset <PRESET>
           Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
-          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
           Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed
@@ -2090,7 +2099,7 @@ Options:
       --preset <PRESET>
           Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
-          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
           Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed
@@ -2180,7 +2189,7 @@ Options:
       --preset <PRESET>
           Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
-          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
           Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed
@@ -2264,7 +2273,7 @@ Options:
       --preset <PRESET>
           Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
-          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
           Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed
@@ -2349,7 +2358,7 @@ Options:
       --ai-threshold <FLOAT>
           Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
       --only <LIST>
-          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
           Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed
@@ -2430,7 +2439,7 @@ Options:
       --preset <PRESET>
           Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
       --only <LIST>
-          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>
           Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
       --show-ai-unconfirmed
@@ -2482,10 +2491,11 @@ Categories:
   national_id    National IDs (Global)
   contact        Contacts & Personal Fields
   binary_dump    Binary Dumps & Databases
+  crypto         Crypto & Recovery Keys
 
 Short aliases (--only):
   Regions (--only/--exclude): us, eu, uk, br, cis/ru, ca, in, au, sg, jp, apac
-  Aliases: email, phone, name, full_name/person_name, imei, imsi, mac, ip, gps/geo, dob, address, security_qa/maiden_name, gdpr_special/health, phi/medical, vin, card/pan, track/track1/track2, iban, swift/bic, cvv, pin/banking_pin, aba, ssn, itin, npi, mbi/medicare, dea, nir, siren/siret, cf, piva, steuer, rvnr, kvnr, pesel, bsn, btw, nino, dni/nie, nuss/naf, personnummer, mrz/passport, ehic, snils, inn, oms/enp, rnokpp, iin, sin, cpf, cns, cnh, pis/pasep/nit, cnpj, titulo, aadhaar, ahv/avs, nhs, dvla, utr, chi, uk_vat, composite, binary
+  Aliases: email, phone, name, full_name/person_name, imei, imsi, mac, ip, gps/geo, dob, address, security_qa/maiden_name, gdpr_special/health, phi/medical, vin, card/pan, track/track1/track2, iban, swift/bic, cvv, pin/banking_pin, aba, ssn, itin, npi, mbi/medicare, dea, nir, siren/siret, cf, piva, steuer, rvnr, kvnr, pesel, bsn, btw, nino, dni/nie, nuss/naf, personnummer, mrz/passport, ehic, snils, inn, oms/enp, rnokpp, iin, sin, cpf, cns, cnh, pis/pasep/nit, cnpj, titulo, aadhaar, ahv/avs, nhs, dvla, utr, chi, uk_vat, recovery, bip39/mnemonic/seed, wif, xprv/bip32, btc, eth, 1password, bitlocker, age, filevault, composite, binary
 
 Rules:
   pci.pan                    [pci] Payment card Primary Account Number (PAN) validated with Luhn
@@ -2557,6 +2567,15 @@ Rules:
   contact.security_qa        [contact] Mother's maiden name / security question answer
   contact.special_category_gdpr [contact] GDPR Art. 9 special category personal data (health, biometric, ethnicity, religion)
   contact.person_full_name   [contact] Popular US & European full name (Latin, Cyrillic, Greek; diacritics, hyphens, apostrophes)
+  crypto.bip39_mnemonic      [crypto] BIP-39 mnemonic seed phrase (12/15/18/21/24 words, checksum validated)
+  crypto.btc_wif             [crypto] Bitcoin Wallet Import Format (WIF) private key (Base58Check 0x80)
+  crypto.bip32_xprv          [crypto] BIP-32 extended private key (xprv/yprv/zprv, Base58Check)
+  crypto.btc_address         [crypto] Bitcoin address (Bech32/Bech32m or Base58Check P2PKH/P2SH)
+  crypto.eth_address         [crypto] Ethereum address (EIP-55 mixed-case Keccak-256 checksum)
+  recovery.onepassword_secret_key [crypto] 1Password Secret Key (A3-6-6-5-5-5-5 or A3-6-11-5-5-5)
+  recovery.bitlocker_key     [crypto] Windows BitLocker 48-digit recovery key (8x6 digits divisible by 11)
+  recovery.age_secret_key    [crypto] age encryption secret key (AGE-SECRET-KEY-1..., Bech32)
+  recovery.apple_filevault_key [crypto] Apple FileVault / iCloud recovery key (6x4 or 7x4 alphanumeric, context required)
 
 Composite rules (--only/--exclude composite or exact ID):
   composite.multi_pii_line   [contact] Escalation when >= 2 distinct non-overlapping uncertain PII rules match on one line

@@ -99,7 +99,7 @@ pub(crate) struct GlobalOpts {
     #[arg(long, value_enum, global = true, conflicts_with = "only")]
     pub(crate) preset: Option<CliPreset>,
 
-    /// Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+    /// Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
     #[arg(long, value_name = "LIST", value_delimiter = ',', global = true)]
     pub(crate) only: Vec<String>,
 

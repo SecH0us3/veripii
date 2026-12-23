@@ -1555,9 +1555,28 @@ impl ScanEngine {
                     next_pos_default
                 };
 
-                if rule.id == "pci.pan"
-                    && rule.validator_id.as_deref() == Some("luhn_pan")
-                    && let Some(validator) = self.validators.get("luhn_pan")
+                type SubmatchExtractor = fn(
+                    &[u8],
+                    usize,
+                    usize,
+                    &dyn Validator,
+                    &ValidationContext<'_>,
+                )
+                    -> Vec<(usize, usize, ValidationStatus)>;
+
+                let submatch_extractor: Option<(&str, SubmatchExtractor)> =
+                    if rule.id == "pci.pan" && rule.validator_id.as_deref() == Some("luhn_pan") {
+                        Some(("luhn_pan", extract_pan_submatches))
+                    } else if rule.id == "crypto.bip39_mnemonic"
+                        && rule.validator_id.as_deref() == Some("bip39_mnemonic")
+                    {
+                        Some(("bip39_mnemonic", extract_bip39_submatches))
+                    } else {
+                        None
+                    };
+
+                if let Some((validator_id, extract_fn)) = submatch_extractor
+                    && let Some(validator) = self.validators.get(validator_id)
                 {
                     search_pos = next_pos_default;
                     let ctx = ValidationContext {
@@ -1585,13 +1604,9 @@ impl ScanEngine {
                         }),
                         match_start: Some(m.start()),
                     };
-                    for (sub_start, sub_end, val_status) in extract_pan_submatches(
-                        line_bytes,
-                        m.start(),
-                        m.end(),
-                        validator.as_ref(),
-                        &ctx,
-                    ) {
+                    for (sub_start, sub_end, val_status) in
+                        extract_fn(line_bytes, m.start(), m.end(), validator.as_ref(), &ctx)
+                    {
                         let raw_str =
                             String::from_utf8_lossy(&line_bytes[sub_start..sub_end]).into_owned();
                         let raw_secret = SensitiveText::new(raw_str);
@@ -3584,6 +3599,73 @@ fn extract_pan_submatches(
                 status,
             ));
             i = best_j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    results
+}
+
+/// Splits a `crypto.bip39_mnemonic` regex match into contiguous lowercase ASCII word spans
+/// and extracts non-overlapping valid/synthetic 24, 21, 18, 15, or 12-word mnemonics.
+fn extract_bip39_submatches(
+    line_bytes: &[u8],
+    match_start: usize,
+    match_end: usize,
+    validator: &dyn Validator,
+    ctx: &ValidationContext<'_>,
+) -> Vec<(usize, usize, ValidationStatus)> {
+    let slice = &line_bytes[match_start..match_end];
+    let mut words: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < slice.len() {
+        if slice[pos].is_ascii_lowercase() {
+            let w_start = pos;
+            while pos < slice.len() && slice[pos].is_ascii_lowercase() {
+                pos += 1;
+            }
+            words.push((w_start, pos));
+        } else {
+            pos += 1;
+        }
+    }
+
+    if words.len() < 12 {
+        return Vec::new();
+    }
+
+    let mut results = Vec::new();
+    let mut i = 0usize;
+    while i + 12 <= words.len() {
+        let mut matched: Option<(usize, ValidationStatus)> = None;
+        for &len in &[24usize, 21, 18, 15, 12] {
+            if i + len > words.len() {
+                continue;
+            }
+            let cand_bytes = &slice[words[i].0..words[i + len - 1].1];
+            let cand_str = std::str::from_utf8(cand_bytes).unwrap_or("");
+            let sub_ctx = ValidationContext {
+                line_bytes: ctx.line_bytes,
+                path: ctx.path,
+                has_context_keyword: ctx.has_context_keyword,
+                match_start: Some(match_start + words[i].0),
+            };
+            let status = validator.validate(cand_str, &sub_ctx);
+            if matches!(
+                status,
+                ValidationStatus::Valid | ValidationStatus::SyntheticTest
+            ) {
+                matched = Some((len, status));
+                break;
+            }
+        }
+        if let Some((len, status)) = matched {
+            results.push((
+                match_start + words[i].0,
+                match_start + words[i + len - 1].1,
+                status,
+            ));
+            i += len;
         } else {
             i += 1;
         }
@@ -6083,5 +6165,43 @@ mod tests {
             "expected second shifted candidate at {second_start} (recorded {} calls)",
             calls.len()
         );
+    }
+
+    #[test]
+    fn extract_bip39_submatches_isolates_mnemonic_from_surrounding_words() {
+        struct MockBip39Validator;
+        impl Validator for MockBip39Validator {
+            fn id(&self) -> &'static str {
+                "bip39_mnemonic"
+            }
+
+            fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
+                let words: Vec<&str> = candidate.split_ascii_whitespace().collect();
+                if words.len() == 12 && words[0] == "battle" && words[11] == "awkward" {
+                    ValidationStatus::Valid
+                } else {
+                    ValidationStatus::Invalid
+                }
+            }
+        }
+
+        let mnemonic = [
+            "battle", "rubber", "water", "emotion", "member", "job", "duty", "edit", "dust",
+            "private", "over", "awkward",
+        ]
+        .join(" ");
+        let line_str = format!("my seed phrase is {mnemonic} keep safe");
+        let line = line_str.as_bytes();
+        let ctx = ValidationContext {
+            line_bytes: line,
+            path: Path::new("notes.txt"),
+            has_context_keyword: true,
+            match_start: Some(0),
+        };
+        let submatches = extract_bip39_submatches(line, 0, line.len(), &MockBip39Validator, &ctx);
+        assert_eq!(submatches.len(), 1);
+        let (s, e, status) = submatches[0];
+        assert_eq!(status, ValidationStatus::Valid);
+        assert_eq!(&line_str[s..e], mnemonic);
     }
 }

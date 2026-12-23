@@ -1528,12 +1528,325 @@ impl RulePack for BinaryDumpRulePack {
     }
 }
 
+pub struct CryptoRecoveryRulePack;
+
+impl RulePack for CryptoRecoveryRulePack {
+    fn pack_id(&self) -> &'static str {
+        "builtin.crypto"
+    }
+
+    fn categories(&self) -> Vec<CategoryMeta> {
+        vec![CategoryMeta {
+            id: CategoryId::CRYPTO,
+            display_name: "Crypto & Recovery Keys".to_string(),
+            default_severity: Verdict::HardBlock,
+        }]
+    }
+
+    fn rules(&self) -> Vec<Rule> {
+        vec![
+            Rule {
+                id: "crypto.bip39_mnemonic".to_string(),
+                category: CategoryId::CRYPTO,
+                description: "BIP-39 mnemonic seed phrase (12/15/18/21/24 words, checksum validated)".to_string(),
+                prefilter_literals: vec![],
+                pattern: Regex::new(r"\b[a-z]{3,8}(?:[ \t]+[a-z]{3,8}){11,}\b").unwrap(),
+                validator_id: Some("bip39_mnemonic".to_string()),
+                context_keywords: vec![
+                    "mnemonic",
+                    "seed",
+                    "bip39",
+                    "recovery_phrase",
+                    "seed_phrase",
+                    "wallet",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                base_verdict: BaseVerdict::HardBlockIfValid,
+                test_cases: RuleTestCases {
+                    positive: vec![[
+                        "seed=",
+                        "battle rubber water emotion member job ",
+                        "duty edit dust private over awkward",
+                    ]
+                    .concat()],
+                    negative: vec![
+                        [
+                            "seed=",
+                            "battle rubber water emotion member job ",
+                            "duty edit dust private over abandon",
+                        ]
+                        .concat(),
+                        format!("seed={} about", ["abandon"; 11].join(" ")),
+                    ],
+                },
+            },
+            Rule {
+                id: "crypto.btc_wif".to_string(),
+                category: CategoryId::CRYPTO,
+                description: "Bitcoin Wallet Import Format (WIF) private key (Base58Check 0x80)".to_string(),
+                prefilter_literals: vec![],
+                pattern: Regex::new(
+                    r"\b(?:5[1-9A-HJ-NP-Za-km-z]{50}|[KL][1-9A-HJ-NP-Za-km-z]{51})\b",
+                )
+                .unwrap(),
+                validator_id: Some("btc_wif".to_string()),
+                context_keywords: vec![
+                    "wif",
+                    "bitcoin",
+                    "btc",
+                    "privkey",
+                    "private_key",
+                    "wallet",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                base_verdict: BaseVerdict::HardBlockIfValid,
+                test_cases: RuleTestCases {
+                    positive: vec![[
+                        "wif=",
+                        "Kx4VrAUPd3cbNcyKcCPKRxmQmD2h",
+                        "XRrR2i59XECrU2GU9UV7Xe2U",
+                    ]
+                    .concat()],
+                    negative: vec![[
+                        "wif=",
+                        "Kx4VrAUPd3cbNcyKcCPKRxmQmD2h",
+                        "XRrR2i59XECrU2GU9UV7Xe2V",
+                    ]
+                    .concat()],
+                },
+            },
+            Rule {
+                id: "crypto.bip32_xprv".to_string(),
+                category: CategoryId::CRYPTO,
+                description: "BIP-32 extended private key (xprv/yprv/zprv, Base58Check)".to_string(),
+                prefilter_literals: vec!["xprv", "yprv", "zprv"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                pattern: Regex::new(r"\b[xyz]prv[1-9A-HJ-NP-Za-km-z]{100,112}\b").unwrap(),
+                validator_id: Some("bip32_xprv".to_string()),
+                context_keywords: vec![
+                    "xprv",
+                    "yprv",
+                    "zprv",
+                    "bip32",
+                    "hd_key",
+                    "master_key",
+                    "wallet",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                base_verdict: BaseVerdict::HardBlockIfValid,
+                test_cases: RuleTestCases {
+                    positive: vec![[
+                        "hd=",
+                        "xprv9s21ZrQH143K24Mfq5zL5MhWK9hUhhGbd45hLXo2Pq2oqzMM",
+                        "o63oStZzF9JZyaXQ5Q9GvL2qi9fgGUMge7gjFt3QMscUqWTwLkKZYdcxy4h",
+                    ]
+                    .concat()],
+                    negative: vec![[
+                        "hd=",
+                        "xprv9s21ZrQH143K24Mfq5zL5MhWK9hUhhGbd45hLXo2Pq2oqzMM",
+                        "o63oStZzF9JZyaXQ5Q9GvL2qi9fgGUMge7gjFt3QMscUqWTwLkKZYdcxy4i",
+                    ]
+                    .concat()],
+                },
+            },
+            Rule {
+                id: "crypto.btc_address".to_string(),
+                category: CategoryId::CRYPTO,
+                description: "Bitcoin address (Bech32/Bech32m or Base58Check P2PKH/P2SH)".to_string(),
+                prefilter_literals: vec![],
+                pattern: Regex::new(
+                    r"\b(?:(?:bc1|tb1|BC1|TB1)[qpzry9x8gf2tvdw0s3jn54khce6mua7lQPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{11,87}|[13][1-9A-HJ-NP-Za-km-z]{25,34})\b",
+                )
+                .unwrap(),
+                validator_id: Some("btc_address".to_string()),
+                context_keywords: vec!["btc", "bitcoin", "address", "wallet", "bc1", "tb1"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::Uncertain,
+                test_cases: RuleTestCases {
+                    positive: vec![
+                        ["btc=", "173LyQTzYp4YaRvx", "Cy7NAKwaeRdcyjnHTG"].concat(),
+                    ],
+                    negative: vec![
+                        ["btc=", "173LyQTzYp4YaRvx", "Cy7NAKwaeRdcyjnHTH"].concat(),
+                    ],
+                },
+            },
+            Rule {
+                id: "crypto.eth_address".to_string(),
+                category: CategoryId::CRYPTO,
+                description: "Ethereum address (EIP-55 mixed-case Keccak-256 checksum)".to_string(),
+                prefilter_literals: vec!["0x".to_string()],
+                pattern: Regex::new(r"\b0x[0-9a-fA-F]{40}\b").unwrap(),
+                validator_id: Some("eth_address".to_string()),
+                context_keywords: vec!["eth", "ethereum", "evm", "wallet", "address", "erc20"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::Uncertain,
+                test_cases: RuleTestCases {
+                    positive: vec![
+                        ["eth=", "0x", "5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"].concat(),
+                    ],
+                    negative: vec![
+                        ["eth=", "0x", "5aaeb6053f3e94c9b9a09f33669435e7ef1beaed"].concat(),
+                    ],
+                },
+            },
+            Rule {
+                id: "recovery.onepassword_secret_key".to_string(),
+                category: CategoryId::CRYPTO,
+                description: "1Password Secret Key (A3-6-6-5-5-5-5 or A3-6-11-5-5-5)".to_string(),
+                prefilter_literals: vec!["A3-".to_string()],
+                pattern: Regex::new(
+                    r"\bA3-[2-9A-HJ-KM-NP-Z]{6}-(?:[2-9A-HJ-KM-NP-Z]{6}-[2-9A-HJ-KM-NP-Z]{5}-[2-9A-HJ-KM-NP-Z]{5}-[2-9A-HJ-KM-NP-Z]{5}-[2-9A-HJ-KM-NP-Z]{5}|[2-9A-HJ-KM-NP-Z]{11}-[2-9A-HJ-KM-NP-Z]{5}-[2-9A-HJ-KM-NP-Z]{5}-[2-9A-HJ-KM-NP-Z]{5})\b",
+                )
+                .unwrap(),
+                validator_id: Some("onepassword_secret_key".to_string()),
+                context_keywords: vec!["1password", "onepassword", "secret_key", "emergency_kit"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::HardBlockIfValid,
+                test_cases: RuleTestCases {
+                    positive: vec![
+                        ["A3-", "9X2K4M", "-7P3Q8R", "-2W5Z9", "-4B6C8", "-3D7F2", "-5G9H4"]
+                            .concat(),
+                        ["A3-", "9X2K4M", "-7P3Q8R2W5Z9", "-4B6C8", "-3D7F2", "-5G9H4"]
+                            .concat(),
+                    ],
+                    negative: vec![
+                        ["A3-", "1X2K4M", "-7P3Q8R", "-2W5Z9", "-4B6C8", "-3D7F2", "-5G9H4"]
+                            .concat(),
+                    ],
+                },
+            },
+            Rule {
+                id: "recovery.bitlocker_key".to_string(),
+                category: CategoryId::CRYPTO,
+                description: "Windows BitLocker 48-digit recovery key (8x6 digits divisible by 11)".to_string(),
+                prefilter_literals: vec![],
+                pattern: Regex::new(r"\b\d{6}(?:-\d{6}){7}\b").unwrap(),
+                validator_id: Some("bitlocker_key".to_string()),
+                context_keywords: vec![
+                    "bitlocker",
+                    "recovery_key",
+                    "recovery key",
+                    "drive_encryption",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                base_verdict: BaseVerdict::HardBlockIfValid,
+                test_cases: RuleTestCases {
+                    positive: vec![[
+                        "000011", "000022", "000033", "000044", "000055", "000066", "000077",
+                        "720885",
+                    ]
+                    .join("-")],
+                    negative: vec![[
+                        "000011", "000022", "000033", "000044", "000055", "000066", "000077",
+                        "720886",
+                    ]
+                    .join("-")],
+                },
+            },
+            Rule {
+                id: "recovery.age_secret_key".to_string(),
+                category: CategoryId::CRYPTO,
+                description: "age encryption secret key (AGE-SECRET-KEY-1..., Bech32)".to_string(),
+                prefilter_literals: vec!["AGE-SECRET-KEY-1".to_string()],
+                pattern: Regex::new(
+                    r"\bAGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}\b",
+                )
+                .unwrap(),
+                validator_id: Some("age_secret_key".to_string()),
+                context_keywords: vec!["age", "secret_key", "identity", "AGE-SECRET-KEY"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                base_verdict: BaseVerdict::HardBlockIfValid,
+                test_cases: RuleTestCases {
+                    positive: vec![[
+                        "AGE-SECRET-KEY-1",
+                        "XVENXVENXVENXVENXVENXVENXVENXVEN",
+                        "XVENXVENXVENXVENXVES5R36HA",
+                    ]
+                    .concat()],
+                    negative: vec![[
+                        "AGE-SECRET-KEY-1",
+                        "XVENXVENXVENXVENXVENXVENXVENXVEN",
+                        "XVENXVENXVENXVENXVES5R36HB",
+                    ]
+                    .concat()],
+                },
+            },
+            Rule {
+                id: "recovery.apple_filevault_key".to_string(),
+                category: CategoryId::CRYPTO,
+                description: "Apple FileVault / iCloud recovery key (6x4 or 7x4 alphanumeric, context required)".to_string(),
+                prefilter_literals: vec![
+                    "recovery",
+                    "filevault",
+                    "apple",
+                    "icloud",
+                    "emergency",
+                    "prk",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                pattern: Regex::new(r"\b[A-Z0-9]{4}(?:-[A-Z0-9]{4}){5,6}\b").unwrap(),
+                validator_id: Some("apple_filevault_key".to_string()),
+                context_keywords: vec![
+                    "recovery",
+                    "filevault",
+                    "apple",
+                    "icloud",
+                    "emergency kit",
+                    "recovery_key",
+                    "recovery key",
+                    "personal recovery key",
+                    "prk",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                base_verdict: BaseVerdict::ContextRequired,
+                test_cases: RuleTestCases {
+                    positive: vec![format!(
+                        "FileVault recovery key: {}",
+                        ["X8K2", "P9M4", "Q3R7", "V5W9", "Z2N6", "B4T8"].join("-")
+                    )],
+                    negative: vec![
+                        ["X8K2", "P9M4", "Q3R7", "V5W9", "Z2N6", "B4T8"].join("-"),
+                        format!(
+                            "FileVault recovery key: {}",
+                            ["AAAA", "AAAA", "AAAA", "AAAA", "AAAA", "AAAA"].join("-")
+                        ),
+                    ],
+                },
+            },
+        ]
+    }
+}
+
 pub fn default_rule_packs() -> Vec<Box<dyn RulePack>> {
     vec![
         Box::new(PciRulePack),
         Box::new(NationalIdRulePack),
         Box::new(ContactRulePack),
         Box::new(BinaryDumpRulePack),
+        Box::new(CryptoRecoveryRulePack),
     ]
 }
 
@@ -1867,6 +2180,7 @@ fn resolve_selector_tokens(
             "sg" => &["sg."],
             "jp" => &["jp."],
             "apac" => &["au.", "in.", "sg.", "jp."],
+            "recovery" => &["recovery."],
             _ => &[],
         };
         if !region_prefixes.is_empty() {
@@ -1958,6 +2272,15 @@ fn resolve_selector_tokens(
             "dob" => &["contact.dob"],
             "address" => &["contact.physical_address"],
             "security_qa" | "maiden_name" => &["contact.security_qa"],
+            "bip39" | "mnemonic" | "seed" => &["crypto.bip39_mnemonic"],
+            "wif" => &["crypto.btc_wif"],
+            "xprv" | "bip32" => &["crypto.bip32_xprv"],
+            "btc" => &["crypto.btc_address", "crypto.btc_wif"],
+            "eth" => &["crypto.eth_address"],
+            "1password" | "onepassword" => &["recovery.onepassword_secret_key"],
+            "bitlocker" => &["recovery.bitlocker_key"],
+            "age" => &["recovery.age_secret_key"],
+            "filevault" => &["recovery.apple_filevault_key"],
             "gdpr_special" | "health" => &["contact.special_category_gdpr"],
             "full_name" | "person_name" => &["contact.person_full_name"],
             _ => {
@@ -2162,5 +2485,28 @@ mod tests {
             .map(|m| m.as_bytes())
             .collect();
         assert_eq!(attached, vec![b"234567890121".as_slice()]);
+    }
+
+    #[test]
+    fn crypto_and_recovery_selectors_resolve() {
+        let (cats, rules) = load_default_rules_and_categories();
+        assert!(cats.get(&CategoryId::CRYPTO).is_some());
+
+        let (crypto_all, _) =
+            filter_rules_by_only_and_exclude(rules.clone(), &cats, &["crypto".into()], &[])
+                .unwrap();
+        assert_eq!(crypto_all.len(), 9);
+        assert!(crypto_all.iter().all(|r| r.category == CategoryId::CRYPTO));
+
+        let (recovery_only, _) =
+            filter_rules_by_only_and_exclude(rules.clone(), &cats, &["recovery".into()], &[])
+                .unwrap();
+        assert_eq!(recovery_only.len(), 4);
+        assert!(recovery_only.iter().all(|r| r.id.starts_with("recovery.")));
+
+        let (bip39_only, _) =
+            filter_rules_by_only_and_exclude(rules, &cats, &["bip39".into()], &[]).unwrap();
+        assert_eq!(bip39_only.len(), 1);
+        assert_eq!(bip39_only[0].id, "crypto.bip39_mnemonic");
     }
 }
