@@ -5,18 +5,24 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
-  # Cross builds and macOS tests run after merge; in a PR only when the build setup changes.
   changes:
     name: Detect Build Changes
     runs-on: ubuntu-24.04
     outputs:
-      build: ${{ steps.detect.outputs.build }}
-      script-test-os: ${{ steps.detect.outputs.script_test_os }}
+      docker: ${{ steps.detect.outputs.docker }}
+      package-install: ${{ steps.detect.outputs.package-install }}
+      package-os: ${{ steps.detect.outputs.package-os }}
+      script-test-os: ${{ steps.detect.outputs.script-test-os }}
     steps:
       - name: Checkout repository (full history)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,20 +38,26 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          build=true
+          docker=true
+          package_install=true
           if [ "${EVENT_NAME}" = "pull_request" ]; then
             changed="$(git diff --name-only --no-renames "${BASE_SHA}...${HEAD_SHA}")"
-            if ! grep -qE '(^|/)(Cargo\.(toml|lock)|build\.rs|rust-toolchain[^/]*)$|^(\.cargo/|\.github/workflows/|scripts/|action\.yml$|Dockerfile)' <<<"${changed}"; then
-              build=false
+            if ! grep -qE '^Dockerfile|(^|/)Cargo\.(toml|lock)$|^crates/|^rust-toolchain' <<<"${changed}"; then
+              docker=false
             fi
-          fi
-          if [ "${build}" = "true" ]; then
-            os='["ubuntu-24.04","macos-26","windows-2025"]'
+            if ! grep -qE '^(Formula/|bucket/|scripts/update-package-manifests\.sh$|\.github/workflows/ci\.yml$)' <<<"${changed}"; then
+              package_install=false
+            fi
+            script_os='["ubuntu-24.04","windows-2025"]'
+            package_os='["ubuntu-24.04"]'
           else
-            os='["ubuntu-24.04","windows-2025"]'
+            script_os='["ubuntu-24.04","macos-26","windows-2025"]'
+            package_os='["ubuntu-24.04","macos-26","windows-2025"]'
           fi
-          echo "build=${build}" >> "${GITHUB_OUTPUT}"
-          echo "script_test_os=${os}" >> "${GITHUB_OUTPUT}"
+          echo "docker=${docker}" >> "${GITHUB_OUTPUT}"
+          echo "package-install=${package_install}" >> "${GITHUB_OUTPUT}"
+          echo "package-os=${package_os}" >> "${GITHUB_OUTPUT}"
+          echo "script-test-os=${script_os}" >> "${GITHUB_OUTPUT}"
 
   check:
     name: Format, Clippy, Test & Security Audit
@@ -126,6 +138,7 @@ jobs:
 
   windows-unit-tests:
     name: Windows Unit Tests
+    if: github.event_name != 'pull_request'
     runs-on: windows-2025
     steps:
       - name: Checkout repository
@@ -145,6 +158,7 @@ jobs:
 
   docker-lint:
     name: Dockerfile Lint (Hadolint)
+    needs: changes
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout repository
@@ -160,9 +174,25 @@ jobs:
         with:
           dockerfile: Dockerfile.release
 
-      - name: Build and smoke-test static distroless image
+      - name: Set up Docker Buildx
+        if: github.event_name != 'pull_request' || needs.changes.outputs.docker == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build static distroless image
+        if: github.event_name != 'pull_request' || needs.changes.outputs.docker == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          load: true
+          push: false
+          tags: veripii:ci
+          cache-from: type=gha,scope=docker-ci
+          cache-to: type=gha,mode=max,scope=docker-ci
+
+      - name: Smoke-test static distroless image
+        if: github.event_name != 'pull_request' || needs.changes.outputs.docker == 'true'
         run: |
-          docker build -t veripii:ci .
           docker run --rm veripii:ci --version
           docker images veripii:ci --format "Image size: {{.Size}}"
 
@@ -212,8 +242,7 @@ jobs:
 
   musl-build:
     name: Build Static musl (${{ matrix.target }})
-    needs: changes
-    if: needs.changes.outputs.build == 'true'
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -228,14 +257,32 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Cache Cargo and musl target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/${{ matrix.target }}/release/deps
+            target/${{ matrix.target }}/release/build
+            target/${{ matrix.target }}/release/.fingerprint
+            ${{ runner.temp }}/cargo-cache/registry/cache
+            ${{ runner.temp }}/cargo-cache/registry/index
+            ${{ runner.temp }}/cargo-cache/git/db
+          key: musl-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            musl-${{ matrix.target }}-
+
       - name: Build and smoke-test musl binary in pinned Alpine container
         env:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/cargo-cache" target
           docker run --rm \
+            --user "$(id -u):$(id -g)" \
             -v "${PWD}:/work" \
+            -v "${RUNNER_TEMP}/cargo-cache:/cargo-cache" \
             -w /work \
+            -e CARGO_HOME=/cargo-cache \
             -e RUSTFLAGS="-C target-feature=+crt-static" \
             -e TARGET="${TARGET}" \
             rust:1.100.1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 \
@@ -426,11 +473,13 @@ jobs:
 
   package-install:
     name: Package Install (${{ matrix.os }})
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.package-install == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-26, windows-2025]
+        os: ${{ fromJSON(needs.changes.outputs.package-os) }}
     steps:
       - name: Checkout repository (full history)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -483,8 +532,7 @@ jobs:
 
   windows-release-build:
     name: Build Windows Release (${{ matrix.target }})
-    needs: changes
-    if: needs.changes.outputs.build == 'true'
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
