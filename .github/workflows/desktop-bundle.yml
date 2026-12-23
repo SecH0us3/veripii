@@ -84,7 +84,17 @@ jobs:
             . -> target
             desktop/src-tauri -> target
 
+      - name: Cache Tauri CLI
+        id: tauri-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-tauri
+            ~/.cargo/bin/cargo-tauri.exe
+          key: ${{ runner.os }}-tauri-cli-2.13.0
+
       - name: Install Tauri CLI
+        if: steps.tauri-cache.outputs.cache-hit != 'true'
         shell: bash
         run: cargo install tauri-cli --version 2.13.0 --locked
 
