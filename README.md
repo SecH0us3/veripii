@@ -18,24 +18,22 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, 
 2. **First scan** (all built-in rules, or a compliance/strictness preset):
 
    ```bash
-   # Scan current directory with all built-in rules (works on v0.17.0 / v0.18.0 and newer)
+   # Scan current directory with all built-in rules
    veripii scan fs .
 
-   # Or pick a compliance / strictness preset (pci-dss, gdpr, hipaa, strict; requires a release newer than v0.18.0)
+   # Or pick a compliance / strictness preset (pci-dss, gdpr, hipaa, strict)
    veripii --preset gdpr scan fs .
    ```
 
 3. **Configure & resolve findings interactively:**
 
    ```bash
-   # Generate a starter veripii.toml for your project (on v0.17.0 / v0.18.0, omit --preset gdpr)
+   # Generate a starter veripii.toml for your project
    veripii config init --preset gdpr
 
-   # Walk through findings: [b]aseline, [i]gnore (path_ignores), [a]llow, or [r]edact (requires a release newer than v0.18.0)
+   # Walk through findings: [b]aseline, [i]gnore (path_ignores), [a]llow, or [r]edact
    veripii triage .
    ```
-
-   > **Version note:** `--preset` (including `config init --preset`) and `veripii triage` require a release newer than `v0.18.0`. On `v0.17.0` / `v0.18.0`, use `veripii scan fs .` and `veripii config init` (or build from `main`).
 
 ### Choose Your Workflow
 
@@ -109,7 +107,7 @@ Each archive holds the binary, `LICENSE`, `README.md` and, from `v0.8.0` on, `TH
 Verify the Cosign keyless OIDC signature on `SHA256SUMS.txt` first (pinning the exact workflow and release tag), then verify the archive's SHA-256 checksum:
 
 ```bash
-VERSION="v0.18.0"
+VERSION="v0.19.0"
 ARCHIVE="veripii-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
 
 cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json \
@@ -130,17 +128,17 @@ The composite GitHub Action downloads the release for the runner's OS/architectu
 
 | Input | Default | Description |
 | :--- | :--- | :--- |
-| `version` | `v0.18.0` | Release tag to download and verify |
+| `version` | `v0.19.0` | Release tag to download and verify |
 | `ai` | `false` | Enable built-in offline heuristic verifier (`--ai`); ignored when `ai-model` is set |
 | `ai-model` | empty | Path to local ONNX NER model bundle directory or `.tar`/`.tar.gz` archive (`--ai-model`, implies `--ai`) |
 | `format` | `human` | Output format (`human`, `jsonl`, `json`, `sarif`, `markdown`, `html`, `github`, `gitlab-codequality`; `github` and `gitlab-codequality` require a supporting release) |
-| `preset` | empty | Requires a release newer than `v0.18.0`. Named compliance/strictness scan preset (`pci-dss`, `gdpr`, `hipaa`, `strict`; cannot be combined with `only`) |
+| `preset` | empty | Named compliance/strictness scan preset (`pci-dss`, `gdpr`, `hipaa`, `strict`; cannot be combined with `only`) |
 | `only` | empty | Comma-separated list of analyzers to run (categories, rule IDs, region groups, or short aliases; cannot be combined with `preset`) |
 | `exclude` | empty | Comma-separated list of analyzers to exclude (categories, rule IDs, region groups, or short aliases) |
 | `baseline` | empty | Path to a baseline JSON file to suppress known findings (`--baseline`) |
 | `config` | empty | Path to TOML config file (`--config`). Enable AI with `ai: true` or `ai-model`. With the default `ai: false` and no model, the Action passes `--no-ai`, overriding `ai_enabled = true` in the file. |
 | `warn-exit-code` | `false` | Return exit code `3` when `WARN` findings are present |
-| `fail-on-skipped` | `false` | Return exit code `2` if any files were skipped (`--fail-on-skipped`). Keeping `findings`, SARIF, and the PR comment when skipped files alone cause exit code `2` requires a release newer than `v0.18.0`. |
+| `fail-on-skipped` | `false` | Return exit code `2` if any files were skipped (`--fail-on-skipped`). `findings`, SARIF, and the PR comment are kept when skipped files alone cause exit code `2`. |
 | `upload-sarif` | `false` | Upload SARIF report to GitHub Code Scanning (requires `format: sarif` and `security-events: write`) |
 | `sarif-file` | `veripii.sarif` | Path to write SARIF output when `format: sarif` |
 | `comment-pr` | `false` | Post or update a single zero-leak PR summary comment (requires `pull-requests: write` and a supporting release; never use `pull_request_target`) |
@@ -204,13 +202,13 @@ jobs:
           fetch-depth: 0
       - uses: SecH0us3/veripii@<40-char-sha>
         with:
-          version: v0.18.0
+          version: v0.19.0
           format: sarif
           upload-sarif: "true"
           sarif-file: veripii.sarif
 ```
 
-Example with a compliance preset and `fail-on-skipped` (requires a release newer than `v0.18.0`; pin the action to a full 40-character commit SHA in production):
+Example with a compliance preset and `fail-on-skipped` (pin the action to a full 40-character commit SHA in production):
 
 ```yaml
 permissions:
@@ -225,7 +223,7 @@ jobs:
           fetch-depth: 0
       - uses: SecH0us3/veripii@<40-char-sha>
         with:
-          version: <release-newer-than-v0.18.0>
+          version: v0.19.0
           preset: gdpr
           fail-on-skipped: "true"
 ```
@@ -504,7 +502,7 @@ cp templates/hooks/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push
 ```yaml
 repos:
   - repo: https://github.com/SecH0us3/veripii
-    rev: v0.18.0
+    rev: v0.19.0
     hooks:
       - id: veripii-pre-push
 ```

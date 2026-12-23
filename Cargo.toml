@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.18.0"
+version = "0.19.0"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -67,13 +67,13 @@ bzip2 = "0.6"
 mail-parser = "1.0"
 tract-onnx = { version = "0.22", default-features = false }
 
-veripii-core = { version = "0.18.0", path = "crates/veripii-core" }
-veripii-validators = { version = "0.18.0", path = "crates/veripii-validators" }
-veripii-rules = { version = "0.18.0", path = "crates/veripii-rules" }
-veripii-sources = { version = "0.18.0", path = "crates/veripii-sources", default-features = false }
-veripii-ai = { version = "0.18.0", path = "crates/veripii-ai", default-features = false }
-veripii-reporters = { version = "0.18.0", path = "crates/veripii-reporters" }
-veripii-net = { version = "0.18.0", path = "crates/veripii-net" }
+veripii-core = { version = "0.19.0", path = "crates/veripii-core" }
+veripii-validators = { version = "0.19.0", path = "crates/veripii-validators" }
+veripii-rules = { version = "0.19.0", path = "crates/veripii-rules" }
+veripii-sources = { version = "0.19.0", path = "crates/veripii-sources", default-features = false }
+veripii-ai = { version = "0.19.0", path = "crates/veripii-ai", default-features = false }
+veripii-reporters = { version = "0.19.0", path = "crates/veripii-reporters" }
+veripii-net = { version = "0.19.0", path = "crates/veripii-net" }
 
 [profile.dev.package."*"]
 opt-level = 2
