@@ -27,6 +27,10 @@ on:
       - "scripts/third-party-licenses.sh"
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -81,4 +85,5 @@ jobs:
   installers:
     name: Installers
     needs: check
+    if: github.event_name != 'pull_request'
     uses: ./.github/workflows/desktop-bundle.yml
