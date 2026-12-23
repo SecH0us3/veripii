@@ -4,8 +4,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
+use std::path::Path;
 
 use veripii_core::{Finding, ScanSummary, Verdict};
+
+use crate::display_relative_path;
 
 /// Default width for non-TTY terminals.
 pub(crate) const WIDTH: usize = 80;
@@ -142,10 +145,11 @@ impl Heatmap {
         &mut self,
         shown: &[Finding],
         summary: &ScanSummary,
+        display_root: Option<&Path>,
         displayed: impl Fn(Verdict) -> bool,
     ) {
         for f in shown {
-            let path = f.location.path.display().to_string();
+            let path = display_relative_path(&f.location.path, display_root);
             self.add(&path, &f.rule_id, f.category.as_str(), f.verdict, 1);
         }
         for o in summary.omitted.iter().filter(|o| displayed(o.verdict)) {
@@ -154,7 +158,8 @@ impl Heatmap {
                 .get(&o.rule_id)
                 .cloned()
                 .unwrap_or_else(|| "other".to_string());
-            self.add(&o.path, &o.rule_id, &category, o.verdict, o.count);
+            let path = display_relative_path(Path::new(&o.path), display_root);
+            self.add(&path, &o.rule_id, &category, o.verdict, o.count);
         }
     }
 
@@ -494,7 +499,7 @@ mod tests {
                 &veripii_core::CategoryId::CONTACT,
             );
         }
-        map.collect(&[], &summary, |_| true);
+        map.collect(&[], &summary, None, |_| true);
         let text = render(&map, Palette::Plain);
         assert!(text.contains("900 findings in 1 file "), "{text}");
         assert!(text.contains("contact.email 900"), "{text}");
@@ -568,5 +573,31 @@ mod tests {
         for line in wide.lines() {
             assert!(line.chars().count() <= 160, "{line}");
         }
+    }
+
+    #[test]
+    fn collect_strips_display_root_from_omitted_paths() {
+        let mut map = Heatmap::default();
+        map.rule_categories
+            .insert("contact.email".to_string(), "contact".to_string());
+        let mut summary = ScanSummary::default();
+        summary.record_omitted(
+            OmittedFindings {
+                path: "/repo/scan_dir/sub/big.csv".to_string(),
+                rule_id: "contact.email".to_string(),
+                verdict: Verdict::Warn,
+                count: 5,
+            },
+            &veripii_core::CategoryId::CONTACT,
+        );
+        map.collect(
+            &[],
+            &summary,
+            Some(std::path::Path::new("/repo/scan_dir")),
+            |_| true,
+        );
+        let text = render(&map, Palette::Plain);
+        assert!(text.contains("sub/big.csv"), "{text}");
+        assert!(!text.contains("/repo/scan_dir/"), "{text}");
     }
 }

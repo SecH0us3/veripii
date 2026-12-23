@@ -95,11 +95,72 @@ pub(crate) fn base_image_line(summary: &veripii_core::ScanSummary) -> Option<Str
 /// summed up in one line.
 const OMITTED_GROUPS_SHOWN: usize = 20;
 
+fn strip_root_prefix(base: &Path, root: &Path) -> Option<std::path::PathBuf> {
+    if let Ok(rel) = base.strip_prefix(root)
+        && !rel.as_os_str().is_empty()
+    {
+        return Some(rel.to_path_buf());
+    }
+    if let Ok(canon_root) = root.canonicalize() {
+        if let Ok(rel) = base.strip_prefix(&canon_root)
+            && !rel.as_os_str().is_empty()
+        {
+            return Some(rel.to_path_buf());
+        }
+        if let Ok(canon_base) = base.canonicalize()
+            && let Ok(rel) = canon_base.strip_prefix(&canon_root)
+            && !rel.as_os_str().is_empty()
+        {
+            return Some(rel.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Formats `path` relative to `scan_root` for human-facing display.
+///
+/// Supports container paths such as `dir/archive.zip!/Sheet1` by stripping
+/// `scan_root` from the container file path and preserving the `!/...` suffix.
+/// Returns the original path unchanged when `scan_root` is `None`, points to a
+/// file, does not match a prefix, or strips to an empty path.
+pub fn display_relative_path(path: &Path, scan_root: Option<&Path>) -> String {
+    let raw = path.to_string_lossy();
+    let Some(root) = scan_root.filter(|r| !r.is_file()) else {
+        return raw.into_owned();
+    };
+    let (base_cow, container_suffix): (std::borrow::Cow<'_, Path>, Option<&str>) =
+        if let Some(idx) = raw.find("!/") {
+            (
+                std::borrow::Cow::Borrowed(Path::new(&raw[..idx])),
+                Some(&raw[idx..]),
+            )
+        } else {
+            (std::borrow::Cow::Borrowed(path), None)
+        };
+    if let Some(rel) = strip_root_prefix(base_cow.as_ref(), root) {
+        let rel_str = rel.to_string_lossy();
+        if !rel_str.is_empty() {
+            return match container_suffix {
+                Some(suffix) => format!("{rel_str}{suffix}"),
+                None => rel_str.into_owned(),
+            };
+        }
+    }
+    raw.into_owned()
+}
+
 /// `199900 more contact.email (WARN) in big.csv`, one line per file, rule
 /// and verdict whose findings were counted but not listed
 /// (`--max-findings-per-file`). Ignored and AI-suppressed ones are left out,
 /// as their findings are.
 pub(crate) fn omitted_lines(summary: &veripii_core::ScanSummary) -> (usize, Vec<String>) {
+    omitted_lines_with_root(summary, None)
+}
+
+pub(crate) fn omitted_lines_with_root(
+    summary: &veripii_core::ScanSummary,
+    display_root: Option<&Path>,
+) -> (usize, Vec<String>) {
     use veripii_core::Verdict;
     let shown: Vec<_> = summary
         .omitted
@@ -121,7 +182,11 @@ pub(crate) fn omitted_lines(summary: &veripii_core::ScanSummary) -> (usize, Vec<
                 Verdict::Block => "BLOCK",
                 _ => "WARN",
             };
-            format!("{} more {} ({verdict}) in {}", o.count, o.rule_id, o.path)
+            let disp_path = display_relative_path(Path::new(&o.path), display_root);
+            format!(
+                "{} more {} ({verdict}) in {}",
+                o.count, o.rule_id, disp_path
+            )
         })
         .collect();
     if shown.len() > OMITTED_GROUPS_SHOWN {
@@ -217,7 +282,9 @@ pub(crate) fn normalize_relative_path(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_display_path_str, normalize_relative_path_str};
+    use std::path::Path;
+
+    use super::{display_relative_path, normalize_display_path_str, normalize_relative_path_str};
 
     #[test]
     fn backslash_is_converted_only_on_windows() {
@@ -237,5 +304,47 @@ mod tests {
             normalize_relative_path_str(r"./dir/a\b.txt", false),
             r"dir/a\b.txt"
         );
+    }
+
+    #[test]
+    fn display_relative_path_handles_files_containers_outside_and_none() {
+        let root = Path::new("/tmp/scan_root");
+        assert_eq!(
+            display_relative_path(Path::new("/tmp/scan_root/README.md"), Some(root)),
+            "README.md"
+        );
+        assert_eq!(
+            display_relative_path(Path::new("/tmp/scan_root/sub/app.rs"), Some(root)),
+            "sub/app.rs"
+        );
+        assert_eq!(
+            display_relative_path(Path::new("/tmp/scan_root/dump.zip!/users.csv"), Some(root)),
+            "dump.zip!/users.csv"
+        );
+        assert_eq!(
+            display_relative_path(Path::new("/other/place/secret.txt"), Some(root)),
+            "/other/place/secret.txt"
+        );
+        assert_eq!(
+            display_relative_path(Path::new("/tmp/scan_root/README.md"), None),
+            "/tmp/scan_root/README.md"
+        );
+        assert_eq!(
+            display_relative_path(Path::new("/tmp/scan_root"), Some(root)),
+            "/tmp/scan_root"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn display_relative_path_never_panics_on_non_utf8() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = Path::new("/tmp/scan_root");
+        let bad = Path::new(OsStr::from_bytes(b"/tmp/scan_root/bad_\xff_name.txt"));
+        let res = display_relative_path(bad, Some(root));
+        assert!(res.starts_with("bad_"), "{res}");
+        assert!(res.ends_with("_name.txt"), "{res}");
     }
 }

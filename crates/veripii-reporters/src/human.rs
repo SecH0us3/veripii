@@ -1,8 +1,10 @@
 use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
 
 use owo_colors::OwoColorize;
 use veripii_core::{Finding, ReportError, Reporter, ScanSummary, Verdict};
 
+use crate::display_relative_path;
 use crate::heatmap::{Heatmap, Palette, clean};
 
 pub struct HumanReporter<W: Write> {
@@ -15,6 +17,7 @@ pub struct HumanReporter<W: Write> {
     show_ai_unconfirmed: bool,
     findings: Vec<Finding>,
     heatmap: Option<Heatmap>,
+    display_root: Option<PathBuf>,
 }
 
 impl<W: Write> HumanReporter<W> {
@@ -40,6 +43,7 @@ impl<W: Write> HumanReporter<W> {
             show_ai_unconfirmed,
             findings: Vec::new(),
             heatmap: None,
+            display_root: None,
         }
     }
 
@@ -51,6 +55,12 @@ impl<W: Write> HumanReporter<W> {
     /// Ends the report with a chart of findings by category and file.
     pub fn with_chart(mut self, chart: bool) -> Self {
         self.heatmap = chart.then(Heatmap::default);
+        self
+    }
+
+    /// Strips `root` from displayed finding and heatmap paths when present.
+    pub fn with_display_root(mut self, root: Option<PathBuf>) -> Self {
+        self.display_root = root;
         self
     }
 
@@ -75,7 +85,10 @@ impl<W: Write> HumanReporter<W> {
             .unwrap_or_default();
 
         // A file name must not be able to drive the terminal.
-        let path = clean(&finding.location.path.display().to_string());
+        let path = clean(&display_relative_path(
+            &finding.location.path,
+            self.display_root.as_deref(),
+        ));
 
         if self.use_color {
             let styled_label = match finding.verdict {
@@ -201,7 +214,7 @@ impl<W: Write> Reporter for HumanReporter<W> {
             String::new()
         };
 
-        let (_, omitted) = crate::omitted_lines(summary);
+        let (_, omitted) = crate::omitted_lines_with_root(summary, self.display_root.as_deref());
         if !omitted.is_empty() {
             writeln!(
                 self.writer,
@@ -213,9 +226,12 @@ impl<W: Write> Reporter for HumanReporter<W> {
         }
         if let Some(mut heatmap) = self.heatmap.take() {
             let (ai, unconfirmed) = (self.ai_enabled, self.show_ai_unconfirmed);
-            heatmap.collect(&buffered, summary, |verdict| {
-                crate::should_display_finding(verdict, ai, unconfirmed)
-            });
+            heatmap.collect(
+                &buffered,
+                summary,
+                self.display_root.as_deref(),
+                |verdict| crate::should_display_finding(verdict, ai, unconfirmed),
+            );
             let width = if std::io::stdout().is_terminal() {
                 usize::from(console::Term::stdout().size().1).clamp(80, 220)
             } else {
@@ -332,7 +348,9 @@ impl<W: Write> Reporter for HumanReporter<W> {
 
 #[cfg(test)]
 mod tests {
-    use veripii_core::{CategoryId, OmittedFindings};
+    use veripii_core::{
+        CategoryId, Finding, Location, OmittedFindings, RedactedMatch, SensitiveText, Verdict,
+    };
 
     use super::*;
 
@@ -355,5 +373,56 @@ mod tests {
         let text = String::from_utf8(buf).unwrap();
         assert!(text.contains("in a?[2J.csv"), "{text}");
         assert!(!text.contains('\x1b'), "{text}");
+    }
+
+    #[test]
+    fn with_display_root_strips_prefix_in_findings_omitted_and_heatmap() {
+        let root = PathBuf::from("/workspace/project");
+        let secret = SensitiveText::new("a@example.com");
+        let finding = Finding {
+            rule_id: "contact.email".to_string(),
+            category: CategoryId::CONTACT,
+            verdict: Verdict::Block,
+            location: Location {
+                path: PathBuf::from("/workspace/project/sub/secret.txt"),
+                line: Some(3),
+                column: Some(1),
+                container: None,
+                commit_oid: None,
+                is_binary: false,
+            },
+            redacted: RedactedMatch::from_raw("contact.email", &secret, false),
+            ai_decision: None,
+            suppression_reason: None,
+            inline_allowed: None,
+            redacted_line_hash: None,
+            rule_description: None,
+            rule_base_verdict: None,
+        };
+        let mut summary = ScanSummary {
+            blocks: 1,
+            ..Default::default()
+        };
+        summary.record_omitted(
+            OmittedFindings {
+                path: "/workspace/project/sub/dump.zip!/users.csv".to_string(),
+                rule_id: "contact.email".to_string(),
+                verdict: Verdict::Block,
+                count: 4,
+            },
+            &CategoryId::CONTACT,
+        );
+
+        let mut buf = Vec::new();
+        let mut rep = HumanReporter::new(&mut buf, false)
+            .with_chart(true)
+            .with_display_root(Some(root));
+        rep.write_finding(&finding).unwrap();
+        rep.finish(&summary).unwrap();
+
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("sub/secret.txt:3"), "{text}");
+        assert!(text.contains("in sub/dump.zip!/users.csv"), "{text}");
+        assert!(!text.contains("/workspace/project/"), "{text}");
     }
 }
