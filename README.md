@@ -771,7 +771,7 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 | `composite.pii_table_dump` | `contact` | *(auto)* | CSV/TSV dump with >= 3 PII header columns and >= 3 data rows | `BLOCK` |
 | `composite.bulk_emails` | `contact` | *(auto)* | > 50 distinct email addresses in a built-in path-ignored metadata file (except `AUTHORS`, `CONTRIBUTORS`, `MAINTAINERS`, `.mailmap`) | `WARN` |
 | `binary.sqlite_db`, `binary.pg_dump`, `binary.parquet`, `binary.excel`, `binary.archive`, `binary.database_backup` | `binary_dump` | `binary`, `binary.dump` | Magic-bytes binary DB/dump detection (`.sqlite`, `.db`, `.dump`, `.bak`, `.xlsx`, `.parquet`, Redis `.rdb`, `.bson`, LevelDB/RocksDB, pickle, Arrow/Feather, HDF5, Java `.hprof`, Windows minidumps, ELF core dumps) | `HARD_BLOCK` |
-| `crypto.bip39_mnemonic` | `crypto` | `bip39`, `mnemonic`, `seed` | BIP-39 mnemonic seed phrase (12/15/18/21/24 English words, SHA-256 checksum + anti-FP) | `HARD_BLOCK` |
+| `crypto.bip39_mnemonic` | `crypto` | `bip39`, `mnemonic`, `seed` | BIP-39 mnemonic seed phrase (12/15/18/21/24 English words, SHA-256 checksum + anti-FP; single-line formats: space, JSON array, numbered, hyphenated) | `HARD_BLOCK` (18+ words, or 12/15 with context) / `WARN` (12/15 without context) |
 | `crypto.btc_wif` | `crypto` | `wif`, `btc` | Bitcoin WIF private key (Base58Check `0x80`, uncompressed 51 / compressed 52, secp256k1 order check) | `HARD_BLOCK` |
 | `crypto.bip32_xprv` | `crypto` | `xprv`, `bip32` | BIP-32 extended private key (`xprv`/`yprv`/`zprv`, Base58Check 82 bytes, private key marker) | `HARD_BLOCK` |
 | `crypto.btc_address` | `crypto` | `btc` | Bitcoin address (Bech32 v0 / Bech32m v1..=16 `bc1`/`tb1`, or Base58Check P2PKH/P2SH `1`/`3`) | `WARN` (heuristic-verifiable) |
@@ -780,6 +780,8 @@ Run `veripii rules list` to inspect all built-in rules, categories, and `--only`
 | `recovery.bitlocker_key` | `crypto` | `bitlocker`, `recovery` | Windows BitLocker 48-digit recovery key (8×6 digits, each `<= 720885` and divisible by 11) | `HARD_BLOCK` |
 | `recovery.age_secret_key` | `crypto` | `age`, `recovery` | `age` encryption secret key (`AGE-SECRET-KEY-1...`, Bech32 32-byte key) | `HARD_BLOCK` |
 | `recovery.apple_filevault_key` | `crypto` | `filevault`, `recovery` | Apple FileVault / iCloud recovery key (6×4 or 7×4 `[A-Z0-9]`, entropy + context required) | `HARD_BLOCK` (with context) |
+
+> **Known limitations (crypto & recovery rules):** `crypto.bip39_mnemonic` scans single-line phrases (space/tab-separated, JSON arrays, numbered lists, hyphenated, any ASCII casing); multi-line mnemonics formatted as one word per line are not matched. `recovery.apple_filevault_key` requires a context keyword on the same line or immediately preceding line.
 
 ## Configuration (`veripii.toml`) & Inline Suppressions (`veripii:allow`)
 

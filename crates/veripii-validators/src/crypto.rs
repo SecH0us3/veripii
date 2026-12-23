@@ -3,6 +3,7 @@ use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 use veripii_core::{ValidationContext, ValidationStatus, Validator};
+use zeroize::Zeroizing;
 
 const BIP39_ENGLISH_RAW: &str = include_str!("bip39_english.txt");
 
@@ -15,7 +16,7 @@ const BECH32_CONST: u32 = 1;
 const BECH32M_CONST: u32 = 0x2bc8_30a3;
 const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
-const ONEPASSWORD_ALPHABET: &[u8; 31] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+const ONEPASSWORD_ALPHABET: &[u8; 31] = b"23456789ABCDEFGHJKLMNPQRSTVWXYZ";
 
 static BIP39_WORDS: OnceLock<Vec<&'static str>> = OnceLock::new();
 
@@ -30,11 +31,27 @@ fn bip39_words() -> &'static [&'static str] {
         .as_slice()
 }
 
+fn bip39_word_index(word: &str) -> Option<u16> {
+    let bytes = word.as_bytes();
+    if !(3..=8).contains(&bytes.len()) {
+        return None;
+    }
+    let mut buf = [0u8; 8];
+    for (dst, &src) in buf.iter_mut().zip(bytes.iter()) {
+        if !src.is_ascii_alphabetic() {
+            return None;
+        }
+        *dst = src.to_ascii_lowercase();
+    }
+    let lower = std::str::from_utf8(&buf[..bytes.len()]).ok()?;
+    bip39_words().binary_search(&lower).ok().map(|i| i as u16)
+}
+
 fn is_valid_secp256k1_key(key: &[u8]) -> bool {
     key.len() == 32 && key.iter().any(|&b| b != 0) && key < &SECP256K1_N[..]
 }
 
-fn base58_decode(input: &str) -> Option<Vec<u8>> {
+fn base58_decode(input: &str) -> Option<Zeroizing<Vec<u8>>> {
     if input.is_empty() {
         return None;
     }
@@ -47,7 +64,7 @@ fn base58_decode(input: &str) -> Option<Vec<u8>> {
         }
     }
 
-    let mut bytes: Vec<u8> = Vec::with_capacity(input.len());
+    let mut bytes: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(input.len()));
     for b in input.bytes() {
         let val = match b {
             b'1'..=b'9' => (b - b'1') as u32,
@@ -73,13 +90,15 @@ fn base58_decode(input: &str) -> Option<Vec<u8>> {
     // Strip any extra leading zeros produced during big-endian base conversion
     // and prepend the exact count of leading '1' zero bytes.
     let first_nonzero = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
-    let mut out = Vec::with_capacity(leading_zeros + bytes.len() - first_nonzero);
+    let mut out = Zeroizing::new(Vec::with_capacity(
+        leading_zeros + bytes.len() - first_nonzero,
+    ));
     out.resize(leading_zeros, 0);
     out.extend_from_slice(&bytes[first_nonzero..]);
     Some(out)
 }
 
-fn base58check_decode(input: &str) -> Option<Vec<u8>> {
+fn base58check_decode(input: &str) -> Option<Zeroizing<Vec<u8>>> {
     let decoded = base58_decode(input)?;
     if decoded.len() < 5 {
         return None;
@@ -88,7 +107,7 @@ fn base58check_decode(input: &str) -> Option<Vec<u8>> {
     let first = Sha256::digest(payload);
     let second = Sha256::digest(first);
     if &second[..4] == checksum {
-        Some(payload.to_vec())
+        Some(Zeroizing::new(payload.to_vec()))
     } else {
         None
     }
@@ -153,12 +172,17 @@ fn bech32_decode_raw(input: &str) -> Option<(String, Vec<u8>, u32)> {
     Some((hrp.to_string(), values, polymod))
 }
 
-fn convert_bits(data: &[u8], from_bits: u32, to_bits: u32, pad: bool) -> Option<Vec<u8>> {
+fn convert_bits(
+    data: &[u8],
+    from_bits: u32,
+    to_bits: u32,
+    pad: bool,
+) -> Option<Zeroizing<Vec<u8>>> {
     let mut acc: u32 = 0;
     let mut bits: u32 = 0;
     let maxv: u32 = (1 << to_bits) - 1;
     let max_acc: u32 = (1 << (from_bits + to_bits - 1)) - 1;
-    let mut ret = Vec::new();
+    let mut ret = Zeroizing::new(Vec::new());
     for &value in data {
         let v = value as u32;
         if (v >> from_bits) != 0 {
@@ -282,11 +306,17 @@ fn keccak256(input: &[u8]) -> [u8; 32] {
 fn is_known_bip39_test_phrase(words: &[&str]) -> bool {
     let n = words.len();
     // "abandon ... abandon about"
-    if words[..n - 1].iter().all(|&w| w == "abandon") && words[n - 1] == "about" {
+    if words[..n - 1]
+        .iter()
+        .all(|w| w.eq_ignore_ascii_case("abandon"))
+        && words[n - 1].eq_ignore_ascii_case("about")
+    {
         return true;
     }
     // "zoo ... zoo wrong"
-    if words[..n - 1].iter().all(|&w| w == "zoo") && words[n - 1] == "wrong" {
+    if words[..n - 1].iter().all(|w| w.eq_ignore_ascii_case("zoo"))
+        && words[n - 1].eq_ignore_ascii_case("wrong")
+    {
         return true;
     }
     // Official BIP-39 test vectors
@@ -303,7 +333,14 @@ fn is_known_bip39_test_phrase(words: &[&str]) -> bool {
         "primary", "clutch", "crush", "open", "amazing", "screen", "patrol", "group", "space",
         "point", "ten", "exist", "slush", "involve", "unfold",
     ];
-    words == LEGAL_WINNER || words == LETTER_ADVICE || words == VOID_COME
+    let eq_ci = |expected: &[&str]| {
+        words.len() == expected.len()
+            && words
+                .iter()
+                .zip(expected.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    };
+    eq_ci(&LEGAL_WINNER) || eq_ci(&LETTER_ADVICE) || eq_ci(&VOID_COME)
 }
 
 pub struct Bip39MnemonicValidator;
@@ -313,19 +350,25 @@ impl Validator for Bip39MnemonicValidator {
         "bip39_mnemonic"
     }
 
+    fn is_dictionary_word(&self, word: &str) -> Option<bool> {
+        Some(bip39_word_index(word).is_some())
+    }
+
     fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
-        let words: Vec<&str> = candidate.split_ascii_whitespace().collect();
+        let words: Vec<&str> = candidate
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .filter(|w| !w.is_empty())
+            .collect();
         if !matches!(words.len(), 12 | 15 | 18 | 21 | 24) {
             return ValidationStatus::Invalid;
         }
 
-        let dict = bip39_words();
-        let mut indices = Vec::with_capacity(words.len());
+        let mut indices = Zeroizing::new(Vec::with_capacity(words.len()));
         for &w in &words {
-            let Ok(idx) = dict.binary_search(&w) else {
+            let Some(idx) = bip39_word_index(w) else {
                 return ValidationStatus::Invalid;
             };
-            indices.push(idx as u16);
+            indices.push(idx);
         }
 
         let cs_bits = words.len() / 3;
@@ -333,10 +376,10 @@ impl Validator for Bip39MnemonicValidator {
         let total_bits = words.len() * 11;
         let ent_bits = total_bits - cs_bits;
 
-        let mut entropy = vec![0u8; ent_bytes_len];
+        let mut entropy = Zeroizing::new(vec![0u8; ent_bytes_len]);
         let mut actual_cs: u8 = 0;
         let mut bit_pos = 0usize;
-        for &idx in &indices {
+        for &idx in indices.iter() {
             for b in (0..11).rev() {
                 let bit = ((idx >> b) & 1) as u8;
                 if bit_pos < ent_bits {
@@ -561,6 +604,29 @@ impl Validator for OnePasswordSecretKeyValidator {
     }
 }
 
+fn has_adjacent_hyphen_group(
+    ctx: &ValidationContext<'_>,
+    candidate_len: usize,
+    group_len: usize,
+    is_valid_byte: fn(u8) -> bool,
+) -> bool {
+    let Some(start) = ctx.match_start else {
+        return false;
+    };
+    let line = ctx.line_bytes;
+    let preceded_by_group = start > group_len
+        && line.get(start - 1) == Some(&b'-')
+        && line[start - 1 - group_len..start - 1]
+            .iter()
+            .all(|&b| is_valid_byte(b));
+    let end = start + candidate_len;
+    let followed_by_group = line.get(end) == Some(&b'-')
+        && line
+            .get(end + 1..end + 1 + group_len)
+            .is_some_and(|s| s.iter().all(|&b| is_valid_byte(b)));
+    preceded_by_group || followed_by_group
+}
+
 pub struct BitLockerKeyValidator;
 
 impl Validator for BitLockerKeyValidator {
@@ -568,7 +634,10 @@ impl Validator for BitLockerKeyValidator {
         "bitlocker_key"
     }
 
-    fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
+    fn validate(&self, candidate: &str, ctx: &ValidationContext<'_>) -> ValidationStatus {
+        if has_adjacent_hyphen_group(ctx, candidate.len(), 6, |b| b.is_ascii_digit()) {
+            return ValidationStatus::Invalid;
+        }
         let groups: Vec<&str> = candidate.split('-').collect();
         if groups.len() != 8 {
             return ValidationStatus::Invalid;
@@ -633,6 +702,11 @@ impl Validator for AppleFileVaultKeyValidator {
 
     fn validate(&self, candidate: &str, ctx: &ValidationContext<'_>) -> ValidationStatus {
         if !ctx.has_context_keyword {
+            return ValidationStatus::Invalid;
+        }
+        if has_adjacent_hyphen_group(ctx, candidate.len(), 4, |b| {
+            b.is_ascii_uppercase() || b.is_ascii_digit()
+        }) {
             return ValidationStatus::Invalid;
         }
         let groups: Vec<&str> = candidate.split('-').collect();
@@ -946,6 +1020,23 @@ mod tests {
         .concat();
         assert_eq!(op.validate(&op1, &ctx(false)), ValidationStatus::Valid);
         assert_eq!(op.validate(&op2, &ctx(false)), ValidationStatus::Valid);
+        // 'L' is in the 1Password 31-char alphabet; 'U' is excluded (0, 1, I, O, U).
+        let op_with_l = [
+            "A3-", "9X2K4M", "-7P3Q8R", "-LJVD4", "-4B6C8", "-3D7F2", "-5G9H4",
+        ]
+        .concat();
+        assert_eq!(
+            op.validate(&op_with_l, &ctx(false)),
+            ValidationStatus::Valid
+        );
+        let op_with_u = [
+            "A3-", "UX2K4M", "-7P3Q8R", "-2W5Z9", "-4B6C8", "-3D7F2", "-5G9H4",
+        ]
+        .concat();
+        assert_eq!(
+            op.validate(&op_with_u, &ctx(false)),
+            ValidationStatus::Invalid
+        );
         assert_eq!(
             op.validate(&op1.replace('9', "1"), &ctx(false)),
             ValidationStatus::Invalid
@@ -959,6 +1050,15 @@ mod tests {
         assert_eq!(bl.validate(&bl_valid, &ctx(false)), ValidationStatus::Valid);
         let bl_bad = bl_valid.replace("720885", "720886");
         assert_eq!(bl.validate(&bl_bad, &ctx(false)), ValidationStatus::Invalid);
+        // 9-group BitLocker-like string must not match as an 8-group prefix
+        let bl_9_groups = format!("{bl_valid}-000088");
+        let bl_9_ctx = ValidationContext {
+            line_bytes: bl_9_groups.as_bytes(),
+            path: Path::new("test.txt"),
+            has_context_keyword: false,
+            match_start: Some(0),
+        };
+        assert_eq!(bl.validate(&bl_valid, &bl_9_ctx), ValidationStatus::Invalid);
 
         let age = AgeSecretKeyValidator;
         let age_data = convert_bits(&[0x33u8; 32], 8, 5, true).unwrap();
@@ -975,5 +1075,14 @@ mod tests {
         let fv_key = ["X8K2", "P9M4", "Q3R7", "V5W9", "Z2N6", "B4T8"].join("-");
         assert_eq!(fv.validate(&fv_key, &ctx(true)), ValidationStatus::Valid);
         assert_eq!(fv.validate(&fv_key, &ctx(false)), ValidationStatus::Invalid);
+        // 8-group string must not match as a 6- or 7-group FileVault prefix
+        let fv_8_groups = format!("{fv_key}-C1D2-E3F4");
+        let fv_8_ctx = ValidationContext {
+            line_bytes: fv_8_groups.as_bytes(),
+            path: Path::new("test.txt"),
+            has_context_keyword: true,
+            match_start: Some(0),
+        };
+        assert_eq!(fv.validate(&fv_key, &fv_8_ctx), ValidationStatus::Invalid);
     }
 }

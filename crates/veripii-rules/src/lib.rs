@@ -1550,12 +1550,17 @@ impl RulePack for CryptoRecoveryRulePack {
                 category: CategoryId::CRYPTO,
                 description: "BIP-39 mnemonic seed phrase (12/15/18/21/24 words, checksum validated)".to_string(),
                 prefilter_literals: vec![],
-                pattern: Regex::new(r"\b[a-z]{3,8}(?:[ \t]+[a-z]{3,8}){11,}\b").unwrap(),
+                pattern: Regex::new(
+                    r#"\b[A-Za-z]{3,8}(?:(?:[\s,"'\[\]-]|\d{1,2}[.)])+[A-Za-z]{3,8}){11,}\b"#,
+                )
+                .unwrap(),
                 validator_id: Some("bip39_mnemonic".to_string()),
                 context_keywords: vec![
                     "mnemonic",
                     "seed",
                     "bip39",
+                    "phrase",
+                    "recovery",
                     "recovery_phrase",
                     "seed_phrase",
                     "wallet",
@@ -1708,7 +1713,7 @@ impl RulePack for CryptoRecoveryRulePack {
                 description: "1Password Secret Key (A3-6-6-5-5-5-5 or A3-6-11-5-5-5)".to_string(),
                 prefilter_literals: vec!["A3-".to_string()],
                 pattern: Regex::new(
-                    r"\bA3-[2-9A-HJ-KM-NP-Z]{6}-(?:[2-9A-HJ-KM-NP-Z]{6}-[2-9A-HJ-KM-NP-Z]{5}-[2-9A-HJ-KM-NP-Z]{5}-[2-9A-HJ-KM-NP-Z]{5}-[2-9A-HJ-KM-NP-Z]{5}|[2-9A-HJ-KM-NP-Z]{11}-[2-9A-HJ-KM-NP-Z]{5}-[2-9A-HJ-KM-NP-Z]{5}-[2-9A-HJ-KM-NP-Z]{5})\b",
+                    r"\bA3-[2-9A-HJ-NP-TV-Z]{6}-(?:[2-9A-HJ-NP-TV-Z]{6}-[2-9A-HJ-NP-TV-Z]{5}-[2-9A-HJ-NP-TV-Z]{5}-[2-9A-HJ-NP-TV-Z]{5}-[2-9A-HJ-NP-TV-Z]{5}|[2-9A-HJ-NP-TV-Z]{11}-[2-9A-HJ-NP-TV-Z]{5}-[2-9A-HJ-NP-TV-Z]{5}-[2-9A-HJ-NP-TV-Z]{5})\b",
                 )
                 .unwrap(),
                 validator_id: Some("onepassword_secret_key".to_string()),
@@ -1723,9 +1728,13 @@ impl RulePack for CryptoRecoveryRulePack {
                             .concat(),
                         ["A3-", "9X2K4M", "-7P3Q8R2W5Z9", "-4B6C8", "-3D7F2", "-5G9H4"]
                             .concat(),
+                        ["A3-", "9X2K4M", "-7P3Q8R", "-LJVD4", "-4B6C8", "-3D7F2", "-5G9H4"]
+                            .concat(),
                     ],
                     negative: vec![
                         ["A3-", "1X2K4M", "-7P3Q8R", "-2W5Z9", "-4B6C8", "-3D7F2", "-5G9H4"]
+                            .concat(),
+                        ["A3-", "UX2K4M", "-7P3Q8R", "-2W5Z9", "-4B6C8", "-3D7F2", "-5G9H4"]
                             .concat(),
                     ],
                 },
