@@ -615,6 +615,26 @@ fn run_scan_with_reports(
     let color_choice: ColorChoice = cli.global.color.into();
     let progress = create_progress_sink(cli.global.quiet, color_choice);
 
+    let scan_root: Option<PathBuf> = match &cli.command {
+        Some(Commands::Scan {
+            target: Some(ScanTarget::Fs { path }),
+            ..
+        }) => path.is_dir().then(|| path.clone()),
+        Some(Commands::Scan {
+            target: None,
+            raw_target,
+        }) if source.name() == "fs" => {
+            let raw = raw_target.as_deref().unwrap_or(".");
+            let p = PathBuf::from(raw.strip_prefix("fs://").unwrap_or(raw));
+            p.is_dir().then_some(p)
+        }
+        None if source.name() == "fs" => {
+            let p = PathBuf::from(".");
+            p.is_dir().then_some(p)
+        }
+        _ => None,
+    };
+
     let stdout = std::io::stdout();
     let use_stdout_color = should_use_color(color_choice, stdout.is_terminal());
     let reporter_opts = ReporterOptions {
@@ -629,6 +649,7 @@ fn run_scan_with_reports(
             CliChart::Never => false,
             CliChart::Auto => stdout.is_terminal(),
         },
+        display_root: scan_root.clone(),
     };
 
     let collected_baseline_entries: Option<Arc<Mutex<Vec<veripii_core::BaselineEntry>>>> = cli
@@ -678,6 +699,7 @@ fn run_scan_with_reports(
                     baseline_configured: cli.global.baseline.is_some()
                         || (file_cfg.scan.baseline.is_some() && !cli.global.no_baseline),
                     filesystem_source: source.name() == "fs",
+                    scan_root: scan_root.clone(),
                     scanner_overrides,
                     theme: effective_theme.as_deref(),
                     warn_exit_code,

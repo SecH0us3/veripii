@@ -306,6 +306,7 @@ pub(crate) struct InteractiveContext<'a> {
     pub(crate) baseline_target: PathBuf,
     pub(crate) baseline_configured: bool,
     pub(crate) filesystem_source: bool,
+    pub(crate) scan_root: Option<PathBuf>,
     pub(crate) scanner_overrides: ScannerOverrides,
     pub(crate) theme: Option<&'a str>,
     pub(crate) warn_exit_code: bool,
@@ -525,14 +526,19 @@ pub(crate) fn build_exclude_pattern(path: &Path, container: Option<&Path>) -> St
     glob_escape(&abs)
 }
 
-fn group_findings(findings: &[Finding], filesystem_source: bool) -> Vec<FileGroup> {
+fn group_findings(
+    findings: &[Finding],
+    filesystem_source: bool,
+    scan_root: Option<&Path>,
+) -> Vec<FileGroup> {
     let mut map: BTreeMap<String, FileGroup> = BTreeMap::new();
     for f in findings {
         let key = f.location.path.display().to_string();
+        let rel = veripii_reporters::display_relative_path(&f.location.path, scan_root);
         let entry = map.entry(key.clone()).or_insert_with(|| FileGroup {
             filesystem_source,
             path: f.location.path.clone(),
-            display_path: sanitize_terminal(&key),
+            display_path: sanitize_terminal(&rel),
             container: f.location.container.clone(),
             commit_oid: f.location.commit_oid.clone(),
             findings: Vec::new(),
@@ -1253,6 +1259,7 @@ fn render_screen_1(
     list_scroll: &mut usize,
     sort: SortMode,
     filter: &str,
+    scan_root: Option<&Path>,
 ) -> std::io::Result<usize> {
     if render_too_small_if_needed(out, view)? {
         return Ok(1);
@@ -1309,6 +1316,15 @@ fn render_screen_1(
             p.muted.apply_to(scroll_text).to_string(),
         ];
         let mut h = pack_segments(&segments, "  ", cols);
+        if let Some(root) = scan_root {
+            let root_str = sanitize_terminal(&root.display().to_string());
+            h.push(format!(
+                "{}{}",
+                p.muted.apply_to("Root: "),
+                p.dir_path
+                    .apply_to(truncate_path_start(&root_str, cols.saturating_sub(6)))
+            ));
+        }
         h.push(p.separator.apply_to("━".repeat(cols)).to_string());
         h
     };
@@ -1508,6 +1524,7 @@ fn render_screen_2(
     detail_cursor: usize,
     detail_scroll: &mut usize,
     show_values: bool,
+    scan_root: Option<&Path>,
 ) -> std::io::Result<usize> {
     if render_too_small_if_needed(out, view)? {
         return Ok(1);
@@ -1717,6 +1734,10 @@ fn render_screen_2(
                 .apply_to(format!("theme: {}", view.theme.label()))
                 .to_string(),
         );
+        if let Some(root) = scan_root {
+            let root_str = sanitize_terminal(&root.display().to_string());
+            summary_segs.push(p.muted.apply_to(format!("root: {root_str}")).to_string());
+        }
         summary_segs.push(p.muted.apply_to(&item_label).to_string());
         summary_segs.push(p.muted.apply_to(scroll_text).to_string());
         header.extend(pack_segments(&summary_segs, "  ", cols));
@@ -1800,7 +1821,11 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
         r#"Use --baseline {baseline_path} or set baseline = {baseline_path:?} under [scan] in veripii.toml"#
     ));
     let mut wrote_baseline = false;
-    let mut groups = group_findings(&ctx.findings, ctx.filesystem_source);
+    let mut groups = group_findings(
+        &ctx.findings,
+        ctx.filesystem_source,
+        ctx.scan_root.as_deref(),
+    );
     let mut sort = SortMode::Severity;
     let mut filter = String::new();
     let mut visible = sort_indices(&groups, &filter, sort);
@@ -1848,6 +1873,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                 &mut list_scroll,
                 sort,
                 &filter,
+                ctx.scan_root.as_deref(),
             ),
             Screen::FileDetails => {
                 if let Some(&idx) = visible.get(cursor) {
@@ -1863,6 +1889,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                         detail_cursor,
                         &mut detail_scroll,
                         show_values,
+                        ctx.scan_root.as_deref(),
                     )
                 } else {
                     screen = Screen::FileList;
@@ -2934,6 +2961,7 @@ mod tests {
             &mut list_scroll,
             SortMode::Severity,
             "",
+            None,
         )
         .unwrap();
         let out_plain = String::from_utf8(buf_plain).unwrap();
@@ -2966,6 +2994,7 @@ mod tests {
                 &mut scroll,
                 SortMode::Severity,
                 "",
+                None,
             )
             .unwrap();
             let s = String::from_utf8(buf).unwrap();
@@ -2997,6 +3026,7 @@ mod tests {
             &mut scroll_light,
             SortMode::Severity,
             "",
+            None,
         )
         .unwrap();
         let out_light = String::from_utf8(buf_light).unwrap();
@@ -3035,6 +3065,7 @@ mod tests {
             25,
             &mut detail_scroll,
             true,
+            None,
         )
         .unwrap();
         let out2 = String::from_utf8(buf2).unwrap();
@@ -3091,6 +3122,7 @@ mod tests {
             &mut scroll,
             SortMode::Severity,
             "",
+            None,
         )
         .unwrap();
         let s = String::from_utf8(buf).unwrap();
@@ -3110,7 +3142,17 @@ mod tests {
             status: FileStatus::Active,
         };
         let mut buf2 = Vec::new();
-        render_screen_2(&mut buf2, &view_small, &group, &cats, 0, &mut scroll, false).unwrap();
+        render_screen_2(
+            &mut buf2,
+            &view_small,
+            &group,
+            &cats,
+            0,
+            &mut scroll,
+            false,
+            None,
+        )
+        .unwrap();
         let s2 = String::from_utf8(buf2).unwrap();
         assert_eq!(s2.lines().count(), 5);
         assert!(s2.contains("Terminal too small"), "{s2}");

@@ -174,6 +174,8 @@ pub struct ReporterOptions {
     pub show_ai_unconfirmed: bool,
     /// `human` only: end the report with the heatmap.
     pub chart: bool,
+    /// `human` only: strip this directory prefix when displaying paths.
+    pub display_root: Option<std::path::PathBuf>,
 }
 
 pub trait ReporterFactory: Send + Sync {

@@ -11403,3 +11403,152 @@ fn interactive_fresh_machine_creates_missing_global_config_for_allow_and_exclude
     assert!(log_staged.contains("cannot allow value"), "{log_staged}");
     assert!(!disabled_cfg.exists());
 }
+
+#[test]
+fn interactive_relative_display_paths_and_actions_use_real_path() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let scan_dir = dir.path().join("scan_root");
+    let sub_dir = scan_dir.join("sub");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+
+    let f_excl = sub_dir.join("excl.txt");
+    let f_allow = sub_dir.join("allow.txt");
+    let f_base = sub_dir.join("base.txt");
+    let f_redact = sub_dir.join("redact.txt");
+    let f_delete = sub_dir.join("delete.txt");
+
+    std::fs::write(&f_excl, "email=rel-excl@acme-corp.org\n").unwrap();
+    std::fs::write(&f_allow, "email=rel-allow@acme-corp.org\n").unwrap();
+    std::fs::write(&f_base, "email=rel-base@acme-corp.org\n").unwrap();
+    std::fs::write(&f_redact, "email=rel-redact@acme-corp.org\n").unwrap();
+    std::fs::write(&f_delete, "email=rel-delete@acme-corp.org\n").unwrap();
+
+    let global_cfg = dir.path().join("global.toml");
+    let baseline_path = dir.path().join(".veripii-baseline.json");
+    let scan_dir_prefix = format!("{}/", scan_dir.display());
+
+    // 1. Exclude (-), Allow (a + y), Baseline (b) on nested files, plus Screen 1 & Screen 2 display check.
+    let mut cmd = veripii_cmd();
+    cmd.current_dir(dir.path())
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &global_cfg)
+        .args(["--interactive", "scan", "fs", scan_dir.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        // Sort by path so order is deterministic:
+        // allow.txt, base.txt, delete.txt, excl.txt, redact.txt
+        .write_all(b"s s enter a y esc down enter b esc down down - down enter q\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Root: "), "{stderr}");
+    assert!(stderr.contains("sub/allow.txt"), "{stderr}");
+    assert!(stderr.contains("File: sub/allow.txt"), "{stderr}");
+    assert!(stderr.contains("File: sub/redact.txt"), "{stderr}");
+    assert!(
+        !stderr.contains(&format!("File: {scan_dir_prefix}")),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(&format!("Path: {scan_dir_prefix}")),
+        "{stderr}"
+    );
+
+    let gcfg_text = std::fs::read_to_string(&global_cfg)
+        .unwrap_or_else(|e| panic!("missing {}: {e}\nstderr:\n{stderr}", global_cfg.display()));
+    assert!(gcfg_text.contains("excl.txt"), "{gcfg_text}");
+    assert!(gcfg_text.contains("value_hashes"), "{gcfg_text}");
+    let baseline_text = std::fs::read_to_string(&baseline_path).unwrap();
+    assert!(baseline_text.contains("base.txt"), "{baseline_text}");
+
+    // 2. Redact (r + y) and Delete (d + y) on nested files.
+    let mut cmd2 = veripii_cmd();
+    cmd2.env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &global_cfg)
+        .args(["--interactive", "scan", "fs", scan_dir.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child2 = cmd2.spawn().unwrap();
+    child2
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"s s down down enter r y esc up d y q\n")
+        .unwrap();
+    let out2 = child2.wait_with_output().unwrap();
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(stderr2.contains("sub/redact.txt"), "{stderr2}");
+
+    let redacted_content = std::fs::read_to_string(&f_redact).unwrap();
+    assert!(
+        !redacted_content.contains("rel-redact@acme-corp.org"),
+        "{redacted_content}"
+    );
+    assert!(!f_delete.exists(), "delete.txt should have been deleted");
+}
+
+#[test]
+fn human_and_heatmap_display_relative_paths_for_directory_scan() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let scan_dir = dir.path().join("scan_root");
+    let sub_dir = scan_dir.join("sub");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let secret = sub_dir.join("secret.txt");
+    std::fs::write(&secret, "contact=heatmap-rel@acme-corp.org\n").unwrap();
+
+    let out = veripii_cmd()
+        .args([
+            "--no-interactive",
+            "--format",
+            "human",
+            "--chart",
+            "always",
+            "scan",
+            "fs",
+            scan_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("sub/secret.txt"), "{stdout}");
+    assert!(stdout.contains("WHERE"), "{stdout}");
+    assert!(
+        !stdout.contains(&format!("{}/", scan_dir.display())),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn json_output_keeps_full_paths_for_directory_scan() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let scan_dir = dir.path().join("scan_root");
+    let sub_dir = scan_dir.join("sub");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let secret = sub_dir.join("secret.txt");
+    std::fs::write(&secret, "contact=json-full@acme-corp.org\n").unwrap();
+
+    let out = veripii_cmd()
+        .args([
+            "--no-interactive",
+            "--format",
+            "json",
+            "scan",
+            "fs",
+            scan_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let expected = secret.to_str().unwrap();
+    assert!(stdout.contains(expected), "{stdout}");
+}
