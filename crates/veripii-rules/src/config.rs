@@ -56,6 +56,14 @@ pub enum ConfigError {
     InvalidAiModel(String),
     #[error("invalid scan.preset '{0}' (expected 'pci-dss', 'gdpr', 'hipaa', or 'strict')")]
     InvalidPreset(String),
+    #[error("invalid scan.theme '{0}' (expected 'auto', 'dark', or 'light')")]
+    InvalidTheme(String),
+    #[error("allowlist.value_hashes requires allowlist.key_id to be set")]
+    MissingAllowlistKeyId,
+    #[error("invalid allowlist.key_id '{0}' (expected 16 lowercase hex characters)")]
+    InvalidAllowlistKeyId(String),
+    #[error("invalid allowlist.value_hashes entry '{0}' (expected 64 lowercase hex characters)")]
+    InvalidAllowlistValueHash(String),
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -98,6 +106,8 @@ pub struct ScanSection {
     pub baseline: Option<String>,
     /// Enable or disable interactive post-scan explorer on TTY (default: true).
     pub interactive: Option<bool>,
+    /// Color theme for the interactive post-scan explorer ("auto", "dark", or "light").
+    pub theme: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
@@ -113,6 +123,8 @@ pub struct PathIgnoreConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct AllowlistSection {
     pub synthetic_values: Vec<String>,
+    pub key_id: Option<String>,
+    pub value_hashes: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -180,6 +192,29 @@ pub fn validate_config_and_apply(
         && crate::ScanPreset::parse(raw_preset).is_none()
     {
         return Err(ConfigError::InvalidPreset(raw_preset.clone()));
+    }
+
+    if let Some(ref raw_theme) = cfg.scan.theme
+        && !matches!(raw_theme.as_str(), "auto" | "dark" | "light")
+    {
+        return Err(ConfigError::InvalidTheme(raw_theme.clone()));
+    }
+
+    let is_lower_hex = |s: &str, expected_len: usize| -> bool {
+        s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    if let Some(ref kid) = cfg.allowlist.key_id
+        && !is_lower_hex(kid, 16)
+    {
+        return Err(ConfigError::InvalidAllowlistKeyId(kid.clone()));
+    }
+    if !cfg.allowlist.value_hashes.is_empty() && cfg.allowlist.key_id.is_none() {
+        return Err(ConfigError::MissingAllowlistKeyId);
+    }
+    for h in &cfg.allowlist.value_hashes {
+        if !is_lower_hex(h, 64) {
+            return Err(ConfigError::InvalidAllowlistValueHash(h.clone()));
+        }
     }
 
     if let Some(thr) = cfg.scan.ai_threshold
@@ -548,6 +583,25 @@ checksum = "luhn"
         assert!(matches!(
             apply_config(&cfg_bad, &mut cats, &mut rules),
             Err(ConfigError::InvalidPreset(_))
+        ));
+    }
+
+    #[test]
+    fn scan_theme_validates_and_rejects_unknown() {
+        for theme in ["auto", "dark", "light"] {
+            let raw = format!("[scan]\ntheme = \"{theme}\"\n");
+            let cfg = VeripiiConfig::from_toml_str(&raw).unwrap();
+            assert_eq!(cfg.scan.theme.as_deref(), Some(theme));
+            let (mut cats, mut rules) = load_default_rules_and_categories();
+            apply_config(&cfg, &mut cats, &mut rules).unwrap();
+        }
+
+        let bad = "[scan]\ntheme = \"neon\"\n";
+        let cfg_bad = VeripiiConfig::from_toml_str(bad).unwrap();
+        let (mut cats, mut rules) = load_default_rules_and_categories();
+        assert!(matches!(
+            apply_config(&cfg_bad, &mut cats, &mut rules),
+            Err(ConfigError::InvalidTheme(ref v)) if v == "neon"
         ));
     }
 }
