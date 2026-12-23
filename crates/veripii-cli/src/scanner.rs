@@ -226,11 +226,14 @@ impl Scanner {
                 .map(|r| r.to_string())
                 .collect::<HashSet<_>>()
         });
+        let allowlist_key = crate::global_config::load_allowlist_key(&file_cfg.allowlist)?;
         let config = ScanConfig {
             enabled_binary_rules,
             enabled_composite_rules: Some(analyzers.enabled_composite_rules),
             exclude_paths: file_cfg.scan.exclude_paths,
             custom_synthetic_values: file_cfg.allowlist.synthetic_values,
+            custom_synthetic_hashes: file_cfg.allowlist.value_hashes.into_iter().collect(),
+            allowlist_key,
             decode_base64: overrides.decode_base64
                 || file_cfg
                     .scan

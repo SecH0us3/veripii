@@ -43,6 +43,19 @@ impl BaselineKey {
         let hash = blake3::keyed_hash(&self.0, b"veripii:baseline:key-id");
         hash.to_hex()[..16].to_string()
     }
+
+    /// Computes a domain-separated keyed BLAKE3 hash for an allowlisted value
+    /// using the same `.trim().to_ascii_lowercase()` normalization as
+    /// `PreparedAllowlist`.
+    pub fn allowlist_value_hash(&self, raw_value: &str) -> String {
+        let normalized = raw_value.trim().to_ascii_lowercase();
+        let mut payload = zeroize::Zeroizing::new(String::with_capacity(23 + normalized.len()));
+        payload.push_str("veripii:allow-value:v1:");
+        payload.push_str(&normalized);
+        blake3::keyed_hash(&self.0, payload.as_bytes())
+            .to_hex()
+            .to_string()
+    }
 }
 
 impl std::fmt::Debug for BaselineKey {
