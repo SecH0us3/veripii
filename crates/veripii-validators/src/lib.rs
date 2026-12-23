@@ -3,6 +3,7 @@
 pub mod americas_uk;
 pub mod apac;
 pub mod contacts;
+pub mod crypto;
 pub mod custom_checksum;
 pub mod device_pii;
 pub mod eu_extended;
@@ -86,6 +87,15 @@ pub fn default_validators() -> HashMap<String, Arc<dyn Validator>> {
         Arc::new(custom_checksum::Mod11ChecksumValidator),
         Arc::new(custom_checksum::Mod97ChecksumValidator),
         Arc::new(custom_checksum::VerhoeffChecksumValidator),
+        Arc::new(crypto::Bip39MnemonicValidator),
+        Arc::new(crypto::BtcWifValidator),
+        Arc::new(crypto::Bip32XprvValidator),
+        Arc::new(crypto::BtcAddressValidator),
+        Arc::new(crypto::EthAddressValidator),
+        Arc::new(crypto::OnePasswordSecretKeyValidator),
+        Arc::new(crypto::BitLockerKeyValidator),
+        Arc::new(crypto::AgeSecretKeyValidator),
+        Arc::new(crypto::AppleFileVaultKeyValidator),
     ];
 
     list.into_iter().map(|v| (v.id().to_string(), v)).collect()

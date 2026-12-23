@@ -1507,12 +1507,24 @@ impl ScanEngine {
         candidate_mask: &mut [bool],
         out: &mut UnitScanOutput,
     ) -> Result<(), String> {
-        let has_any = self.fill_candidate_mask_with_context(
+        let mut has_any = self.fill_candidate_mask_with_context(
             line_bytes,
             prev_line.filter(|_| header_line.is_some()),
             header_line,
             candidate_mask,
         );
+        if header_line.is_none()
+            && let Some(prev) = prev_line
+            && let Some(ref ac) = self.prefilter_ac
+        {
+            for m in ac.find_overlapping_iter(prev) {
+                let rule_idx = self.prefilter_rule_map[m.pattern().as_usize()];
+                if self.rules[rule_idx].id == "recovery.apple_filevault_key" {
+                    candidate_mask[rule_idx] = true;
+                    has_any = true;
+                }
+            }
+        }
         if !has_any {
             return Ok(());
         }
@@ -1555,9 +1567,28 @@ impl ScanEngine {
                     next_pos_default
                 };
 
-                if rule.id == "pci.pan"
-                    && rule.validator_id.as_deref() == Some("luhn_pan")
-                    && let Some(validator) = self.validators.get("luhn_pan")
+                type SubmatchExtractor = fn(
+                    &[u8],
+                    usize,
+                    usize,
+                    &dyn Validator,
+                    &ValidationContext<'_>,
+                )
+                    -> Vec<(usize, usize, ValidationStatus)>;
+
+                let submatch_extractor: Option<(&str, SubmatchExtractor)> =
+                    if rule.id == "pci.pan" && rule.validator_id.as_deref() == Some("luhn_pan") {
+                        Some(("luhn_pan", extract_pan_submatches))
+                    } else if rule.id == "crypto.bip39_mnemonic"
+                        && rule.validator_id.as_deref() == Some("bip39_mnemonic")
+                    {
+                        Some(("bip39_mnemonic", extract_bip39_submatches))
+                    } else {
+                        None
+                    };
+
+                if let Some((validator_id, extract_fn)) = submatch_extractor
+                    && let Some(validator) = self.validators.get(validator_id)
                 {
                     search_pos = next_pos_default;
                     let ctx = ValidationContext {
@@ -1585,13 +1616,9 @@ impl ScanEngine {
                         }),
                         match_start: Some(m.start()),
                     };
-                    for (sub_start, sub_end, val_status) in extract_pan_submatches(
-                        line_bytes,
-                        m.start(),
-                        m.end(),
-                        validator.as_ref(),
-                        &ctx,
-                    ) {
+                    for (sub_start, sub_end, val_status) in
+                        extract_fn(line_bytes, m.start(), m.end(), validator.as_ref(), &ctx)
+                    {
                         let raw_str =
                             String::from_utf8_lossy(&line_bytes[sub_start..sub_end]).into_owned();
                         let raw_secret = SensitiveText::new(raw_str);
@@ -1661,10 +1688,46 @@ impl ScanEngine {
                             continue;
                         }
 
-                        has_other_hard_pii_on_line = true;
+                        let sub_has_ctx = if rule.id == "crypto.bip39_mnemonic" {
+                            has_context_keyword_tokens(
+                                &rule.id, line_bytes, sub_start, sub_end, kw_tokens, false,
+                            ) || header_line.is_some_and(|hdr| {
+                                has_context_keyword_tokens(
+                                    &rule.id,
+                                    hdr,
+                                    0,
+                                    hdr.len(),
+                                    kw_tokens,
+                                    true,
+                                )
+                            }) || prev_line.is_some_and(|prev| {
+                                header_line.is_some()
+                                    && has_context_keyword_tokens(
+                                        &rule.id,
+                                        prev,
+                                        0,
+                                        prev.len(),
+                                        kw_tokens,
+                                        false,
+                                    )
+                            })
+                        } else {
+                            ctx.has_context_keyword
+                        };
+
+                        let verdict = if rule.id == "crypto.bip39_mnemonic"
+                            && !sub_has_ctx
+                            && count_ascii_alpha_words(&line_bytes[sub_start..sub_end]) <= 15
+                        {
+                            Verdict::Warn
+                        } else {
+                            has_other_hard_pii_on_line = true;
+                            Verdict::HardBlock
+                        };
+
                         out.push_finding(make_finding(
                             rule,
-                            Verdict::HardBlock,
+                            verdict,
                             loc,
                             redacted,
                             None,
@@ -1728,7 +1791,7 @@ impl ScanEngine {
                     ) || header_line.is_some_and(|hdr| {
                         has_context_keyword_tokens(&rule.id, hdr, 0, hdr.len(), kw_tokens, true)
                     }) || prev_line.is_some_and(|prev| {
-                        header_line.is_some()
+                        (header_line.is_some() || rule.id == "recovery.apple_filevault_key")
                             && has_context_keyword_tokens(
                                 &rule.id,
                                 prev,
@@ -3587,6 +3650,114 @@ fn extract_pan_submatches(
         } else {
             i += 1;
         }
+    }
+    results
+}
+
+fn count_ascii_alpha_words(bytes: &[u8]) -> usize {
+    let mut count = 0usize;
+    let mut in_word = false;
+    for &b in bytes {
+        if b.is_ascii_alphabetic() {
+            if !in_word {
+                count += 1;
+                in_word = true;
+            }
+        } else {
+            in_word = false;
+        }
+    }
+    count
+}
+
+/// Splits a `crypto.bip39_mnemonic` regex match into contiguous ASCII alphabetic word spans,
+/// filters to contiguous runs of dictionary words, and extracts non-overlapping valid/synthetic
+/// 24, 21, 18, 15, or 12-word mnemonics.
+fn extract_bip39_submatches(
+    line_bytes: &[u8],
+    match_start: usize,
+    match_end: usize,
+    validator: &dyn Validator,
+    ctx: &ValidationContext<'_>,
+) -> Vec<(usize, usize, ValidationStatus)> {
+    let slice = &line_bytes[match_start..match_end];
+    let mut words: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < slice.len() {
+        if slice[pos].is_ascii_alphabetic() {
+            let w_start = pos;
+            while pos < slice.len() && slice[pos].is_ascii_alphabetic() {
+                pos += 1;
+            }
+            words.push((w_start, pos));
+        } else {
+            pos += 1;
+        }
+    }
+
+    if words.len() < 12 {
+        return Vec::new();
+    }
+
+    let in_dict: Vec<bool> = words
+        .iter()
+        .map(|&(s, e)| {
+            let Some(w) = std::str::from_utf8(&slice[s..e]).ok() else {
+                return false;
+            };
+            validator.is_dictionary_word(w).unwrap_or(true)
+        })
+        .collect();
+
+    let mut results = Vec::new();
+    let mut run_start = 0usize;
+    while run_start < words.len() {
+        if !in_dict[run_start] {
+            run_start += 1;
+            continue;
+        }
+        let mut run_end = run_start + 1;
+        while run_end < words.len() && in_dict[run_end] {
+            run_end += 1;
+        }
+        if run_end - run_start >= 12 {
+            let mut i = run_start;
+            while i + 12 <= run_end {
+                let mut matched: Option<(usize, ValidationStatus)> = None;
+                for &len in &[24usize, 21, 18, 15, 12] {
+                    if i + len > run_end {
+                        continue;
+                    }
+                    let cand_bytes = &slice[words[i].0..words[i + len - 1].1];
+                    let cand_str = std::str::from_utf8(cand_bytes).unwrap_or("");
+                    let sub_ctx = ValidationContext {
+                        line_bytes: ctx.line_bytes,
+                        path: ctx.path,
+                        has_context_keyword: ctx.has_context_keyword,
+                        match_start: Some(match_start + words[i].0),
+                    };
+                    let status = validator.validate(cand_str, &sub_ctx);
+                    if matches!(
+                        status,
+                        ValidationStatus::Valid | ValidationStatus::SyntheticTest
+                    ) {
+                        matched = Some((len, status));
+                        break;
+                    }
+                }
+                if let Some((len, status)) = matched {
+                    results.push((
+                        match_start + words[i].0,
+                        match_start + words[i + len - 1].1,
+                        status,
+                    ));
+                    i += len;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        run_start = run_end;
     }
     results
 }
@@ -6083,5 +6254,116 @@ mod tests {
             "expected second shifted candidate at {second_start} (recorded {} calls)",
             calls.len()
         );
+    }
+
+    #[test]
+    fn extract_bip39_submatches_isolates_mnemonic_from_surrounding_words() {
+        struct MockBip39Validator;
+        impl Validator for MockBip39Validator {
+            fn id(&self) -> &'static str {
+                "bip39_mnemonic"
+            }
+
+            fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
+                let words: Vec<&str> = candidate.split_ascii_whitespace().collect();
+                if words.len() == 12 && words[0] == "battle" && words[11] == "awkward" {
+                    ValidationStatus::Valid
+                } else {
+                    ValidationStatus::Invalid
+                }
+            }
+        }
+
+        let mnemonic = [
+            "battle", "rubber", "water", "emotion", "member", "job", "duty", "edit", "dust",
+            "private", "over", "awkward",
+        ]
+        .join(" ");
+        let line_str = format!("my seed phrase is {mnemonic} keep safe");
+        let line = line_str.as_bytes();
+        let ctx = ValidationContext {
+            line_bytes: line,
+            path: Path::new("notes.txt"),
+            has_context_keyword: true,
+            match_start: Some(0),
+        };
+        let submatches = extract_bip39_submatches(line, 0, line.len(), &MockBip39Validator, &ctx);
+        assert_eq!(submatches.len(), 1);
+        let (s, e, status) = submatches[0];
+        assert_eq!(status, ValidationStatus::Valid);
+        assert_eq!(&line_str[s..e], mnemonic);
+    }
+
+    #[test]
+    fn extract_bip39_submatches_skips_non_dictionary_words_and_supports_w1_formats() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingBip39Validator {
+            calls: AtomicUsize,
+        }
+        impl Validator for CountingBip39Validator {
+            fn id(&self) -> &'static str {
+                "bip39_mnemonic"
+            }
+
+            fn is_dictionary_word(&self, word: &str) -> Option<bool> {
+                let lower = word.to_ascii_lowercase();
+                Some(matches!(
+                    lower.as_str(),
+                    "battle"
+                        | "rubber"
+                        | "water"
+                        | "emotion"
+                        | "member"
+                        | "job"
+                        | "duty"
+                        | "edit"
+                        | "dust"
+                        | "private"
+                        | "over"
+                        | "awkward"
+                ))
+            }
+
+            fn validate(&self, candidate: &str, _ctx: &ValidationContext<'_>) -> ValidationStatus {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let words: Vec<String> = candidate
+                    .split(|c: char| !c.is_ascii_alphabetic())
+                    .filter(|w| !w.is_empty())
+                    .map(|w| w.to_ascii_lowercase())
+                    .collect();
+                if words.len() == 12 && words[0] == "battle" && words[11] == "awkward" {
+                    ValidationStatus::Valid
+                } else {
+                    ValidationStatus::Invalid
+                }
+            }
+        }
+
+        // Long prose with non-dictionary words must trigger zero validate() calls,
+        // followed by a JSON-formatted mixed-case 12-word phrase.
+        let mut line = "lorem ipsum dolor sit amet ".repeat(200);
+        let json_phrase = r#"["Battle", "Rubber", "Water", "Emotion", "Member", "Job", "Duty", "Edit", "Dust", "Private", "Over", "Awkward"]"#;
+        line.push_str(json_phrase);
+        let bytes = line.as_bytes();
+        let ctx = ValidationContext {
+            line_bytes: bytes,
+            path: Path::new("notes.json"),
+            has_context_keyword: false,
+            match_start: Some(0),
+        };
+        let validator = CountingBip39Validator {
+            calls: AtomicUsize::new(0),
+        };
+        let submatches = extract_bip39_submatches(bytes, 0, bytes.len(), &validator, &ctx);
+        assert_eq!(submatches.len(), 1);
+        let (s, e, status) = submatches[0];
+        assert_eq!(status, ValidationStatus::Valid);
+        assert_eq!(
+            &line[s..e],
+            r#"Battle", "Rubber", "Water", "Emotion", "Member", "Job", "Duty", "Edit", "Dust", "Private", "Over", "Awkward"#
+        );
+        // Only the 12-word dictionary run was validated (1 call, not 5 * 1000+ calls)
+        assert_eq!(validator.calls.load(Ordering::Relaxed), 1);
     }
 }

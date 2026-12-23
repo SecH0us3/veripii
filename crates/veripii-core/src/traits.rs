@@ -92,6 +92,12 @@ pub trait SourceRegistry: Send + Sync {
 pub trait Validator: Send + Sync {
     fn id(&self) -> &'static str;
     fn validate(&self, candidate: &str, ctx: &ValidationContext<'_>) -> ValidationStatus;
+
+    /// Optional fast per-token membership check for multi-token submatch extractors
+    /// (e.g. BIP-39 dictionary lookup). Returns `None` if not supported.
+    fn is_dictionary_word(&self, _word: &str) -> Option<bool> {
+        None
+    }
 }
 
 pub trait RulePack: Send + Sync {

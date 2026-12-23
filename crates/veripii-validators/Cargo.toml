@@ -9,3 +9,5 @@ workspace = true
 
 [dependencies]
 veripii-core.workspace = true
+sha2.workspace = true
+zeroize.workspace = true

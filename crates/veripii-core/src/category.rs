@@ -14,6 +14,7 @@ impl CategoryId {
     pub const NATIONAL_ID: Self = Self(Cow::Borrowed("national_id"));
     pub const CONTACT: Self = Self(Cow::Borrowed("contact"));
     pub const BINARY_DUMP: Self = Self(Cow::Borrowed("binary_dump"));
+    pub const CRYPTO: Self = Self(Cow::Borrowed("crypto"));
 
     pub fn new(id: impl Into<Cow<'static, str>>) -> Self {
         Self(id.into())
