@@ -311,6 +311,7 @@ fn run_scan_with_reports(
         }
     };
     let effective_interactive = file_cfg.scan.interactive.unwrap_or(true);
+    let effective_theme = file_cfg.scan.theme.clone();
 
     let parsed_cfg_preset = file_cfg
         .scan
@@ -563,6 +564,15 @@ fn run_scan_with_reports(
         },
     };
 
+    let allowlist_key = match global_config::load_allowlist_key(&file_cfg.allowlist) {
+        Ok(key) => key,
+        Err(msg) => {
+            eprintln!("config error: {msg}");
+            cleanup_reports_on_early_exit2(&cli.global.reports);
+            return 2;
+        }
+    };
+
     let scan_cfg = ScanConfig {
         ai_enabled,
         block_threshold: ai_threshold,
@@ -570,6 +580,8 @@ fn run_scan_with_reports(
         decode_base64,
         exclude_paths: file_cfg.scan.exclude_paths,
         custom_synthetic_values: file_cfg.allowlist.synthetic_values,
+        custom_synthetic_hashes: file_cfg.allowlist.value_hashes.into_iter().collect(),
+        allowlist_key,
         max_ai_calls: cli.global.max_ai_calls,
         scan_binaries,
         enabled_binary_rules: Some(analyzers.enabled_binary_rules),
@@ -667,6 +679,7 @@ fn run_scan_with_reports(
                         || (file_cfg.scan.baseline.is_some() && !cli.global.no_baseline),
                     filesystem_source: source.name() == "fs",
                     scanner_overrides,
+                    theme: effective_theme.as_deref(),
                     warn_exit_code,
                     fail_on_inline_allow,
                     fail_on_skipped,

@@ -10966,3 +10966,440 @@ fn interactive_staged_protects_index_and_worktree_and_ignores_global_exclusions(
         staged
     );
 }
+
+#[test]
+fn interactive_color_never_theme_toggle_and_invalid_theme_config() {
+    let dir = tempdir().unwrap();
+    let f = dir.path().join("leak.txt");
+    std::fs::write(&f, "card=4532015112830366\n").unwrap();
+
+    // --interactive --color never produces zero ANSI escape sequences in explorer output.
+    let mut child_never = veripii_cmd()
+        .args([
+            "--interactive",
+            "--color",
+            "never",
+            "scan",
+            "fs",
+            f.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child_never
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"enter back q\n")
+        .unwrap();
+    let out_never = child_never.wait_with_output().unwrap();
+    assert_eq!(out_never.status.code(), Some(1));
+    let stderr_never = String::from_utf8_lossy(&out_never.stderr);
+    assert!(!stderr_never.contains("\x1b["), "{stderr_never}");
+
+    // VERIPII_THEME=light + `t` toggles theme from light to dark.
+    let mut child_theme = veripii_cmd()
+        .env("VERIPII_THEME", "light")
+        .args(["--interactive", "scan", "fs", f.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child_theme
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"t q\n")
+        .unwrap();
+    let out_theme = child_theme.wait_with_output().unwrap();
+    assert_eq!(out_theme.status.code(), Some(1));
+    let stderr_theme = String::from_utf8_lossy(&out_theme.stderr);
+    assert!(stderr_theme.contains("theme: light"), "{stderr_theme}");
+    assert!(stderr_theme.contains("theme: dark"), "{stderr_theme}");
+
+    // Invalid scan.theme = "neon" fails with exit 2.
+    let bad_cfg = dir.path().join("bad_theme.toml");
+    std::fs::write(&bad_cfg, "[scan]\ntheme = \"neon\"\n").unwrap();
+    let out_bad = veripii_cmd()
+        .args([
+            "--config",
+            bad_cfg.to_str().unwrap(),
+            "scan",
+            "fs",
+            f.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_bad.status.code(), Some(2));
+    let stderr_bad = String::from_utf8_lossy(&out_bad.stderr);
+    assert!(stderr_bad.contains("invalid scan.theme"), "{stderr_bad}");
+}
+
+#[test]
+fn interactive_screen2_per_item_baseline_allow_redact_and_batch_baseline() {
+    let dir = tempdir().unwrap();
+    let xdg_dir = dir.path().join("xdg");
+    let global_cfg = dir.path().join("global").join("config.toml");
+    std::fs::create_dir_all(global_cfg.parent().unwrap()).unwrap();
+    std::fs::write(&global_cfg, "[scan]\n").unwrap();
+
+    // Use a file with two emails on the same line (WARN) + --warn-exit-code so exit code reflects remaining WARNs.
+    let f = dir.path().join("emails.txt");
+    let original = "first=bob.one@acme-corp.org second=alice.two@acme-corp.org\n";
+    std::fs::write(&f, original).unwrap();
+
+    // 1. `enter b q`: baselines ONLY the first email, leaving 1 remaining finding.
+    let mut c_b = veripii_cmd()
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .current_dir(dir.path())
+        .args([
+            "--interactive",
+            "--warn-exit-code",
+            "scan",
+            "fs",
+            "emails.txt",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c_b.stdin.take().unwrap().write_all(b"enter b q\n").unwrap();
+    let out_b = c_b.wait_with_output().unwrap();
+    assert_eq!(out_b.status.code(), Some(3));
+    let log_b = String::from_utf8_lossy(&out_b.stderr);
+    assert!(log_b.contains("Ignored in this file only"), "{log_b}");
+    assert!(log_b.contains("remaining=1"), "{log_b}");
+    let bl = std::fs::read_to_string(dir.path().join(".veripii-baseline.json")).unwrap();
+    let bl_json: serde_json::Value = serde_json::from_str(&bl).unwrap();
+    assert_eq!(bl_json["entries"].as_array().unwrap().len(), 1);
+    std::fs::remove_file(dir.path().join(".veripii-baseline.json")).unwrap();
+
+    // 2. `enter down a y q`: adds second email's keyed BLAKE3 hash to global allowlist, then `u` removes it.
+    let mut c_a = veripii_cmd()
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &global_cfg)
+        .args([
+            "--interactive",
+            "--warn-exit-code",
+            "scan",
+            "fs",
+            f.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c_a.stdin
+        .take()
+        .unwrap()
+        .write_all(b"enter down a y q\n")
+        .unwrap();
+    let out_a = c_a.wait_with_output().unwrap();
+    assert_eq!(out_a.status.code(), Some(3));
+    let log_a = String::from_utf8_lossy(&out_a.stderr);
+    assert!(log_a.contains("via zero-leak hash in"), "{log_a}");
+    assert!(!log_a.contains("alice.two@acme-corp.org"), "{log_a}");
+    assert!(log_a.contains("remaining=1"), "{log_a}");
+    let g_cfg_content = std::fs::read_to_string(&global_cfg).unwrap();
+    assert!(
+        !g_cfg_content.contains("alice.two@acme-corp.org"),
+        "{g_cfg_content}"
+    );
+    assert!(g_cfg_content.contains("key_id"), "{g_cfg_content}");
+    assert!(g_cfg_content.contains("value_hashes"), "{g_cfg_content}");
+
+    // Rescan with global config suppresses alice.two@acme-corp.org while keeping bob.one@acme-corp.org.
+    let out_rescan_two = veripii_cmd()
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &global_cfg)
+        .args(["--format", "json", "scan", "fs", f.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let json_two: serde_json::Value = serde_json::from_slice(&out_rescan_two.stdout).unwrap();
+    assert_eq!(json_two["summary"]["warns"], 1);
+    assert_eq!(json_two["summary"]["ignored"], 1);
+
+    // Next scan with global config sees only bob.one@acme-corp.org; undo via `enter a y u q` removes hash.
+    let mut c_undo = veripii_cmd()
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &global_cfg)
+        .args([
+            "--interactive",
+            "--warn-exit-code",
+            "scan",
+            "fs",
+            f.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c_undo
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"enter a y u q\n")
+        .unwrap();
+    let out_undo = c_undo.wait_with_output().unwrap();
+    let log_undo = String::from_utf8_lossy(&out_undo.stderr);
+    assert!(
+        log_undo.contains("removed value hash from allowlist"),
+        "{log_undo}"
+    );
+    assert!(log_undo.contains("remaining=1"), "{log_undo}");
+    std::fs::write(&global_cfg, "[scan]\n").unwrap();
+
+    // 3. `enter r y q`: redacts ONLY the first email in place, preserving the second email.
+    let f_red = dir.path().join("redact_one.txt");
+    std::fs::write(&f_red, original).unwrap();
+    let mut c_r = veripii_cmd()
+        .args([
+            "--interactive",
+            "--warn-exit-code",
+            "scan",
+            "fs",
+            f_red.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c_r.stdin
+        .take()
+        .unwrap()
+        .write_all(b"enter r y q\n")
+        .unwrap();
+    let out_r = c_r.wait_with_output().unwrap();
+    assert_eq!(out_r.status.code(), Some(3));
+    let redacted_content = std::fs::read_to_string(&f_red).unwrap();
+    assert_eq!(
+        redacted_content,
+        "first=[veripii:contact.email] second=alice.two@acme-corp.org\n"
+    );
+
+    // 4. `enter B q`: baselines all remaining active findings in the file.
+    let mut c_big_b = veripii_cmd()
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .current_dir(dir.path())
+        .args([
+            "--interactive",
+            "--warn-exit-code",
+            "scan",
+            "fs",
+            "emails.txt",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c_big_b
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"enter B q\n")
+        .unwrap();
+    let out_big_b = c_big_b.wait_with_output().unwrap();
+    assert_eq!(out_big_b.status.code(), Some(0));
+    let bl_all = std::fs::read_to_string(dir.path().join(".veripii-baseline.json")).unwrap();
+    let bl_all_json: serde_json::Value = serde_json::from_str(&bl_all).unwrap();
+    assert_eq!(bl_all_json["entries"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn interactive_fresh_machine_creates_missing_global_config_for_allow_and_exclude() {
+    let dir = tempdir().unwrap();
+    let scan_dir = dir.path().join("scan_repo");
+    std::fs::create_dir_all(&scan_dir).unwrap();
+    let f_allow = scan_dir.join("allow_fresh.txt");
+    std::fs::write(&f_allow, "contact=fresh.fake@acme-corp.org\n").unwrap();
+
+    // 1. Fresh machine: VERIPII_GLOBAL_CONFIG points to a non-existent file in a non-existent subdir.
+    let fresh_allow_cfg = dir
+        .path()
+        .join("fresh_allow")
+        .join("veripii")
+        .join("config.toml");
+    assert!(!fresh_allow_cfg.exists());
+
+    let xdg_fresh = dir.path().join("xdg_fresh");
+    let mut c_allow = veripii_cmd()
+        .env("XDG_CONFIG_HOME", &xdg_fresh)
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &fresh_allow_cfg)
+        .args(["--interactive", "scan", "fs", scan_dir.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c_allow
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"enter a y q\n")
+        .unwrap();
+    let out_allow = c_allow.wait_with_output().unwrap();
+    assert_eq!(out_allow.status.code(), Some(0));
+    assert!(fresh_allow_cfg.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&fresh_allow_cfg)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let allow_toml = std::fs::read_to_string(&fresh_allow_cfg).unwrap();
+    assert!(
+        !allow_toml.contains("fresh.fake@acme-corp.org"),
+        "{allow_toml}"
+    );
+    assert!(allow_toml.contains("key_id"), "{allow_toml}");
+    assert!(allow_toml.contains("value_hashes"), "{allow_toml}");
+
+    // Subsequent scan suppresses the allowed value.
+    let out_rescan_allow = veripii_cmd()
+        .env("XDG_CONFIG_HOME", &xdg_fresh)
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &fresh_allow_cfg)
+        .args(["--format", "json", "scan", "fs", scan_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let json_allow: serde_json::Value = serde_json::from_slice(&out_rescan_allow.stdout).unwrap();
+    assert_eq!(out_rescan_allow.status.code(), Some(0));
+    assert_eq!(json_allow["summary"]["warns"], 0);
+    assert_eq!(json_allow["summary"]["ignored"], 1);
+    assert_eq!(
+        json_allow["findings"][0]["suppression_reason"],
+        "config_allowlist"
+    );
+
+    // 2. Fresh machine exclude `- q` creates missing global config and suppresses on rescan.
+    let fresh_excl_cfg = dir
+        .path()
+        .join("fresh_excl")
+        .join("veripii")
+        .join("config.toml");
+    assert!(!fresh_excl_cfg.exists());
+    let mut c_excl = veripii_cmd()
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &fresh_excl_cfg)
+        .args(["--interactive", "scan", "fs", scan_dir.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c_excl.stdin.take().unwrap().write_all(b"- q\n").unwrap();
+    let out_excl = c_excl.wait_with_output().unwrap();
+    assert_eq!(out_excl.status.code(), Some(0));
+    assert!(fresh_excl_cfg.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&fresh_excl_cfg)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let out_rescan_excl = veripii_cmd()
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &fresh_excl_cfg)
+        .args(["--format", "json", "scan", "fs", scan_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let json_excl: serde_json::Value = serde_json::from_slice(&out_rescan_excl.stdout).unwrap();
+    assert_eq!(json_excl["findings"].as_array().unwrap().len(), 0);
+
+    // 3. Disabled contexts (CI=true, --no-global-config, staged) still refuse to create or write.
+    let disabled_cfg = dir
+        .path()
+        .join("disabled")
+        .join("veripii")
+        .join("config.toml");
+    for (extra_env, extra_args) in [
+        (
+            Some(("CI", "true")),
+            vec!["--interactive", "scan", "fs", f_allow.to_str().unwrap()],
+        ),
+        (
+            None,
+            vec![
+                "--no-global-config",
+                "--interactive",
+                "scan",
+                "fs",
+                f_allow.to_str().unwrap(),
+            ],
+        ),
+    ] {
+        let mut cmd = veripii_cmd();
+        cmd.env_remove("VERIPII_NO_GLOBAL_CONFIG")
+            .env("VERIPII_GLOBAL_CONFIG", &disabled_cfg)
+            .args(&extra_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some((k, v)) = extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"- enter a q\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(log.contains("cannot exclude"), "{log}");
+        assert!(log.contains("cannot allow value"), "{log}");
+        assert!(!disabled_cfg.exists());
+    }
+
+    // Staged git scan also refuses even with missing global config.
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let staged_file = repo.join("s.txt");
+    std::fs::write(&staged_file, "contact=fresh.fake@acme-corp.org\n").unwrap();
+    for args in [["init", "-q"], ["add", "s.txt"]] {
+        assert!(git_cmd(&repo).args(args).status().unwrap().success());
+    }
+    let mut c_staged = veripii_cmd()
+        .current_dir(&repo)
+        .env_remove("VERIPII_NO_GLOBAL_CONFIG")
+        .env("VERIPII_GLOBAL_CONFIG", &disabled_cfg)
+        .args(["--interactive", "scan", "git", "--mode", "staged"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c_staged
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"- enter a q\n")
+        .unwrap();
+    let out_staged = c_staged.wait_with_output().unwrap();
+    let log_staged = String::from_utf8_lossy(&out_staged.stderr);
+    assert!(log_staged.contains("cannot exclude"), "{log_staged}");
+    assert!(log_staged.contains("cannot allow value"), "{log_staged}");
+    assert!(!disabled_cfg.exists());
+}
