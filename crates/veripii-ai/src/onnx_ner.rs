@@ -25,8 +25,7 @@ pub enum OnnxNerError {
     InvalidModelSignature(String),
 }
 
-type RunnableOnnxModel =
-    SimplePlan<TypedFact, Box<dyn TypedOp>, Graph<TypedFact, Box<dyn TypedOp>>>;
+type RunnableOnnxModel = std::sync::Arc<TypedRunnableModel>;
 
 #[derive(Debug, Clone, Copy)]
 enum InputKind {
@@ -307,7 +306,7 @@ impl OnnxNerVerifier {
 
         let num_labels = self.manifest.id2label.len();
         let view = out_tensor
-            .to_array_view::<f32>()
+            .to_plain_array_view::<f32>()
             .map_err(|e| VerifyError::Internal(format!("ONNX output type error: {e}")))?;
         let shape = view.shape();
         if shape != [1, seq_len, num_labels] {
