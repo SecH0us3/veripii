@@ -3,8 +3,10 @@
 //! exclusions, safe file deletion, in-place redaction, and baseline updates.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use console::{Color, Key, Style, Term, measure_text_width};
@@ -349,6 +351,7 @@ enum InputEvent {
     End,
     Enter,
     Back,
+    Open,
     Exclude,
     UndoExclude,
     Delete,
@@ -417,6 +420,7 @@ impl InputSource {
                     Key::End => Some(InputEvent::End),
                     Key::Enter | Key::ArrowRight => Some(InputEvent::Enter),
                     Key::Escape | Key::ArrowLeft | Key::Backspace => Some(InputEvent::Back),
+                    Key::Char('o' | 'O') => Some(InputEvent::Open),
                     Key::Char('-') => Some(InputEvent::Exclude),
                     Key::Char('u' | 'U') => Some(InputEvent::UndoExclude),
                     Key::Char('d' | 'D') => Some(InputEvent::Delete),
@@ -458,6 +462,7 @@ impl InputSource {
                     "end" => Some(InputEvent::End),
                     "enter" | "right" => Some(InputEvent::Enter),
                     "back" | "esc" | "left" | "backspace" => Some(InputEvent::Back),
+                    "o" | "open" => Some(InputEvent::Open),
                     "-" => Some(InputEvent::Exclude),
                     "u" => Some(InputEvent::UndoExclude),
                     "d" => Some(InputEvent::Delete),
@@ -1221,6 +1226,7 @@ fn build_screen_1_footer(view: &ViewState, selected_path: Option<&str>) -> Vec<S
             format_keycap("PgUp/PgDn", "page", &p.keycap),
             format_keycap("Home/End", "jump", &p.keycap),
             format_keycap("Enter/→", "details", &p.keycap),
+            format_keycap("o", "open file", &p.keycap),
             format_keycap("-", "exclude", &p.keycap_action),
             format_keycap("u", "undo", &p.keycap),
             format_keycap("d", "delete", &p.keycap_danger),
@@ -1234,9 +1240,10 @@ fn build_screen_1_footer(view: &ViewState, selected_path: Option<&str>) -> Vec<S
         let key_items = vec![
             format_keycap("↑/↓", "move", &p.keycap),
             format_keycap("Enter", "details", &p.keycap),
-            format_keycap("-", "exclude", &p.keycap_action),
+            format_keycap("o", "open", &p.keycap),
+            format_keycap("-", "excl", &p.keycap_action),
             format_keycap("u", "undo", &p.keycap),
-            format_keycap("d", "delete", &p.keycap_danger),
+            format_keycap("d", "del", &p.keycap_danger),
             format_keycap("/", "filter", &p.keycap),
             format_keycap("s", "sort", &p.keycap),
             format_keycap("t", "theme", &p.keycap),
@@ -1444,6 +1451,7 @@ fn build_screen_2_footer(view: &ViewState, group: &FileGroup) -> Vec<String> {
             ),
             format_keycap("r", "redact item", &p.keycap_action),
             format_keycap("u", "undo allow/excl", &p.keycap),
+            format_keycap("o", "open file", &p.keycap),
             format_keycap("-", "exclude file", &p.keycap_action),
             format_keycap("d", "delete file", &p.keycap_danger),
             format_keycap("B", "ignore all in file", &p.keycap),
@@ -1461,6 +1469,7 @@ fn build_screen_2_footer(view: &ViewState, group: &FileGroup) -> Vec<String> {
             format_keycap("a", "allow everywhere", &p.keycap_action),
             format_keycap("r", "redact item", &p.keycap_action),
             p.separator.apply_to("|").to_string(),
+            format_keycap("o", "open", &p.keycap),
             format_keycap("-", "excl file", &p.keycap_action),
             format_keycap("d", "del file", &p.keycap_danger),
             format_keycap("B/R", "all", &p.keycap_action),
@@ -2207,6 +2216,15 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                 theme = theme.toggle();
                 status_msg = Some((StatusKind::Info, format!("theme: {}", theme.label())));
             }
+            InputEvent::Open => {
+                if let Some(&idx) = visible.get(cursor) {
+                    let g = &groups[idx];
+                    status_msg = Some(match open_file_in_os(g, is_tty) {
+                        Ok(()) => (StatusKind::Info, format!("opened {}", g.display_path)),
+                        Err(msg) => (StatusKind::Error, msg),
+                    });
+                }
+            }
             InputEvent::Exclude => {
                 if let Some(&idx) = visible.get(cursor) {
                     if let Some(cfg_path) = global_config::writable_path() {
@@ -2771,6 +2789,307 @@ fn apply_file_baseline(baseline_target: &Path, group: &mut FileGroup) -> Result<
     Ok(added)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenPlatform {
+    Macos,
+    UnixOther,
+    Windows,
+}
+
+impl OpenPlatform {
+    fn current() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::Macos
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            Self::UnixOther
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenTarget {
+    abs_path: PathBuf,
+    has_exec_bit: bool,
+    is_binary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenCommandSpec {
+    program: &'static str,
+    args: Vec<OsString>,
+}
+
+fn is_dangerous_executable_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "exe"
+            | "dll"
+            | "com"
+            | "msi"
+            | "msp"
+            | "scr"
+            | "pif"
+            | "lnk"
+            | "url"
+            | "app"
+            | "pkg"
+            | "mpkg"
+            | "dmg"
+            | "deb"
+            | "rpm"
+            | "appimage"
+            | "jar"
+            | "class"
+            | "desktop"
+            | "webloc"
+            | "inetloc"
+    )
+}
+
+fn is_script_or_web_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "command"
+            | "tool"
+            | "action"
+            | "workflow"
+            | "scpt"
+            | "scptd"
+            | "applescript"
+            | "bat"
+            | "cmd"
+            | "ps1"
+            | "psm1"
+            | "psd1"
+            | "vbs"
+            | "vbe"
+            | "wsf"
+            | "wsh"
+            | "hta"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "csh"
+            | "ksh"
+            | "fish"
+            | "html"
+            | "htm"
+            | "svg"
+    )
+}
+
+fn is_windows_blocked_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "exe" | "dll" | "com" | "msi" | "msp" | "scr" | "pif" | "lnk" | "url" | "hta" | "jar"
+    )
+}
+
+fn has_nul_byte(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().contains(&0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().contains('\0')
+    }
+}
+
+fn is_binary_prefix(buf: &[u8]) -> bool {
+    if buf.contains(&0) {
+        return true;
+    }
+    if buf.starts_with(b"\x7fELF") {
+        return true;
+    }
+    const MACHO_MAGICS: [[u8; 4]; 6] = [
+        [0xfe, 0xed, 0xfa, 0xce],
+        [0xfe, 0xed, 0xfa, 0xcf],
+        [0xce, 0xfa, 0xed, 0xfe],
+        [0xcf, 0xfa, 0xed, 0xfe],
+        [0xca, 0xfe, 0xba, 0xbe],
+        [0xbe, 0xba, 0xfe, 0xca],
+    ];
+    MACHO_MAGICS.iter().any(|magic| buf.starts_with(magic))
+}
+
+fn file_has_binary_prefix(path: &Path) -> Result<bool, String> {
+    let mut f = std::fs::File::open(path).map_err(|e| {
+        format!(
+            "cannot read {}: {}",
+            sanitize_terminal(&path.display().to_string()),
+            sanitize_terminal(&e.to_string())
+        )
+    })?;
+    let mut buf = [0u8; 8192];
+    let n = f.read(&mut buf).map_err(|e| {
+        format!(
+            "cannot read {}: {}",
+            sanitize_terminal(&path.display().to_string()),
+            sanitize_terminal(&e.to_string())
+        )
+    })?;
+    Ok(is_binary_prefix(&buf[..n]))
+}
+
+fn resolve_open_target(group: &FileGroup) -> Result<OpenTarget, String> {
+    if !group.filesystem_source || group.commit_oid.is_some() {
+        return Err("cannot open Git or non-filesystem sources".to_string());
+    }
+    if group.container.is_some() {
+        return Err("cannot open container entries directly".to_string());
+    }
+    if group.status == FileStatus::Deleted {
+        return Err("cannot open deleted file".to_string());
+    }
+    let meta = std::fs::symlink_metadata(&group.path).map_err(|e| {
+        format!(
+            "cannot stat {}: {}",
+            sanitize_terminal(&group.display_path),
+            sanitize_terminal(&e.to_string())
+        )
+    })?;
+    if meta.file_type().is_symlink() || meta.is_dir() || !meta.is_file() {
+        return Err("refusing to open symlink or non-regular file".to_string());
+    }
+
+    let abs_path = std::fs::canonicalize(&group.path).map_err(|e| {
+        format!(
+            "cannot resolve {}: {}",
+            sanitize_terminal(&group.display_path),
+            sanitize_terminal(&e.to_string())
+        )
+    })?;
+    if !abs_path.is_absolute() || has_nul_byte(&abs_path) {
+        return Err("refusing to open invalid file path".to_string());
+    }
+    let abs_meta = std::fs::symlink_metadata(&abs_path).map_err(|e| {
+        format!(
+            "cannot stat {}: {}",
+            sanitize_terminal(&group.display_path),
+            sanitize_terminal(&e.to_string())
+        )
+    })?;
+    if abs_meta.file_type().is_symlink() || abs_meta.is_dir() || !abs_meta.is_file() {
+        return Err("refusing to open symlink or non-regular file".to_string());
+    }
+
+    #[cfg(unix)]
+    let has_exec_bit = {
+        use std::os::unix::fs::PermissionsExt;
+        (abs_meta.permissions().mode() & 0o111) != 0
+    };
+    #[cfg(not(unix))]
+    let has_exec_bit = false;
+
+    let is_binary = file_has_binary_prefix(&abs_path)?;
+    Ok(OpenTarget {
+        abs_path,
+        has_exec_bit,
+        is_binary,
+    })
+}
+
+fn build_open_command(
+    abs_path: &Path,
+    has_exec_bit: bool,
+    is_binary: bool,
+    platform: OpenPlatform,
+) -> Result<OpenCommandSpec, String> {
+    if !abs_path.is_absolute() || has_nul_byte(abs_path) {
+        return Err("refusing to open invalid file path".to_string());
+    }
+    let ext = abs_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let ext_str = ext.as_deref().unwrap_or("");
+    let exec_or_pkg = is_dangerous_executable_ext(ext_str);
+    let script_or_web = is_script_or_web_ext(ext_str);
+
+    match platform {
+        OpenPlatform::Macos => {
+            if exec_or_pkg {
+                return Err("refusing to open executable or package file".to_string());
+            }
+            if script_or_web || has_exec_bit {
+                if is_binary {
+                    return Err("refusing to open executable binary file".to_string());
+                }
+                Ok(OpenCommandSpec {
+                    program: "open",
+                    args: vec![OsString::from("-t"), abs_path.as_os_str().to_os_string()],
+                })
+            } else {
+                Ok(OpenCommandSpec {
+                    program: "open",
+                    args: vec![abs_path.as_os_str().to_os_string()],
+                })
+            }
+        }
+        OpenPlatform::UnixOther => {
+            if exec_or_pkg || script_or_web || has_exec_bit {
+                return Err("refusing to open executable, script, or web-active file".to_string());
+            }
+            Ok(OpenCommandSpec {
+                program: "xdg-open",
+                args: vec![abs_path.as_os_str().to_os_string()],
+            })
+        }
+        OpenPlatform::Windows => {
+            if is_windows_blocked_ext(ext_str) {
+                return Err("refusing to open executable or shortcut file".to_string());
+            }
+            if !is_binary {
+                Ok(OpenCommandSpec {
+                    program: "notepad.exe",
+                    args: vec![abs_path.as_os_str().to_os_string()],
+                })
+            } else {
+                Ok(OpenCommandSpec {
+                    program: "explorer.exe",
+                    args: vec![OsString::from(format!("/select,{}", abs_path.display()))],
+                })
+            }
+        }
+    }
+}
+
+fn spawn_open_command(spec: &OpenCommandSpec) -> Result<(), String> {
+    Command::new(spec.program)
+        .args(&spec.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("failed to open file: {}", sanitize_terminal(&e.to_string())))
+}
+
+fn open_file_in_os(group: &FileGroup, is_tty: bool) -> Result<(), String> {
+    if !is_tty {
+        return Err("open requires an interactive terminal".to_string());
+    }
+    let target = resolve_open_target(group)?;
+    let spec = build_open_command(
+        &target.abs_path,
+        target.has_exec_bit,
+        target.is_binary,
+        OpenPlatform::current(),
+    )?;
+    spawn_open_command(&spec)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3326,5 +3645,213 @@ mod tests {
         std::fs::write(&file2, "email=cat@x.io\n").unwrap();
         let err = redact_single_finding_in_place(&mut group_stale, 0).unwrap_err();
         assert!(err.contains("file changed since scan"), "{err}");
+    }
+
+    #[test]
+    fn scripted_input_parses_open_and_footers_advertise_o() {
+        let mut src = InputSource::Scripted(
+            vec![
+                "o".to_string(),
+                "O".to_string(),
+                "open".to_string(),
+                "OPEN".to_string(),
+            ],
+            0,
+        );
+        for _ in 0..4 {
+            assert_eq!(src.next_event(false, false), Some(InputEvent::Open));
+        }
+        assert_eq!(src.next_event(false, false), None);
+
+        let plain = UiPalette::for_theme(ResolvedTheme::Dark, false);
+        let group = FileGroup {
+            filesystem_source: true,
+            path: PathBuf::from("notes.txt"),
+            display_path: "notes.txt".to_string(),
+            container: None,
+            commit_oid: None,
+            findings: vec![],
+            status: FileStatus::Active,
+        };
+
+        for show_help in [false, true] {
+            let view = ViewState {
+                in_filter: false,
+                is_tty: false,
+                rows: 24,
+                cols: 120,
+                theme: ResolvedTheme::Dark,
+                palette: &plain,
+                confirm: None,
+                show_help,
+                status_msg: None,
+            };
+            let s1 = build_screen_1_footer(&view, Some("notes.txt")).join("\n");
+            assert!(s1.contains("[o]") && s1.contains("open"), "{s1}");
+            let s2 = build_screen_2_footer(&view, &group).join("\n");
+            assert!(s2.contains("[o]") && s2.contains("open"), "{s2}");
+        }
+    }
+
+    #[test]
+    fn resolve_open_target_and_build_open_command_enforce_safety() {
+        let dir = tempfile::tempdir().unwrap();
+        let txt = dir.path().join("notes.txt");
+        std::fs::write(&txt, "hello world\n").unwrap();
+        let canonical_txt = std::fs::canonicalize(&txt).unwrap();
+
+        let make_group = |path: PathBuf| FileGroup {
+            filesystem_source: true,
+            path,
+            display_path: "item".to_string(),
+            container: None,
+            commit_oid: None,
+            findings: vec![],
+            status: FileStatus::Active,
+        };
+
+        // Regular text file resolves to canonical absolute path.
+        let target = resolve_open_target(&make_group(txt.clone())).unwrap();
+        assert_eq!(target.abs_path, canonical_txt);
+        assert!(!target.is_binary);
+        assert_eq!(
+            build_open_command(&target.abs_path, false, false, OpenPlatform::Macos).unwrap(),
+            OpenCommandSpec {
+                program: "open",
+                args: vec![canonical_txt.as_os_str().to_os_string()],
+            }
+        );
+        assert_eq!(
+            build_open_command(&target.abs_path, false, false, OpenPlatform::UnixOther).unwrap(),
+            OpenCommandSpec {
+                program: "xdg-open",
+                args: vec![canonical_txt.as_os_str().to_os_string()],
+            }
+        );
+        assert_eq!(
+            build_open_command(&target.abs_path, false, false, OpenPlatform::Windows).unwrap(),
+            OpenCommandSpec {
+                program: "notepad.exe",
+                args: vec![canonical_txt.as_os_str().to_os_string()],
+            }
+        );
+
+        // Non-TTY refuses without spawning.
+        let err = open_file_in_os(&make_group(txt.clone()), false).unwrap_err();
+        assert_eq!(err, "open requires an interactive terminal");
+
+        // macOS forces `open -t` for scripts, web-active files, and +x text files.
+        for name in ["run.sh", "run.command", "page.html", "icon.svg"] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, "echo hi\n").unwrap();
+            let t = resolve_open_target(&make_group(p)).unwrap();
+            assert_eq!(
+                build_open_command(&t.abs_path, false, t.is_binary, OpenPlatform::Macos).unwrap(),
+                OpenCommandSpec {
+                    program: "open",
+                    args: vec![OsString::from("-t"), t.abs_path.as_os_str().to_os_string()],
+                },
+                "{name}"
+            );
+            assert!(
+                build_open_command(&t.abs_path, false, t.is_binary, OpenPlatform::UnixOther)
+                    .is_err(),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            build_open_command(&canonical_txt, true, false, OpenPlatform::Macos).unwrap(),
+            OpenCommandSpec {
+                program: "open",
+                args: vec![
+                    OsString::from("-t"),
+                    canonical_txt.as_os_str().to_os_string()
+                ],
+            }
+        );
+        assert!(build_open_command(&canonical_txt, true, false, OpenPlatform::UnixOther).is_err());
+
+        // Refuses executables, packages, desktop files, and binary +x files.
+        for name in [
+            "setup.exe",
+            "disk.dmg",
+            "install.pkg",
+            "App.app",
+            "evil.desktop",
+        ] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, b"data").unwrap();
+            let t = resolve_open_target(&make_group(p)).unwrap();
+            assert!(
+                build_open_command(&t.abs_path, false, t.is_binary, OpenPlatform::Macos).is_err(),
+                "{name}"
+            );
+            assert!(
+                build_open_command(&t.abs_path, false, t.is_binary, OpenPlatform::UnixOther)
+                    .is_err(),
+                "{name}"
+            );
+        }
+
+        let bin_exec = dir.path().join("macho_bin");
+        std::fs::write(&bin_exec, b"\xcf\xfa\xed\xfe\x00\x00").unwrap();
+        let t_bin = resolve_open_target(&make_group(bin_exec)).unwrap();
+        assert!(t_bin.is_binary);
+        assert!(
+            build_open_command(&t_bin.abs_path, true, t_bin.is_binary, OpenPlatform::Macos)
+                .is_err()
+        );
+
+        // Windows refuses executables/shortcuts and uses explorer /select for safe binary files.
+        let win_exe = dir.path().join("payload.exe");
+        assert!(build_open_command(&win_exe, false, true, OpenPlatform::Windows).is_err());
+        let safe_png = dir.path().join("image.png");
+        assert_eq!(
+            build_open_command(&safe_png, false, true, OpenPlatform::Windows).unwrap(),
+            OpenCommandSpec {
+                program: "explorer.exe",
+                args: vec![OsString::from(format!("/select,{}", safe_png.display()))],
+            }
+        );
+
+        // Refuses directory, symlink, deleted, Git, and container sources.
+        let subdir = dir.path().join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(resolve_open_target(&make_group(subdir)).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&txt, &link).unwrap();
+            assert!(resolve_open_target(&make_group(link)).is_err());
+        }
+
+        let mut deleted = make_group(txt.clone());
+        deleted.status = FileStatus::Deleted;
+        assert_eq!(
+            resolve_open_target(&deleted).unwrap_err(),
+            "cannot open deleted file"
+        );
+
+        let mut git_group = make_group(txt.clone());
+        git_group.filesystem_source = false;
+        assert_eq!(
+            resolve_open_target(&git_group).unwrap_err(),
+            "cannot open Git or non-filesystem sources"
+        );
+
+        let mut commit_group = make_group(txt.clone());
+        commit_group.commit_oid = Some("deadbeef".to_string());
+        assert_eq!(
+            resolve_open_target(&commit_group).unwrap_err(),
+            "cannot open Git or non-filesystem sources"
+        );
+
+        let mut container_group = make_group(txt);
+        container_group.container = Some(PathBuf::from("archive.zip"));
+        assert_eq!(
+            resolve_open_target(&container_group).unwrap_err(),
+            "cannot open container entries directly"
+        );
     }
 }
