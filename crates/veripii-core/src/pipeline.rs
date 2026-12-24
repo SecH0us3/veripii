@@ -402,7 +402,7 @@ impl ScanEngine {
                 ) {
                     always_dashed_rules.push(idx);
                     always_dashed_patterns.push(rule.pattern.as_str().to_string());
-                } else if is_guaranteed_ascii_superset_pattern(rule.pattern.as_str()) {
+                } else if is_guaranteed_ascii_superset_pattern(&rule.id, rule.pattern.as_str()) {
                     always_ascii_rules.push(idx);
                     always_ascii_patterns.push(rule.pattern.as_str().to_string());
                 } else {
@@ -2292,7 +2292,7 @@ impl RedactionPrefilter {
             ) {
                 dashed_rules.push(idx);
                 dashed_pats.push(rule.pattern.as_str().to_string());
-            } else if is_guaranteed_ascii_superset_pattern(rule.pattern.as_str()) {
+            } else if is_guaranteed_ascii_superset_pattern(&rule.id, rule.pattern.as_str()) {
                 unconditional_ascii_rules.push(idx);
                 unconditional_ascii_pats.push(rule.pattern.as_str().to_string());
             } else {
@@ -2446,8 +2446,74 @@ fn is_redaction_literal_guaranteed_in_match(rule_id: &str) -> bool {
 }
 
 #[inline]
-fn is_guaranteed_ascii_superset_pattern(pat: &str) -> bool {
-    !pat.contains("\\d")
+fn is_ascii_prefilter_allowlisted_rule(rule_id: &str) -> bool {
+    matches!(
+        rule_id,
+        // Built-in rules without prefilter_literals (`always_ascii_regex_set` + `unconditional_ascii_set`):
+        "pci.pan"
+            | "pci.iban"
+            | "eu.fr_nir"
+            | "eu.it_cf"
+            | "id.mrz_td3"
+            | "crypto.btc_wif"
+            | "crypto.btc_address"
+            // Built-in context/non-guaranteed-literal rules (`unconditional_ascii_set` only):
+            | "pci.swift_bic"
+            | "pci.us_aba"
+            | "us.ssn_plain"
+            | "eu.de_steuer_id"
+            | "eu.de_rvnr"
+            | "eu.pl_pesel"
+            | "eu.nl_bsn"
+            | "eu.uk_nino"
+            | "eu.es_dni_nie"
+            | "eu.se_personnummer"
+            | "id.mrz_td1"
+            | "ru.snils"
+            | "ru.inn"
+            | "ua.rnokpp"
+            | "kz.iin"
+            | "ca.sin"
+            | "br.cpf"
+            | "in.aadhaar"
+            | "au.tfn"
+            | "au.medicare"
+            | "in.pan"
+            | "sg.nric"
+            | "jp.my_number"
+            | "uk.nhs"
+            | "eu.ehic"
+            | "eu.de_kvnr"
+            | "eu.es_nuss"
+            | "eu.it_piva"
+            | "eu.fr_siren"
+            | "uk.driving_licence"
+            | "uk.utr"
+            | "uk.chi"
+            | "us.npi"
+            | "us.mbi"
+            | "us.dea"
+            | "br.cns"
+            | "br.cnh"
+            | "br.pis"
+            | "br.cnpj"
+            | "br.titulo_eleitor"
+            | "contact.imei"
+            | "contact.vin"
+            | "contact.imsi"
+            | "contact.mac_address"
+            | "contact.user_ip"
+    )
+}
+
+#[inline]
+fn is_guaranteed_ascii_superset_pattern(rule_id: &str, pat: &str) -> bool {
+    // Only apply `unicode(false)` prefiltering to explicitly audited built-in rules.
+    // Custom `[[rules]]` from `veripii.toml` and non-allowlisted rules always stay
+    // in the `unicode(true)` set so `.` / `[^...]` byte-counting, `\b` near non-ASCII,
+    // and `(?i)` Unicode case folding never drop matches or break redaction.
+    is_ascii_prefilter_allowlisted_rule(rule_id)
+        && !pat.contains("\\d")
         && !pat.contains("\\w")
         && !pat.contains("\\s")
         && !pat.contains("\\p{")
