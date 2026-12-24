@@ -8,7 +8,7 @@ use base64::Engine as _;
 use bstr::ByteSlice;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
-use regex::bytes::{Regex, RegexSet};
+use regex::bytes::{Regex, RegexSet, RegexSetBuilder};
 
 use crate::baseline::{Baseline, BaselineFingerprintTracker, BaselineKey};
 use crate::category::CategoryId;
@@ -341,10 +341,25 @@ pub struct ScanEngine {
     /// Не-ASCII литералы (нижний регистр) для кириллицы/UTF-8 в любом регистре.
     unicode_prefilter_ac: Option<AhoCorasick>,
     unicode_prefilter_rule_map: Vec<usize>,
-    /// Индексы правил, у которых нет prefilter_literals.
-    always_check_rules: Vec<usize>,
-    /// RegexSet для быстрого отсева always_check_rules за один проход.
-    always_check_regex_set: Option<RegexSet>,
+    /// Индексы ASCII-правил без prefilter_literals (без `-`, без Unicode `\p{}`).
+    always_ascii_rules: Vec<usize>,
+    /// Быстрый ASCII-префильтр (`unicode(false)`) для always_ascii_rules.
+    always_ascii_regex_set: Option<RegexSet>,
+    /// Индексы дефисных правил без prefilter_literals (`us.ssn_dashed`, `us.itin`, `recovery.bitlocker_key`).
+    always_dashed_rules: Vec<usize>,
+    /// RegexSet для дефисных правил (проверяется только при наличии `-`).
+    always_dashed_regex_set: Option<RegexSet>,
+    /// Индекс правила `contact.person_full_name` (вынесено из общего RegexSet за O(N) byte pre-check).
+    always_person_full_name_idx: Option<usize>,
+    /// Индекс правила `crypto.bip39_mnemonic` (вынесено за O(N) byte pre-check).
+    always_bip39_mnemonic_idx: Option<usize>,
+    /// Прочие правила без prefilter_literals (например, пользовательские Unicode-правила).
+    always_unicode_rules: Vec<usize>,
+    always_unicode_regex_set: Option<RegexSet>,
+    /// Отдельный крошечный AC для ленивой проверки prev_line только для `recovery.apple_filevault_key`.
+    filevault_prev_ac: Option<(usize, AhoCorasick)>,
+    /// Предварительно собранный безопасный префильтр для редактирования по всем правилам.
+    redaction_prefilter: RedactionPrefilter,
     /// Предварительно токенизированные context_keywords для каждого правила.
     rule_context_tokens: Vec<Vec<Vec<String>>>,
     base64_re: Regex,
@@ -357,8 +372,14 @@ impl ScanEngine {
         let mut rule_map = Vec::new();
         let mut unicode_literals = Vec::new();
         let mut unicode_rule_map = Vec::new();
-        let mut always_check = Vec::new();
-        let mut always_patterns = Vec::new();
+        let mut always_ascii_rules = Vec::new();
+        let mut always_ascii_patterns = Vec::new();
+        let mut always_dashed_rules = Vec::new();
+        let mut always_dashed_patterns = Vec::new();
+        let mut always_person_full_name_idx = None;
+        let mut always_bip39_mnemonic_idx = None;
+        let mut always_unicode_rules = Vec::new();
+        let mut always_unicode_patterns = Vec::new();
         let mut rule_context_tokens = Vec::with_capacity(rules.len());
 
         for (idx, rule) in rules.iter().enumerate() {
@@ -371,8 +392,23 @@ impl ScanEngine {
             rule_context_tokens.push(kw_tokens);
 
             if rule.prefilter_literals.is_empty() {
-                always_check.push(idx);
-                always_patterns.push(rule.pattern.as_str().to_string());
+                if rule.id == "contact.person_full_name" {
+                    always_person_full_name_idx = Some(idx);
+                } else if rule.id == "crypto.bip39_mnemonic" {
+                    always_bip39_mnemonic_idx = Some(idx);
+                } else if matches!(
+                    rule.id.as_str(),
+                    "us.ssn_dashed" | "us.itin" | "recovery.bitlocker_key"
+                ) {
+                    always_dashed_rules.push(idx);
+                    always_dashed_patterns.push(rule.pattern.as_str().to_string());
+                } else if is_guaranteed_ascii_superset_pattern(&rule.id, rule.pattern.as_str()) {
+                    always_ascii_rules.push(idx);
+                    always_ascii_patterns.push(rule.pattern.as_str().to_string());
+                } else {
+                    always_unicode_rules.push(idx);
+                    always_unicode_patterns.push(rule.pattern.as_str().to_string());
+                }
             } else {
                 for lit in &rule.prefilter_literals {
                     if lit.is_ascii() {
@@ -409,11 +445,48 @@ impl ScanEngine {
             )
         };
 
-        let always_check_regex_set = if always_patterns.is_empty() {
+        let always_ascii_regex_set = if always_ascii_patterns.is_empty() {
             None
         } else {
-            Some(RegexSet::new(&always_patterns).expect("valid always_check regexes"))
+            Some(
+                RegexSetBuilder::new(&always_ascii_patterns)
+                    .unicode(false)
+                    .build()
+                    .expect("valid always_check ascii regexes"),
+            )
         };
+
+        let always_dashed_regex_set = if always_dashed_patterns.is_empty() {
+            None
+        } else {
+            Some(RegexSet::new(&always_dashed_patterns).expect("valid always_check dashed regexes"))
+        };
+
+        let always_unicode_regex_set = if always_unicode_patterns.is_empty() {
+            None
+        } else {
+            Some(
+                RegexSet::new(&always_unicode_patterns)
+                    .expect("valid always_check unicode regexes"),
+            )
+        };
+
+        let filevault_prev_ac = rules
+            .iter()
+            .enumerate()
+            .find(|(_, r)| {
+                r.id == "recovery.apple_filevault_key" && !r.prefilter_literals.is_empty()
+            })
+            .map(|(idx, r)| {
+                let ac = AhoCorasickBuilder::new()
+                    .ascii_case_insensitive(true)
+                    .match_kind(MatchKind::Standard)
+                    .build(&r.prefilter_literals)
+                    .expect("valid filevault prefilter literals");
+                (idx, ac)
+            });
+
+        let redaction_prefilter = RedactionPrefilter::new(&rules);
 
         let all_rule_patterns: Vec<(String, Regex)> = rules
             .iter()
@@ -443,8 +516,16 @@ impl ScanEngine {
             prefilter_rule_map: rule_map,
             unicode_prefilter_ac,
             unicode_prefilter_rule_map: unicode_rule_map,
-            always_check_rules: always_check,
-            always_check_regex_set,
+            always_ascii_rules,
+            always_ascii_regex_set,
+            always_dashed_rules,
+            always_dashed_regex_set,
+            always_person_full_name_idx,
+            always_bip39_mnemonic_idx,
+            always_unicode_rules,
+            always_unicode_regex_set,
+            filevault_prev_ac,
+            redaction_prefilter,
             rule_context_tokens,
             base64_re: Regex::new(r"[A-Za-z0-9+/]{16,4096}={0,2}").expect("valid base64 regex"),
             jwt_re: Regex::new(r"\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*")
@@ -457,6 +538,7 @@ impl ScanEngine {
             .iter()
             .map(|r| (r.id.clone(), r.pattern.clone()))
             .collect();
+        self.redaction_prefilter = RedactionPrefilter::new(all_rules);
         for r in all_rules {
             self.known_rule_ids.insert(r.id.clone());
         }
@@ -1257,12 +1339,15 @@ impl ScanEngine {
             if config.decode_base64 {
                 let trimmed = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
                 let lossy_line = String::from_utf8_lossy(trimmed);
+                let mut base_spans_cache: Option<Vec<(usize, usize)>> = None;
                 for b64_match in self.base64_re.find_iter(lossy_line.as_bytes()) {
                     if let Some(decoded) = try_decode_base64_text(b64_match.as_bytes()) {
-                        let b64_hash = hash_redacted_line(&self.redact_line_for_fingerprint(
+                        let mut lazy_hash = LazyLineHash::new(
+                            self,
                             lossy_line.as_bytes(),
                             Some((b64_match.start(), b64_match.end())),
-                        ));
+                            &mut base_spans_cache,
+                        );
                         self.scan_line_bytes(
                             location,
                             line_no,
@@ -1273,7 +1358,7 @@ impl ScanEngine {
                             zero_idx,
                             inline_allow.as_ref(),
                             skip_trailer_name_email,
-                            Some(&b64_hash),
+                            Some(&mut lazy_hash),
                             config,
                             allowlist,
                             path_ignores,
@@ -1401,12 +1486,15 @@ impl ScanEngine {
             if config.decode_base64 {
                 let trimmed = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
                 let lossy_line = String::from_utf8_lossy(trimmed);
+                let mut base_spans_cache: Option<Vec<(usize, usize)>> = None;
                 for b64_match in self.base64_re.find_iter(lossy_line.as_bytes()) {
                     if let Some(decoded) = try_decode_base64_text(b64_match.as_bytes()) {
-                        let b64_hash = hash_redacted_line(&self.redact_line_for_fingerprint(
+                        let mut lazy_hash = LazyLineHash::new(
+                            self,
                             lossy_line.as_bytes(),
                             Some((b64_match.start(), b64_match.end())),
-                        ));
+                            &mut base_spans_cache,
+                        );
                         self.scan_line_bytes(
                             location,
                             *line_no,
@@ -1417,7 +1505,7 @@ impl ScanEngine {
                             idx,
                             inline_allow.as_ref(),
                             false,
-                            Some(&b64_hash),
+                            Some(&mut lazy_hash),
                             config,
                             allowlist,
                             path_ignores,
@@ -1499,7 +1587,7 @@ impl ScanEngine {
         zero_idx: usize,
         inline_allow: Option<&InlineAllows>,
         skip_trailer_name_email: bool,
-        override_line_hash: Option<&str>,
+        override_line_hash: Option<&mut LazyLineHash<'_, '_>>,
         config: &ScanConfig,
         allowlist: &PreparedAllowlist,
         path_ignores: &[CompiledPathIgnore],
@@ -1514,24 +1602,29 @@ impl ScanEngine {
             candidate_mask,
         );
         if header_line.is_none()
+            && let Some((fv_idx, ref fv_ac)) = self.filevault_prev_ac
+            && !candidate_mask[fv_idx]
+            && may_contain_filevault_key(line_bytes)
             && let Some(prev) = prev_line
-            && let Some(ref ac) = self.prefilter_ac
+            && fv_ac.is_match(prev)
         {
-            for m in ac.find_overlapping_iter(prev) {
-                let rule_idx = self.prefilter_rule_map[m.pattern().as_usize()];
-                if self.rules[rule_idx].id == "recovery.apple_filevault_key" {
-                    candidate_mask[rule_idx] = true;
-                    has_any = true;
-                }
-            }
+            candidate_mask[fv_idx] = true;
+            has_any = true;
         }
         if !has_any {
             return Ok(());
         }
 
-        let mut cached_line_hash: Option<String> = override_line_hash.map(String::from);
-        let ensure_line_hash = |cache: &mut Option<String>| -> String {
+        let mut cached_line_hash = LineHashCache {
+            cached: None,
+            override_lazy: override_line_hash,
+        };
+        let ensure_line_hash = |cache: &mut LineHashCache<'_, '_, '_>| -> String {
+            if let Some(ref mut lazy) = cache.override_lazy {
+                return lazy.get_or_compute();
+            }
             cache
+                .cached
                 .get_or_insert_with(|| {
                     hash_redacted_line(&self.redact_line_for_fingerprint(line_bytes, None))
                 })
@@ -1972,9 +2065,41 @@ impl ScanEngine {
         mask.fill(false);
         let mut any = false;
 
-        if let Some(ref rs) = self.always_check_regex_set {
+        if let Some(ref rs) = self.always_ascii_regex_set {
             for pat_idx in rs.matches(line_bytes).iter() {
-                let rule_idx = self.always_check_rules[pat_idx];
+                let rule_idx = self.always_ascii_rules[pat_idx];
+                mask[rule_idx] = true;
+                any = true;
+            }
+        }
+
+        if let Some(ref rs) = self.always_dashed_regex_set
+            && line_bytes.find_byte(b'-').is_some()
+        {
+            for pat_idx in rs.matches(line_bytes).iter() {
+                let rule_idx = self.always_dashed_rules[pat_idx];
+                mask[rule_idx] = true;
+                any = true;
+            }
+        }
+
+        if let Some(idx) = self.always_person_full_name_idx
+            && may_contain_person_full_name(line_bytes)
+        {
+            mask[idx] = true;
+            any = true;
+        }
+
+        if let Some(idx) = self.always_bip39_mnemonic_idx
+            && may_contain_bip39_mnemonic(line_bytes)
+        {
+            mask[idx] = true;
+            any = true;
+        }
+
+        if let Some(ref rs) = self.always_unicode_regex_set {
+            for pat_idx in rs.matches(line_bytes).iter() {
+                let rule_idx = self.always_unicode_rules[pat_idx];
                 mask[rule_idx] = true;
                 any = true;
             }
@@ -2014,7 +2139,9 @@ impl ScanEngine {
 
     fn sanitize_suppression_reason(&self, raw: &str) -> String {
         let bytes = raw.as_bytes();
-        let mut spans = collect_all_rule_redaction_spans(&self.all_rule_patterns, bytes);
+        let mut spans = self
+            .redaction_prefilter
+            .collect_spans(&self.all_rule_patterns, bytes);
         // Also mask any long digit run (>= 4 digits) or email-like token containing '@'
         let mut i = 0;
         while i < bytes.len() {
@@ -2049,10 +2176,24 @@ impl ScanEngine {
         line_bytes: &[u8],
         extra_span: Option<(usize, usize)>,
     ) -> String {
+        let mut cache = None;
+        self.redact_line_for_fingerprint_cached(line_bytes, extra_span, &mut cache)
+    }
+
+    fn redact_line_for_fingerprint_cached(
+        &self,
+        line_bytes: &[u8],
+        extra_span: Option<(usize, usize)>,
+        base_spans_cache: &mut Option<Vec<(usize, usize)>>,
+    ) -> String {
         let trimmed = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
         let line_str = String::from_utf8_lossy(trimmed);
         let bytes = line_str.as_bytes();
-        let mut spans = collect_all_rule_redaction_spans(&self.all_rule_patterns, bytes);
+        let base_spans = base_spans_cache.get_or_insert_with(|| {
+            self.redaction_prefilter
+                .collect_spans(&self.all_rule_patterns, bytes)
+        });
+        let mut spans = base_spans.clone();
         if let Some((st, en)) = extra_span {
             spans.push((st.min(bytes.len()), en.min(bytes.len())));
         }
@@ -2060,6 +2201,362 @@ impl ScanEngine {
     }
 }
 
+struct LazyLineHash<'a, 'b> {
+    engine: &'a ScanEngine,
+    line_bytes: &'b [u8],
+    extra_span: Option<(usize, usize)>,
+    base_spans_cache: &'b mut Option<Vec<(usize, usize)>>,
+    cached_hash: Option<String>,
+}
+
+impl<'a, 'b> LazyLineHash<'a, 'b> {
+    fn new(
+        engine: &'a ScanEngine,
+        line_bytes: &'b [u8],
+        extra_span: Option<(usize, usize)>,
+        base_spans_cache: &'b mut Option<Vec<(usize, usize)>>,
+    ) -> Self {
+        Self {
+            engine,
+            line_bytes,
+            extra_span,
+            base_spans_cache,
+            cached_hash: None,
+        }
+    }
+
+    fn get_or_compute(&mut self) -> String {
+        if let Some(ref h) = self.cached_hash {
+            return h.clone();
+        }
+        let h = hash_redacted_line(&self.engine.redact_line_for_fingerprint_cached(
+            self.line_bytes,
+            self.extra_span,
+            self.base_spans_cache,
+        ));
+        self.cached_hash = Some(h.clone());
+        h
+    }
+}
+
+struct LineHashCache<'a, 'b, 'c> {
+    cached: Option<String>,
+    override_lazy: Option<&'c mut LazyLineHash<'a, 'b>>,
+}
+
+struct RedactionPrefilter {
+    literal_ac: Option<AhoCorasick>,
+    literal_rule_map: Vec<usize>,
+    unconditional_ascii_rules: Vec<usize>,
+    unconditional_ascii_set: Option<RegexSet>,
+    dashed_rules: Vec<usize>,
+    dashed_set: Option<RegexSet>,
+    person_full_name_idx: Option<usize>,
+    bip39_mnemonic_idx: Option<usize>,
+    fallback_rules: Vec<usize>,
+    fallback_set: Option<RegexSet>,
+}
+
+impl RedactionPrefilter {
+    fn new(rules: &[Rule]) -> Self {
+        let mut literals = Vec::new();
+        let mut literal_rule_map = Vec::new();
+        let mut unconditional_ascii_rules = Vec::new();
+        let mut unconditional_ascii_pats = Vec::new();
+        let mut dashed_rules = Vec::new();
+        let mut dashed_pats = Vec::new();
+        let mut person_full_name_idx = None;
+        let mut bip39_mnemonic_idx = None;
+        let mut fallback_rules = Vec::new();
+        let mut fallback_pats = Vec::new();
+
+        for (idx, rule) in rules.iter().enumerate() {
+            if !rule.prefilter_literals.is_empty()
+                && is_redaction_literal_guaranteed_in_match(&rule.id)
+                && rule.prefilter_literals.iter().all(|lit| lit.is_ascii())
+            {
+                for lit in &rule.prefilter_literals {
+                    literals.push(lit.clone());
+                    literal_rule_map.push(idx);
+                }
+            } else if rule.id == "contact.person_full_name" {
+                person_full_name_idx = Some(idx);
+            } else if rule.id == "crypto.bip39_mnemonic" {
+                bip39_mnemonic_idx = Some(idx);
+            } else if matches!(
+                rule.id.as_str(),
+                "us.ssn_dashed"
+                    | "us.itin"
+                    | "recovery.bitlocker_key"
+                    | "recovery.apple_filevault_key"
+            ) {
+                dashed_rules.push(idx);
+                dashed_pats.push(rule.pattern.as_str().to_string());
+            } else if is_guaranteed_ascii_superset_pattern(&rule.id, rule.pattern.as_str()) {
+                unconditional_ascii_rules.push(idx);
+                unconditional_ascii_pats.push(rule.pattern.as_str().to_string());
+            } else {
+                fallback_rules.push(idx);
+                fallback_pats.push(rule.pattern.as_str().to_string());
+            }
+        }
+
+        let literal_ac = if literals.is_empty() {
+            None
+        } else {
+            Some(
+                AhoCorasickBuilder::new()
+                    .ascii_case_insensitive(true)
+                    .match_kind(MatchKind::Standard)
+                    .build(&literals)
+                    .expect("valid redaction prefilter literals"),
+            )
+        };
+
+        let unconditional_ascii_set = if unconditional_ascii_pats.is_empty() {
+            None
+        } else {
+            Some(
+                RegexSetBuilder::new(&unconditional_ascii_pats)
+                    .unicode(false)
+                    .build()
+                    .expect("valid redaction ascii regexes"),
+            )
+        };
+
+        let dashed_set = if dashed_pats.is_empty() {
+            None
+        } else {
+            Some(RegexSet::new(&dashed_pats).expect("valid redaction dashed regexes"))
+        };
+
+        let fallback_set = if fallback_pats.is_empty() {
+            None
+        } else {
+            Some(RegexSet::new(&fallback_pats).expect("valid redaction fallback regexes"))
+        };
+
+        Self {
+            literal_ac,
+            literal_rule_map,
+            unconditional_ascii_rules,
+            unconditional_ascii_set,
+            dashed_rules,
+            dashed_set,
+            person_full_name_idx,
+            bip39_mnemonic_idx,
+            fallback_rules,
+            fallback_set,
+        }
+    }
+
+    fn collect_spans(&self, patterns: &[(String, Regex)], bytes: &[u8]) -> Vec<(usize, usize)> {
+        let mut spans = Vec::new();
+
+        if let Some(ref ac) = self.literal_ac {
+            let mut seen = vec![false; patterns.len()];
+            for m in ac.find_overlapping_iter(bytes) {
+                let rule_idx = self.literal_rule_map[m.pattern().as_usize()];
+                if !seen[rule_idx] {
+                    seen[rule_idx] = true;
+                    for rm in patterns[rule_idx].1.find_iter(bytes) {
+                        spans.push((rm.start(), rm.end()));
+                    }
+                }
+            }
+        }
+
+        if let Some(ref rs) = self.unconditional_ascii_set {
+            for pat_idx in rs.matches(bytes).iter() {
+                let rule_idx = self.unconditional_ascii_rules[pat_idx];
+                for rm in patterns[rule_idx].1.find_iter(bytes) {
+                    spans.push((rm.start(), rm.end()));
+                }
+            }
+        }
+
+        if let Some(ref rs) = self.dashed_set
+            && bytes.find_byte(b'-').is_some()
+        {
+            for pat_idx in rs.matches(bytes).iter() {
+                let rule_idx = self.dashed_rules[pat_idx];
+                for rm in patterns[rule_idx].1.find_iter(bytes) {
+                    spans.push((rm.start(), rm.end()));
+                }
+            }
+        }
+
+        if let Some(idx) = self.person_full_name_idx
+            && may_contain_person_full_name(bytes)
+        {
+            let pat = &patterns[idx].1;
+            let mut search_pos = 0usize;
+            while search_pos <= bytes.len() {
+                let Some(m) = pat.find_at(bytes, search_pos) else {
+                    break;
+                };
+                spans.push((m.start(), m.end()));
+                let next_pos_default = m.end().max(search_pos + 1);
+                search_pos = m
+                    .as_bytes()
+                    .iter()
+                    .position(|&b| b == b' ')
+                    .map(|sp| (m.start() + sp + 1).max(search_pos + 1))
+                    .unwrap_or(next_pos_default);
+            }
+        }
+
+        if let Some(idx) = self.bip39_mnemonic_idx
+            && may_contain_bip39_mnemonic(bytes)
+        {
+            for rm in patterns[idx].1.find_iter(bytes) {
+                spans.push((rm.start(), rm.end()));
+            }
+        }
+
+        if let Some(ref rs) = self.fallback_set {
+            for pat_idx in rs.matches(bytes).iter() {
+                let rule_idx = self.fallback_rules[pat_idx];
+                for rm in patterns[rule_idx].1.find_iter(bytes) {
+                    spans.push((rm.start(), rm.end()));
+                }
+            }
+        }
+
+        spans
+    }
+}
+
+#[inline]
+fn is_redaction_literal_guaranteed_in_match(rule_id: &str) -> bool {
+    matches!(
+        rule_id,
+        "pci.track1"
+            | "pci.track2"
+            | "eu.ch_ahv"
+            | "eu.nl_btw"
+            | "uk.vat"
+            | "contact.email"
+            | "contact.phone_e164"
+            | "crypto.bip32_xprv"
+            | "crypto.eth_address"
+            | "recovery.onepassword_secret_key"
+            | "recovery.age_secret_key"
+    )
+}
+
+#[inline]
+fn is_ascii_prefilter_allowlisted_rule(rule_id: &str) -> bool {
+    matches!(
+        rule_id,
+        // Built-in rules without prefilter_literals (`always_ascii_regex_set` + `unconditional_ascii_set`):
+        "pci.pan"
+            | "pci.iban"
+            | "eu.fr_nir"
+            | "eu.it_cf"
+            | "id.mrz_td3"
+            | "crypto.btc_wif"
+            | "crypto.btc_address"
+            // Built-in context/non-guaranteed-literal rules (`unconditional_ascii_set` only):
+            | "pci.swift_bic"
+            | "pci.us_aba"
+            | "us.ssn_plain"
+            | "eu.de_steuer_id"
+            | "eu.de_rvnr"
+            | "eu.pl_pesel"
+            | "eu.nl_bsn"
+            | "eu.uk_nino"
+            | "eu.es_dni_nie"
+            | "eu.se_personnummer"
+            | "id.mrz_td1"
+            | "ru.snils"
+            | "ru.inn"
+            | "ua.rnokpp"
+            | "kz.iin"
+            | "ca.sin"
+            | "br.cpf"
+            | "in.aadhaar"
+            | "au.tfn"
+            | "au.medicare"
+            | "in.pan"
+            | "sg.nric"
+            | "jp.my_number"
+            | "uk.nhs"
+            | "eu.ehic"
+            | "eu.de_kvnr"
+            | "eu.es_nuss"
+            | "eu.it_piva"
+            | "eu.fr_siren"
+            | "uk.driving_licence"
+            | "uk.utr"
+            | "uk.chi"
+            | "us.npi"
+            | "us.mbi"
+            | "us.dea"
+            | "br.cns"
+            | "br.cnh"
+            | "br.pis"
+            | "br.cnpj"
+            | "br.titulo_eleitor"
+            | "contact.imei"
+            | "contact.vin"
+            | "contact.imsi"
+            | "contact.mac_address"
+            | "contact.user_ip"
+    )
+}
+
+#[inline]
+fn is_guaranteed_ascii_superset_pattern(rule_id: &str, pat: &str) -> bool {
+    // Only apply `unicode(false)` prefiltering to explicitly audited built-in rules.
+    // Custom `[[rules]]` from `veripii.toml` and non-allowlisted rules always stay
+    // in the `unicode(true)` set so `.` / `[^...]` byte-counting, `\b` near non-ASCII,
+    // and `(?i)` Unicode case folding never drop matches or break redaction.
+    is_ascii_prefilter_allowlisted_rule(rule_id)
+        && !pat.contains("\\d")
+        && !pat.contains("\\w")
+        && !pat.contains("\\s")
+        && !pat.contains("\\p{")
+        && !pat.contains("\\P{")
+        && RegexSetBuilder::new([pat]).unicode(false).build().is_ok()
+}
+
+#[inline]
+fn may_contain_person_full_name(bytes: &[u8]) -> bool {
+    bytes.len() >= 5
+        && bytes.find_byte(b' ').is_some()
+        && bytes.iter().any(|&b| b.is_ascii_uppercase() || b >= 0x80)
+}
+
+#[inline]
+fn may_contain_bip39_mnemonic(bytes: &[u8]) -> bool {
+    if bytes.len() < 47 {
+        return false;
+    }
+    let mut seps = 0usize;
+    let mut alphas = 0usize;
+    for &b in bytes {
+        if b.is_ascii_alphabetic() {
+            alphas += 1;
+        } else if b.is_ascii_whitespace()
+            || matches!(b, b',' | b'"' | b'\'' | b'[' | b']' | b'-' | b'.' | b')')
+            || b >= 0xC0
+        {
+            seps += 1;
+        }
+        if seps >= 11 && alphas >= 36 {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn may_contain_filevault_key(bytes: &[u8]) -> bool {
+    bytes.len() >= 29 && bytes.iter().filter(|&&b| b == b'-').count() >= 5
+}
+
+#[cfg(test)]
 fn collect_all_rule_redaction_spans(
     patterns: &[(String, Regex)],
     bytes: &[u8],
@@ -2067,6 +2564,7 @@ fn collect_all_rule_redaction_spans(
     collect_all_rule_redaction_spans_counted(patterns, bytes, |_| {})
 }
 
+#[cfg(test)]
 fn collect_all_rule_redaction_spans_counted(
     patterns: &[(String, Regex)],
     bytes: &[u8],
@@ -3238,31 +3736,16 @@ impl ScanEngine {
             return Ok(());
         }
         let mut seen: Option<HashSet<(String, String)>> = None;
+        let mut base_spans_cache: Option<Vec<(usize, usize)>> = None;
         for m in self.jwt_re.find_iter(line_bytes) {
             let Some(payload) = try_decode_jwt_payload(m.as_bytes()) else {
                 continue;
             };
-            let seen_set = seen.get_or_insert_with(|| {
-                let mut set = HashSet::new();
-                for f in out.findings.iter().rev() {
-                    if f.location.line != Some(line_no) {
-                        break;
-                    }
-                    set.insert((f.rule_id.clone(), f.redacted.fingerprint.clone()));
-                }
-                for u in out.uncertain.iter().rev() {
-                    if u.finding.location.line != Some(line_no) {
-                        break;
-                    }
-                    set.insert((
-                        u.finding.rule_id.clone(),
-                        u.finding.redacted.fingerprint.clone(),
-                    ));
-                }
-                set
-            });
-            let tok_hash = hash_redacted_line(
-                &self.redact_line_for_fingerprint(line_bytes, Some((m.start(), m.end()))),
+            let mut lazy_hash = LazyLineHash::new(
+                self,
+                line_bytes,
+                Some((m.start(), m.end())),
+                &mut base_spans_cache,
             );
             let f_start = out.findings.len();
             let u_start = out.uncertain.len();
@@ -3276,7 +3759,7 @@ impl ScanEngine {
                 zero_idx,
                 inline_allow,
                 skip_trailer_name_email,
-                Some(&tok_hash),
+                Some(&mut lazy_hash),
                 config,
                 allowlist,
                 path_ignores,
@@ -3295,7 +3778,7 @@ impl ScanEngine {
                     zero_idx,
                     inline_allow,
                     skip_trailer_name_email,
-                    Some(&tok_hash),
+                    Some(&mut lazy_hash),
                     config,
                     allowlist,
                     path_ignores,
@@ -3304,25 +3787,47 @@ impl ScanEngine {
                     out,
                 )?;
             }
-            let added_findings: Vec<Finding> = out.findings.drain(f_start..).collect();
-            for f in added_findings {
-                let key = (f.rule_id.clone(), f.redacted.fingerprint.clone());
-                if seen_set.insert(key) {
-                    out.findings.push(f);
-                } else if let Some(n) = out.kept.get_mut(&(f.rule_id, Some(f.verdict))) {
-                    *n = n.saturating_sub(1);
+            if out.findings.len() > f_start || out.uncertain.len() > u_start {
+                let seen_set = seen.get_or_insert_with(|| {
+                    let mut set = HashSet::new();
+                    for f in out.findings[..f_start].iter().rev() {
+                        if f.location.line != Some(line_no) {
+                            break;
+                        }
+                        set.insert((f.rule_id.clone(), f.redacted.fingerprint.clone()));
+                    }
+                    for u in out.uncertain[..u_start].iter().rev() {
+                        if u.finding.location.line != Some(line_no) {
+                            break;
+                        }
+                        set.insert((
+                            u.finding.rule_id.clone(),
+                            u.finding.redacted.fingerprint.clone(),
+                        ));
+                    }
+                    set
+                });
+                let added_findings: Vec<Finding> = out.findings.drain(f_start..).collect();
+                for f in added_findings {
+                    let key = (f.rule_id.clone(), f.redacted.fingerprint.clone());
+                    if seen_set.insert(key) {
+                        out.findings.push(f);
+                    } else if let Some(n) = out.kept.get_mut(&(f.rule_id, Some(f.verdict))) {
+                        *n = n.saturating_sub(1);
+                    }
                 }
-            }
-            let added_uncertain: Vec<BufferedUncertain> = out.uncertain.drain(u_start..).collect();
-            for u in added_uncertain {
-                let key = (
-                    u.finding.rule_id.clone(),
-                    u.finding.redacted.fingerprint.clone(),
-                );
-                if seen_set.insert(key) {
-                    out.uncertain.push(u);
-                } else if let Some(n) = out.kept.get_mut(&(u.finding.rule_id, None)) {
-                    *n = n.saturating_sub(1);
+                let added_uncertain: Vec<BufferedUncertain> =
+                    out.uncertain.drain(u_start..).collect();
+                for u in added_uncertain {
+                    let key = (
+                        u.finding.rule_id.clone(),
+                        u.finding.redacted.fingerprint.clone(),
+                    );
+                    if seen_set.insert(key) {
+                        out.uncertain.push(u);
+                    } else if let Some(n) = out.kept.get_mut(&(u.finding.rule_id, None)) {
+                        *n = n.saturating_sub(1);
+                    }
                 }
             }
         }
@@ -3355,6 +3860,7 @@ impl ScanEngine {
             return Ok(());
         }
         let mut seen: Option<HashSet<(String, String)>> = None;
+        let mut base_spans_cache: Option<Vec<(usize, usize)>> = None;
         let mut start = 0usize;
         for (idx, &b) in line_bytes.iter().enumerate() {
             let sep = is_sep(b);
@@ -3363,27 +3869,11 @@ impl ScanEngine {
                 if end > start {
                     let token = &line_bytes[start..end];
                     if let Some(decoded) = decode(token) {
-                        let seen_set = seen.get_or_insert_with(|| {
-                            let mut set = HashSet::new();
-                            for f in out.findings.iter().rev() {
-                                if f.location.line != Some(line_no) {
-                                    break;
-                                }
-                                set.insert((f.rule_id.clone(), f.redacted.fingerprint.clone()));
-                            }
-                            for u in out.uncertain.iter().rev() {
-                                if u.finding.location.line != Some(line_no) {
-                                    break;
-                                }
-                                set.insert((
-                                    u.finding.rule_id.clone(),
-                                    u.finding.redacted.fingerprint.clone(),
-                                ));
-                            }
-                            set
-                        });
-                        let tok_hash = hash_redacted_line(
-                            &self.redact_line_for_fingerprint(line_bytes, Some((start, end))),
+                        let mut lazy_hash = LazyLineHash::new(
+                            self,
+                            line_bytes,
+                            Some((start, end)),
+                            &mut base_spans_cache,
                         );
                         let f_start = out.findings.len();
                         let u_start = out.uncertain.len();
@@ -3397,7 +3887,7 @@ impl ScanEngine {
                             zero_idx,
                             inline_allow,
                             skip_trailer_name_email,
-                            Some(&tok_hash),
+                            Some(&mut lazy_hash),
                             config,
                             allowlist,
                             path_ignores,
@@ -3422,27 +3912,51 @@ impl ScanEngine {
                             candidate_mask,
                             out,
                         )?;
-                        let added_findings: Vec<Finding> = out.findings.drain(f_start..).collect();
-                        for f in added_findings {
-                            let key = (f.rule_id.clone(), f.redacted.fingerprint.clone());
-                            if seen_set.insert(key) {
-                                out.findings.push(f);
-                            } else if let Some(n) = out.kept.get_mut(&(f.rule_id, Some(f.verdict)))
-                            {
-                                *n = n.saturating_sub(1);
+                        if out.findings.len() > f_start || out.uncertain.len() > u_start {
+                            let seen_set = seen.get_or_insert_with(|| {
+                                let mut set = HashSet::new();
+                                for f in out.findings[..f_start].iter().rev() {
+                                    if f.location.line != Some(line_no) {
+                                        break;
+                                    }
+                                    set.insert((f.rule_id.clone(), f.redacted.fingerprint.clone()));
+                                }
+                                for u in out.uncertain[..u_start].iter().rev() {
+                                    if u.finding.location.line != Some(line_no) {
+                                        break;
+                                    }
+                                    set.insert((
+                                        u.finding.rule_id.clone(),
+                                        u.finding.redacted.fingerprint.clone(),
+                                    ));
+                                }
+                                set
+                            });
+                            let added_findings: Vec<Finding> =
+                                out.findings.drain(f_start..).collect();
+                            for f in added_findings {
+                                let key = (f.rule_id.clone(), f.redacted.fingerprint.clone());
+                                if seen_set.insert(key) {
+                                    out.findings.push(f);
+                                } else if let Some(n) =
+                                    out.kept.get_mut(&(f.rule_id, Some(f.verdict)))
+                                {
+                                    *n = n.saturating_sub(1);
+                                }
                             }
-                        }
-                        let added_uncertain: Vec<BufferedUncertain> =
-                            out.uncertain.drain(u_start..).collect();
-                        for u in added_uncertain {
-                            let key = (
-                                u.finding.rule_id.clone(),
-                                u.finding.redacted.fingerprint.clone(),
-                            );
-                            if seen_set.insert(key) {
-                                out.uncertain.push(u);
-                            } else if let Some(n) = out.kept.get_mut(&(u.finding.rule_id, None)) {
-                                *n = n.saturating_sub(1);
+                            let added_uncertain: Vec<BufferedUncertain> =
+                                out.uncertain.drain(u_start..).collect();
+                            for u in added_uncertain {
+                                let key = (
+                                    u.finding.rule_id.clone(),
+                                    u.finding.redacted.fingerprint.clone(),
+                                );
+                                if seen_set.insert(key) {
+                                    out.uncertain.push(u);
+                                } else if let Some(n) = out.kept.get_mut(&(u.finding.rule_id, None))
+                                {
+                                    *n = n.saturating_sub(1);
+                                }
                             }
                         }
                     }
@@ -6365,5 +6879,87 @@ mod tests {
         );
         // Only the 12-word dictionary run was validated (1 call, not 5 * 1000+ calls)
         assert_eq!(validator.calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn internal_prefilters_handle_filevault_bip39_names_and_cyrillic_boundaries() {
+        let mk_rule = |id: &str, pat: &str, base_verdict: BaseVerdict, prefilter: Vec<&str>| Rule {
+            id: id.to_string(),
+            category: CategoryId::CONTACT,
+            description: String::new(),
+            prefilter_literals: prefilter.into_iter().map(str::to_string).collect(),
+            pattern: Regex::new(pat).unwrap(),
+            validator_id: None,
+            context_keywords: Vec::new(),
+            base_verdict,
+            test_cases: RuleTestCases {
+                positive: Vec::new(),
+                negative: Vec::new(),
+            },
+        };
+        let fv_rule = mk_rule(
+            "recovery.apple_filevault_key",
+            r"\b[A-Z0-9]{4}(?:-[A-Z0-9]{4}){5,6}\b",
+            BaseVerdict::HardBlockIfValid,
+            vec!["recovery", "filevault"],
+        );
+        let name_rule = mk_rule(
+            "contact.person_full_name",
+            r"\b\p{Lu}[\p{Ll}\p{Mn}]{1,20} \p{Lu}[\p{Ll}\p{Mn}]{1,22}\b",
+            BaseVerdict::ContextRequired,
+            vec![],
+        );
+        let bip39_rule = mk_rule(
+            "crypto.bip39_mnemonic",
+            r#"\b[A-Za-z]{3,8}(?:(?:[\s,"'\[\]-]|\d{1,2}[.)])+[A-Za-z]{3,8}){11,}\b"#,
+            BaseVerdict::HardBlockIfValid,
+            vec![],
+        );
+        let pan_rule = mk_rule(
+            "pci.pan",
+            r"\b[2-6](?:[- ]?[0-9]){12,}\b",
+            BaseVerdict::HardBlockIfValid,
+            vec![],
+        );
+
+        let engine = ScanEngine::new(
+            vec![fv_rule, name_rule, bip39_rule, pan_rule],
+            HashMap::new(),
+        );
+
+        // Cyrillic around PAN: regex must reject even if ASCII prefilter matches.
+        let cyr_pan = "карта4532015112830366тут".as_bytes();
+        assert!(engine.rules[3].pattern.find(cyr_pan).is_none());
+
+        // Unicode name with ASCII space.
+        let mut mask = vec![false; engine.rules.len()];
+        engine.fill_candidate_mask_with_context(
+            "Contact Lukas Müller today".as_bytes(),
+            None,
+            None,
+            &mut mask,
+        );
+        assert!(mask[1]);
+
+        // BIP-39 separator variants.
+        for sample in [
+            "1.battle2.rubber3.water4.emotion5.member6.job7.duty8.edit9.dust10.private11.over12.awkward",
+            "1)battle2)rubber3)water4)emotion5)member6)job7)duty8)edit9)dust10)private11)over12)awkward",
+            r#"["battle","rubber","water","emotion","member","job","duty","edit","dust","private","over","awkward"]"#,
+            "battle-rubber-water-emotion-member-job-duty-edit-dust-private-over-awkward",
+        ] {
+            engine.fill_candidate_mask_with_context(sample.as_bytes(), None, None, &mut mask);
+            assert!(mask[2], "bip39 precheck missed: {sample}");
+            assert!(engine.rules[2].pattern.is_match(sample.as_bytes()));
+        }
+
+        // FileVault prev_line lazy AC.
+        assert!(may_contain_filevault_key(b"ABCD-EFGH-IJKL-MNOP-QRST-UVWX"));
+        assert!(!may_contain_filevault_key(b"normal line without dashes"));
+        assert!(
+            engine.filevault_prev_ac.as_ref().is_some_and(
+                |(idx, ac)| *idx == 0 && ac.is_match(b"# Apple FileVault recovery key:")
+            )
+        );
     }
 }

@@ -144,6 +144,30 @@ fn bench_scan(c: &mut Criterion) {
             black_box(s);
         })
     });
+
+    let mut minified_js = String::with_capacity(260_000);
+    for i in 0..4000 {
+        minified_js.push_str(&format!("&p{i}=hello%20world%2Fpath%3Fv%3D{i}"));
+    }
+    let minified_js_src = MemSource(vec![(
+        PathBuf::from("dist/app.min.js"),
+        minified_js.into_bytes(),
+    )]);
+    c.bench_function("scan_minified_js_url_tokens_clean", |b| {
+        b.iter(|| {
+            let mut rep = NullReporter;
+            let s = engine
+                .run(
+                    black_box(&minified_js_src),
+                    &verifier,
+                    &progress,
+                    &mut rep,
+                    &default_cfg,
+                )
+                .unwrap();
+            black_box(s);
+        })
+    });
 }
 
 criterion_group!(benches, bench_scan);
