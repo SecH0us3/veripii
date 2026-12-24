@@ -2220,7 +2220,10 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                 if let Some(&idx) = visible.get(cursor) {
                     let g = &groups[idx];
                     status_msg = Some(match open_file_in_os(g, is_tty) {
-                        Ok(()) => (StatusKind::Info, format!("opened {}", g.display_path)),
+                        Ok(action) => (
+                            StatusKind::Info,
+                            format!("{} {}", action.status_verb(), g.display_path),
+                        ),
                         Err(msg) => (StatusKind::Error, msg),
                     });
                 }
@@ -2819,15 +2822,96 @@ struct OpenTarget {
     abs_path: PathBuf,
     has_exec_bit: bool,
     is_binary: bool,
+    has_shebang: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenAction {
+    Launched,
+    Revealed,
+}
+
+impl OpenAction {
+    fn status_verb(self) -> &'static str {
+        match self {
+            Self::Launched => "launched",
+            Self::Revealed => "revealed",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OpenCommandSpec {
     program: &'static str,
     args: Vec<OsString>,
+    action: OpenAction,
 }
 
-fn is_dangerous_executable_ext(ext: &str) -> bool {
+fn is_macos_safe_binary_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tiff" | "tif" | "heic" | "pdf"
+    )
+}
+
+fn is_linux_safe_open_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "txt"
+            | "md"
+            | "rst"
+            | "rs"
+            | "cs"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "xml"
+            | "csv"
+            | "tsv"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "env"
+            | "log"
+            | "sql"
+            | "go"
+            | "java"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "rb"
+            | "php"
+            | "kt"
+            | "swift"
+            | "css"
+            | "scss"
+            | "less"
+            | "props"
+            | "csproj"
+            | "sln"
+            | "cshtml"
+            | "razor"
+            | "gitignore"
+            | "editorconfig"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "tiff"
+            | "tif"
+            | "pdf"
+    )
+}
+
+fn is_windows_blocked_ext(ext: &str) -> bool {
     matches!(
         ext,
         "exe"
@@ -2839,58 +2923,28 @@ fn is_dangerous_executable_ext(ext: &str) -> bool {
             | "pif"
             | "lnk"
             | "url"
-            | "app"
-            | "pkg"
-            | "mpkg"
-            | "dmg"
-            | "deb"
-            | "rpm"
-            | "appimage"
-            | "jar"
-            | "class"
-            | "desktop"
-            | "webloc"
-            | "inetloc"
-    )
-}
-
-fn is_script_or_web_ext(ext: &str) -> bool {
-    matches!(
-        ext,
-        "command"
-            | "tool"
-            | "action"
-            | "workflow"
-            | "scpt"
-            | "scptd"
-            | "applescript"
-            | "bat"
-            | "cmd"
-            | "ps1"
-            | "psm1"
-            | "psd1"
-            | "vbs"
-            | "vbe"
-            | "wsf"
-            | "wsh"
             | "hta"
-            | "sh"
-            | "bash"
-            | "zsh"
-            | "csh"
-            | "ksh"
-            | "fish"
-            | "html"
-            | "htm"
-            | "svg"
+            | "jar"
+            | "fileloc"
+            | "terminal"
+            | "jnlp"
+            | "appref-ms"
     )
 }
 
-fn is_windows_blocked_ext(ext: &str) -> bool {
-    matches!(
-        ext,
-        "exe" | "dll" | "com" | "msi" | "msp" | "scr" | "pif" | "lnk" | "url" | "hta" | "jar"
-    )
+fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn has_linux_display_env() -> bool {
+    std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
 fn has_nul_byte(path: &Path) -> bool {
@@ -2923,7 +2977,7 @@ fn is_binary_prefix(buf: &[u8]) -> bool {
     MACHO_MAGICS.iter().any(|magic| buf.starts_with(magic))
 }
 
-fn file_has_binary_prefix(path: &Path) -> Result<bool, String> {
+fn inspect_open_file_content(path: &Path) -> Result<(bool, bool), String> {
     let mut f = std::fs::File::open(path).map_err(|e| {
         format!(
             "cannot read {}: {}",
@@ -2939,7 +2993,13 @@ fn file_has_binary_prefix(path: &Path) -> Result<bool, String> {
             sanitize_terminal(&e.to_string())
         )
     })?;
-    Ok(is_binary_prefix(&buf[..n]))
+    let slice = &buf[..n];
+    let is_binary = is_binary_prefix(slice);
+    let has_shebang = slice
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(slice)
+        .starts_with(b"#!");
+    Ok((is_binary, has_shebang))
 }
 
 fn resolve_open_target(group: &FileGroup) -> Result<OpenTarget, String> {
@@ -2992,18 +3052,67 @@ fn resolve_open_target(group: &FileGroup) -> Result<OpenTarget, String> {
     #[cfg(not(unix))]
     let has_exec_bit = false;
 
-    let is_binary = file_has_binary_prefix(&abs_path)?;
+    let (is_binary, has_shebang) = inspect_open_file_content(&abs_path)?;
     Ok(OpenTarget {
         abs_path,
         has_exec_bit,
         is_binary,
+        has_shebang,
     })
 }
 
-fn build_open_command(
+fn build_windows_open_command(
+    raw_path: &str,
+    ext_str: &str,
+    is_binary: bool,
+) -> Result<OpenCommandSpec, String> {
+    if raw_path.contains('\0') {
+        return Err("refusing to open invalid file path".to_string());
+    }
+    if is_windows_blocked_ext(ext_str) {
+        return Err("refusing to open executable or shortcut file".to_string());
+    }
+    let stripped = strip_windows_verbatim_prefix(raw_path);
+    if !is_binary {
+        return Ok(OpenCommandSpec {
+            program: "notepad.exe",
+            args: vec![OsString::from(stripped)],
+            action: OpenAction::Launched,
+        });
+    }
+    if stripped.contains(',') {
+        // explorer.exe /select,<path> misparses paths containing commas; open parent directory instead.
+        let parent = stripped
+            .rsplit_once(['\\', '/'])
+            .map(|(dir, _)| {
+                if dir.is_empty() {
+                    "/".to_string()
+                } else if dir.ends_with(':') {
+                    format!(r"{dir}\")
+                } else {
+                    dir.to_string()
+                }
+            })
+            .ok_or_else(|| "cannot determine parent directory for file with comma".to_string())?;
+        return Ok(OpenCommandSpec {
+            program: "explorer.exe",
+            args: vec![OsString::from(parent)],
+            action: OpenAction::Revealed,
+        });
+    }
+    Ok(OpenCommandSpec {
+        program: "explorer.exe",
+        args: vec![OsString::from(format!("/select,{stripped}"))],
+        action: OpenAction::Revealed,
+    })
+}
+
+fn build_open_command_with_env(
     abs_path: &Path,
     has_exec_bit: bool,
     is_binary: bool,
+    has_shebang: bool,
+    has_linux_display: bool,
     platform: OpenPlatform,
 ) -> Result<OpenCommandSpec, String> {
     if !abs_path.is_absolute() || has_nul_byte(abs_path) {
@@ -3014,80 +3123,89 @@ fn build_open_command(
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
     let ext_str = ext.as_deref().unwrap_or("");
-    let exec_or_pkg = is_dangerous_executable_ext(ext_str);
-    let script_or_web = is_script_or_web_ext(ext_str);
 
     match platform {
         OpenPlatform::Macos => {
-            if exec_or_pkg {
-                return Err("refusing to open executable or package file".to_string());
-            }
-            if script_or_web || has_exec_bit {
-                if is_binary {
-                    return Err("refusing to open executable binary file".to_string());
-                }
+            if !is_binary {
                 Ok(OpenCommandSpec {
                     program: "open",
                     args: vec![OsString::from("-t"), abs_path.as_os_str().to_os_string()],
+                    action: OpenAction::Launched,
+                })
+            } else if !has_exec_bit && is_macos_safe_binary_ext(ext_str) {
+                Ok(OpenCommandSpec {
+                    program: "open",
+                    args: vec![abs_path.as_os_str().to_os_string()],
+                    action: OpenAction::Launched,
                 })
             } else {
                 Ok(OpenCommandSpec {
                     program: "open",
-                    args: vec![abs_path.as_os_str().to_os_string()],
+                    args: vec![OsString::from("-R"), abs_path.as_os_str().to_os_string()],
+                    action: OpenAction::Revealed,
                 })
             }
         }
         OpenPlatform::UnixOther => {
-            if exec_or_pkg || script_or_web || has_exec_bit {
-                return Err("refusing to open executable, script, or web-active file".to_string());
+            if !has_linux_display {
+                return Err(
+                    "cannot open file: no DISPLAY or WAYLAND_DISPLAY session found".to_string(),
+                );
+            }
+            if has_exec_bit {
+                return Err("refusing to open executable file".to_string());
+            }
+            let allowed = if ext_str.is_empty() {
+                !is_binary && !has_shebang
+            } else {
+                is_linux_safe_open_ext(ext_str)
+            };
+            if !allowed {
+                return Err(
+                    "refusing to open unsupported or potentially unsafe file type".to_string(),
+                );
             }
             Ok(OpenCommandSpec {
                 program: "xdg-open",
                 args: vec![abs_path.as_os_str().to_os_string()],
+                action: OpenAction::Launched,
             })
         }
         OpenPlatform::Windows => {
-            if is_windows_blocked_ext(ext_str) {
-                return Err("refusing to open executable or shortcut file".to_string());
-            }
-            if !is_binary {
-                Ok(OpenCommandSpec {
-                    program: "notepad.exe",
-                    args: vec![abs_path.as_os_str().to_os_string()],
-                })
-            } else {
-                Ok(OpenCommandSpec {
-                    program: "explorer.exe",
-                    args: vec![OsString::from(format!("/select,{}", abs_path.display()))],
-                })
-            }
+            build_windows_open_command(&abs_path.to_string_lossy(), ext_str, is_binary)
         }
     }
 }
 
 fn spawn_open_command(spec: &OpenCommandSpec) -> Result<(), String> {
-    Command::new(spec.program)
+    let mut child = Command::new(spec.program)
         .args(&spec.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("failed to open file: {}", sanitize_terminal(&e.to_string())))
+        .map_err(|e| format!("failed to open file: {}", sanitize_terminal(&e.to_string())))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
-fn open_file_in_os(group: &FileGroup, is_tty: bool) -> Result<(), String> {
+fn open_file_in_os(group: &FileGroup, is_tty: bool) -> Result<OpenAction, String> {
     if !is_tty {
         return Err("open requires an interactive terminal".to_string());
     }
     let target = resolve_open_target(group)?;
-    let spec = build_open_command(
+    let spec = build_open_command_with_env(
         &target.abs_path,
         target.has_exec_bit,
         target.is_binary,
+        target.has_shebang,
+        has_linux_display_env(),
         OpenPlatform::current(),
     )?;
-    spawn_open_command(&spec)
+    spawn_open_command(&spec)?;
+    Ok(spec.action)
 }
 
 #[cfg(test)]
@@ -3714,25 +3832,67 @@ mod tests {
         let target = resolve_open_target(&make_group(txt.clone())).unwrap();
         assert_eq!(target.abs_path, canonical_txt);
         assert!(!target.is_binary);
+        assert!(!target.has_shebang);
         assert_eq!(
-            build_open_command(&target.abs_path, false, false, OpenPlatform::Macos).unwrap(),
+            build_open_command_with_env(
+                &target.abs_path,
+                false,
+                false,
+                false,
+                true,
+                OpenPlatform::Macos
+            )
+            .unwrap(),
             OpenCommandSpec {
                 program: "open",
-                args: vec![canonical_txt.as_os_str().to_os_string()],
+                args: vec![
+                    OsString::from("-t"),
+                    canonical_txt.as_os_str().to_os_string()
+                ],
+                action: OpenAction::Launched,
             }
         );
         assert_eq!(
-            build_open_command(&target.abs_path, false, false, OpenPlatform::UnixOther).unwrap(),
+            build_open_command_with_env(
+                &target.abs_path,
+                false,
+                false,
+                false,
+                true,
+                OpenPlatform::UnixOther
+            )
+            .unwrap(),
             OpenCommandSpec {
                 program: "xdg-open",
                 args: vec![canonical_txt.as_os_str().to_os_string()],
+                action: OpenAction::Launched,
             }
         );
+        assert!(
+            build_open_command_with_env(
+                &target.abs_path,
+                false,
+                false,
+                false,
+                false,
+                OpenPlatform::UnixOther
+            )
+            .is_err()
+        );
         assert_eq!(
-            build_open_command(&target.abs_path, false, false, OpenPlatform::Windows).unwrap(),
+            build_open_command_with_env(
+                &target.abs_path,
+                false,
+                false,
+                false,
+                true,
+                OpenPlatform::Windows
+            )
+            .unwrap(),
             OpenCommandSpec {
                 program: "notepad.exe",
                 args: vec![canonical_txt.as_os_str().to_os_string()],
+                action: OpenAction::Launched,
             }
         );
 
@@ -3740,55 +3900,198 @@ mod tests {
         let err = open_file_in_os(&make_group(txt.clone()), false).unwrap_err();
         assert_eq!(err, "open requires an interactive terminal");
 
-        // macOS forces `open -t` for scripts, web-active files, and +x text files.
-        for name in ["run.sh", "run.command", "page.html", "icon.svg"] {
+        // macOS forces `open -t` for any non-binary file (including scripts/web/unknown),
+        // while Linux refuses scripts/web-active/+x files.
+        for name in [
+            "run.sh",
+            "run.command",
+            "page.html",
+            "icon.svg",
+            "notes.xyz",
+        ] {
             let p = dir.path().join(name);
             std::fs::write(&p, "echo hi\n").unwrap();
             let t = resolve_open_target(&make_group(p)).unwrap();
             assert_eq!(
-                build_open_command(&t.abs_path, false, t.is_binary, OpenPlatform::Macos).unwrap(),
+                build_open_command_with_env(
+                    &t.abs_path,
+                    false,
+                    t.is_binary,
+                    t.has_shebang,
+                    true,
+                    OpenPlatform::Macos
+                )
+                .unwrap(),
                 OpenCommandSpec {
                     program: "open",
                     args: vec![OsString::from("-t"), t.abs_path.as_os_str().to_os_string()],
+                    action: OpenAction::Launched,
                 },
                 "{name}"
             );
             assert!(
-                build_open_command(&t.abs_path, false, t.is_binary, OpenPlatform::UnixOther)
-                    .is_err(),
+                build_open_command_with_env(
+                    &t.abs_path,
+                    false,
+                    t.is_binary,
+                    t.has_shebang,
+                    true,
+                    OpenPlatform::UnixOther
+                )
+                .is_err(),
                 "{name}"
             );
         }
         assert_eq!(
-            build_open_command(&canonical_txt, true, false, OpenPlatform::Macos).unwrap(),
+            build_open_command_with_env(
+                &canonical_txt,
+                true,
+                false,
+                false,
+                true,
+                OpenPlatform::Macos
+            )
+            .unwrap(),
             OpenCommandSpec {
                 program: "open",
                 args: vec![
                     OsString::from("-t"),
                     canonical_txt.as_os_str().to_os_string()
                 ],
+                action: OpenAction::Launched,
             }
         );
-        assert!(build_open_command(&canonical_txt, true, false, OpenPlatform::UnixOther).is_err());
+        assert!(
+            build_open_command_with_env(
+                &canonical_txt,
+                true,
+                false,
+                false,
+                true,
+                OpenPlatform::UnixOther
+            )
+            .is_err()
+        );
 
-        // Refuses executables, packages, desktop files, and binary +x files.
+        // Linux allows extensionless text files without +x and without `#!` shebang,
+        // and refuses extensionless files with `#!` or binary content.
+        let makefile = dir.path().join("Makefile");
+        std::fs::write(&makefile, "all:\n\techo ok\n").unwrap();
+        let t_make = resolve_open_target(&make_group(makefile)).unwrap();
+        assert!(!t_make.has_shebang);
+        assert_eq!(
+            build_open_command_with_env(
+                &t_make.abs_path,
+                false,
+                t_make.is_binary,
+                t_make.has_shebang,
+                true,
+                OpenPlatform::UnixOther
+            )
+            .unwrap(),
+            OpenCommandSpec {
+                program: "xdg-open",
+                args: vec![t_make.abs_path.as_os_str().to_os_string()],
+                action: OpenAction::Launched,
+            }
+        );
+        let shebang_file = dir.path().join("runner");
+        std::fs::write(&shebang_file, "#!/bin/sh\necho hi\n").unwrap();
+        let t_shebang = resolve_open_target(&make_group(shebang_file)).unwrap();
+        assert!(t_shebang.has_shebang);
+        assert!(
+            build_open_command_with_env(
+                &t_shebang.abs_path,
+                false,
+                t_shebang.is_binary,
+                t_shebang.has_shebang,
+                true,
+                OpenPlatform::UnixOther
+            )
+            .is_err()
+        );
+
+        // macOS allows bare `open` only for safe binary media/pdf without +x,
+        // and reveals all other binary files (including .exe, .dmg, .pkg, .docx, .zip, +x) via `open -R`.
+        let mac_png = dir.path().join("photo.png");
+        std::fs::write(&mac_png, b"\x89PNG\r\n\x1a\n\x00").unwrap();
+        let t_png = resolve_open_target(&make_group(mac_png)).unwrap();
+        assert_eq!(
+            build_open_command_with_env(
+                &t_png.abs_path,
+                false,
+                t_png.is_binary,
+                t_png.has_shebang,
+                true,
+                OpenPlatform::Macos
+            )
+            .unwrap(),
+            OpenCommandSpec {
+                program: "open",
+                args: vec![t_png.abs_path.as_os_str().to_os_string()],
+                action: OpenAction::Launched,
+            }
+        );
+        assert_eq!(
+            build_open_command_with_env(
+                &t_png.abs_path,
+                true,
+                t_png.is_binary,
+                t_png.has_shebang,
+                true,
+                OpenPlatform::Macos
+            )
+            .unwrap(),
+            OpenCommandSpec {
+                program: "open",
+                args: vec![
+                    OsString::from("-R"),
+                    t_png.abs_path.as_os_str().to_os_string()
+                ],
+                action: OpenAction::Revealed,
+            }
+        );
+
         for name in [
             "setup.exe",
             "disk.dmg",
             "install.pkg",
             "App.app",
             "evil.desktop",
+            "archive.zip",
+            "doc.docx",
+            "data.db",
         ] {
             let p = dir.path().join(name);
-            std::fs::write(&p, b"data").unwrap();
+            std::fs::write(&p, b"BIN\x00data").unwrap();
             let t = resolve_open_target(&make_group(p)).unwrap();
-            assert!(
-                build_open_command(&t.abs_path, false, t.is_binary, OpenPlatform::Macos).is_err(),
+            assert_eq!(
+                build_open_command_with_env(
+                    &t.abs_path,
+                    false,
+                    t.is_binary,
+                    t.has_shebang,
+                    true,
+                    OpenPlatform::Macos
+                )
+                .unwrap(),
+                OpenCommandSpec {
+                    program: "open",
+                    args: vec![OsString::from("-R"), t.abs_path.as_os_str().to_os_string()],
+                    action: OpenAction::Revealed,
+                },
                 "{name}"
             );
             assert!(
-                build_open_command(&t.abs_path, false, t.is_binary, OpenPlatform::UnixOther)
-                    .is_err(),
+                build_open_command_with_env(
+                    &t.abs_path,
+                    false,
+                    t.is_binary,
+                    t.has_shebang,
+                    true,
+                    OpenPlatform::UnixOther
+                )
+                .is_err(),
                 "{name}"
             );
         }
@@ -3797,20 +4100,40 @@ mod tests {
         std::fs::write(&bin_exec, b"\xcf\xfa\xed\xfe\x00\x00").unwrap();
         let t_bin = resolve_open_target(&make_group(bin_exec)).unwrap();
         assert!(t_bin.is_binary);
-        assert!(
-            build_open_command(&t_bin.abs_path, true, t_bin.is_binary, OpenPlatform::Macos)
-                .is_err()
+        assert_eq!(
+            build_open_command_with_env(
+                &t_bin.abs_path,
+                true,
+                t_bin.is_binary,
+                t_bin.has_shebang,
+                true,
+                OpenPlatform::Macos
+            )
+            .unwrap(),
+            OpenCommandSpec {
+                program: "open",
+                args: vec![
+                    OsString::from("-R"),
+                    t_bin.abs_path.as_os_str().to_os_string()
+                ],
+                action: OpenAction::Revealed,
+            }
         );
 
         // Windows refuses executables/shortcuts and uses explorer /select for safe binary files.
         let win_exe = dir.path().join("payload.exe");
-        assert!(build_open_command(&win_exe, false, true, OpenPlatform::Windows).is_err());
+        assert!(
+            build_open_command_with_env(&win_exe, false, true, false, true, OpenPlatform::Windows)
+                .is_err()
+        );
         let safe_png = dir.path().join("image.png");
         assert_eq!(
-            build_open_command(&safe_png, false, true, OpenPlatform::Windows).unwrap(),
+            build_open_command_with_env(&safe_png, false, true, false, true, OpenPlatform::Windows)
+                .unwrap(),
             OpenCommandSpec {
                 program: "explorer.exe",
                 args: vec![OsString::from(format!("/select,{}", safe_png.display()))],
+                action: OpenAction::Revealed,
             }
         );
 
@@ -3852,6 +4175,134 @@ mod tests {
         assert_eq!(
             resolve_open_target(&container_group).unwrap_err(),
             "cannot open container entries directly"
+        );
+    }
+
+    #[test]
+    fn open_command_blocks_dangerous_and_unknown_extensions_from_bare_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            "shortcut.fileloc",
+            "Shortcut.FileLoc",
+            "notes.txt.fileloc",
+            "shell.terminal",
+            "script.py",
+            "script.pyw",
+            "page.xhtml",
+            "page.xht",
+            "page.shtml",
+            "mail.mht",
+            "mail.mhtml",
+            "saved.webarchive",
+            "app.jnlp",
+            "profile.mobileconfig",
+            "settings.prefpane",
+            "screen.saver",
+            "preview.qlgenerator",
+            "scriptadd.osax",
+            "driver.kext",
+            "daemon.service",
+        ];
+
+        for name in cases {
+            let p = dir.path().join(name);
+            let abs = p.as_os_str().to_os_string();
+
+            // Non-binary on macOS must ALWAYS use `open -t`, never bare `open <path>`.
+            let mac_text =
+                build_open_command_with_env(&p, false, false, false, true, OpenPlatform::Macos)
+                    .unwrap();
+            assert_eq!(
+                mac_text,
+                OpenCommandSpec {
+                    program: "open",
+                    args: vec![OsString::from("-t"), abs.clone()],
+                    action: OpenAction::Launched,
+                },
+                "macOS text for {name}"
+            );
+
+            // Binary on macOS must ALWAYS use `open -R`, never bare `open <path>`.
+            let mac_bin =
+                build_open_command_with_env(&p, false, true, false, true, OpenPlatform::Macos)
+                    .unwrap();
+            assert_eq!(
+                mac_bin,
+                OpenCommandSpec {
+                    program: "open",
+                    args: vec![OsString::from("-R"), abs],
+                    action: OpenAction::Revealed,
+                },
+                "macOS binary for {name}"
+            );
+
+            // Linux must refuse all of these (both text and binary).
+            for is_binary in [false, true] {
+                assert!(
+                    build_open_command_with_env(
+                        &p,
+                        false,
+                        is_binary,
+                        false,
+                        true,
+                        OpenPlatform::UnixOther
+                    )
+                    .is_err(),
+                    "Linux should refuse {name} (is_binary={is_binary})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn windows_open_command_strips_verbatim_prefixes_and_handles_commas() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\alice\notes.txt"),
+            r"C:\Users\alice\notes.txt"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\srv\share\image.png"),
+            r"\\srv\share\image.png"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"C:\Users\alice\plain.txt"),
+            r"C:\Users\alice\plain.txt"
+        );
+
+        assert_eq!(
+            build_windows_open_command(r"\\?\C:\Users\alice\notes.txt", "txt", false).unwrap(),
+            OpenCommandSpec {
+                program: "notepad.exe",
+                args: vec![OsString::from(r"C:\Users\alice\notes.txt")],
+                action: OpenAction::Launched,
+            }
+        );
+
+        assert_eq!(
+            build_windows_open_command(r"\\?\UNC\srv\share\image.png", "png", true).unwrap(),
+            OpenCommandSpec {
+                program: "explorer.exe",
+                args: vec![OsString::from(r"/select,\\srv\share\image.png")],
+                action: OpenAction::Revealed,
+            }
+        );
+
+        // Paths containing commas cannot use `/select,<path>`; open parent directory instead.
+        assert_eq!(
+            build_windows_open_command(r"\\?\C:\Users\alice\a,b\image.png", "png", true).unwrap(),
+            OpenCommandSpec {
+                program: "explorer.exe",
+                args: vec![OsString::from(r"C:\Users\alice\a,b")],
+                action: OpenAction::Revealed,
+            }
+        );
+        assert_eq!(
+            build_windows_open_command(r"C:\a,b.png", "png", true).unwrap(),
+            OpenCommandSpec {
+                program: "explorer.exe",
+                args: vec![OsString::from(r"C:\")],
+                action: OpenAction::Revealed,
+            }
         );
     }
 }
