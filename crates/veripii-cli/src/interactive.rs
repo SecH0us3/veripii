@@ -2844,6 +2844,7 @@ impl OpenAction {
 struct OpenCommandSpec {
     program: &'static str,
     args: Vec<OsString>,
+    current_dir: Option<PathBuf>,
     action: OpenAction,
 }
 
@@ -2870,7 +2871,6 @@ fn is_linux_safe_open_ext(ext: &str) -> bool {
             | "toml"
             | "yaml"
             | "yml"
-            | "xml"
             | "csv"
             | "tsv"
             | "ini"
@@ -3061,6 +3061,18 @@ fn resolve_open_target(group: &FileGroup) -> Result<OpenTarget, String> {
     })
 }
 
+fn windows_parent_dir(stripped: &str) -> Option<PathBuf> {
+    let (dir, _) = stripped.rsplit_once(['\\', '/'])?;
+    if dir.is_empty() {
+        return None;
+    }
+    if dir.ends_with(':') {
+        Some(PathBuf::from(format!(r"{dir}\")))
+    } else {
+        Some(PathBuf::from(dir))
+    }
+}
+
 fn build_windows_open_command(
     raw_path: &str,
     ext_str: &str,
@@ -3077,32 +3089,17 @@ fn build_windows_open_command(
         return Ok(OpenCommandSpec {
             program: "notepad.exe",
             args: vec![OsString::from(stripped)],
+            current_dir: None,
             action: OpenAction::Launched,
         });
     }
-    if stripped.contains(',') {
-        // explorer.exe /select,<path> misparses paths containing commas; open parent directory instead.
-        let parent = stripped
-            .rsplit_once(['\\', '/'])
-            .map(|(dir, _)| {
-                if dir.is_empty() {
-                    "/".to_string()
-                } else if dir.ends_with(':') {
-                    format!(r"{dir}\")
-                } else {
-                    dir.to_string()
-                }
-            })
-            .ok_or_else(|| "cannot determine parent directory for file with comma".to_string())?;
-        return Ok(OpenCommandSpec {
-            program: "explorer.exe",
-            args: vec![OsString::from(parent)],
-            action: OpenAction::Revealed,
-        });
+    if stripped.contains([',', '"']) {
+        return Err("cannot reveal path containing a comma or quote".to_string());
     }
     Ok(OpenCommandSpec {
         program: "explorer.exe",
         args: vec![OsString::from(format!("/select,{stripped}"))],
+        current_dir: windows_parent_dir(&stripped),
         action: OpenAction::Revealed,
     })
 }
@@ -3111,7 +3108,7 @@ fn build_open_command_with_env(
     abs_path: &Path,
     has_exec_bit: bool,
     is_binary: bool,
-    has_shebang: bool,
+    _has_shebang: bool,
     has_linux_display: bool,
     platform: OpenPlatform,
 ) -> Result<OpenCommandSpec, String> {
@@ -3130,18 +3127,21 @@ fn build_open_command_with_env(
                 Ok(OpenCommandSpec {
                     program: "open",
                     args: vec![OsString::from("-t"), abs_path.as_os_str().to_os_string()],
+                    current_dir: None,
                     action: OpenAction::Launched,
                 })
             } else if !has_exec_bit && is_macos_safe_binary_ext(ext_str) {
                 Ok(OpenCommandSpec {
                     program: "open",
                     args: vec![abs_path.as_os_str().to_os_string()],
+                    current_dir: None,
                     action: OpenAction::Launched,
                 })
             } else {
                 Ok(OpenCommandSpec {
                     program: "open",
                     args: vec![OsString::from("-R"), abs_path.as_os_str().to_os_string()],
+                    current_dir: None,
                     action: OpenAction::Revealed,
                 })
             }
@@ -3155,12 +3155,7 @@ fn build_open_command_with_env(
             if has_exec_bit {
                 return Err("refusing to open executable file".to_string());
             }
-            let allowed = if ext_str.is_empty() {
-                !is_binary && !has_shebang
-            } else {
-                is_linux_safe_open_ext(ext_str)
-            };
-            if !allowed {
+            if ext_str.is_empty() || !is_linux_safe_open_ext(ext_str) {
                 return Err(
                     "refusing to open unsupported or potentially unsafe file type".to_string(),
                 );
@@ -3168,6 +3163,7 @@ fn build_open_command_with_env(
             Ok(OpenCommandSpec {
                 program: "xdg-open",
                 args: vec![abs_path.as_os_str().to_os_string()],
+                current_dir: None,
                 action: OpenAction::Launched,
             })
         }
@@ -3178,11 +3174,15 @@ fn build_open_command_with_env(
 }
 
 fn spawn_open_command(spec: &OpenCommandSpec) -> Result<(), String> {
-    let mut child = Command::new(spec.program)
-        .args(&spec.args)
+    let mut cmd = Command::new(spec.program);
+    cmd.args(&spec.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(dir) = &spec.current_dir {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to open file: {}", sanitize_terminal(&e.to_string())))?;
     std::thread::spawn(move || {
@@ -3849,6 +3849,7 @@ mod tests {
                     OsString::from("-t"),
                     canonical_txt.as_os_str().to_os_string()
                 ],
+                current_dir: None,
                 action: OpenAction::Launched,
             }
         );
@@ -3865,6 +3866,7 @@ mod tests {
             OpenCommandSpec {
                 program: "xdg-open",
                 args: vec![canonical_txt.as_os_str().to_os_string()],
+                current_dir: None,
                 action: OpenAction::Launched,
             }
         );
@@ -3895,6 +3897,7 @@ mod tests {
             OpenCommandSpec {
                 program: "notepad.exe",
                 args: vec![expected_win_txt],
+                current_dir: None,
                 action: OpenAction::Launched,
             }
         );
@@ -3903,13 +3906,14 @@ mod tests {
         let err = open_file_in_os(&make_group(txt.clone()), false).unwrap_err();
         assert_eq!(err, "open requires an interactive terminal");
 
-        // macOS forces `open -t` for any non-binary file (including scripts/web/unknown),
-        // while Linux refuses scripts/web-active/+x files.
+        // macOS forces `open -t` for any non-binary file (including scripts/web/xml/unknown),
+        // while Linux refuses scripts/web-active/xml/+x files.
         for name in [
             "run.sh",
             "run.command",
             "page.html",
             "icon.svg",
+            "data.xml",
             "notes.xyz",
         ] {
             let p = dir.path().join(name);
@@ -3928,6 +3932,7 @@ mod tests {
                 OpenCommandSpec {
                     program: "open",
                     args: vec![OsString::from("-t"), t.abs_path.as_os_str().to_os_string()],
+                    current_dir: None,
                     action: OpenAction::Launched,
                 },
                 "{name}"
@@ -3961,6 +3966,7 @@ mod tests {
                     OsString::from("-t"),
                     canonical_txt.as_os_str().to_os_string()
                 ],
+                current_dir: None,
                 action: OpenAction::Launched,
             }
         );
@@ -3976,13 +3982,13 @@ mod tests {
             .is_err()
         );
 
-        // Linux allows extensionless text files without +x and without `#!` shebang,
-        // and refuses extensionless files with `#!` or binary content.
+        // Linux refuses extensionless files (even plain text without +x or `#!` shebang)
+        // because xdg-open sniffs MIME by content magic bytes.
         let makefile = dir.path().join("Makefile");
         std::fs::write(&makefile, "all:\n\techo ok\n").unwrap();
         let t_make = resolve_open_target(&make_group(makefile)).unwrap();
         assert!(!t_make.has_shebang);
-        assert_eq!(
+        assert!(
             build_open_command_with_env(
                 &t_make.abs_path,
                 false,
@@ -3991,12 +3997,7 @@ mod tests {
                 true,
                 OpenPlatform::UnixOther
             )
-            .unwrap(),
-            OpenCommandSpec {
-                program: "xdg-open",
-                args: vec![t_make.abs_path.as_os_str().to_os_string()],
-                action: OpenAction::Launched,
-            }
+            .is_err()
         );
         let shebang_file = dir.path().join("runner");
         std::fs::write(&shebang_file, "#!/bin/sh\necho hi\n").unwrap();
@@ -4032,6 +4033,7 @@ mod tests {
             OpenCommandSpec {
                 program: "open",
                 args: vec![t_png.abs_path.as_os_str().to_os_string()],
+                current_dir: None,
                 action: OpenAction::Launched,
             }
         );
@@ -4051,6 +4053,7 @@ mod tests {
                     OsString::from("-R"),
                     t_png.abs_path.as_os_str().to_os_string()
                 ],
+                current_dir: None,
                 action: OpenAction::Revealed,
             }
         );
@@ -4081,6 +4084,7 @@ mod tests {
                 OpenCommandSpec {
                     program: "open",
                     args: vec![OsString::from("-R"), t.abs_path.as_os_str().to_os_string()],
+                    current_dir: None,
                     action: OpenAction::Revealed,
                 },
                 "{name}"
@@ -4119,6 +4123,7 @@ mod tests {
                     OsString::from("-R"),
                     t_bin.abs_path.as_os_str().to_os_string()
                 ],
+                current_dir: None,
                 action: OpenAction::Revealed,
             }
         );
@@ -4137,6 +4142,7 @@ mod tests {
             OpenCommandSpec {
                 program: "explorer.exe",
                 args: vec![OsString::from(format!("/select,{expected_win_png}"))],
+                current_dir: safe_png.parent().map(Path::to_path_buf),
                 action: OpenAction::Revealed,
             }
         );
@@ -4221,6 +4227,7 @@ mod tests {
                 OpenCommandSpec {
                     program: "open",
                     args: vec![OsString::from("-t"), abs.clone()],
+                    current_dir: None,
                     action: OpenAction::Launched,
                 },
                 "macOS text for {name}"
@@ -4235,6 +4242,7 @@ mod tests {
                 OpenCommandSpec {
                     program: "open",
                     args: vec![OsString::from("-R"), abs],
+                    current_dir: None,
                     action: OpenAction::Revealed,
                 },
                 "macOS binary for {name}"
@@ -4278,35 +4286,54 @@ mod tests {
             OpenCommandSpec {
                 program: "notepad.exe",
                 args: vec![OsString::from(r"C:\Users\alice\notes.txt")],
+                current_dir: None,
                 action: OpenAction::Launched,
             }
         );
 
         assert_eq!(
-            build_windows_open_command(r"\\?\UNC\srv\share\image.png", "png", true).unwrap(),
+            build_windows_open_command(r"\\?\C:\Users\alice\image.png", "png", true).unwrap(),
             OpenCommandSpec {
                 program: "explorer.exe",
-                args: vec![OsString::from(r"/select,\\srv\share\image.png")],
+                args: vec![OsString::from(r"/select,C:\Users\alice\image.png")],
+                current_dir: Some(PathBuf::from(r"C:\Users\alice")),
                 action: OpenAction::Revealed,
             }
         );
 
-        // Paths containing commas cannot use `/select,<path>`; open parent directory instead.
         assert_eq!(
-            build_windows_open_command(r"\\?\C:\Users\alice\a,b\image.png", "png", true).unwrap(),
+            build_windows_open_command(r"\\?\UNC\srv\share\data.db", "db", true).unwrap(),
             OpenCommandSpec {
                 program: "explorer.exe",
-                args: vec![OsString::from(r"C:\Users\alice\a,b")],
+                args: vec![OsString::from(r"/select,\\srv\share\data.db")],
+                current_dir: Some(PathBuf::from(r"\\srv\share")),
                 action: OpenAction::Revealed,
             }
         );
+
         assert_eq!(
-            build_windows_open_command(r"C:\a,b.png", "png", true).unwrap(),
+            build_windows_open_command(r"C:\image.png", "png", true).unwrap(),
             OpenCommandSpec {
                 program: "explorer.exe",
-                args: vec![OsString::from(r"C:\")],
+                args: vec![OsString::from(r"/select,C:\image.png")],
+                current_dir: Some(PathBuf::from(r"C:\")),
                 action: OpenAction::Revealed,
             }
         );
+
+        // Paths containing commas or double quotes are refused for explorer.exe /select.
+        for bad_path in [
+            r"\\?\C:\Users\alice\a,b\image.png",
+            r"\\?\C:\Users\alice\a,b.png",
+            r"C:\a,b.png",
+            r#"\\?\C:\Users\alice\a"b.png"#,
+            r#"\\?\C:\Users\alice\a"b\image.png"#,
+        ] {
+            assert_eq!(
+                build_windows_open_command(bad_path, "png", true).unwrap_err(),
+                "cannot reveal path containing a comma or quote",
+                "{bad_path}"
+            );
+        }
     }
 }
