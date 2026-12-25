@@ -11552,3 +11552,42 @@ fn json_output_keeps_full_paths_for_directory_scan() {
     let expected = secret.to_str().unwrap();
     assert!(stdout.contains(expected), "{stdout}");
 }
+
+#[test]
+fn interactive_scripted_open_requires_tty_without_spawning() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let secret = dir.path().join("open_me.txt");
+    std::fs::write(&secret, "contact=open-test@acme-corp.org\n").unwrap();
+
+    let mut child = veripii_cmd()
+        .args([
+            "--interactive",
+            "--color",
+            "never",
+            "scan",
+            "fs",
+            secret.to_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"o enter o q\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("open requires an interactive terminal"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("[o]") && stderr.contains("open"),
+        "{stderr}"
+    );
+}
