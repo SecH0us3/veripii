@@ -3879,6 +3879,9 @@ mod tests {
             )
             .is_err()
         );
+        let expected_win_txt = OsString::from(strip_windows_verbatim_prefix(
+            &canonical_txt.to_string_lossy(),
+        ));
         assert_eq!(
             build_open_command_with_env(
                 &target.abs_path,
@@ -3891,7 +3894,7 @@ mod tests {
             .unwrap(),
             OpenCommandSpec {
                 program: "notepad.exe",
-                args: vec![canonical_txt.as_os_str().to_os_string()],
+                args: vec![expected_win_txt],
                 action: OpenAction::Launched,
             }
         );
@@ -4127,12 +4130,13 @@ mod tests {
                 .is_err()
         );
         let safe_png = dir.path().join("image.png");
+        let expected_win_png = strip_windows_verbatim_prefix(&safe_png.to_string_lossy());
         assert_eq!(
             build_open_command_with_env(&safe_png, false, true, false, true, OpenPlatform::Windows)
                 .unwrap(),
             OpenCommandSpec {
                 program: "explorer.exe",
-                args: vec![OsString::from(format!("/select,{}", safe_png.display()))],
+                args: vec![OsString::from(format!("/select,{expected_win_png}"))],
                 action: OpenAction::Revealed,
             }
         );
