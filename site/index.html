@@ -123,6 +123,8 @@
         <input type="radio" name="shot" id="shot-5" aria-label="Blocked in CI">
         <input type="radio" name="shot" id="shot-6" aria-label="In the diff">
         <input type="radio" name="shot" id="shot-7" aria-label="AI agent">
+        <input type="radio" name="shot" id="shot-8" aria-label="Interactive explorer">
+        <input type="radio" name="shot" id="shot-9" aria-label="Explorer details">
         <div class="stage">
           <figure>
             <a class="on-dark" href="img/app.png" target="_blank" rel="noopener"><img loading="lazy" src="img/app.png" width="2640" height="1650" alt="Scan results in the desktop app"></a>
@@ -159,6 +161,16 @@
             <a class="on-light" href="img/agent-light.png" target="_blank" rel="noopener"><img loading="lazy" src="img/agent-light.png" width="2560" height="1600" alt="Claude Code stops a prompt that contains a card number"></a>
             <figcaption>Claude Code stops a prompt that contains a card number</figcaption>
           </figure>
+          <figure>
+            <a class="on-dark" href="img/explorer.png" target="_blank" rel="noopener"><img loading="lazy" src="img/explorer.png" width="2560" height="1600" alt="Interactive terminal explorer listing scanned files by severity"></a>
+            <a class="on-light" href="img/explorer-light.png" target="_blank" rel="noopener"><img loading="lazy" src="img/explorer-light.png" width="2560" height="1600" alt="Interactive terminal explorer listing scanned files by severity"></a>
+            <figcaption>Interactive terminal explorer listing files by severity</figcaption>
+          </figure>
+          <figure>
+            <a class="on-dark" href="img/explorer-details.png" target="_blank" rel="noopener"><img loading="lazy" src="img/explorer-details.png" width="2560" height="1600" alt="Interactive explorer details view with redacted findings grouped by category"></a>
+            <a class="on-light" href="img/explorer-details-light.png" target="_blank" rel="noopener"><img loading="lazy" src="img/explorer-details-light.png" width="2560" height="1600" alt="Interactive explorer details view with redacted findings grouped by category"></a>
+            <figcaption>Explorer details view with findings grouped by category</figcaption>
+          </figure>
         </div>
         <div class="thumbs">
           <label for="shot-1"><img class="on-dark" loading="lazy" src="img/app.png" width="2640" height="1650" alt=""><img class="on-light" loading="lazy" src="img/app-light.png" width="2640" height="1650" alt=""><span>Desktop app</span></label>
@@ -168,6 +180,8 @@
           <label for="shot-5"><img class="on-dark" loading="lazy" src="img/ci.png" width="2560" height="1600" alt=""><img class="on-light" loading="lazy" src="img/ci-light.png" width="2560" height="1600" alt=""><span>Blocked in CI</span></label>
           <label for="shot-6"><img class="on-dark" loading="lazy" src="img/diff.png" width="2560" height="1600" alt=""><img class="on-light" loading="lazy" src="img/diff-light.png" width="2560" height="1600" alt=""><span>In the diff</span></label>
           <label for="shot-7"><img class="on-dark" loading="lazy" src="img/agent.png" width="2560" height="1600" alt=""><img class="on-light" loading="lazy" src="img/agent-light.png" width="2560" height="1600" alt=""><span>AI agent</span></label>
+          <label for="shot-8"><img class="on-dark" loading="lazy" src="img/explorer.png" width="2560" height="1600" alt=""><img class="on-light" loading="lazy" src="img/explorer-light.png" width="2560" height="1600" alt=""><span>Interactive explorer</span></label>
+          <label for="shot-9"><img class="on-dark" loading="lazy" src="img/explorer-details.png" width="2560" height="1600" alt=""><img class="on-light" loading="lazy" src="img/explorer-details-light.png" width="2560" height="1600" alt=""><span>Explorer details</span></label>
         </div>
         <p class="small">See it live: <a href="https://github.com/SecH0us3/veripii/pull/94" target="_blank" rel="noopener">a demo pull request that veripii blocks</a></p>
       </section>
@@ -176,6 +190,9 @@
         <h2>Scan</h2>
         <pre><span class="c"># a folder or a file</span>
 veripii --ai scan fs .
+
+<span class="c"># a compliance preset (pci-dss, gdpr, hipaa, strict)</span>
+veripii --preset gdpr scan fs .
 
 <span class="c"># only what a pull request adds, commit by commit</span>
 veripii --ai scan git --base origin/main --head HEAD
@@ -189,9 +206,9 @@ veripii --ai scan image --input app.tar
 
 <span class="c"># a pipe</span>
 cat export.csv | veripii --ai --format sarif &gt; report.sarif</pre>
-        <p>You get the rule, file and line. The value is replaced by its length and a fingerprint. <code>--ai</code> rechecks uncertain findings with a scorer built into the binary: nothing leaves your machine</p>
-        <pre class="out"><span class="w">[BLOCK]</span> contact.email (contact) ./customers.csv:2 [len=27, fp=927b02b11bf02800, ai_p=0.86]
-<span class="w">[BLOCK]</span> contact.email (contact) ./customers.csv:3 [len=27, fp=7ae1e3c838757939, ai_p=0.86]
+        <p>You get the rule, file and line. The value is replaced by its length and a fingerprint. <code>--ai</code> rechecks uncertain findings with a scorer built into the binary: nothing leaves your machine. In a local terminal, the <b>interactive explorer</b> opens automatically with dark and light themes: press <code>o</code> to open a file, or <code>b</code>, <code>a</code>, <code>r</code>, <code>-</code> and <code>d</code> to baseline, allow, redact, exclude or delete it (or run <code>veripii config init</code> and <code>veripii triage</code>).</p>
+        <pre class="out"><span class="w">[BLOCK]</span> contact.email (contact) customers.csv:2 [len=27, fp=927b02b11bf02800, ai_p=0.86]
+<span class="w">[BLOCK]</span> contact.email (contact) customers.csv:3 [len=27, fp=7ae1e3c838757939, ai_p=0.86]
 Summary: units=1 bytes=62 hard_block=0 block=2 warn=0 ... ignored=0</pre>
         <p class="codes"><span><b>0</b> clean or warnings</span><span><b>1</b> blocked</span><span><b>2</b> error</span><span><b>3</b> warnings, with <code>--warn-exit-code</code></span></p>
       </section>
@@ -218,13 +235,13 @@ exec veripii --ai scan pre-push "$@"</pre>
         <pre data-keep-comments>- uses: actions/checkout@&lt;40-char-sha&gt;
   with:
     fetch-depth: 0
-- uses: SecH0us3/veripii@3dd96db2a0b77adc233ad4c51097bfcb9a949340 <span class="c"># v0.10.0</span>
+- uses: SecH0us3/veripii@e2e90d695ec4439ded3fbfa2ff100fbc4e1e34e2 <span class="c"># v0.21.0</span>
   with:
     format: github
     ai: true</pre>
         <h3>In GitLab CI</h3>
         <pre class="wrap" data-keep-comments>include:
-  - remote: https://raw.githubusercontent.com/SecH0us3/veripii/3dd96db2a0b77adc233ad4c51097bfcb9a949340/templates/gitlab/veripii.gitlab-ci.yml <span class="c"># v0.10.0</span></pre>
+  - remote: https://raw.githubusercontent.com/SecH0us3/veripii/e2e90d695ec4439ded3fbfa2ff100fbc4e1e34e2/templates/gitlab/veripii.gitlab-ci.yml <span class="c"># v0.21.0</span></pre>
         <p class="small">Scans merge requests. <a href="https://github.com/SecH0us3/veripii/blob/main/templates/gitlab/veripii.gitlab-ci.yml" target="_blank" rel="noopener">See what the template runs</a></p>
         <h3>Before an AI agent sees it</h3>
         <pre>veripii hook install --agent claude   <span class="c"># or codex, cursor</span></pre>
@@ -246,6 +263,8 @@ exec veripii --ai scan pre-push "$@"</pre>
       <h2>What it finds</h2>
       <h3>Payment</h3>
       <p class="tags"><span>Card numbers</span><span>CVV</span><span>PIN</span><span>Magstripe tracks</span><span>IBAN</span></p>
+      <h3>Crypto &amp; recovery</h3>
+      <p class="tags"><span>BIP-39 seed phrases</span><span>BTC / ETH / Solana keys</span><span>Wallet addresses</span><span>FileVault / BitLocker recovery keys</span></p>
       <h3>Identity</h3>
       <p class="tags"><span>Passports (MRZ)</span><span>Driver licences</span><span>US SSN, ITIN</span><span>EU tax and national IDs</span><span>UK NINO</span><span>RU/CIS SNILS, INN</span><span>BR CPF</span></p>
       <h3>Personal</h3>

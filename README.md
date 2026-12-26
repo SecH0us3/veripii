@@ -2,9 +2,15 @@
 
 Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, and CI/CD pipelines, built in Rust.
 
-`veripii` catches accidental leaks of personal and payment data before they ship — including **payment cards, magnetic-stripe tracks, CVVs, PINs, and IBANs**; **passports (MRZ), driver licences, and national IDs** (US SSN/ITIN/NPI/MBI, EU Steuer-IdNr/NIR/BSN/DNI/Codice Fiscale/VAT, UK NINO/DVLA/UTR, RU/CIS SNILS/INN/IIN, BR CPF/CNS/CNPJ, and more); **emails, phone numbers, dates of birth, physical addresses, and GDPR Art. 9 health data**; **VINs, IMEIs, IMSIs, and GPS coordinates**; and **unredacted CSV/SQLite/database dumps** — using native checksum validation so you get high signal without noisy false positives.
+`veripii` catches accidental leaks of personal and payment data before they ship — including **payment cards, magnetic-stripe tracks, CVVs, PINs, and IBANs**; **crypto wallets, BIP-39 seed phrases, private keys, and OS recovery keys (FileVault, BitLocker)**; **passports (MRZ), driver licences, and national IDs** (US SSN/ITIN/NPI/MBI, EU Steuer-IdNr/NIR/BSN/DNI/Codice Fiscale/VAT, UK NINO/DVLA/UTR, RU/CIS SNILS/INN/IIN, BR CPF/CNS/CNPJ, and more); **emails, phone numbers, dates of birth, physical addresses, and GDPR Art. 9 health data**; **VINs, IMEIs, IMSIs, and GPS coordinates**; and **unredacted CSV/SQLite/database dumps** — using native checksum validation so you get high signal without noisy false positives.
 
 **Website:** <https://veripii.secmy.app/> (what it is for, console usage, downloads).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="site/img/terminal.png">
+  <source media="(prefers-color-scheme: light)" srcset="site/img/terminal-light.png">
+  <img alt="veripii CLI scan and PII heatmap output" src="site/img/terminal.png" width="800">
+</picture>
 
 ## Quick Start
 
@@ -27,11 +33,13 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, 
 
 3. **Configure & resolve findings interactively:**
 
+   In a local terminal, `veripii scan` automatically opens the **Interactive explorer** when findings remain (`Enter` for file details, `o` to open safely, `b`/`a`/`r`/`-`/`d` to baseline, allow everywhere, redact, exclude, or delete, `t` to toggle dark/light theme):
+
    ```bash
    # Generate a starter veripii.toml for your project
    veripii config init --preset gdpr
 
-   # Walk through findings: [b]aseline, [i]gnore (path_ignores), [a]llow, or [r]edact
+   # Or walk through findings sequentially: [b]aseline, [i]gnore, [a]llow, or [r]edact
    veripii triage .
    ```
 
@@ -39,7 +47,7 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, 
 
 | Goal | Where to go |
 | :--- | :--- |
-| Local files, Git history & interactive triage | [Usage Examples](#usage-examples), [Interactive triage](#interactive-triage), [Redacting Text & Files](#redacting-text--files) |
+| Local files, Git history & interactive review | [Usage Examples](#usage-examples), [Interactive explorer](#interactive-explorer), [Interactive triage](#interactive-triage), [Redacting Text & Files](#redacting-text--files) |
 | CI/CD pipelines (GitHub Actions, GitLab CI) | [GitHub Action](#github-action), [Documentation & Integrations](#documentation--integrations) |
 | Git hooks (`pre-push`, `pre-receive`, `pre-commit`) | [Git Hooks](#git-hooks-pre-push-and-pre-receive) |
 | AI coding agents & MCP | [AI Agents (Claude Code, Codex, Cursor)](#ai-agents-claude-code-codex-cursor), [MCP Server](#mcp-server) |
@@ -934,6 +942,12 @@ Select the primary output format written to `stdout` via `--format <FORMAT>` (li
 > - Consistent with all existing formats, PII embedded in filenames themselves is not redacted, while control characters and format markup are escaped.
 
 ## Interactive explorer
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="site/img/explorer.png">
+  <source media="(prefers-color-scheme: light)" srcset="site/img/explorer-light.png">
+  <img alt="veripii interactive explorer listing files by severity" src="site/img/explorer.png" width="800">
+</picture>
 
 After a local human-format scan of files, Git history or an image, the explorer opens when active findings remain and stdin, stdout and stderr are terminals. CI, stdin scans, hooks, baseline generation and machine-readable output skip automatic review. Use `--no-interactive` for a single run or set `interactive = false` under `[scan]`. Use `--interactive` to force review on eligible scans, including scripted input such as `printf 'enter back q\n' | veripii --interactive scan fs .`.
 
