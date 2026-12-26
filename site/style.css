@@ -196,6 +196,9 @@ footer { text-align: center; color: var(--muted); font-size: .85rem; padding: 1r
   .pill { display: none; }
   .thumbs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
+@media (max-width: 480px) {
+  .thumbs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 /* Copy buttons, added by copy.js. They sit on the block's top edge so they never cover code. */
 .code { position: relative; }
 .code button {

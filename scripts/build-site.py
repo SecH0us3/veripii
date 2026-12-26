@@ -150,9 +150,24 @@ def page_markdown(html):
     return "\n\n".join(b for b in out if b) + "\n"
 
 
+def normalize_picture(block):
+    """Convert a <picture>...</picture> HTML block into a Markdown image."""
+    tree = Tree()
+    tree.feed(block)
+    for img in tree.root.find("img"):
+        src = img.attrs.get("src", "")
+        alt = img.attrs.get("alt", "")
+        if src.startswith("site/"):
+            src = url(src.removeprefix("site/"))
+        else:
+            src = url(src)
+        return f"![{alt}]({src})"
+    return ""
+
+
 def doc_section(title, path):
     """One document under an H2: headings demoted, repository links made absolute."""
-    out, fence = [f"## {title}", ""], None
+    out, fence, picture_lines = [f"## {title}", ""], None, None
     base = posixpath.dirname(path)
 
     def absolute(match):
@@ -171,6 +186,22 @@ def doc_section(title, path):
             elif marker[1].startswith(fence):
                 fence = None
         elif fence is None:
+            if picture_lines is not None:
+                picture_lines.append(line)
+                if "</picture>" in line:
+                    md = normalize_picture("\n".join(picture_lines))
+                    if md:
+                        out.append(md)
+                    picture_lines = None
+                continue
+            if line.lstrip().startswith("<picture"):
+                if "</picture>" in line:
+                    md = normalize_picture(line)
+                    if md:
+                        out.append(md)
+                else:
+                    picture_lines = [line]
+                continue
             if number == 0 and line.startswith("# "):
                 continue
             if re.match(r"#{1,5} ", line):
@@ -192,6 +223,8 @@ def main():
 
     intro = "# veripii\n\n> Offline scanner for personal and payment data: the full documentation in one file.\n"
     full = "\n".join([intro] + [doc_section(*doc) for doc in DOCS])
+    if "<picture" in full or "site/img/" in full:
+        sys.exit("llms-full.txt still contains raw <picture> or relative site/img/ paths")
     (target / "llms-full.txt").write_text(full, encoding="utf-8")
 
     # The date the page last changed in Git; needs the full history.
