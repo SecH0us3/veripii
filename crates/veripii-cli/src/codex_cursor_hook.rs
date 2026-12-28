@@ -166,7 +166,7 @@ fn cursor_read(scanner: &Scanner, cwd: &Path, event: &Value) -> Result<Value, St
         let scan = scanner.scan(content.as_bytes(), shown)?;
         if !scan.found.is_empty() {
             let why = format!(
-                "veripii: '{}' contains personal or card data: {} {READ_REDACTED_HINT}",
+                "veripii: '{}' contains personal or card data: {}. {READ_REDACTED_HINT}",
                 shown.display(),
                 scan.describe()
             );

@@ -597,8 +597,8 @@ With the Claude Code hook installed, the server is rarely needed there: the hook
 | `scan_text` | `text`, optional `name` (such as `people.csv`, to pick table rules) | checks the text |
 | `scan_file` | `path` inside the project folder | checks the file; documents, archives, databases and PDF files are opened as in [Archives, Office Files and Databases](#archives-office-files-and-databases) |
 | `scan_diff` | `diff` (the output of `git diff`) | checks the lines the diff adds; binary files are reported as not checked |
-| `redact_text` | `text`, optional `name`, optional `mode` (`marker` or `pseudonymize`) | returns the text with each value replaced by a marker such as `[veripii:pci.pan]` or a consistent, format-safe pseudonym (default: `marker`) |
-| `read_redacted_file` | `path` inside the project folder, optional `mode` (`pseudonymize` or `marker`), `offset_lines`, `limit_lines`, `max_bytes` | safely reads a UTF-8 text file with PII/PCI replaced (default: `pseudonymize`); scans and validates the entire file before slicing; refuses binary/container files without leaking bytes |
+| `redact_text` | `text`, optional `name`, optional `mode` (`marker` or `pseudonymize`) | returns the text with each value replaced by a marker such as `[veripii:pci.pan]` or a consistent, format-safe 12-hex pseudonym (`<PREFIX>_<hex12>` / `user_<hex12>@example.invalid`; default: `marker`) |
+| `read_redacted_file` | `path` inside the project folder, optional `mode` (`pseudonymize` or `marker`), `offset_lines`, `offset_bytes`, `limit_lines`, `max_bytes` | safely reads a UTF-8 text file with PII/PCI replaced (default: `pseudonymize`); scans and validates the entire file before slicing; refuses binary, container, and `exclude_paths` files without leaking bytes; caps returned `findings` per page (with `total_findings` and `findings_truncated`) |
 
 Two prompts run a check when **you** pick them, so the result does not depend on the model deciding to call a tool:
 
@@ -607,9 +607,9 @@ Two prompts run a check when **you** pick them, so the result does not depend on
 | `check_file` | `path` | the verdict and findings for the file |
 | `check_text` | `text` | the verdict and findings only, not the text |
 
-Each tool returns a verdict (`clean`, `warn`, `block`, `hard_block`, or `unchecked` when nothing was found but a part could not be read), the findings with rule, place, line and column, the parts that were skipped, and a one-line summary. It never returns a found value. If a match cannot be replaced in place, `redact_text` hides the whole line, and if that is not enough, the whole text.
+Each tool returns a verdict (`clean`, `warn`, `block`, `hard_block`, or `unchecked` when nothing was found but a part could not be read or the path is excluded), the findings with rule, place, line and column, the parts that were skipped, and a one-line summary. It never returns a found value (except redacted/pseudonymized output from `redact_text` and `read_redacted_file`). If a match cannot be replaced in place, `redact_text` and `read_redacted_file` hide the whole line, and if that is not enough, the whole text. In `pseudonymize` mode, tokens are deterministic within a single MCP session (and across separate CLI/MCP runs only when `VERIPII_FINGERPRINT_KEY` is set); lines or files explicitly suppressed by `veripii:allow`, `path_ignores`, or built-in metadata ignores (such as `LICENSE` or `AUTHORS`) are left unredacted.
 
-`scan_file` reads only files inside the folders given with `--root DIR` (one or more, `--root A B` or `--root A --root B`), after following symbolic links; `tools/list` names these folders, so the model does not ask for other access first. Without `--root` the current folder is used; the server refuses to start in the root of the disk, which is where desktop apps start it. The first folder's `veripii.toml` applies, as for the hook. Files and texts over 10 MB are refused. Rules are loaded once, so a call takes milliseconds instead of a new process per check.
+`scan_file` and `read_redacted_file` read only files inside the folders given with `--root DIR` (one or more, `--root A B` or `--root A --root B`), after following symbolic links; `tools/list` names these folders, so the model does not ask for other access first. Without `--root` the current folder is used; the server refuses to start in the root of the disk, which is where desktop apps start it. The first folder's `veripii.toml` applies, as for the hook. Files and texts over 10 MB are refused. Rules are loaded once, so a call takes milliseconds instead of a new process per check.
 
 ### Claude Desktop
 
@@ -987,7 +987,9 @@ veripii redact notes.txt -o notes.redacted.txt --placeholder "[REDACTED]"
 # Redact a file atomically in place (rejects symlinks, directories, and '-')
 veripii redact --in-place notes.txt
 
-# Redact with consistent, format-safe pseudonyms (preserves JSON/CSV/SQL structure and links)
+# Redact with consistent, format-safe pseudonyms (preserves JSON/CSV string fields and record links;
+# set VERIPII_FINGERPRINT_KEY to keep tokens stable across separate runs; unquoted JSON numeric
+# literals are quoted as strings, while SQL/log unquoted tokens stay bare)
 veripii redact --mode pseudonymize export.csv -o export.pseudonymized.csv
 
 # Redact only BLOCK / HARD_BLOCK findings (leaving WARN findings untouched)

@@ -61,7 +61,7 @@ pub(crate) const UNCHECKED_BUT_ALLOWED: &[&str] = &[
     "old_versions",
 ];
 
-pub(crate) const READ_REDACTED_HINT: &str = "Use the veripii MCP tool 'read_redacted_file' (mode: pseudonymize) to read a safe copy without exposing PII.";
+pub(crate) const READ_REDACTED_HINT: &str = "Use the veripii MCP tool 'read_redacted_file' (mode: pseudonymize) if connected to read a safe copy without exposing PII.";
 
 /// The agent that sends hook events; each expects its own answers.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -227,7 +227,7 @@ pub(crate) fn check_file(scanner: &Scanner, cwd: &Path, path: &Path) -> Result<F
             && !OPENED_EXTENSIONS.contains(&extension.as_str())
             && !OPENED_MAGIC.iter().any(|m| content.starts_with(m));
         let hint = if is_text {
-            format!(" {READ_REDACTED_HINT}")
+            format!(". {READ_REDACTED_HINT}")
         } else {
             String::new()
         };

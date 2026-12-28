@@ -161,32 +161,60 @@ pub fn stable_sarif_fingerprint(
 /// domain separator) when set and non-empty; otherwise generates an ephemeral
 /// CSPRNG key for the current run/session.
 pub fn pseudonym_key() -> Zeroizing<[u8; 32]> {
-    if let Ok(env_key) = std::env::var("VERIPII_FINGERPRINT_KEY")
-        && !env_key.is_empty()
-    {
-        return Zeroizing::new(blake3::derive_key(
-            "veripii-pseudonym-key-v1",
-            env_key.as_bytes(),
-        ));
+    if let Ok(env_key) = std::env::var("VERIPII_FINGERPRINT_KEY") {
+        let env_key = Zeroizing::new(env_key);
+        if !env_key.is_empty() {
+            return Zeroizing::new(blake3::derive_key(
+                "veripii-pseudonym-key-v1",
+                env_key.as_bytes(),
+            ));
+        }
     }
-    let mut key = [0u8; 32];
-    getrandom::fill(&mut key).expect("OS CSPRNG failure generating pseudonym key");
-    Zeroizing::new(key)
+    let mut key = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *key).expect("OS CSPRNG failure generating pseudonym key");
+    key
+}
+
+/// Normalizes a matched value for canonical pseudonym hashing so that equivalent
+/// formats (e.g. spaced/hyphenated card or phone numbers, mixed-case emails or
+/// IBANs) map to the same token.
+fn normalize_for_pseudonym(rule_id: &str, raw_value: &str) -> Zeroizing<String> {
+    if rule_id == "contact.email" || rule_id.contains("email") {
+        Zeroizing::new(raw_value.trim().to_ascii_lowercase())
+    } else if rule_id.starts_with("pci.iban") {
+        Zeroizing::new(
+            raw_value
+                .chars()
+                .filter(|c| !c.is_whitespace() && *c != '-')
+                .map(|c| c.to_ascii_uppercase())
+                .collect(),
+        )
+    } else if rule_id.starts_with("pci.pan") || rule_id.starts_with("contact.phone") {
+        Zeroizing::new(
+            raw_value
+                .chars()
+                .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '(' | ')' | '.'))
+                .collect(),
+        )
+    } else {
+        Zeroizing::new(raw_value.to_string())
+    }
 }
 
 /// Computes a deterministic, structurally safe pseudonym token using keyed BLAKE3.
 ///
-/// Output tokens contain only ASCII `[a-zA-Z0-9_@.-]` so they stay valid in
-/// JSON, CSV, SQL, YAML, and logs, and are chosen so a second scan does not
-/// re-detect them.
+/// Output tokens contain only ASCII `[a-zA-Z0-9_@.-]` (48-bit / 12-hex tag) so they
+/// stay valid in JSON/CSV string fields, SQL, YAML, and logs, and are chosen so a
+/// second scan does not re-detect them.
 pub fn pseudonym_for(rule_id: &str, raw_value: &str, key: &[u8; 32]) -> String {
+    let normalized = normalize_for_pseudonym(rule_id, raw_value);
     let mut hasher = blake3::Hasher::new_keyed(key);
     hasher.update(b"veripii-pseudonym-v1\0");
     hasher.update(rule_id.as_bytes());
     hasher.update(b"\0");
-    hasher.update(raw_value.as_bytes());
+    hasher.update(normalized.as_bytes());
     let hex = hasher.finalize().to_hex();
-    let tag = &hex[..6];
+    let tag = &hex[..12];
 
     if rule_id == "contact.email" || rule_id.contains("email") {
         format!("user_{tag}@example.invalid")
@@ -283,17 +311,32 @@ mod tests {
     }
 
     #[test]
-    fn pseudonym_for_is_deterministic_keyed_and_format_safe() {
+    fn pseudonym_for_is_deterministic_keyed_normalized_and_format_safe() {
         let k1 = [0x11u8; 32];
         let k2 = [0x22u8; 32];
         let e1 = pseudonym_for("contact.email", "alice@acme.test", &k1);
-        let e2 = pseudonym_for("contact.email", "alice@acme.test", &k1);
+        let e2 = pseudonym_for("contact.email", "Alice@ACME.test", &k1);
         let e3 = pseudonym_for("contact.email", "bob@acme.test", &k1);
         let e4 = pseudonym_for("contact.email", "alice@acme.test", &k2);
-        assert_eq!(e1, e2);
+        assert_eq!(e1, e2, "email pseudonym must be case-insensitive");
         assert_ne!(e1, e3);
         assert_ne!(e1, e4);
         assert!(e1.starts_with("user_") && e1.ends_with("@example.invalid"));
+        assert_eq!(e1.len(), "user_".len() + 12 + "@example.invalid".len());
+
+        // PAN, phone, and IBAN normalize separators and case before hashing.
+        assert_eq!(
+            pseudonym_for("pci.pan", "4532-0151-1283-0366", &k1),
+            pseudonym_for("pci.pan", "4532 0151 1283 0366", &k1)
+        );
+        assert_eq!(
+            pseudonym_for("contact.phone.us", "+1 (555) 234-5678", &k1),
+            pseudonym_for("contact.phone.us", "+15552345678", &k1)
+        );
+        assert_eq!(
+            pseudonym_for("pci.iban.de", "de89 3704 0044 0532 0130 00", &k1),
+            pseudonym_for("pci.iban.de", "DE89370400440532013000", &k1)
+        );
 
         let cases = [
             ("pci.pan.visa", "CARD_"),
@@ -317,6 +360,7 @@ mod tests {
                 token.starts_with(prefix),
                 "rule {rule_id}: expected prefix {prefix}, got {token}"
             );
+            assert_eq!(token.len(), prefix.len() + 12);
             assert!(
                 token
                     .bytes()

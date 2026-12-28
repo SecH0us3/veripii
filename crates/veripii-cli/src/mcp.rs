@@ -35,6 +35,7 @@ const DEFAULT_LIMIT_LINES: usize = 500;
 const MAX_LIMIT_LINES: usize = 2000;
 const DEFAULT_MAX_BYTES: usize = 65_536;
 const MAX_MAX_BYTES: usize = 262_144;
+const MAX_RETURNED_FINDINGS: usize = 200;
 
 const INSTRUCTIONS: &str = "Checks text, files and diffs for personal and card data \
 (names, emails, phone numbers, IDs, card numbers) on this machine. Call scan_text, \
@@ -206,10 +207,19 @@ impl Server {
                     DEFAULT_LIMIT_LINES,
                 )?
                 .min(MAX_LIMIT_LINES);
+                let offset_bytes =
+                    parse_non_negative_int(arguments.get("offset_bytes"), "offset_bytes", 0)?;
                 let max_bytes =
                     parse_positive_int(arguments.get("max_bytes"), "max_bytes", DEFAULT_MAX_BYTES)?
                         .min(MAX_MAX_BYTES);
-                self.read_redacted_file(text("path")?, mode, offset_lines, limit_lines, max_bytes)
+                self.read_redacted_file(
+                    text("path")?,
+                    mode,
+                    offset_lines,
+                    offset_bytes,
+                    limit_lines,
+                    max_bytes,
+                )
             }
             "scan_file" => self.scan_file(text("path")?),
             "scan_diff" => self.scan_diff(text("diff")?),
@@ -404,6 +414,7 @@ impl Server {
         path: &str,
         mode: RedactMode,
         offset_lines: usize,
+        offset_bytes: usize,
         limit_lines: usize,
         max_bytes: usize,
     ) -> Result<Value, String> {
@@ -415,10 +426,17 @@ impl Server {
             out["mode"] = json!(mode_str);
             out["total_lines"] = json!(0);
             out["returned_lines"] = json!(0);
+            out["total_findings"] = json!(0);
+            out["findings_truncated"] = json!(false);
+            out["partial_line"] = json!(false);
+            out["next_byte_offset"] = Value::Null;
             out["truncated"] = json!(false);
             Ok(out)
         };
         let (real, shown, metadata) = self.resolve_confined_file(path)?;
+        if self.scanner.is_excluded(&shown) || self.scanner.is_excluded(&real) {
+            return unchecked_redacted(&shown, "excluded");
+        }
         let extension = real
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -458,28 +476,83 @@ impl Server {
         let total_lines = all_lines.len();
         let start = offset_lines.saturating_sub(1).min(total_lines);
         let end = start.saturating_add(limit_lines).min(total_lines);
-        let mut sliced = all_lines[start..end].join("\n");
+        let full_slice = all_lines[start..end].join("\n");
+
+        let mut byte_start = offset_bytes.min(full_slice.len());
+        while byte_start < full_slice.len() && !full_slice.is_char_boundary(byte_start) {
+            byte_start += 1;
+        }
+        let remaining = &full_slice[byte_start..];
+        let mut sliced = remaining.to_string();
         let mut truncated = end < total_lines;
-        let mut returned_lines = end.saturating_sub(start);
+        let mut partial_line = false;
+        let mut next_byte_offset: Option<usize> = None;
+        let mut returned_lines = if sliced.is_empty() {
+            0
+        } else {
+            end.saturating_sub(start)
+        };
         if sliced.len() > max_bytes {
             let mut cut = max_bytes;
             while !sliced.is_char_boundary(cut) {
                 cut -= 1;
             }
-            sliced.truncate(cut);
+            if let Some(nl) = sliced[..cut].rfind('\n') {
+                sliced.truncate(nl);
+                returned_lines = if sliced.is_empty() {
+                    0
+                } else {
+                    sliced.split('\n').count()
+                };
+                next_byte_offset = Some(byte_start + nl + 1);
+            } else {
+                sliced.truncate(cut);
+                returned_lines = usize::from(!sliced.is_empty());
+                partial_line = true;
+                next_byte_offset = Some(byte_start + cut);
+            }
+            truncated = true;
+        } else if byte_start > 0 {
             returned_lines = if sliced.is_empty() {
                 0
             } else {
                 sliced.split('\n').count()
             };
-            truncated = true;
         }
+
+        let page_start_line = start + 1;
+        let page_end_line = start + returned_lines;
+        let total_findings = scan.hits.len();
+        let page_hits: Vec<&Hit> = scan
+            .hits
+            .iter()
+            .filter(|h| match h.line {
+                Some(line) => {
+                    let l = line as usize;
+                    l >= page_start_line && l <= page_end_line
+                }
+                None => true,
+            })
+            .collect();
+        let findings_truncated =
+            page_hits.len() > MAX_RETURNED_FINDINGS || page_hits.len() < total_findings;
+        let findings: Vec<Value> = page_hits
+            .into_iter()
+            .take(MAX_RETURNED_FINDINGS)
+            .map(finding)
+            .collect();
+
         let mut out = report(&scan);
+        out["findings"] = Value::Array(findings);
+        out["total_findings"] = json!(total_findings);
+        out["findings_truncated"] = json!(findings_truncated);
         out["redacted_text"] = json!(sliced);
         out["redacted_count"] = json!(result.redacted_count);
         out["mode"] = json!(mode_str);
         out["total_lines"] = json!(total_lines);
         out["returned_lines"] = json!(returned_lines);
+        out["partial_line"] = json!(partial_line);
+        out["next_byte_offset"] = json!(next_byte_offset);
         out["truncated"] = json!(truncated);
         out["summary"] = json!(format!(
             "{} Redacted {} finding(s) (mode: {mode_str}, lines: {returned_lines}/{total_lines}{}).",
@@ -568,6 +641,23 @@ fn parse_positive_int(value: Option<&Value>, key: &str, default: usize) -> Resul
     }
 }
 
+fn parse_non_negative_int(
+    value: Option<&Value>,
+    key: &str,
+    default: usize,
+) -> Result<usize, Failure> {
+    match value {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(v) => {
+                usize::try_from(v).map_err(|_| (INVALID_PARAMS, format!("'{key}' is too large")))
+            }
+            None => Err((INVALID_PARAMS, format!("'{key}' must be an integer >= 0"))),
+        },
+        _ => Err((INVALID_PARAMS, format!("'{key}' must be an integer >= 0"))),
+    }
+}
+
 fn error(id: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
@@ -617,8 +707,11 @@ fn tools(roots: &[PathBuf]) -> Value {
     let read_redacted_desc = format!(
         "Safely read a UTF-8 text file inside the allowed folders ({folders}) with personal \
          and card data replaced (default mode: pseudonymize, preserving structure and links \
-         across lines and calls). Scans and validates the entire file before slicing. Binary \
-         and container files are refused without leaking bytes."
+         across lines and calls within the session, or across runs when VERIPII_FINGERPRINT_KEY \
+         is set). Scans and validates the entire file before slicing. Binary, container, and \
+         excluded_paths files are refused without leaking bytes. Lines or files explicitly \
+         suppressed by veripii:allow, path_ignores, or built-in metadata ignores (such as \
+         LICENSE or AUTHORS) are left unredacted."
     );
     let tool = |name: &str, description: &str, input: Value, output: Value| {
         json!({
@@ -689,6 +782,12 @@ fn tools(roots: &[PathBuf]) -> Value {
                     "minimum": 1,
                     "default": DEFAULT_OFFSET_LINES,
                     "description": "1-based starting line to return after full-file redaction"
+                },
+                "offset_bytes": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 0,
+                    "description": "0-based byte offset within the sliced lines, used with next_byte_offset to continue reading truncated lines"
                 },
                 "limit_lines": {
                     "type": "integer",
@@ -775,6 +874,10 @@ fn output_schema(kind: OutputKind) -> Value {
             properties["mode"] = json!({"type": "string", "enum": ["marker", "pseudonymize"]});
             properties["total_lines"] = json!({"type": "integer"});
             properties["returned_lines"] = json!({"type": "integer"});
+            properties["total_findings"] = json!({"type": "integer"});
+            properties["findings_truncated"] = json!({"type": "boolean"});
+            properties["partial_line"] = json!({"type": "boolean"});
+            properties["next_byte_offset"] = json!({"type": ["integer", "null"]});
             properties["truncated"] = json!({"type": "boolean"});
             required.extend([
                 "redacted_text",
@@ -782,6 +885,10 @@ fn output_schema(kind: OutputKind) -> Value {
                 "mode",
                 "total_lines",
                 "returned_lines",
+                "total_findings",
+                "findings_truncated",
+                "partial_line",
+                "next_byte_offset",
                 "truncated",
             ]);
         }
@@ -988,10 +1095,10 @@ mod tests {
 
         // Consistent pseudonyms across two read_redacted_file calls and redact_text.
         let r1 = server
-            .read_redacted_file("a.json", super::RedactMode::Pseudonymize, 1, 500, 65536)
+            .read_redacted_file("a.json", super::RedactMode::Pseudonymize, 1, 0, 500, 65536)
             .unwrap();
         let r2 = server
-            .read_redacted_file("b.json", super::RedactMode::Pseudonymize, 1, 500, 65536)
+            .read_redacted_file("b.json", super::RedactMode::Pseudonymize, 1, 0, 500, 65536)
             .unwrap();
         let rt = server
             .redact_text(
@@ -1024,7 +1131,7 @@ mod tests {
         let multi = root.join("lines.txt");
         std::fs::write(&multi, "l1\nl2 alice.smith@acme-corp.io\nl3\nl4\n").unwrap();
         let sliced = server
-            .read_redacted_file("lines.txt", super::RedactMode::Pseudonymize, 2, 2, 65536)
+            .read_redacted_file("lines.txt", super::RedactMode::Pseudonymize, 2, 0, 2, 65536)
             .unwrap();
         assert_eq!(sliced["total_lines"], 5);
         assert_eq!(sliced["returned_lines"], 2);
@@ -1033,12 +1140,37 @@ mod tests {
         assert!(sliced_text.starts_with("l2 user_"));
         assert!(!sliced_text.contains("alice.smith"));
 
-        // max_bytes truncation flag.
-        let capped = server
-            .read_redacted_file("lines.txt", super::RedactMode::Pseudonymize, 1, 500, 10)
+        // Single-line file larger than max_bytes returns partial_line + next_byte_offset.
+        let long_line = root.join("long.txt");
+        let content = "a".repeat(120);
+        std::fs::write(&long_line, &content).unwrap();
+        let chunk1 = server
+            .read_redacted_file("long.txt", super::RedactMode::Pseudonymize, 1, 0, 500, 50)
             .unwrap();
-        assert_eq!(capped["truncated"], true);
-        assert!(capped["redacted_text"].as_str().unwrap().len() <= 10);
+        assert_eq!(chunk1["truncated"], true);
+        assert_eq!(chunk1["partial_line"], true);
+        let next_off = chunk1["next_byte_offset"].as_u64().unwrap() as usize;
+        assert_eq!(next_off, 50);
+        let chunk2 = server
+            .read_redacted_file(
+                "long.txt",
+                super::RedactMode::Pseudonymize,
+                1,
+                next_off,
+                500,
+                100,
+            )
+            .unwrap();
+        assert_eq!(chunk2["truncated"], false);
+        assert_eq!(chunk2["partial_line"], false);
+        assert_eq!(
+            format!(
+                "{}{}",
+                chunk1["redacted_text"].as_str().unwrap(),
+                chunk2["redacted_text"].as_str().unwrap()
+            ),
+            content
+        );
 
         // Path traversal refused.
         assert!(
@@ -1047,6 +1179,7 @@ mod tests {
                     "../outside.txt",
                     super::RedactMode::Pseudonymize,
                     1,
+                    0,
                     500,
                     65536
                 )
@@ -1064,6 +1197,7 @@ mod tests {
                         "escape.txt",
                         super::RedactMode::Pseudonymize,
                         1,
+                        0,
                         500,
                         65536
                     )
@@ -1075,7 +1209,14 @@ mod tests {
         let bin = root.join("blob.bin");
         std::fs::write(&bin, b"\x89PNG\r\n\x1a\n\x00\x01\x02SECRET").unwrap();
         let bin_res = server
-            .read_redacted_file("blob.bin", super::RedactMode::Pseudonymize, 1, 500, 65536)
+            .read_redacted_file(
+                "blob.bin",
+                super::RedactMode::Pseudonymize,
+                1,
+                0,
+                500,
+                65536,
+            )
             .unwrap();
         assert_eq!(bin_res["verdict"], "unchecked");
         assert_eq!(bin_res["redacted_text"], "");
@@ -1087,11 +1228,75 @@ mod tests {
                 "archive.zip",
                 super::RedactMode::Pseudonymize,
                 1,
+                0,
                 500,
                 65536,
             )
             .unwrap();
         assert_eq!(zip_res["verdict"], "unchecked");
         assert_eq!(zip_res["redacted_text"], "");
+    }
+
+    #[test]
+    fn read_redacted_file_fails_closed_on_exclude_paths_and_caps_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(
+            root.join("veripii.toml"),
+            "[scan]\nexclude_paths = [\"data/**\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/secret.txt"),
+            "email: alice.smith@acme-corp.io\n",
+        )
+        .unwrap();
+
+        let server = super::Server {
+            roots: vec![root.canonicalize().unwrap()],
+            scanner: crate::scanner::Scanner::new(&root, None).unwrap(),
+            pseudonym_key: zeroize::Zeroizing::new([0x66u8; 32]),
+        };
+
+        let excluded = server
+            .read_redacted_file(
+                "data/secret.txt",
+                super::RedactMode::Pseudonymize,
+                1,
+                0,
+                500,
+                65536,
+            )
+            .unwrap();
+        assert_eq!(excluded["verdict"], "unchecked");
+        assert_eq!(excluded["redacted_text"], "");
+        assert_eq!(excluded["skipped"][0]["reason"], "excluded");
+
+        // scan_file keeps existing project-config semantics (clean when excluded, since it returns no content).
+        let scanned = server.scan_file("data/secret.txt").unwrap();
+        assert_eq!(scanned["verdict"], "clean");
+
+        let mut many = String::new();
+        for i in 0..250 {
+            many.push_str(&format!("user{i}@acme-corp.io\n"));
+        }
+        std::fs::write(root.join("many.txt"), &many).unwrap();
+        let res = server
+            .read_redacted_file(
+                "many.txt",
+                super::RedactMode::Pseudonymize,
+                1,
+                0,
+                500,
+                65536,
+            )
+            .unwrap();
+        assert!(res["total_findings"].as_u64().unwrap() >= 250);
+        assert_eq!(
+            res["findings"].as_array().unwrap().len(),
+            super::MAX_RETURNED_FINDINGS
+        );
+        assert_eq!(res["findings_truncated"], true);
     }
 }

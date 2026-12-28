@@ -26,7 +26,7 @@
     "folders": {
       "type": "directory",
       "title": "Folders to check",
-      "description": "scan_file and the check_file prompt read only files inside these folders. The first folder's veripii.toml is used.",
+      "description": "scan_file, read_redacted_file, and the check_file prompt read only files inside these folders. The first folder's veripii.toml is used.",
       "multiple": true,
       "required": true,
       "default": ["${DOCUMENTS}"]
@@ -36,7 +36,8 @@
     {"name": "scan_text", "description": "Check text for personal and card data"},
     {"name": "scan_file", "description": "Check a file inside the chosen folders, including documents, archives, databases and PDF files"},
     {"name": "scan_diff", "description": "Check the lines a diff adds"},
-    {"name": "redact_text", "description": "Return the text with personal and card data replaced by markers"}
+    {"name": "redact_text", "description": "Return the text with personal and card data replaced by markers or consistent pseudonyms (mode: pseudonymize)"},
+    {"name": "read_redacted_file", "description": "Safely read a UTF-8 text file inside the chosen folders with personal and card data replaced by consistent pseudonyms"}
   ],
   "prompts_generated": true,
   "compatibility": {"platforms": ["darwin", "win32"]}
