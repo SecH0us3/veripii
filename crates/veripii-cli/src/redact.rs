@@ -129,7 +129,7 @@ pub(crate) fn redact_with_options(
     let is_json = name
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "json" | "jsonl"));
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "json" | "jsonl" | "ndjson"));
 
     // For composite.pii_table_dump, redact/pseudonymize PII columns by header while preserving the
     // header row itself. If the table cannot be safely parsed, fail closed.
@@ -326,8 +326,10 @@ fn split_csv_fields(line: &str, delim: char) -> Option<Vec<CsvField>> {
 }
 
 /// Redacts/pseudonymizes every non-empty cell in PII columns of a CSV/TSV table while
-/// keeping line 0 (the header) intact. Returns `Some(true)` on success or `None` if the
-/// table structure cannot be parsed safely (caller must fail closed).
+/// keeping line 0 (the header, including any leading UTF-8 BOM) intact. Individual data
+/// rows that cannot be parsed cleanly or have a mismatched field count are hidden rather
+/// than failing the entire file. Returns `Some(true)` on success or `None` if the header
+/// itself cannot be parsed safely (caller must fail closed).
 fn redact_table_dump_lines(
     lines: &mut [Zeroizing<String>],
     placeholder: Option<&str>,
@@ -336,8 +338,13 @@ fn redact_table_dump_lines(
     if lines.len() < 2 {
         return None;
     }
-    let delim = detect_table_delimiter(&lines[0])?;
-    let header_fields = split_csv_fields(&lines[0], delim)?;
+    let header_raw = lines[0].as_str();
+    let bom_len = header_raw
+        .strip_prefix('\u{FEFF}')
+        .map_or(0, |_| '\u{FEFF}'.len_utf8());
+    let header = &header_raw[bom_len..];
+    let delim = detect_table_delimiter(header)?;
+    let header_fields = split_csv_fields(header, delim)?;
     let num_cols = header_fields.len();
     if num_cols == 0 {
         return None;
@@ -346,34 +353,53 @@ fn redact_table_dump_lines(
         .iter()
         .enumerate()
         .filter_map(|(idx, (start, end, _))| {
-            let col = lines[0].get(*start..*end)?;
-            veripii_core::pii_header_column_kind(col).map(|kind| (idx, kind))
+            let col = header.get(*start..*end)?;
+            let kind = veripii_core::pii_header_column_kind(col)?;
+            // Distinguish iban vs pan/card so table tokens match pci.iban / pci.pan.
+            let norm_name = col
+                .trim_start_matches('\u{FEFF}')
+                .trim()
+                .trim_matches(|c| matches!(c, '"' | '\''))
+                .to_lowercase();
+            let refined_kind = if kind == "pci" && norm_name == "iban" {
+                "iban"
+            } else if kind == "pci" {
+                "pan"
+            } else {
+                kind
+            };
+            Some((idx, refined_kind))
         })
         .collect();
     if pii_cols.is_empty() {
         return None;
     }
 
-    let mut parsed_rows: Vec<(usize, Vec<CsvField>)> = Vec::new();
-    for (row_idx, line) in lines.iter().enumerate().skip(1) {
+    let hidden_row = placeholder.unwrap_or("[veripii: line hidden, composite.pii_table_dump]");
+    for line in lines.iter_mut().skip(1) {
         if line.trim_ascii().is_empty() {
             continue;
         }
-        let fields = split_csv_fields(line, delim)?;
+        let Some(fields) = split_csv_fields(line, delim) else {
+            *line = Zeroizing::new(hidden_row.to_string());
+            continue;
+        };
         if fields.len() != num_cols {
-            return None;
+            *line = Zeroizing::new(hidden_row.to_string());
+            continue;
         }
-        parsed_rows.push((row_idx, fields));
-    }
-
-    for (row_idx, fields) in parsed_rows {
-        let orig = &lines[row_idx];
+        let orig = line.as_str();
         let mut out = Zeroizing::new(String::with_capacity(orig.len()));
         let mut at = 0usize;
+        let mut ok = true;
         for &(col_idx, kind) in &pii_cols {
             let (start, end, was_quoted) = fields[col_idx];
-            out.push_str(orig.get(at..start)?);
-            let raw_field = orig.get(start..end)?;
+            let (Some(prefix), Some(raw_field)) = (orig.get(at..start), orig.get(start..end))
+            else {
+                ok = false;
+                break;
+            };
+            out.push_str(prefix);
             let inner = if was_quoted && raw_field.len() >= 2 {
                 &raw_field[1..raw_field.len() - 1]
             } else {
@@ -385,9 +411,7 @@ fn redact_table_dump_lines(
                 let replacement = if let Some(key) = pseudonym_key {
                     veripii_core::pseudonym_for(&format!("table.{kind}"), inner, key)
                 } else {
-                    placeholder
-                        .unwrap_or("[veripii:composite.pii_table_dump]")
-                        .to_string()
+                    hidden_row.to_string()
                 };
                 if was_quoted {
                     out.push('"');
@@ -399,8 +423,12 @@ fn redact_table_dump_lines(
             }
             at = end;
         }
-        out.push_str(orig.get(at..)?);
-        lines[row_idx] = out;
+        if ok && let Some(tail) = orig.get(at..) {
+            out.push_str(tail);
+            *line = out;
+        } else {
+            *line = Zeroizing::new(hidden_row.to_string());
+        }
     }
     Some(true)
 }
@@ -430,8 +458,40 @@ pub(crate) fn replace_spans_with_mode(
     replace_spans_with_mode_ctx(line, spans, placeholder, pseudonym_key, false)
 }
 
+/// Returns `true` when the byte position at the end of `prefix` falls inside a
+/// JSON string literal on the same line (JSON strings cannot span unescaped `\n`).
+fn is_inside_json_string(prefix: &str) -> bool {
+    let mut in_string = false;
+    let mut escaped = false;
+    for b in prefix.bytes() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_string && b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if b == b'"' {
+            in_string = !in_string;
+        }
+    }
+    in_string
+}
+
+/// Returns `true` if `raw` looks like a JSON numeric literal (digits only, with
+/// optional sign, decimal point, or exponent).
+fn is_json_number(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.bytes().any(|b| b.is_ascii_digit())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E'))
+}
+
 /// Internal span replacement that also wraps unquoted JSON numeric literals in quotes
-/// when `is_json` is true so `{"card": ...}` stays valid JSON after redaction.
+/// when `is_json` is true so `{"card": ...}` (including at end of line) stays valid
+/// JSON without touching values inside JSON strings.
 fn replace_spans_with_mode_ctx(
     line: &str,
     mut spans: Vec<(usize, usize, &str)>,
@@ -458,11 +518,13 @@ fn replace_spans_with_mode_ctx(
                 None => format!("[veripii:{rule}]"),
             }
         };
-        let needs_json_quotes = is_json && {
-            let prev = line[..start].trim_end().as_bytes().last().copied();
-            let next = line[end..].trim_start().as_bytes().first().copied();
-            matches!(prev, Some(b':' | b'[' | b',')) && matches!(next, Some(b',' | b'}' | b']'))
-        };
+        let needs_json_quotes =
+            is_json && !is_inside_json_string(&line[..start]) && is_json_number(raw) && {
+                let prev = line[..start].trim_end().as_bytes().last().copied();
+                let next = line[end..].trim_start().as_bytes().first().copied();
+                matches!(prev, None | Some(b':' | b'[' | b','))
+                    && matches!(next, None | Some(b',' | b'}' | b']'))
+            };
         if needs_json_quotes {
             out.push('"');
             out.push_str(&replacement);
@@ -609,6 +671,14 @@ pub(crate) fn run(
     } else {
         path.expect("non-stdin must have path")
     };
+
+    if !is_stdin && scanner.is_excluded(scan_name) {
+        eprintln!(
+            "error: '{}' is excluded by exclude_paths and cannot be redacted safely",
+            scan_name.display()
+        );
+        return 2;
+    }
 
     let scan = match scanner.scan(text.as_bytes(), scan_name) {
         Ok(s) => s,
@@ -1191,5 +1261,132 @@ mod tests {
         assert!(parsed.get("card").is_some());
         assert!(!res.text.contains(&email));
         assert!(!res.text.contains(&pan));
+    }
+
+    #[test]
+    fn csv_with_utf8_bom_redacts_first_column_and_preserves_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = Scanner::new(dir.path(), None).unwrap();
+        let key = [0x33u8; 32];
+        let opts = RedactOptions {
+            placeholder: None,
+            block_only: false,
+            mode: super::RedactMode::Pseudonymize,
+            pseudonym_key: Some(&key),
+        };
+        let email = format!("{}@{}", "bom.user", "acme-corp.io");
+
+        for header in [
+            "\u{FEFF}first_name,dob,address,email",
+            "\u{FEFF}\"first_name\",dob,address,email",
+        ] {
+            let mut csv = format!("{header}\n");
+            for i in 1..=5 {
+                csv.push_str(&format!("Name{i},1990-02-{:02},{i} Oak Ave,{email}\n", i));
+            }
+            let scan = scanner.scan(csv.as_bytes(), Path::new("bom.csv")).unwrap();
+            let res = redact_with_options(&scanner, &csv, Path::new("bom.csv"), &scan, &opts);
+            assert!(
+                res.text.starts_with('\u{FEFF}'),
+                "UTF-8 BOM must be preserved"
+            );
+            let lines: Vec<&str> = res.text.lines().collect();
+            assert_eq!(lines[0], header);
+            for i in 1..=5 {
+                assert!(!res.text.contains(&format!("Name{i},")));
+                assert!(!res.text.contains(&format!("{i} Oak Ave")));
+            }
+            assert!(!res.text.contains(&email));
+        }
+    }
+
+    #[test]
+    fn json_string_values_and_multiline_numbers_stay_valid_in_both_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = Scanner::new(dir.path(), None).unwrap();
+        let key = [0x44u8; 32];
+        let email = format!("{}@{}", "alice.smith", "acme-corp.io");
+        let pan = format!("{}{}", "45320151", "12830366");
+
+        let cases = [
+            format!(r#"{{"msg": "user {email} paid"}}"#),
+            format!(r#"{{"note": "card: {pan}, thanks"}}"#),
+            format!(r#"{{"note": "cards: a, {pan}, b"}}"#),
+            format!("{{\n  \"card_number\": {pan}\n}}"),
+            format!("[\n  {pan},\n  {pan}\n]"),
+        ];
+        for mode in [super::RedactMode::Marker, super::RedactMode::Pseudonymize] {
+            let opts = RedactOptions {
+                placeholder: None,
+                block_only: false,
+                mode,
+                pseudonym_key: (mode == super::RedactMode::Pseudonymize).then_some(&key),
+            };
+            for (idx, input) in cases.iter().enumerate() {
+                let ext = if idx == 4 { "data.ndjson" } else { "data.json" };
+                let name = Path::new(ext);
+                let scan = scanner.scan(input.as_bytes(), name).unwrap();
+                let res = redact_with_options(&scanner, input, name, &scan, &opts);
+                let _: serde_json::Value = serde_json::from_str(&res.text).unwrap_or_else(|e| {
+                    panic!(
+                        "invalid JSON in mode {mode:?} for case {idx}: {e}\n{}",
+                        res.text
+                    )
+                });
+                assert!(!res.text.contains(&email));
+                assert!(!res.text.contains(&pan));
+            }
+        }
+    }
+
+    #[test]
+    fn table_and_log_pseudonyms_match_for_email_phone_card_and_iban() {
+        let key = [0x55u8; 32];
+        let email = format!("{}@{}", "Alice.Smith", "Acme-Corp.io");
+        let phone = format!("+1 (415) {}-{}", "555", "0199");
+        let pan = format!("{}-{}-{}-{}", "4532", "0151", "1283", "0366");
+        let iban = "DE89 3704 0044 0532 0130 00";
+
+        assert_eq!(
+            veripii_core::pseudonym_for("table.email", &email, &key),
+            veripii_core::pseudonym_for("contact.email", &email.to_ascii_lowercase(), &key)
+        );
+        assert_eq!(
+            veripii_core::pseudonym_for("table.phone", &phone, &key),
+            veripii_core::pseudonym_for("contact.phone_e164", "+14155550199", &key)
+        );
+        assert_eq!(
+            veripii_core::pseudonym_for("table.pan", &pan, &key),
+            veripii_core::pseudonym_for("pci.pan", &pan.replace('-', ""), &key)
+        );
+        assert_eq!(
+            veripii_core::pseudonym_for("table.iban", iban, &key),
+            veripii_core::pseudonym_for("pci.iban", &iban.replace(' ', ""), &key)
+        );
+        assert!(veripii_core::pseudonym_for("table.iban", iban, &key).starts_with("IBAN_"));
+        assert!(veripii_core::pseudonym_for("table.pan", &pan, &key).starts_with("CARD_"));
+    }
+
+    #[test]
+    fn table_dump_hides_only_malformed_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = Scanner::new(dir.path(), None).unwrap();
+        let key = [0x66u8; 32];
+        let opts = RedactOptions {
+            placeholder: None,
+            block_only: false,
+            mode: super::RedactMode::Pseudonymize,
+            pseudonym_key: Some(&key),
+        };
+        let csv = "first_name,dob,address\nAlice,1990-01-01,1 Main St\nbad,row\nBob,1991-02-02,2 Oak St\nCharlie,1992-03-03,3 Elm St\n";
+        let scan = scanner.scan(csv.as_bytes(), Path::new("mix.csv")).unwrap();
+        let res = redact_with_options(&scanner, csv, Path::new("mix.csv"), &scan, &opts);
+        let lines: Vec<&str> = res.text.lines().collect();
+        assert_eq!(lines[0], "first_name,dob,address");
+        assert!(lines[1].starts_with("PERSON_"));
+        assert_eq!(lines[2], "[veripii: line hidden, composite.pii_table_dump]");
+        assert!(lines[3].starts_with("PERSON_"));
+        assert!(!res.text.contains("Alice"));
+        assert!(!res.text.contains("Bob"));
     }
 }

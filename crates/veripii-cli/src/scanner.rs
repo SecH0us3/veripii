@@ -275,8 +275,9 @@ impl Scanner {
     }
 
     /// Checks whether `path` is excluded by `exclude_paths` in the loaded config.
+    /// Fails closed (returns `true`) if glob compilation or matching fails.
     pub(crate) fn is_excluded(&self, path: &Path) -> bool {
-        veripii_core::is_path_excluded(path, &self.config.exclude_paths).unwrap_or(false)
+        veripii_core::is_path_excluded(path, &self.config.exclude_paths).unwrap_or(true)
     }
 
     /// Scans units built elsewhere, such as the files of a diff.

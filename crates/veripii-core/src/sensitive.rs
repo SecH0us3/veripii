@@ -175,29 +175,76 @@ pub fn pseudonym_key() -> Zeroizing<[u8; 32]> {
     key
 }
 
+/// Maps a rule ID (or `table.<kind>` column label) to a canonical pseudonym
+/// kind and token prefix/suffix so that the same data in a CSV column, log line,
+/// or JSON field hashes to the exact same token.
+fn canonical_pseudonym_spec(rule_id: &str) -> (&str, &'static str, &'static str) {
+    if rule_id == "contact.email" || rule_id.contains("email") {
+        ("email", "user_", "@example.invalid")
+    } else if rule_id.starts_with("pci.iban") || rule_id == "table.iban" {
+        ("iban", "IBAN_", "")
+    } else if rule_id.starts_with("pci.pan")
+        || matches!(rule_id, "table.pan" | "table.card" | "table.pci")
+    {
+        ("pan", "CARD_", "")
+    } else if rule_id.starts_with("pci.cvv")
+        || rule_id.starts_with("pci.pin")
+        || rule_id.starts_with("pci.track")
+        || rule_id.starts_with("pci.aba")
+        || rule_id.starts_with("pci.bic")
+    {
+        ("pci", "PCI_", "")
+    } else if rule_id.starts_with("contact.phone") || rule_id == "table.phone" {
+        ("phone", "PHONE_", "")
+    } else if rule_id.starts_with("contact.address") || rule_id == "table.address" {
+        ("address", "ADDR_", "")
+    } else if rule_id.starts_with("device.ip") || rule_id == "table.ip" {
+        ("ip", "IP_", "")
+    } else if rule_id.starts_with("device.") {
+        ("device", "DEVICE_", "")
+    } else if rule_id.starts_with("crypto.") {
+        ("crypto", "CRYPTO_", "")
+    } else if rule_id.starts_with("recovery.") {
+        ("recovery", "RECOVERY_", "")
+    } else if rule_id.starts_with("gov.")
+        || rule_id.starts_with("national_id.")
+        || rule_id.starts_with("id.")
+        || rule_id.starts_with("passport")
+        || matches!(
+            rule_id,
+            "table.ssn" | "table.passport" | "table.snils" | "table.inn"
+        )
+    {
+        ("id", "ID_", "")
+    } else if rule_id.starts_with("health.") || rule_id == "table.health" {
+        ("health", "HEALTH_", "")
+    } else if rule_id.starts_with("person.") || rule_id == "table.name" {
+        ("person", "PERSON_", "")
+    } else {
+        (rule_id, "PII_", "")
+    }
+}
+
 /// Normalizes a matched value for canonical pseudonym hashing so that equivalent
 /// formats (e.g. spaced/hyphenated card or phone numbers, mixed-case emails or
 /// IBANs) map to the same token.
-fn normalize_for_pseudonym(rule_id: &str, raw_value: &str) -> Zeroizing<String> {
-    if rule_id == "contact.email" || rule_id.contains("email") {
-        Zeroizing::new(raw_value.trim().to_ascii_lowercase())
-    } else if rule_id.starts_with("pci.iban") {
-        Zeroizing::new(
+fn normalize_for_pseudonym(canonical_kind: &str, raw_value: &str) -> Zeroizing<String> {
+    match canonical_kind {
+        "email" => Zeroizing::new(raw_value.trim().to_ascii_lowercase()),
+        "iban" => Zeroizing::new(
             raw_value
                 .chars()
                 .filter(|c| !c.is_whitespace() && *c != '-')
                 .map(|c| c.to_ascii_uppercase())
                 .collect(),
-        )
-    } else if rule_id.starts_with("pci.pan") || rule_id.starts_with("contact.phone") {
-        Zeroizing::new(
+        ),
+        "pan" | "phone" => Zeroizing::new(
             raw_value
                 .chars()
                 .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '(' | ')' | '.'))
                 .collect(),
-        )
-    } else {
-        Zeroizing::new(raw_value.to_string())
+        ),
+        _ => Zeroizing::new(raw_value.to_string()),
     }
 }
 
@@ -207,53 +254,16 @@ fn normalize_for_pseudonym(rule_id: &str, raw_value: &str) -> Zeroizing<String> 
 /// stay valid in JSON/CSV string fields, SQL, YAML, and logs, and are chosen so a
 /// second scan does not re-detect them.
 pub fn pseudonym_for(rule_id: &str, raw_value: &str, key: &[u8; 32]) -> String {
-    let normalized = normalize_for_pseudonym(rule_id, raw_value);
+    let (canonical_kind, prefix, suffix) = canonical_pseudonym_spec(rule_id);
+    let normalized = normalize_for_pseudonym(canonical_kind, raw_value);
     let mut hasher = blake3::Hasher::new_keyed(key);
     hasher.update(b"veripii-pseudonym-v1\0");
-    hasher.update(rule_id.as_bytes());
+    hasher.update(canonical_kind.as_bytes());
     hasher.update(b"\0");
     hasher.update(normalized.as_bytes());
     let hex = hasher.finalize().to_hex();
     let tag = &hex[..12];
-
-    if rule_id == "contact.email" || rule_id.contains("email") {
-        format!("user_{tag}@example.invalid")
-    } else if rule_id.starts_with("pci.pan") {
-        format!("CARD_{tag}")
-    } else if rule_id.starts_with("pci.iban") {
-        format!("IBAN_{tag}")
-    } else if rule_id.starts_with("pci.cvv")
-        || rule_id.starts_with("pci.pin")
-        || rule_id.starts_with("pci.track")
-        || rule_id.starts_with("pci.aba")
-        || rule_id.starts_with("pci.bic")
-    {
-        format!("PCI_{tag}")
-    } else if rule_id.starts_with("contact.phone") {
-        format!("PHONE_{tag}")
-    } else if rule_id.starts_with("contact.address") {
-        format!("ADDR_{tag}")
-    } else if rule_id.starts_with("device.ip") {
-        format!("IP_{tag}")
-    } else if rule_id.starts_with("device.") {
-        format!("DEVICE_{tag}")
-    } else if rule_id.starts_with("crypto.") {
-        format!("CRYPTO_{tag}")
-    } else if rule_id.starts_with("recovery.") {
-        format!("RECOVERY_{tag}")
-    } else if rule_id.starts_with("gov.")
-        || rule_id.starts_with("national_id.")
-        || rule_id.starts_with("id.")
-        || rule_id.starts_with("passport")
-    {
-        format!("ID_{tag}")
-    } else if rule_id.starts_with("health.") {
-        format!("HEALTH_{tag}")
-    } else if rule_id.starts_with("person.") {
-        format!("PERSON_{tag}")
-    } else {
-        format!("PII_{tag}")
-    }
+    format!("{prefix}{tag}{suffix}")
 }
 
 #[cfg(test)]

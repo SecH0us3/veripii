@@ -293,6 +293,14 @@ impl Server {
             return Err("the text is too large to check (over 10 MB)".to_string());
         }
         let name = Path::new(label);
+        let mode_str = mode_name(mode);
+        if self.scanner.is_excluded(name) {
+            let mut out = unchecked(name, "excluded");
+            out["redacted_text"] = json!("");
+            out["redacted_count"] = json!(0);
+            out["mode"] = json!(mode_str);
+            return Ok(out);
+        }
         let scan = self.scanner.scan(text.as_bytes(), name)?;
         let opts = RedactOptions {
             placeholder: None,
@@ -301,14 +309,13 @@ impl Server {
             pseudonym_key: Some(&self.pseudonym_key),
         };
         let result = redact_with_options(&self.scanner, text, name, &scan, &opts);
-        let mode_str = mode_name(mode);
-        let mut out = report(&scan);
+        let scan_summary = summary(&scan);
+        let mut out = report_with_summary(&scan, scan_summary.clone());
         out["redacted_text"] = json!(result.text);
         out["redacted_count"] = json!(result.redacted_count);
         out["mode"] = json!(mode_str);
         out["summary"] = json!(format!(
-            "{} Redacted {} finding(s) (mode: {mode_str}).",
-            summary(&scan),
+            "{scan_summary} Redacted {} finding(s) (mode: {mode_str}).",
             result.redacted_count
         ));
         Ok(out)
@@ -520,17 +527,22 @@ impl Server {
             };
         }
 
-        let page_start_line = start + 1;
-        let page_end_line = start + returned_lines;
+        let skipped_newlines = full_slice[..byte_start]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        let page_start_line = start + 1 + skipped_newlines;
+        let page_end_line = page_start_line + returned_lines.saturating_sub(1);
         let total_findings = scan.hits.len();
         let page_hits: Vec<&Hit> = scan
             .hits
             .iter()
             .filter(|h| match h.line {
-                Some(line) => {
+                Some(line) if returned_lines > 0 => {
                     let l = line as usize;
                     l >= page_start_line && l <= page_end_line
                 }
+                Some(_) => false,
                 None => true,
             })
             .collect();
@@ -542,7 +554,8 @@ impl Server {
             .map(finding)
             .collect();
 
-        let mut out = report(&scan);
+        let scan_summary = summary(&scan);
+        let mut out = report_with_summary(&scan, scan_summary.clone());
         out["findings"] = Value::Array(findings);
         out["total_findings"] = json!(total_findings);
         out["findings_truncated"] = json!(findings_truncated);
@@ -555,8 +568,7 @@ impl Server {
         out["next_byte_offset"] = json!(next_byte_offset);
         out["truncated"] = json!(truncated);
         out["summary"] = json!(format!(
-            "{} Redacted {} finding(s) (mode: {mode_str}, lines: {returned_lines}/{total_lines}{}).",
-            summary(&scan),
+            "{scan_summary} Redacted {} finding(s) (mode: {mode_str}, lines: {returned_lines}/{total_lines}{}).",
             result.redacted_count,
             if truncated { ", truncated" } else { "" }
         ));
@@ -917,6 +929,10 @@ fn rank(verdict: &str) -> u8 {
 
 /// The result of a scan, without any value.
 fn report(scan: &Scan) -> Value {
+    report_with_summary(scan, summary(scan))
+}
+
+fn report_with_summary(scan: &Scan, scan_summary: String) -> Value {
     let findings: Vec<Value> = scan.hits.iter().map(finding).collect();
     let skipped: Vec<Value> = scan
         .skipped
@@ -936,7 +952,7 @@ fn report(scan: &Scan) -> Value {
         "verdict": verdict,
         "findings": findings,
         "skipped": skipped,
-        "summary": summary(scan),
+        "summary": scan_summary,
     })
 }
 
@@ -964,7 +980,9 @@ fn summary(scan: &Scan) -> String {
     if scan.hits.is_empty() {
         parts.push("No personal or card data found.".to_string());
     } else {
+        let mut seen = std::collections::HashSet::new();
         let mut items: Vec<String> = Vec::new();
+        let mut more = 0usize;
         for hit in &scan.hits {
             let item = match (&hit.place, hit.line) {
                 (Some(place), Some(line)) => format!("{} ({place}, line {line})", hit.rule_id),
@@ -972,12 +990,14 @@ fn summary(scan: &Scan) -> String {
                 (None, Some(line)) => format!("{} (line {line})", hit.rule_id),
                 (None, None) => hit.rule_id.clone(),
             };
-            if !items.contains(&item) {
-                items.push(item);
+            if seen.insert(item.clone()) {
+                if items.len() < 10 {
+                    items.push(item);
+                } else {
+                    more += 1;
+                }
             }
         }
-        let more = items.len().saturating_sub(10);
-        items.truncate(10);
         let mut text = format!("Found: {}", items.join(", "));
         if more > 0 {
             text.push_str(&format!(" and {more} more"));
@@ -1298,5 +1318,45 @@ mod tests {
             super::MAX_RETURNED_FINDINGS
         );
         assert_eq!(res["findings_truncated"], true);
+
+        // redact_text on an excluded path fails closed (unchecked, empty text).
+        let rt_excluded = server
+            .redact_text(
+                "secret text",
+                "data/secret.txt",
+                super::RedactMode::Pseudonymize,
+            )
+            .unwrap();
+        assert_eq!(rt_excluded["verdict"], "unchecked");
+        assert_eq!(rt_excluded["redacted_text"], "");
+        assert_eq!(rt_excluded["skipped"][0]["reason"], "excluded");
+
+        // offset_bytes spanning a newline advances page_start_line for findings.
+        let nl_file = root.join("offsets.txt");
+        let e1 = format!("{}@{}", "first.person", "acme-corp.io");
+        let e2 = format!("{}@{}", "second.person", "acme-corp.io");
+        std::fs::write(&nl_file, format!("line1 {e1}\nline2 {e2}\n")).unwrap();
+        let first_page = server
+            .read_redacted_file("offsets.txt", super::RedactMode::Pseudonymize, 1, 0, 10, 40)
+            .unwrap();
+        let next = first_page["next_byte_offset"].as_u64().unwrap() as usize;
+        let second_page = server
+            .read_redacted_file(
+                "offsets.txt",
+                super::RedactMode::Pseudonymize,
+                1,
+                next,
+                10,
+                200,
+            )
+            .unwrap();
+        let lines_in_findings: Vec<u64> = second_page["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["line"].as_u64())
+            .collect();
+        assert!(lines_in_findings.contains(&2), "{lines_in_findings:?}");
+        assert!(!lines_in_findings.contains(&1), "{lines_in_findings:?}");
     }
 }

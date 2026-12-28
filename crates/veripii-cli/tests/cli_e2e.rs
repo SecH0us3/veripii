@@ -8366,6 +8366,20 @@ mod redact_cli {
             b"hello",
         );
         assert_eq!(conflict.status.code(), Some(2));
+
+        // Excluded path must fail closed with exit code 2 instead of echoing raw content.
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        let cfg = dir.path().join("veripii.toml");
+        std::fs::write(&cfg, "[scan]\nexclude_paths = [\"data/**\"]\n").unwrap();
+        let excluded_file = dir.path().join("data/a.txt");
+        std::fs::write(&excluded_file, format!("card={PAN}\n")).unwrap();
+        let excluded = veripii_cmd()
+            .current_dir(dir.path())
+            .args(["--config", cfg.to_str().unwrap(), "redact", "data/a.txt"])
+            .output()
+            .unwrap();
+        assert_eq!(excluded.status.code(), Some(2));
+        assert!(excluded.stdout.is_empty());
     }
 
     #[test]

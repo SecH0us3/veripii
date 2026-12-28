@@ -2875,8 +2875,10 @@ fn is_csv_or_tsv_header(path: &Path, first_line: &[u8]) -> bool {
 /// Classifies a CSV/TSV column header name if it represents a known PII/sensitive column.
 pub fn pii_header_column_kind(raw_col: &str) -> Option<&'static str> {
     let col = raw_col
+        .trim_start_matches('\u{FEFF}')
         .trim()
         .trim_matches(|c| matches!(c, '"' | '\''))
+        .trim_start_matches('\u{FEFF}')
         .to_lowercase();
     match col.as_str() {
         "email" | "e_mail" | "mail" => Some("email"),
