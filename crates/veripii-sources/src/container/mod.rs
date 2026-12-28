@@ -8,7 +8,7 @@ mod bson;
 mod ds_store;
 mod dump_sink;
 mod har;
-mod image_meta;
+pub(crate) mod image_meta;
 mod mail;
 mod notebook;
 pub(crate) mod ocr;
@@ -306,6 +306,20 @@ struct Walker {
 }
 
 impl Walker {
+    pub(super) fn for_metadata() -> Self {
+        Self {
+            units: Vec::new(),
+            commit_oid: None,
+            top: PathBuf::new(),
+            entries_left: MAX_ENTRIES,
+            bytes_left: MAX_UNPACKED_BYTES,
+            exhausted: false,
+            attachment_entries_left: MAX_ENTRIES,
+            attachment_exhausted: false,
+            in_attachment: false,
+            ocr_deadline: None,
+        }
+    }
     fn next_ocr_timeout(&self) -> std::time::Duration {
         let per_item = ocr::ocr_timeout();
         match self.ocr_deadline {

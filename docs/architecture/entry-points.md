@@ -6,7 +6,7 @@ Every way of running `veripii` ends in the same scan engine; they differ in the 
 
 ```mermaid
 flowchart LR
-    CLI["Developer: veripii scan fs,<br/>scan stdin, triage, redact or a pipe"]
+    CLI["Developer: veripii scan fs,<br/>scan stdin, triage, redact,<br/>redact-image or a pipe"]
     IMAGE["Developer or CI: saved image<br/>scan image --input"]
     PULL["Developer or CI: image in a registry<br/>veripii-net scan image REFERENCE"]
     PRECOMMIT["Developer: pre-commit framework<br/>scan git --mode staged"]
@@ -54,7 +54,8 @@ flowchart LR
 | :--- | :--- | :--- |
 | `veripii scan fs <path>` | `FsSource`: walks a directory, respects `.gitignore` | Local checks (opens the interactive post-scan explorer on a live TTY when findings remain, unless `--no-interactive`), any CI |
 | `veripii scan stdin`, `veripii scan -`, a pipe | `StdinSource` | Shell pipelines |
-| `veripii redact [PATH]` | `StdinSource` (file or stdin) | Redacting PII/PCI in text files or shell pipelines (`--output`, `--in-place`) |
+| `veripii redact [PATH]` | `StdinSource` (file or stdin) | Redacting PII/PCI in text files or shell pipelines (`--output`, `--in-place`), or delegating PNG/JPEG/WebP files to destructive image redaction |
+| `veripii redact-image <FILE>` | `StdinSource` + `ocr_image_boxes` | Irreversible pixel overwrite with clipped label and full metadata stripping for PNG/JPEG/WebP (`--out`, `--in-place`, `--label`, `--fill`, fail-closed rescan) |
 | `veripii triage [PATH]` | `FsSource` | Interactive review of findings (`[b]aseline`, `[i]gnore`, `veripii:allow`, or `[r]edact`) |
 | `veripii scan image --input <file or folder>` | `ImageSource`: a container image saved by `docker save`, `podman save` or `skopeo copy`, every layer and the image settings; see [Containers](containers.md#container-images) | Local checks, GitHub Action (`image` input), `templates/gitlab/veripii-image.gitlab-ci.yml` |
 | `veripii-net scan image <reference>` | `NetImageSource` (`veripii-net` build only): downloads one platform of the image into a temporary OCI layout, then `ImageSource`; `--base-image` may be a reference too; see [Containers](containers.md#images-from-a-registry) | CI after the image is pushed, without Docker |

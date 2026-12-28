@@ -330,6 +330,33 @@ pub(crate) enum Commands {
         #[arg(long)]
         block_only: bool,
     },
+    /// Destructively redact PII/PCI in an image (PNG, JPEG, WebP) and strip all metadata
+    #[command(group(clap::ArgGroup::new("dest").required(true).args(["out", "in_place"])))]
+    RedactImage {
+        /// Image file to redact (PNG, JPEG, or WebP)
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+
+        /// Write the redacted image to PATH
+        #[arg(short, long, value_name = "PATH", conflicts_with = "in_place")]
+        out: Option<PathBuf>,
+
+        /// Overwrite the input image atomically in place (refuses symlinks)
+        #[arg(short, long, conflicts_with = "out")]
+        in_place: bool,
+
+        /// Label drawn inside each solid redaction box (clipped to box bounds)
+        #[arg(long, value_name = "TEXT", default_value = redact_image::DEFAULT_LABEL)]
+        label: String,
+
+        /// Solid fill color for redaction boxes as #RRGGBB
+        #[arg(long, value_name = "HEX", default_value = redact_image::DEFAULT_FILL_HEX)]
+        fill: String,
+
+        /// Only redact BLOCK and HARD_BLOCK findings, leaving WARN findings untouched
+        #[arg(long)]
+        block_only: bool,
+    },
     /// Interactively review findings: add to baseline, path_ignores, inline veripii:allow, or redact
     Triage {
         /// Path to file or directory to scan and triage

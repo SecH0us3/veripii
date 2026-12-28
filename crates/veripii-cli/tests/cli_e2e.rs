@@ -11733,3 +11733,269 @@ fn interactive_scripted_open_requires_tty_without_spawning() {
         "{stderr}"
     );
 }
+
+#[cfg(unix)]
+mod redact_image_e2e {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn crc32_ieee(typ: &[u8; 4], data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in typ.iter().chain(data.iter()) {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn push_png_chunk(out: &mut Vec<u8>, typ: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(typ);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&crc32_ieee(typ, data).to_be_bytes());
+    }
+
+    fn build_solid_png_with_text(
+        w: u32,
+        h: u32,
+        rgba: [u8; 4],
+        meta_key: &str,
+        meta_val: &str,
+    ) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+
+        let mut row = Vec::with_capacity((w * 4 + 1) as usize);
+        row.push(0); // filter None
+        for _ in 0..w {
+            row.extend_from_slice(&rgba);
+        }
+        let mut raw = Vec::with_capacity(row.len() * h as usize);
+        for _ in 0..h {
+            raw.extend_from_slice(&row);
+        }
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&raw).unwrap();
+        let idat = enc.finish().unwrap();
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        push_png_chunk(&mut png, b"IHDR", &ihdr);
+        let mut text = Vec::new();
+        text.extend_from_slice(meta_key.as_bytes());
+        text.push(0);
+        text.extend_from_slice(meta_val.as_bytes());
+        push_png_chunk(&mut png, b"tEXt", &text);
+        push_png_chunk(&mut png, b"IDAT", &idat);
+        push_png_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    fn write_fake_tesseract(dir: &std::path::Path, script_body: &str) -> std::path::PathBuf {
+        let path = dir.join("fake-tesseract.sh");
+        let content = format!("#!/bin/sh\n{script_body}\n");
+        std::fs::write(&path, content).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    #[test]
+    fn redact_image_out_strips_metadata_overwrites_pixels_and_hides_pii() {
+        let dir = tempdir().unwrap();
+        let pan = concat!("45320151", "12830366");
+        let input = dir.path().join("card.png");
+        let output = dir.path().join("card.redacted.png");
+        let state = dir.path().join("calls.txt");
+
+        let png = build_solid_png_with_text(140, 60, [255, 0, 128, 255], "Comment", pan);
+        std::fs::write(&input, &png).unwrap();
+
+        let script = format!(
+            r#"if [ "$1" = "--version" ]; then echo "tesseract 5.3.0"; exit 0; fi
+if [ "$1" = "--list-langs" ]; then printf "List of available languages:\neng\n"; exit 0; fi
+cat >/dev/null
+printf "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+if [ ! -f "{state}" ]; then
+  echo 1 > "{state}"
+  printf "5\t1\t1\t1\t1\t1\t20\t20\t90\t20\t98\t{pan}\n"
+fi"#,
+            state = state.display(),
+            pan = pan
+        );
+        let fake_bin = write_fake_tesseract(dir.path(), &script);
+
+        let out = veripii_cmd()
+            .env("VERIPII_TESSERACT_BIN", &fake_bin)
+            .args([
+                "redact-image",
+                input.to_str().unwrap(),
+                "--out",
+                output.to_str().unwrap(),
+                "--label",
+                "TOP SECRET",
+                "--fill",
+                "#112233",
+            ])
+            .output()
+            .unwrap();
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stdout={stdout}\nstderr={stderr}"
+        );
+        assert!(!stdout.contains(pan), "raw PAN leaked to stdout");
+        assert!(!stderr.contains(pan), "raw PAN leaked to stderr");
+        assert!(stderr.contains("Redacted 1 region(s)"), "stderr={stderr}");
+        assert!(stderr.contains("stripped metadata"), "stderr={stderr}");
+
+        let out_bytes = std::fs::read(&output).unwrap();
+        assert!(!out_bytes.windows(pan.len()).any(|w| w == pan.as_bytes()));
+    }
+
+    #[test]
+    fn redact_image_second_pass_and_fail_closed_when_ocr_persists() {
+        let dir = tempdir().unwrap();
+        let pan = concat!("45320151", "12830366");
+        let input = dir.path().join("retry.png");
+        let counter = dir.path().join("count.txt");
+        std::fs::write(&counter, "0").unwrap();
+
+        let png = build_solid_png_with_text(140, 60, [240, 240, 240, 255], "Author", "clean");
+        std::fs::write(&input, &png).unwrap();
+
+        // Returns PAN on calls 1 and 2 (forcing pass 2 with +50% padding), clean on call 3.
+        let script_retry = format!(
+            r#"if [ "$1" = "--version" ]; then echo "tesseract 5.3.0"; exit 0; fi
+if [ "$1" = "--list-langs" ]; then printf "eng\n"; exit 0; fi
+cat >/dev/null
+n=$(cat "{counter}")
+n=$((n + 1))
+echo "$n" > "{counter}"
+printf "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+if [ "$n" -le 2 ]; then
+  printf "5\t1\t1\t1\t1\t1\t20\t20\t90\t20\t98\t{pan}\n"
+fi"#,
+            counter = counter.display(),
+            pan = pan
+        );
+        let fake_retry = write_fake_tesseract(dir.path(), &script_retry);
+
+        let out_ok = veripii_cmd()
+            .env("VERIPII_TESSERACT_BIN", &fake_retry)
+            .args(["redact-image", input.to_str().unwrap(), "--in-place"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out_ok.status.code(),
+            Some(0),
+            "stderr={}",
+            String::from_utf8_lossy(&out_ok.stderr)
+        );
+        let stderr_ok = String::from_utf8_lossy(&out_ok.stderr);
+        assert!(stderr_ok.contains("Redacted 2 region(s)"), "{stderr_ok}");
+
+        // Fail-closed: OCR always finds PAN -> must exit 2 and leave original untouched.
+        let orig_bytes = std::fs::read(&input).unwrap();
+        let dir2 = tempdir().unwrap();
+        let script_always = format!(
+            r#"if [ "$1" = "--version" ]; then echo "tesseract 5.3.0"; exit 0; fi
+if [ "$1" = "--list-langs" ]; then printf "eng\n"; exit 0; fi
+cat >/dev/null
+printf "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+printf "5\t1\t1\t1\t1\t1\t20\t20\t90\t20\t98\t{pan}\n""#,
+            pan = pan
+        );
+        let fake_always = write_fake_tesseract(dir2.path(), &script_always);
+        let out_fail = veripii_cmd()
+            .env("VERIPII_TESSERACT_BIN", &fake_always)
+            .args(["redact-image", input.to_str().unwrap(), "--in-place"])
+            .output()
+            .unwrap();
+        assert_eq!(out_fail.status.code(), Some(2));
+        let stderr_fail = String::from_utf8_lossy(&out_fail.stderr);
+        assert!(stderr_fail.contains("fail-closed"), "{stderr_fail}");
+        assert!(!stderr_fail.contains(pan), "raw PAN leaked on failure");
+        assert_eq!(std::fs::read(&input).unwrap(), orig_bytes);
+    }
+
+    #[test]
+    fn redact_dispatches_image_files_and_hints_for_stdin_images() {
+        let dir = tempdir().unwrap();
+        let input = dir.path().join("clean.png");
+        let output = dir.path().join("clean.out.png");
+        let png = build_solid_png_with_text(80, 40, [200, 200, 200, 255], "Note", "hello");
+        std::fs::write(&input, &png).unwrap();
+
+        let fake_empty = write_fake_tesseract(
+            dir.path(),
+            r#"if [ "$1" = "--version" ]; then echo "tesseract 5.3.0"; exit 0; fi
+if [ "$1" = "--list-langs" ]; then printf "eng\n"; exit 0; fi
+cat >/dev/null
+printf "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n""#,
+        );
+
+        let out = veripii_cmd()
+            .env("VERIPII_TESSERACT_BIN", &fake_empty)
+            .args([
+                "redact",
+                input.to_str().unwrap(),
+                "-o",
+                output.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(output.exists());
+
+        // Stdin image returns clear hint.
+        let mut child = veripii_cmd()
+            .args(["redact", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(&png).unwrap();
+        let stdin_out = child.wait_with_output().unwrap();
+        assert_eq!(stdin_out.status.code(), Some(2));
+        let stdin_err = String::from_utf8_lossy(&stdin_out.stderr);
+        assert!(stdin_err.contains("redact-image"), "{stdin_err}");
+
+        // Invalid fill and missing dest rejected.
+        let bad_fill = veripii_cmd()
+            .args([
+                "redact-image",
+                input.to_str().unwrap(),
+                "--out",
+                output.to_str().unwrap(),
+                "--fill",
+                "not-hex",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(bad_fill.status.code(), Some(2));
+
+        let no_dest = veripii_cmd()
+            .args(["redact-image", input.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(no_dest.status.code(), Some(2));
+    }
+}

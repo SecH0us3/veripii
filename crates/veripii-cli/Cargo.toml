@@ -28,6 +28,7 @@ clap.workspace = true
 clap_complete.workspace = true
 console.workspace = true
 globset.workspace = true
+image.workspace = true
 veripii-ai.workspace = true
 veripii-core.workspace = true
 veripii-reporters.workspace = true

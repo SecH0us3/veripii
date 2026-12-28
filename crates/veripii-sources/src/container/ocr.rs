@@ -135,6 +135,26 @@ pub(crate) enum OcrOutcome {
     Failed(Reason),
 }
 
+/// A single recognized word and its pixel bounding box from offline OCR.
+#[derive(Debug, Clone)]
+pub struct OcrWordBox {
+    pub text: Zeroizing<String>,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Stable line grouping ID so words on the same visual line can be scanned together.
+    pub line_id: u32,
+}
+
+/// Outcome of [`ocr_image_boxes`].
+pub enum OcrBoxesOutcome {
+    Boxes(Vec<OcrWordBox>),
+    Empty,
+    Unavailable,
+    Failed(&'static str),
+}
+
 enum Backend {
     Tesseract {
         bin: OsString,
@@ -247,6 +267,7 @@ const VISION_SWIFT_SRC: &str = r#"import Foundation
 import Vision
 import ImageIO
 
+let tsvMode = CommandLine.arguments.contains("--tsv") || CommandLine.arguments.contains("--boxes")
 let data = FileHandle.standardInput.readDataToEndOfFile()
 guard !data.isEmpty else { exit(0) }
 guard let src = CGImageSourceCreateWithData(data as CFData, nil),
@@ -264,11 +285,57 @@ if #available(macOS 13.0, *) {
 let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
 try handler.perform([request])
 if let results = request.results {
-    for obs in results {
-        if let top = obs.topCandidates(1).first {
-            let s = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !s.isEmpty {
-                print(s)
+    if tsvMode {
+        let imgW = Double(cgImage.width)
+        let imgH = Double(cgImage.height)
+        print("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext")
+        var lineNum = 0
+        for obs in results {
+            guard let top = obs.topCandidates(1).first else { continue }
+            let full = top.string
+            let trimmed = full.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            lineNum += 1
+            var wordNum = 0
+            var idx = full.startIndex
+            while idx < full.endIndex {
+                while idx < full.endIndex && full[idx].isWhitespace {
+                    idx = full.index(after: idx)
+                }
+                if idx >= full.endIndex { break }
+                let wordStart = idx
+                while idx < full.endIndex && !full[idx].isWhitespace {
+                    idx = full.index(after: idx)
+                }
+                let wordEnd = idx
+                let rawWord = String(full[wordStart..<wordEnd])
+                    .replacingOccurrences(of: "\t", with: " ")
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .replacingOccurrences(of: "\r", with: " ")
+                if rawWord.isEmpty { continue }
+                wordNum += 1
+                let range = wordStart..<wordEnd
+                let box: CGRect
+                if let rectObs = try? top.boundingBox(for: range) {
+                    box = rectObs.boundingBox
+                } else {
+                    box = obs.boundingBox
+                }
+                let x = max(0, Int(floor(box.minX * imgW)))
+                let y = max(0, Int(floor((1.0 - box.maxY) * imgH)))
+                let w = max(1, Int(ceil(box.width * imgW)))
+                let h = max(1, Int(ceil(box.height * imgH)))
+                let conf = Int(round(top.confidence * 100.0))
+                print("5\t1\t1\t1\t\(lineNum)\t\(wordNum)\t\(x)\t\(y)\t\(w)\t\(h)\t\(conf)\t\(rawWord)")
+            }
+        }
+    } else {
+        for obs in results {
+            if let top = obs.topCandidates(1).first {
+                let s = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty {
+                    print(s)
+                }
             }
         }
     }
@@ -408,11 +475,37 @@ fn run_tesseract(
     run_ocr_child(cmd, bytes, max_out, timeout)
 }
 
+fn run_tesseract_tsv(
+    bin: &OsStr,
+    langs: Option<&str>,
+    bytes: &[u8],
+    max_out: u64,
+    timeout: Duration,
+) -> OcrOutcome {
+    let mut cmd = Command::new(bin);
+    cmd.args(["stdin", "stdout", "--psm", "6"]);
+    if let Some(l) = langs {
+        cmd.args(["-l", l]);
+    }
+    cmd.arg("tsv");
+    run_ocr_child(cmd, bytes, max_out, timeout)
+}
+
 #[cfg(target_os = "macos")]
 fn fallback_apple_vision_within_deadline(
     bytes: &[u8],
     max_out: u64,
     deadline: std::time::Instant,
+) -> OcrOutcome {
+    fallback_apple_vision_within_deadline_mode(bytes, max_out, deadline, false)
+}
+
+#[cfg(target_os = "macos")]
+fn fallback_apple_vision_within_deadline_mode(
+    bytes: &[u8],
+    max_out: u64,
+    deadline: std::time::Instant,
+    tsv_mode: bool,
 ) -> OcrOutcome {
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
     if remaining.is_zero() {
@@ -424,7 +517,11 @@ fn fallback_apple_vision_within_deadline(
     else {
         return OcrOutcome::Failed("ocr_failed");
     };
-    match run_ocr_child(Command::new(bin), bytes, max_out, remaining) {
+    let mut cmd = Command::new(bin);
+    if tsv_mode {
+        cmd.arg("--tsv");
+    }
+    match run_ocr_child(cmd, bytes, max_out, remaining) {
         OcrOutcome::Unavailable => OcrOutcome::Failed("ocr_failed"),
         other => other,
     }
@@ -545,6 +642,184 @@ pub(crate) fn recognize_image_with_timeout(
     }
 }
 
+/// Runs offline OCR over an encoded image and returns word-level pixel bounding boxes.
+pub fn ocr_image_boxes(image_bytes: &[u8]) -> OcrBoxesOutcome {
+    let timeout = ocr_timeout();
+    let outcome = recognize_image_tsv_with_timeout(image_bytes, MAX_OCR_OUTPUT_BYTES, timeout);
+    match outcome {
+        OcrOutcome::Text(buf) => {
+            let text = Zeroizing::new(String::from_utf8_lossy(&buf).into_owned());
+            let boxes = parse_tesseract_tsv(&text);
+            if boxes.is_empty() {
+                OcrBoxesOutcome::Empty
+            } else {
+                OcrBoxesOutcome::Boxes(boxes)
+            }
+        }
+        OcrOutcome::Empty => OcrBoxesOutcome::Empty,
+        OcrOutcome::Unavailable => OcrBoxesOutcome::Unavailable,
+        OcrOutcome::Failed(reason) => OcrBoxesOutcome::Failed(reason),
+    }
+}
+
+fn recognize_image_tsv_with_timeout(
+    bytes: &[u8],
+    budget_left: u64,
+    timeout: Duration,
+) -> OcrOutcome {
+    if !ocr_enabled() {
+        return OcrOutcome::Unavailable;
+    }
+    if bytes.len() < MIN_OCR_IMAGE_BYTES {
+        return OcrOutcome::Empty;
+    }
+    if bytes.len() > MAX_OCR_IMAGE_BYTES {
+        return OcrOutcome::Failed("limit_size");
+    }
+    if timeout.is_zero() {
+        return OcrOutcome::Failed("limit_time");
+    }
+
+    #[cfg(target_os = "macos")]
+    let deadline = std::time::Instant::now() + timeout;
+
+    if let Some(bin) = std::env::var_os("VERIPII_TESSERACT_BIN") {
+        if bin.is_empty() {
+            return OcrOutcome::Unavailable;
+        }
+        let Some(langs) = probe_tesseract_cached(&bin) else {
+            return OcrOutcome::Unavailable;
+        };
+        let outcome = run_tesseract_tsv(&bin, langs.as_deref(), bytes, budget_left, timeout);
+        #[cfg(target_os = "macos")]
+        if matches!(outcome, OcrOutcome::Failed("ocr_failed")) {
+            return fallback_apple_vision_within_deadline_mode(bytes, budget_left, deadline, true);
+        }
+        return outcome;
+    }
+
+    match SYSTEM_BACKEND.get_or_init(detect_system_backend) {
+        Backend::Tesseract { bin, langs } => {
+            let outcome = run_tesseract_tsv(bin, langs.as_deref(), bytes, budget_left, timeout);
+            #[cfg(target_os = "macos")]
+            if matches!(outcome, OcrOutcome::Failed("ocr_failed")) {
+                return fallback_apple_vision_within_deadline_mode(
+                    bytes,
+                    budget_left,
+                    deadline,
+                    true,
+                );
+            }
+            outcome
+        }
+        #[cfg(target_os = "macos")]
+        Backend::AppleVision { bin } => {
+            let mut cmd = Command::new(bin);
+            cmd.arg("--tsv");
+            run_ocr_child(cmd, bytes, budget_left, timeout)
+        }
+        Backend::Unavailable => OcrOutcome::Unavailable,
+    }
+}
+
+/// Parses Tesseract TSV output (`level`, `page_num`, `block_num`, `par_num`, `line_num`,
+/// `word_num`, `left`, `top`, `width`, `height`, `conf`, `text`) into word boxes.
+/// Only rows with `level == 5`, non-empty `text`, and positive `width`/`height` are kept.
+/// Assigns monotonic `line_id` values grouped by `(page_num, block_num, par_num, line_num)`.
+pub(crate) fn parse_tesseract_tsv(tsv: &str) -> Vec<OcrWordBox> {
+    let mut boxes = Vec::new();
+    let mut line_ids: HashMap<(u32, u32, u32, u32), u32> = HashMap::new();
+    let mut next_line_id: u32 = 0;
+
+    for raw_line in tsv.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        // Split into at most 12 tab-separated fields so tabs inside `text` (if any) stay intact.
+        let mut fields = line.splitn(12, '\t');
+        let Some(level_str) = fields.next() else {
+            continue;
+        };
+        let Ok(level) = level_str.trim().parse::<u32>() else {
+            // Header row or malformed line.
+            continue;
+        };
+        if level != 5 {
+            continue;
+        }
+        let (
+            Some(page_s),
+            Some(block_s),
+            Some(par_s),
+            Some(line_s),
+            Some(_word_s),
+            Some(left_s),
+            Some(top_s),
+            Some(width_s),
+            Some(height_s),
+            Some(_conf_s),
+            Some(text_raw),
+        ) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        )
+        else {
+            continue;
+        };
+
+        let text_trimmed = text_raw.trim();
+        if text_trimmed.is_empty() {
+            continue;
+        }
+        let (Ok(page), Ok(block), Ok(par), Ok(line_num)) = (
+            page_s.trim().parse::<u32>(),
+            block_s.trim().parse::<u32>(),
+            par_s.trim().parse::<u32>(),
+            line_s.trim().parse::<u32>(),
+        ) else {
+            continue;
+        };
+        let (Ok(x), Ok(y), Ok(width), Ok(height)) = (
+            left_s.trim().parse::<u32>(),
+            top_s.trim().parse::<u32>(),
+            width_s.trim().parse::<u32>(),
+            height_s.trim().parse::<u32>(),
+        ) else {
+            continue;
+        };
+        if width == 0 || height == 0 {
+            continue;
+        }
+
+        let key = (page, block, par, line_num);
+        let line_id = *line_ids.entry(key).or_insert_with(|| {
+            let id = next_line_id;
+            next_line_id = next_line_id.saturating_add(1);
+            id
+        });
+        boxes.push(OcrWordBox {
+            text: Zeroizing::new(text_trimmed.to_string()),
+            x,
+            y,
+            width,
+            height,
+            line_id,
+        });
+    }
+
+    boxes
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -607,5 +882,42 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(run_probe_cmd(hung, Duration::from_millis(100)).is_none());
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn parse_tesseract_tsv_extracts_word_boxes_and_groups_lines() {
+        let tsv = "\
+level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+1\t1\t0\t0\t0\t0\t0\t0\t800\t600\t-1\t\n\
+4\t1\t1\t1\t1\t0\t10\t20\t300\t24\t-1\t\n\
+5\t1\t1\t1\t1\t1\t10\t20\t50\t20\t96.5\tEmail:\n\
+5\t1\t1\t1\t1\t2\t70\t20\t180\t20\t95.1\talice@example.com\n\
+5\t1\t1\t1\t1\t3\t260\t20\t0\t20\t90.0\tzero-w\n\
+5\t1\t1\t1\t1\t4\t260\t20\t10\t20\t90.0\t   \n\
+\n\
+5\t1\t1\t1\t2\t1\t10\t60\t80\t22\t94.0\tCard:1234\n\
+5\t2\t1\t1\t1\t1\t15\t15\t90\t20\t91.0\tpage2\tword\n";
+        let boxes = parse_tesseract_tsv(tsv);
+        assert_eq!(boxes.len(), 4);
+
+        assert_eq!(boxes[0].text.as_str(), "Email:");
+        assert_eq!(
+            (boxes[0].x, boxes[0].y, boxes[0].width, boxes[0].height),
+            (10, 20, 50, 20)
+        );
+        assert_eq!(boxes[0].line_id, 0);
+
+        assert_eq!(boxes[1].text.as_str(), "alice@example.com");
+        assert_eq!(boxes[1].line_id, 0);
+
+        assert_eq!(boxes[2].text.as_str(), "Card:1234");
+        assert_eq!(
+            (boxes[2].x, boxes[2].y, boxes[2].width, boxes[2].height),
+            (10, 60, 80, 22)
+        );
+        assert_eq!(boxes[2].line_id, 1);
+
+        assert_eq!(boxes[3].text.as_str(), "page2\tword");
+        assert_eq!(boxes[3].line_id, 2);
     }
 }

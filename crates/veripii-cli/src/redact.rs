@@ -639,7 +639,7 @@ pub(crate) fn run(
         }
     };
 
-    let scanner = match Scanner::new_with_overrides(&cwd, explicit_config, overrides) {
+    let scanner = match Scanner::new_with_overrides(&cwd, explicit_config, overrides.clone()) {
         Ok(s) => s,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -664,6 +664,69 @@ pub(crate) fn run(
             }
         }
     };
+
+    if crate::redact_image::is_supported_image_bytes(&raw) {
+        if is_stdin {
+            eprintln!(
+                "error: binary image input on stdin cannot be redacted here; save it to a file and run `veripii redact-image <FILE> --out <PATH>`"
+            );
+            return 2;
+        }
+        if !in_place && output.is_none() {
+            eprintln!(
+                "error: image redaction writes binary output; pass --output <PATH> / --in-place, or use `veripii redact-image <FILE> --out <PATH>`"
+            );
+            return 2;
+        }
+        let input_path = path.expect("non-stdin must have path");
+        let mut img_overrides = overrides;
+        img_overrides.no_extract_containers = false;
+        let img_scanner = match Scanner::new_with_overrides(&cwd, explicit_config, img_overrides) {
+            Ok(s) => s,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return 2;
+            }
+        };
+        if img_scanner.is_excluded(input_path) {
+            eprintln!(
+                "error: '{}' is excluded by exclude_paths and cannot be redacted safely",
+                input_path.display()
+            );
+            return 2;
+        }
+        let opts = crate::redact_image::ImageRedactOptions {
+            block_only,
+            ..crate::redact_image::ImageRedactOptions::default()
+        };
+        return match crate::redact_image::redact_image_file(
+            &img_scanner,
+            input_path,
+            output,
+            in_place,
+            &opts,
+        ) {
+            Ok((report, dest)) => {
+                if !quiet {
+                    let meta_msg = if report.metadata_stripped {
+                        ", stripped metadata"
+                    } else {
+                        ""
+                    };
+                    eprintln!(
+                        "Redacted {} region(s){meta_msg} -> {}",
+                        report.redacted_regions,
+                        dest.display()
+                    );
+                }
+                0
+            }
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                2
+            }
+        };
+    }
 
     if raw.contains(&0) {
         eprintln!("error: binary input cannot be redacted (contains NUL bytes)");
