@@ -375,6 +375,7 @@ fn redact_table_dump_lines(
         return None;
     }
 
+    let cell_marker = placeholder.unwrap_or("[veripii:composite.pii_table_dump]");
     let hidden_row = placeholder.unwrap_or("[veripii: line hidden, composite.pii_table_dump]");
     for line in lines.iter_mut().skip(1) {
         if line.trim_ascii().is_empty() {
@@ -411,7 +412,7 @@ fn redact_table_dump_lines(
                 let replacement = if let Some(key) = pseudonym_key {
                     veripii_core::pseudonym_for(&format!("table.{kind}"), inner, key)
                 } else {
-                    hidden_row.to_string()
+                    cell_marker.to_string()
                 };
                 if was_quoted {
                     out.push('"');
@@ -458,25 +459,21 @@ pub(crate) fn replace_spans_with_mode(
     replace_spans_with_mode_ctx(line, spans, placeholder, pseudonym_key, false)
 }
 
-/// Returns `true` when the byte position at the end of `prefix` falls inside a
-/// JSON string literal on the same line (JSON strings cannot span unescaped `\n`).
-fn is_inside_json_string(prefix: &str) -> bool {
-    let mut in_string = false;
-    let mut escaped = false;
-    for b in prefix.bytes() {
-        if escaped {
-            escaped = false;
+/// Advances `(in_string, escaped)` state incrementally over a slice of JSON source bytes.
+fn advance_json_string_state(slice: &str, in_string: &mut bool, escaped: &mut bool) {
+    for b in slice.bytes() {
+        if *escaped {
+            *escaped = false;
             continue;
         }
-        if in_string && b == b'\\' {
-            escaped = true;
+        if *in_string && b == b'\\' {
+            *escaped = true;
             continue;
         }
         if b == b'"' {
-            in_string = !in_string;
+            *in_string = !*in_string;
         }
     }
-    in_string
 }
 
 /// Returns `true` if `raw` looks like a JSON numeric literal (digits only, with
@@ -491,7 +488,8 @@ fn is_json_number(raw: &str) -> bool {
 
 /// Internal span replacement that also wraps unquoted JSON numeric literals in quotes
 /// when `is_json` is true so `{"card": ...}` (including at end of line) stays valid
-/// JSON without touching values inside JSON strings.
+/// JSON without touching values inside JSON strings. Tracks JSON string state incrementally
+/// so replacement runs in O(n) time even with tens of thousands of findings on one line.
 fn replace_spans_with_mode_ctx(
     line: &str,
     mut spans: Vec<(usize, usize, &str)>,
@@ -501,15 +499,27 @@ fn replace_spans_with_mode_ctx(
 ) -> Option<String> {
     spans.sort_by_key(|s| s.0);
     let mut out = String::with_capacity(line.len());
-    let mut at = 0;
+    let mut at = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
     for (start, end, rule) in spans {
         let raw = line.get(start..end)?;
         if start < at {
-            // Overlaps a match that is already replaced: extend it.
-            at = at.max(end);
+            // Overlaps a match that is already replaced: extend it and advance state over the
+            // newly covered original bytes.
+            if end > at {
+                if is_json {
+                    advance_json_string_state(line.get(at..end)?, &mut in_string, &mut escaped);
+                }
+                at = end;
+            }
             continue;
         }
-        out.push_str(line.get(at..start)?);
+        let gap = line.get(at..start)?;
+        if is_json {
+            advance_json_string_state(gap, &mut in_string, &mut escaped);
+        }
+        out.push_str(gap);
         let replacement = if let Some(key) = pseudonym_key {
             veripii_core::pseudonym_for(rule, raw, key)
         } else {
@@ -518,19 +528,21 @@ fn replace_spans_with_mode_ctx(
                 None => format!("[veripii:{rule}]"),
             }
         };
-        let needs_json_quotes =
-            is_json && !is_inside_json_string(&line[..start]) && is_json_number(raw) && {
-                let prev = line[..start].trim_end().as_bytes().last().copied();
-                let next = line[end..].trim_start().as_bytes().first().copied();
-                matches!(prev, None | Some(b':' | b'[' | b','))
-                    && matches!(next, None | Some(b',' | b'}' | b']'))
-            };
+        let needs_json_quotes = is_json && is_json_number(raw) && !in_string && {
+            let prev = line[..start].trim_end().as_bytes().last().copied();
+            let next = line[end..].trim_start().as_bytes().first().copied();
+            matches!(prev, None | Some(b':' | b'[' | b','))
+                && matches!(next, None | Some(b',' | b'}' | b']'))
+        };
         if needs_json_quotes {
             out.push('"');
             out.push_str(&replacement);
             out.push('"');
         } else {
             out.push_str(&replacement);
+        }
+        if is_json {
+            advance_json_string_state(raw, &mut in_string, &mut escaped);
         }
         at = end;
     }
@@ -1388,5 +1400,60 @@ mod tests {
         assert!(lines[3].starts_with("PERSON_"));
         assert!(!res.text.contains("Alice"));
         assert!(!res.text.contains("Bob"));
+    }
+
+    #[test]
+    fn table_dump_marker_mode_preserves_csv_column_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = Scanner::new(dir.path(), None).unwrap();
+        let opts = RedactOptions {
+            placeholder: None,
+            block_only: false,
+            mode: super::RedactMode::Marker,
+            pseudonym_key: None,
+        };
+        let csv = "first_name,dob,address\nAlice,1990-01-01,1 Main St\nBob,1991-02-02,2 Oak St\nCharlie,1992-03-03,3 Elm St\n";
+        let scan = scanner.scan(csv.as_bytes(), Path::new("hr.csv")).unwrap();
+        let res = redact_with_options(&scanner, csv, Path::new("hr.csv"), &scan, &opts);
+        let lines: Vec<&str> = res.text.lines().collect();
+        let header_cols = lines[0].split(',').count();
+        assert_eq!(header_cols, 3);
+        for line in &lines[1..] {
+            assert_eq!(
+                line.split(',').count(),
+                header_cols,
+                "row column count must match header: {line}"
+            );
+            assert!(line.contains("[veripii:composite.pii_table_dump]"));
+        }
+        assert!(!res.text.contains("Alice"));
+        assert!(!res.text.contains("Bob"));
+    }
+
+    #[test]
+    fn single_line_json_with_many_spans_is_linear_and_valid() {
+        let count = 20_000usize;
+        let num = format!("{}{}", "45320151", "12830366");
+        let mut line = String::with_capacity(count * 24 + 2);
+        let mut spans = Vec::with_capacity(count);
+        line.push('[');
+        for i in 0..count {
+            if i > 0 {
+                line.push(',');
+            }
+            let start = line.len();
+            line.push_str(&num);
+            let end = line.len();
+            spans.push((start, end, "pci.pan"));
+        }
+        line.push(']');
+
+        let key = [0x22u8; 32];
+        let out = super::replace_spans_with_mode_ctx(&line, spans, None, Some(&key), true)
+            .expect("replacement must succeed");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&out).expect("large single-line JSON must remain valid JSON");
+        assert_eq!(parsed.as_array().unwrap().len(), count);
+        assert!(!out.contains(&num));
     }
 }

@@ -597,7 +597,7 @@ With the Claude Code hook installed, the server is rarely needed there: the hook
 | `scan_text` | `text`, optional `name` (such as `people.csv`, to pick table rules) | checks the text |
 | `scan_file` | `path` inside the project folder | checks the file; documents, archives, databases and PDF files are opened as in [Archives, Office Files and Databases](#archives-office-files-and-databases) |
 | `scan_diff` | `diff` (the output of `git diff`) | checks the lines the diff adds; binary files are reported as not checked |
-| `redact_text` | `text`, optional `name`, optional `mode` (`marker` or `pseudonymize`) | returns the text with each value replaced by a marker such as `[veripii:pci.pan]` or a consistent, format-safe 12-hex pseudonym (`<PREFIX>_<hex12>` / `user_<hex12>@example.invalid`; default: `marker`) |
+| `redact_text` | `text`, optional `name`, optional `mode` (`marker` or `pseudonymize`) | returns the text with each value replaced by a marker such as `[veripii:pci.pan]` or a consistent, format-safe 12-hex pseudonym (`<PREFIX>_<hex12>` / `user_<hex12>@example.invalid`; default: `marker`); returns `unchecked` with empty `redacted_text` when `name` matches `exclude_paths` |
 | `read_redacted_file` | `path` inside the project folder, optional `mode` (`pseudonymize` or `marker`), `offset_lines`, `offset_bytes`, `limit_lines`, `max_bytes` | safely reads a UTF-8 text file with PII/PCI replaced (default: `pseudonymize`); scans and validates the entire file before slicing; refuses binary, container, and `exclude_paths` files without leaking bytes; caps returned `findings` per page (with `total_findings` and `findings_truncated`) |
 
 Two prompts run a check when **you** pick them, so the result does not depend on the model deciding to call a tool:
@@ -995,6 +995,8 @@ veripii redact --mode pseudonymize export.csv -o export.pseudonymized.csv
 # Redact only BLOCK / HARD_BLOCK findings (leaving WARN findings untouched)
 veripii redact --block-only --only email,card export.csv -o export.clean.csv
 ```
+
+If an input file path matches `exclude_paths` in `veripii.toml`, `veripii redact` fails closed with exit code `2` instead of outputting raw content.
 
 ## CLI Reference (`--help`)
 
