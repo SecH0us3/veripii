@@ -11,10 +11,19 @@ use crate::scanner::{Hit, Scan, Scanner, ScannerOverrides};
 
 pub(crate) const HIDDEN_TEXT: &str = "[veripii: text hidden, it could not be checked]";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum RedactMode {
+    #[default]
+    Marker,
+    Pseudonymize,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct RedactOptions<'a> {
     pub(crate) placeholder: Option<&'a str>,
     pub(crate) block_only: bool,
+    pub(crate) mode: RedactMode,
+    pub(crate) pseudonym_key: Option<&'a [u8; 32]>,
 }
 
 pub(crate) struct RedactResult {
@@ -23,6 +32,8 @@ pub(crate) struct RedactResult {
 }
 
 /// `text` with every finding replaced using default options.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn redact(scanner: &Scanner, text: &str, name: &Path, scan: &Scan) -> String {
     redact_with_options(scanner, text, name, scan, &RedactOptions::default()).text
 }
@@ -87,13 +98,22 @@ pub(crate) fn redact_with_options(
             slot.push((start, start + hit.length, &hit.rule_id));
         }
     }
+    let owned_key = (opts.mode == RedactMode::Pseudonymize && opts.pseudonym_key.is_none())
+        .then(veripii_core::pseudonym_key);
+    let active_key: Option<&[u8; 32]> = if opts.mode == RedactMode::Pseudonymize {
+        opts.pseudonym_key.or(owned_key.as_deref())
+    } else {
+        None
+    };
+
     for (line, spans) in lines.iter_mut().zip(spans) {
         if !spans.is_empty() {
-            let replaced = replace_spans(line, spans, opts.placeholder).unwrap_or_else(|| {
-                opts.placeholder
-                    .unwrap_or("[veripii: line hidden]")
-                    .to_string()
-            });
+            let replaced = replace_spans_with_mode(line, spans, opts.placeholder, active_key)
+                .unwrap_or_else(|| {
+                    opts.placeholder
+                        .unwrap_or("[veripii: line hidden]")
+                        .to_string()
+                });
             *line = Zeroizing::new(replaced);
         }
     }
@@ -168,25 +188,41 @@ pub(crate) fn redact_with_options(
 /// `line` with each byte range `start..end` replaced by `placeholder` (or `[veripii:<rule>]` when
 /// `None`); overlapping ranges become one marker. `None` when a range is not on character
 /// boundaries of the line.
+#[cfg(test)]
 pub(crate) fn replace_spans(
+    line: &str,
+    spans: Vec<(usize, usize, &str)>,
+    placeholder: Option<&str>,
+) -> Option<String> {
+    replace_spans_with_mode(line, spans, placeholder, None)
+}
+
+/// Like [`replace_spans`], but when `pseudonym_key` is `Some(key)` replaces each span with a
+/// deterministic, format-safe pseudonym derived from `(rule_id, raw_value, key)`.
+pub(crate) fn replace_spans_with_mode(
     line: &str,
     mut spans: Vec<(usize, usize, &str)>,
     placeholder: Option<&str>,
+    pseudonym_key: Option<&[u8; 32]>,
 ) -> Option<String> {
     spans.sort_by_key(|s| s.0);
     let mut out = String::with_capacity(line.len());
     let mut at = 0;
     for (start, end, rule) in spans {
-        line.get(start..end)?;
+        let raw = line.get(start..end)?;
         if start < at {
             // Overlaps a match that is already replaced: extend it.
             at = at.max(end);
             continue;
         }
         out.push_str(line.get(at..start)?);
-        match placeholder {
-            Some(text) => out.push_str(text),
-            None => out.push_str(&format!("[veripii:{rule}]")),
+        if let Some(key) = pseudonym_key {
+            out.push_str(&veripii_core::pseudonym_for(rule, raw, key));
+        } else {
+            match placeholder {
+                Some(text) => out.push_str(text),
+                None => out.push_str(&format!("[veripii:{rule}]")),
+            }
         }
         at = end;
     }
@@ -210,6 +246,7 @@ pub(crate) fn run(
     output: Option<&Path>,
     in_place: bool,
     placeholder: Option<&str>,
+    mode: RedactMode,
     block_only: bool,
     quiet: bool,
     explicit_config: Option<&Path>,
@@ -340,9 +377,17 @@ pub(crate) fn run(
         return 2;
     }
 
+    if placeholder.is_some() && mode == RedactMode::Pseudonymize {
+        eprintln!("error: --placeholder cannot be used with --mode pseudonymize");
+        return 2;
+    }
+
+    let key = (mode == RedactMode::Pseudonymize).then(veripii_core::pseudonym_key);
     let opts = RedactOptions {
         placeholder,
         block_only,
+        mode,
+        pseudonym_key: key.as_deref(),
     };
     let result = redact_with_options(&scanner, text, scan_name, &scan, &opts);
     drop(raw);
@@ -585,6 +630,8 @@ mod tests {
             &RedactOptions {
                 placeholder: Some("***"),
                 block_only: false,
+                mode: super::RedactMode::Marker,
+                pseudonym_key: None,
             },
         );
         assert_eq!(custom_res.text, "contact: ***");
@@ -599,6 +646,8 @@ mod tests {
             &RedactOptions {
                 placeholder: None,
                 block_only: true,
+                mode: super::RedactMode::Marker,
+                pseudonym_key: None,
             },
         );
         assert_eq!(block_only_res.text, email_text);
@@ -724,5 +773,87 @@ mod tests {
             let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o640);
         }
+    }
+
+    #[test]
+    fn pseudonymize_is_deterministic_json_csv_safe_and_clean_on_rescan() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = Scanner::new(dir.path(), None).unwrap();
+        let key = [0x42u8; 32];
+        let opts = RedactOptions {
+            placeholder: None,
+            block_only: false,
+            mode: super::RedactMode::Pseudonymize,
+            pseudonym_key: Some(&key),
+        };
+
+        let pan1 = format!("{}{}", "45320151", "12830366");
+        let pan2 = format!("{}{}", "41111111", "11111111");
+        let json_input = format!(
+            r#"[{{"email":"alice.smith@acme-corp.io","pan":"{pan1}"}},{{"email":"alice.smith@acme-corp.io","pan":"{pan2}"}},{{"email":"bob.jones@acme-corp.io","pan":"{pan1}"}}]"#
+        );
+        let name = Path::new("customers.json");
+        let scan = scanner.scan(json_input.as_bytes(), name).unwrap();
+        let res = redact_with_options(&scanner, &json_input, name, &scan, &opts);
+
+        assert!(!res.text.contains("alice.smith@acme-corp.io"));
+        assert!(!res.text.contains("bob.jones@acme-corp.io"));
+        assert!(!res.text.contains(&pan1));
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&res.text).expect("pseudonymized JSON must remain valid JSON");
+        let rows = parsed.as_array().unwrap();
+        assert_eq!(rows[0]["email"], rows[1]["email"]);
+        assert_ne!(rows[0]["email"], rows[2]["email"]);
+        assert_eq!(rows[0]["pan"], rows[2]["pan"]);
+        assert_ne!(rows[0]["pan"], rows[1]["pan"]);
+        assert!(
+            rows[0]["email"]
+                .as_str()
+                .unwrap()
+                .ends_with("@example.invalid")
+        );
+
+        let rescan = scanner.scan(res.text.as_bytes(), name).unwrap();
+        assert!(
+            rescan.hits.is_empty(),
+            "pseudonymized text must have 0 hits on rescan, got: {:?}",
+            rescan.hits.iter().map(|h| &h.rule_id).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn no_builtin_rule_pseudonym_triggers_rescan() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = Scanner::new(dir.path(), None).unwrap();
+        let key = [0x99u8; 32];
+        let (_, rules) = veripii_rules::load_default_rules_and_categories();
+        assert!(!rules.is_empty());
+
+        let mut lines = Vec::new();
+        for rule in &rules {
+            let token = veripii_core::pseudonym_for(&rule.id, "synthetic-input-value", &key);
+            assert!(
+                token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@' | b'.' | b'-')),
+                "unsafe chars in token for rule {}: {token}",
+                rule.id
+            );
+            lines.push(format!("{}: {token}", rule.id));
+        }
+        let doc = lines.join("\n");
+        let rescan = scanner
+            .scan(doc.as_bytes(), Path::new("tokens.txt"))
+            .unwrap();
+        assert!(
+            rescan.hits.is_empty(),
+            "pseudonym tokens triggered rules: {:?}",
+            rescan
+                .hits
+                .iter()
+                .map(|h| (&h.rule_id, h.line))
+                .collect::<Vec<_>>()
+        );
     }
 }

@@ -205,6 +205,7 @@ fn run(cli: Cli) -> i32 {
         output,
         in_place,
         placeholder,
+        mode,
         block_only,
     }) = &cli.command
     {
@@ -215,6 +216,7 @@ fn run(cli: Cli) -> i32 {
             output.as_deref(),
             *in_place,
             placeholder.as_deref(),
+            (*mode).into(),
             *block_only,
             cli.global.quiet,
             cli.global.config.as_deref(),

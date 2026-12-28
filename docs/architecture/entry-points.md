@@ -139,7 +139,7 @@ sequenceDiagram
     C->>S: initialize (protocol version), stdin, one JSON message per line
     S-->>C: version, tools capability, instructions
     C->>S: tools/list
-    S-->>C: scan_text, scan_file, scan_diff, redact_text, the folders named in scan_file
+    S-->>C: scan_text, scan_file, scan_diff, redact_text, read_redacted_file, the folders named in scan_file
     M->>C: call scan_file with path
     C->>S: tools/call
     Note over S: path resolved and links followed,<br/>refused outside the folders,<br/>scanned like the hook reads a file

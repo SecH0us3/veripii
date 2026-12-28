@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 
 use serde::Serialize;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Сырое значение PII/PCI. Живёт только между Stage 2 и Stage 4.
 /// Намеренно НЕ реализует Serialize, Display, Clone.
@@ -155,6 +155,79 @@ pub fn stable_sarif_fingerprint(
     hasher.finalize().to_hex()[..32].to_string()
 }
 
+/// Returns a 32-byte key for deterministic, format-safe pseudonymization.
+///
+/// Uses `VERIPII_FINGERPRINT_KEY` (derived via BLAKE3 KDF with a dedicated
+/// domain separator) when set and non-empty; otherwise generates an ephemeral
+/// CSPRNG key for the current run/session.
+pub fn pseudonym_key() -> Zeroizing<[u8; 32]> {
+    if let Ok(env_key) = std::env::var("VERIPII_FINGERPRINT_KEY")
+        && !env_key.is_empty()
+    {
+        return Zeroizing::new(blake3::derive_key(
+            "veripii-pseudonym-key-v1",
+            env_key.as_bytes(),
+        ));
+    }
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key).expect("OS CSPRNG failure generating pseudonym key");
+    Zeroizing::new(key)
+}
+
+/// Computes a deterministic, structurally safe pseudonym token using keyed BLAKE3.
+///
+/// Output tokens contain only ASCII `[a-zA-Z0-9_@.-]` so they stay valid in
+/// JSON, CSV, SQL, YAML, and logs, and are chosen so a second scan does not
+/// re-detect them.
+pub fn pseudonym_for(rule_id: &str, raw_value: &str, key: &[u8; 32]) -> String {
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    hasher.update(b"veripii-pseudonym-v1\0");
+    hasher.update(rule_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(raw_value.as_bytes());
+    let hex = hasher.finalize().to_hex();
+    let tag = &hex[..6];
+
+    if rule_id == "contact.email" || rule_id.contains("email") {
+        format!("user_{tag}@example.invalid")
+    } else if rule_id.starts_with("pci.pan") {
+        format!("CARD_{tag}")
+    } else if rule_id.starts_with("pci.iban") {
+        format!("IBAN_{tag}")
+    } else if rule_id.starts_with("pci.cvv")
+        || rule_id.starts_with("pci.pin")
+        || rule_id.starts_with("pci.track")
+        || rule_id.starts_with("pci.aba")
+        || rule_id.starts_with("pci.bic")
+    {
+        format!("PCI_{tag}")
+    } else if rule_id.starts_with("contact.phone") {
+        format!("PHONE_{tag}")
+    } else if rule_id.starts_with("contact.address") {
+        format!("ADDR_{tag}")
+    } else if rule_id.starts_with("device.ip") {
+        format!("IP_{tag}")
+    } else if rule_id.starts_with("device.") {
+        format!("DEVICE_{tag}")
+    } else if rule_id.starts_with("crypto.") {
+        format!("CRYPTO_{tag}")
+    } else if rule_id.starts_with("recovery.") {
+        format!("RECOVERY_{tag}")
+    } else if rule_id.starts_with("gov.")
+        || rule_id.starts_with("national_id.")
+        || rule_id.starts_with("id.")
+        || rule_id.starts_with("passport")
+    {
+        format!("ID_{tag}")
+    } else if rule_id.starts_with("health.") {
+        format!("HEALTH_{tag}")
+    } else if rule_id.starts_with("person.") {
+        format!("PERSON_{tag}")
+    } else {
+        format!("PII_{tag}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,5 +280,49 @@ mod tests {
         let raw_hash = blake3::hash(raw.as_bytes()).to_hex().to_string();
         assert_ne!(fp0, raw_hash[..32]);
         assert!(!fp0.contains(&raw_hash[..16]));
+    }
+
+    #[test]
+    fn pseudonym_for_is_deterministic_keyed_and_format_safe() {
+        let k1 = [0x11u8; 32];
+        let k2 = [0x22u8; 32];
+        let e1 = pseudonym_for("contact.email", "alice@acme.test", &k1);
+        let e2 = pseudonym_for("contact.email", "alice@acme.test", &k1);
+        let e3 = pseudonym_for("contact.email", "bob@acme.test", &k1);
+        let e4 = pseudonym_for("contact.email", "alice@acme.test", &k2);
+        assert_eq!(e1, e2);
+        assert_ne!(e1, e3);
+        assert_ne!(e1, e4);
+        assert!(e1.starts_with("user_") && e1.ends_with("@example.invalid"));
+
+        let cases = [
+            ("pci.pan.visa", "CARD_"),
+            ("pci.iban.de", "IBAN_"),
+            ("pci.cvv", "PCI_"),
+            ("contact.phone.us", "PHONE_"),
+            ("contact.address", "ADDR_"),
+            ("device.ip.v4", "IP_"),
+            ("device.mac", "DEVICE_"),
+            ("crypto.btc", "CRYPTO_"),
+            ("recovery.bip39", "RECOVERY_"),
+            ("national_id.us.ssn", "ID_"),
+            ("gov.passport", "ID_"),
+            ("health.mrn", "HEALTH_"),
+            ("person.full_name", "PERSON_"),
+            ("custom.secret", "PII_"),
+        ];
+        for (rule_id, prefix) in cases {
+            let token = pseudonym_for(rule_id, "sample-value", &k1);
+            assert!(
+                token.starts_with(prefix),
+                "rule {rule_id}: expected prefix {prefix}, got {token}"
+            );
+            assert!(
+                token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@' | b'.' | b'-')),
+                "token {token} contains unsafe characters"
+            );
+        }
     }
 }

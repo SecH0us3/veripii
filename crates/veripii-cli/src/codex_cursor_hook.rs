@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::agent_hook::{
-    Agent, FileCheck, HIDDEN, MAX_FILE_BYTES, UNOPENED_EXTENSIONS, check_file, check_prompt,
-    check_tool_input, collect_text, emit, map_values, redact, resolve,
+    Agent, FileCheck, HIDDEN, MAX_FILE_BYTES, READ_REDACTED_HINT, UNOPENED_EXTENSIONS, check_file,
+    check_prompt, check_tool_input, collect_text, emit, map_values, redact, resolve,
 };
 use crate::scanner::Scanner;
 
@@ -166,7 +166,7 @@ fn cursor_read(scanner: &Scanner, cwd: &Path, event: &Value) -> Result<Value, St
         let scan = scanner.scan(content.as_bytes(), shown)?;
         if !scan.found.is_empty() {
             let why = format!(
-                "veripii: '{}' contains personal or card data: {}",
+                "veripii: '{}' contains personal or card data: {} {READ_REDACTED_HINT}",
                 shown.display(),
                 scan.describe()
             );
@@ -554,5 +554,21 @@ mod tests {
             ),
             2
         );
+    }
+
+    #[test]
+    fn cursor_read_deny_includes_read_redacted_hint() {
+        let pan = format!("{}{}", "45320151", "12830366");
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = Scanner::new(dir.path(), None).unwrap();
+        let event = json!({
+            "file_path": "notes.txt",
+            "content": format!("card: {pan}\n")
+        });
+        let answer = cursor_read(&scanner, dir.path(), &event).unwrap();
+        assert_eq!(answer["permission"], "deny");
+        let msg = answer["user_message"].as_str().unwrap();
+        assert!(msg.contains(READ_REDACTED_HINT), "missing hint in: {msg}");
+        assert!(!msg.contains(&pan));
     }
 }

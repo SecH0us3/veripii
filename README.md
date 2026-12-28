@@ -597,7 +597,8 @@ With the Claude Code hook installed, the server is rarely needed there: the hook
 | `scan_text` | `text`, optional `name` (such as `people.csv`, to pick table rules) | checks the text |
 | `scan_file` | `path` inside the project folder | checks the file; documents, archives, databases and PDF files are opened as in [Archives, Office Files and Databases](#archives-office-files-and-databases) |
 | `scan_diff` | `diff` (the output of `git diff`) | checks the lines the diff adds; binary files are reported as not checked |
-| `redact_text` | `text`, optional `name` | returns the text with each value replaced by a marker such as `[veripii:pci.pan]` |
+| `redact_text` | `text`, optional `name`, optional `mode` (`marker` or `pseudonymize`) | returns the text with each value replaced by a marker such as `[veripii:pci.pan]` or a consistent, format-safe pseudonym (default: `marker`) |
+| `read_redacted_file` | `path` inside the project folder, optional `mode` (`pseudonymize` or `marker`), `offset_lines`, `limit_lines`, `max_bytes` | safely reads a UTF-8 text file with PII/PCI replaced (default: `pseudonymize`); scans and validates the entire file before slicing; refuses binary/container files without leaking bytes |
 
 Two prompts run a check when **you** pick them, so the result does not depend on the model deciding to call a tool:
 
@@ -985,6 +986,9 @@ veripii redact notes.txt -o notes.redacted.txt --placeholder "[REDACTED]"
 
 # Redact a file atomically in place (rejects symlinks, directories, and '-')
 veripii redact --in-place notes.txt
+
+# Redact with consistent, format-safe pseudonyms (preserves JSON/CSV/SQL structure and links)
+veripii redact --mode pseudonymize export.csv -o export.pseudonymized.csv
 
 # Redact only BLOCK / HARD_BLOCK findings (leaving WARN findings untouched)
 veripii redact --block-only --only email,card export.csv -o export.clean.csv
@@ -2176,12 +2180,14 @@ Options:
           Heatmap of findings by category and file at the end of the human report ('auto' shows it when stdout is a terminal) [default: auto] [possible values: auto, always, never]
       --placeholder <TEXT>
           Custom placeholder text for redacted values (default: [veripii:<rule_id>])
-      --block-only
-          Only redact BLOCK and HARD_BLOCK findings, leaving WARN findings untouched
+      --mode <MODE>
+          Redaction mode: static markers ([veripii:<rule_id>]) or consistent, format-safe pseudonyms [default: marker] [possible values: marker, pseudonymize]
       --quiet
           Suppress live progress output on stderr
       --ai
           Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
+      --block-only
+          Only redact BLOCK and HARD_BLOCK findings, leaving WARN findings untouched
       --ai-model <PATH>
           Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai

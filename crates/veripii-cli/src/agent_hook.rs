@@ -61,6 +61,8 @@ pub(crate) const UNCHECKED_BUT_ALLOWED: &[&str] = &[
     "old_versions",
 ];
 
+pub(crate) const READ_REDACTED_HINT: &str = "Use the veripii MCP tool 'read_redacted_file' (mode: pseudonymize) to read a safe copy without exposing PII.";
+
 /// The agent that sends hook events; each expects its own answers.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Agent {
@@ -220,8 +222,17 @@ pub(crate) fn check_file(scanner: &Scanner, cwd: &Path, path: &Path) -> Result<F
             })
             .max_by_key(String::len)
             .unwrap_or_else(|| shown.display().to_string());
+        let is_text = !content.contains(&0)
+            && std::str::from_utf8(&content).is_ok()
+            && !OPENED_EXTENSIONS.contains(&extension.as_str())
+            && !OPENED_MAGIC.iter().any(|m| content.starts_with(m));
+        let hint = if is_text {
+            format!(" {READ_REDACTED_HINT}")
+        } else {
+            String::new()
+        };
         return Ok(FileCheck::Deny(format!(
-            "veripii: '{shown_safe}' contains personal or card data: {}",
+            "veripii: '{shown_safe}' contains personal or card data: {}{hint}",
             scan.describe()
         )));
     }
@@ -1103,5 +1114,24 @@ mod tests {
         std::fs::write(&b, "2").unwrap();
         let files = super::mentioned_files(dir.path(), "check @a.txt and @b.txt then @a.txt");
         assert_eq!(files, vec![a, b]);
+    }
+
+    #[test]
+    fn check_file_deny_on_text_pii_includes_read_redacted_hint() {
+        let pan = format!("{}{}", "45320151", "12830366");
+        let dir = tempfile::tempdir().unwrap();
+        let text_file = dir.path().join("customers.txt");
+        std::fs::write(&text_file, format!("card: {pan}\n")).unwrap();
+        let scanner = super::Scanner::new(dir.path(), None).unwrap();
+        match super::check_file(&scanner, dir.path(), &text_file).unwrap() {
+            super::FileCheck::Deny(reason) => {
+                assert!(
+                    reason.contains(super::READ_REDACTED_HINT),
+                    "missing hint in: {reason}"
+                );
+                assert!(!reason.contains(&pan));
+            }
+            _ => panic!("expected Deny for text file with card number"),
+        }
     }
 }
