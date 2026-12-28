@@ -20,9 +20,12 @@ pub use model::{
 };
 pub use pipeline::{
     DEFAULT_MAX_FINDINGS_PER_FILE, NameEmailLineMode, PathIgnoreRule, ScanConfig, ScanEngine,
-    normalize_component_for_scan,
+    is_path_excluded, normalize_component_for_scan, pii_header_column_kind,
 };
-pub use sensitive::{RedactedMatch, SensitiveText, hash_redacted_line, stable_sarif_fingerprint};
+pub use sensitive::{
+    RedactedMatch, SensitiveText, hash_redacted_line, pseudonym_for, pseudonym_key,
+    stable_sarif_fingerprint,
+};
 pub use traits::{
     NoopVerifier, ProgressEvent, ProgressSink, ReportError, Reporter, ReporterFactory,
     ReporterOptions, ReporterRegistry, RulePack, SilentProgressSink, Source, SourceDescriptor,

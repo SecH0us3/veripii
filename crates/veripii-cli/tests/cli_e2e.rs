@@ -5248,7 +5248,13 @@ mod mcp_server {
             .collect();
         assert_eq!(
             tools,
-            ["scan_text", "scan_file", "scan_diff", "redact_text"]
+            [
+                "scan_text",
+                "scan_file",
+                "scan_diff",
+                "redact_text",
+                "read_redacted_file"
+            ]
         );
         for tool in replies[2]["result"]["tools"].as_array().unwrap() {
             assert_eq!(tool["inputSchema"]["type"], "object");
@@ -5325,6 +5331,85 @@ mod mcp_server {
 
         let clean = call(dir.path(), "redact_text", json!({"text": "plain"}));
         assert_eq!(clean["structuredContent"]["redacted_text"], "plain");
+        assert_eq!(clean["structuredContent"]["mode"], "marker");
+
+        const EMAIL: &str = "alice.smith@acme-corp.io";
+        let pseudo = call(
+            dir.path(),
+            "redact_text",
+            json!({
+                "text": format!("a={EMAIL} b={EMAIL} c={PAN}"),
+                "mode": "pseudonymize"
+            }),
+        );
+        let pseudo_report = &pseudo["structuredContent"];
+        assert_eq!(pseudo_report["mode"], "pseudonymize");
+        assert!(pseudo_report["redacted_count"].as_u64().unwrap() >= 3);
+        let pseudo_text = pseudo_report["redacted_text"].as_str().unwrap();
+        assert!(!pseudo_text.contains(EMAIL));
+        assert!(!pseudo_text.contains(PAN));
+        assert!(pseudo_text.contains("@example.invalid"));
+    }
+
+    #[test]
+    fn read_redacted_file_end_to_end() {
+        const EMAIL: &str = "alice.smith@acme-corp.io";
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(
+            project.join("data.json"),
+            format!(r#"{{"email":"{EMAIL}","pan":"{PAN}"}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("other.json"),
+            format!(r#"{{"email":"{EMAIL}"}}"#),
+        )
+        .unwrap();
+        std::fs::write(project.join("archive.zip"), b"PK\x03\x04secret").unwrap();
+        std::fs::write(dir.path().join("outside.txt"), format!("{PAN}\n")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside.txt"), project.join("escape.txt"))
+            .unwrap();
+
+        let replies = session(
+            &project,
+            &[
+                request(
+                    1,
+                    "tools/call",
+                    json!({"name": "read_redacted_file", "arguments": {"path": "data.json"}}),
+                ),
+                request(
+                    2,
+                    "tools/call",
+                    json!({"name": "read_redacted_file", "arguments": {"path": "other.json"}}),
+                ),
+                request(
+                    3,
+                    "tools/call",
+                    json!({"name": "read_redacted_file", "arguments": {"path": "archive.zip"}}),
+                ),
+                request(
+                    4,
+                    "tools/call",
+                    json!({"name": "read_redacted_file", "arguments": {"path": "escape.txt"}}),
+                ),
+            ],
+        );
+        let r1 = &replies[0]["result"]["structuredContent"];
+        let r2 = &replies[1]["result"]["structuredContent"];
+        let r3 = &replies[2]["result"]["structuredContent"];
+        assert_eq!(r1["mode"], "pseudonymize");
+        let j1: serde_json::Value =
+            serde_json::from_str(r1["redacted_text"].as_str().unwrap()).unwrap();
+        let j2: serde_json::Value =
+            serde_json::from_str(r2["redacted_text"].as_str().unwrap()).unwrap();
+        assert_eq!(j1["email"], j2["email"]);
+        assert!(!r1["redacted_text"].as_str().unwrap().contains(PAN));
+        assert_eq!(r3["verdict"], "unchecked");
+        assert_eq!(r3["redacted_text"], "");
+        assert_eq!(replies[3]["result"]["isError"], true);
     }
 
     #[test]
@@ -8238,6 +8323,63 @@ mod redact_cli {
             String::from_utf8_lossy(&exclude_email.stdout),
             format!("card=[veripii:pci.pan]\nemail={EMAIL}\n")
         );
+    }
+
+    #[test]
+    fn redact_pseudonymize_mode_stdin_in_place_and_placeholder_conflict() {
+        let dir = tempdir().unwrap();
+        let json_input =
+            format!(r#"[{{"email":"{EMAIL}","pan":"{PAN}"}},{{"email":"{EMAIL}","pan":"{PAN}"}}]"#);
+
+        let out = run_with_stdin(&["redact", "--mode", "pseudonymize"], json_input.as_bytes());
+        assert_eq!(out.status.code(), Some(0));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(!text.contains(EMAIL));
+        assert!(!text.contains(PAN));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&text).expect("pseudonymized output must stay valid JSON");
+        assert_eq!(parsed[0]["email"], parsed[1]["email"]);
+        assert_eq!(parsed[0]["pan"], parsed[1]["pan"]);
+
+        let file = dir.path().join("users.csv");
+        std::fs::write(&file, format!("email,pan\n{EMAIL},{PAN}\n{EMAIL},{PAN}\n")).unwrap();
+        let status = veripii_cmd()
+            .args([
+                "redact",
+                "--mode",
+                "pseudonymize",
+                "--in-place",
+                file.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(0));
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert!(!after.contains(EMAIL));
+        assert!(!after.contains(PAN));
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines[0], "email,pan");
+        assert_eq!(lines[1], lines[2]);
+
+        let conflict = run_with_stdin(
+            &["redact", "--mode", "pseudonymize", "--placeholder", "X"],
+            b"hello",
+        );
+        assert_eq!(conflict.status.code(), Some(2));
+
+        // Excluded path must fail closed with exit code 2 instead of echoing raw content.
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        let cfg = dir.path().join("veripii.toml");
+        std::fs::write(&cfg, "[scan]\nexclude_paths = [\"data/**\"]\n").unwrap();
+        let excluded_file = dir.path().join("data/a.txt");
+        std::fs::write(&excluded_file, format!("card={PAN}\n")).unwrap();
+        let excluded = veripii_cmd()
+            .current_dir(dir.path())
+            .args(["--config", cfg.to_str().unwrap(), "redact", "data/a.txt"])
+            .output()
+            .unwrap();
+        assert_eq!(excluded.status.code(), Some(2));
+        assert!(excluded.stdout.is_empty());
     }
 
     #[test]

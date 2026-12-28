@@ -11,10 +11,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 use veripii_core::Verdict;
+use zeroize::Zeroizing;
 
 use crate::agent_hook::{MAX_FILE_BYTES, OPENED_EXTENSIONS, OPENED_MAGIC, UNOPENED_EXTENSIONS};
 use crate::mcp_install::plain;
-use crate::redact::redact;
+use crate::redact::{RedactMode, RedactOptions, redact_with_options};
 use crate::scanner::{Hit, Scan, Scanner, ScannerOverrides};
 
 /// Protocol versions this server speaks, the newest first.
@@ -29,10 +30,19 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
+const DEFAULT_OFFSET_LINES: usize = 1;
+const DEFAULT_LIMIT_LINES: usize = 500;
+const MAX_LIMIT_LINES: usize = 2000;
+const DEFAULT_MAX_BYTES: usize = 65_536;
+const MAX_MAX_BYTES: usize = 262_144;
+const MAX_RETURNED_FINDINGS: usize = 200;
+
 const INSTRUCTIONS: &str = "Checks text, files and diffs for personal and card data \
 (names, emails, phone numbers, IDs, card numbers) on this machine. Call scan_text, \
-scan_file or scan_diff before writing, committing or sending data, and redact_text to get \
-a copy with the values replaced. Results name the rule and the place, never the value.";
+scan_file or scan_diff before writing, committing or sending data, redact_text to get \
+a copy with the values replaced, and read_redacted_file to safely read a text file \
+with personal data replaced by consistent pseudonyms. Results name the rule and the \
+place, never the value.";
 
 /// Runs the server until stdin ends. Returns the exit code.
 pub fn run(roots: &[PathBuf], explicit_config: Option<&Path>, overrides: ScannerOverrides) -> i32 {
@@ -78,6 +88,7 @@ pub fn run(roots: &[PathBuf], explicit_config: Option<&Path>, overrides: Scanner
     let server = Server {
         scanner,
         roots: folders,
+        pseudonym_key: veripii_core::pseudonym_key(),
     };
     server.serve(std::io::stdin().lock(), &mut std::io::stdout().lock())
 }
@@ -86,6 +97,8 @@ struct Server {
     scanner: Scanner,
     /// Canonical folders whose files may be read; the first is the project.
     roots: Vec<PathBuf>,
+    /// Session key for consistent pseudonyms across tool calls.
+    pseudonym_key: Zeroizing<[u8; 32]>,
 }
 
 /// A failed request: a JSON-RPC error code and message.
@@ -177,7 +190,37 @@ impl Server {
             .unwrap_or("<text>");
         let outcome = match name {
             "scan_text" => self.scan_text(text("text")?, label),
-            "redact_text" => self.redact_text(text("text")?, label),
+            "redact_text" => {
+                let mode = parse_mode(arguments.get("mode"), RedactMode::Marker)?;
+                self.redact_text(text("text")?, label, mode)
+            }
+            "read_redacted_file" => {
+                let mode = parse_mode(arguments.get("mode"), RedactMode::Pseudonymize)?;
+                let offset_lines = parse_positive_int(
+                    arguments.get("offset_lines"),
+                    "offset_lines",
+                    DEFAULT_OFFSET_LINES,
+                )?;
+                let limit_lines = parse_positive_int(
+                    arguments.get("limit_lines"),
+                    "limit_lines",
+                    DEFAULT_LIMIT_LINES,
+                )?
+                .min(MAX_LIMIT_LINES);
+                let offset_bytes =
+                    parse_non_negative_int(arguments.get("offset_bytes"), "offset_bytes", 0)?;
+                let max_bytes =
+                    parse_positive_int(arguments.get("max_bytes"), "max_bytes", DEFAULT_MAX_BYTES)?
+                        .min(MAX_MAX_BYTES);
+                self.read_redacted_file(
+                    text("path")?,
+                    mode,
+                    offset_lines,
+                    offset_bytes,
+                    limit_lines,
+                    max_bytes,
+                )
+            }
             "scan_file" => self.scan_file(text("path")?),
             "scan_diff" => self.scan_diff(text("diff")?),
             _ => return Err((INVALID_PARAMS, format!("unknown tool '{name}'"))),
@@ -245,19 +288,43 @@ impl Server {
         Ok(report(&scan))
     }
 
-    fn redact_text(&self, text: &str, label: &str) -> Result<Value, String> {
+    fn redact_text(&self, text: &str, label: &str, mode: RedactMode) -> Result<Value, String> {
         if text.len() > MAX_TEXT {
             return Err("the text is too large to check (over 10 MB)".to_string());
         }
         let name = Path::new(label);
+        let mode_str = mode_name(mode);
+        if self.scanner.is_excluded(name) {
+            let mut out = unchecked(name, "excluded");
+            out["redacted_text"] = json!("");
+            out["redacted_count"] = json!(0);
+            out["mode"] = json!(mode_str);
+            return Ok(out);
+        }
         let scan = self.scanner.scan(text.as_bytes(), name)?;
-        let redacted = redact(&self.scanner, text, name, &scan);
-        let mut out = report(&scan);
-        out["redacted_text"] = json!(redacted);
+        let opts = RedactOptions {
+            placeholder: None,
+            block_only: false,
+            mode,
+            pseudonym_key: Some(&self.pseudonym_key),
+        };
+        let result = redact_with_options(&self.scanner, text, name, &scan, &opts);
+        let scan_summary = summary(&scan);
+        let mut out = report_with_summary(&scan, scan_summary.clone());
+        out["redacted_text"] = json!(result.text);
+        out["redacted_count"] = json!(result.redacted_count);
+        out["mode"] = json!(mode_str);
+        out["summary"] = json!(format!(
+            "{scan_summary} Redacted {} finding(s) (mode: {mode_str}).",
+            result.redacted_count
+        ));
         Ok(out)
     }
 
-    fn scan_file(&self, path: &str) -> Result<Value, String> {
+    fn resolve_confined_file(
+        &self,
+        path: &str,
+    ) -> Result<(PathBuf, PathBuf, std::fs::Metadata), String> {
         let outside_err = || {
             format!(
                 "'{path}' is outside the folders this server checks ({}); only files inside \
@@ -316,11 +383,200 @@ impl Server {
         } else {
             plain(&real)
         };
-        let metadata = std::fs::metadata(&real)
+        let metadata = std::fs::symlink_metadata(&real)
             .map_err(|e| format!("'{path}' cannot be opened: {}", e.kind()))?;
-        if !metadata.is_file() {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Err(format!("'{path}' is not a regular file"));
         }
+        Ok((real, shown, metadata))
+    }
+
+    fn read_confined_bytes(
+        &self,
+        path: &str,
+        real: &Path,
+        metadata: &std::fs::Metadata,
+    ) -> Result<Vec<u8>, String> {
+        if metadata.len() > MAX_FILE_BYTES {
+            return Err(format!("'{path}' is too large to check (over 10 MB)"));
+        }
+        let file = std::fs::File::open(real)
+            .map_err(|e| format!("'{path}' cannot be read: {}", e.kind()))?;
+        let opened_meta = file
+            .metadata()
+            .map_err(|e| format!("'{path}' cannot be read: {}", e.kind()))?;
+        if !opened_meta.is_file() {
+            return Err(format!("'{path}' is not a regular file"));
+        }
+        let Some(content) = crate::agent_hook::read_bounded(file, MAX_FILE_BYTES)
+            .map_err(|e| format!("'{path}' cannot be read: {}", e.kind()))?
+        else {
+            return Err(format!("'{path}' is too large to check (over 10 MB)"));
+        };
+        Ok(content)
+    }
+
+    fn read_redacted_file(
+        &self,
+        path: &str,
+        mode: RedactMode,
+        offset_lines: usize,
+        offset_bytes: usize,
+        limit_lines: usize,
+        max_bytes: usize,
+    ) -> Result<Value, String> {
+        let mode_str = mode_name(mode);
+        let unchecked_redacted = |shown: &Path, reason: &str| {
+            let mut out = unchecked(shown, reason);
+            out["redacted_text"] = json!("");
+            out["redacted_count"] = json!(0);
+            out["mode"] = json!(mode_str);
+            out["total_lines"] = json!(0);
+            out["returned_lines"] = json!(0);
+            out["total_findings"] = json!(0);
+            out["findings_truncated"] = json!(false);
+            out["partial_line"] = json!(false);
+            out["next_byte_offset"] = Value::Null;
+            out["truncated"] = json!(false);
+            Ok(out)
+        };
+        let (real, shown, metadata) = self.resolve_confined_file(path)?;
+        if self.scanner.is_excluded(&shown) || self.scanner.is_excluded(&real) {
+            return unchecked_redacted(&shown, "excluded");
+        }
+        let extension = real
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if UNOPENED_EXTENSIONS.contains(&extension.as_str())
+            || OPENED_EXTENSIONS.contains(&extension.as_str())
+        {
+            return unchecked_redacted(&shown, "unsupported");
+        }
+        let content = Zeroizing::new(self.read_confined_bytes(path, &real, &metadata)?);
+        if OPENED_MAGIC.iter().any(|m| content.starts_with(m)) || content.contains(&0) {
+            return unchecked_redacted(&shown, "binary");
+        }
+        let Ok(text) = std::str::from_utf8(&content) else {
+            return unchecked_redacted(&shown, "binary");
+        };
+        // Scan and redact the ENTIRE file first so multi-line and table rules
+        // (e.g. BIP-39 phrases, CSV headers) and the 2nd-pass check run on full context.
+        let scan = self.scanner.scan(text.as_bytes(), &shown)?;
+        if !scan.skipped.is_empty() {
+            return unchecked_redacted(&shown, "unchecked");
+        }
+        let opts = RedactOptions {
+            placeholder: None,
+            block_only: false,
+            mode,
+            pseudonym_key: Some(&self.pseudonym_key),
+        };
+        let result = redact_with_options(&self.scanner, text, &shown, &scan, &opts);
+        drop(content);
+
+        let all_lines: Vec<&str> = if result.text.is_empty() {
+            Vec::new()
+        } else {
+            result.text.split('\n').collect()
+        };
+        let total_lines = all_lines.len();
+        let start = offset_lines.saturating_sub(1).min(total_lines);
+        let end = start.saturating_add(limit_lines).min(total_lines);
+        let full_slice = all_lines[start..end].join("\n");
+
+        let mut byte_start = offset_bytes.min(full_slice.len());
+        while byte_start < full_slice.len() && !full_slice.is_char_boundary(byte_start) {
+            byte_start += 1;
+        }
+        let remaining = &full_slice[byte_start..];
+        let mut sliced = remaining.to_string();
+        let mut truncated = end < total_lines;
+        let mut partial_line = false;
+        let mut next_byte_offset: Option<usize> = None;
+        let mut returned_lines = if sliced.is_empty() {
+            0
+        } else {
+            end.saturating_sub(start)
+        };
+        if sliced.len() > max_bytes {
+            let mut cut = max_bytes;
+            while !sliced.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            if let Some(nl) = sliced[..cut].rfind('\n') {
+                sliced.truncate(nl);
+                returned_lines = if sliced.is_empty() {
+                    0
+                } else {
+                    sliced.split('\n').count()
+                };
+                next_byte_offset = Some(byte_start + nl + 1);
+            } else {
+                sliced.truncate(cut);
+                returned_lines = usize::from(!sliced.is_empty());
+                partial_line = true;
+                next_byte_offset = Some(byte_start + cut);
+            }
+            truncated = true;
+        } else if byte_start > 0 {
+            returned_lines = if sliced.is_empty() {
+                0
+            } else {
+                sliced.split('\n').count()
+            };
+        }
+
+        let skipped_newlines = full_slice[..byte_start]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        let page_start_line = start + 1 + skipped_newlines;
+        let page_end_line = page_start_line + returned_lines.saturating_sub(1);
+        let total_findings = scan.hits.len();
+        let page_hits: Vec<&Hit> = scan
+            .hits
+            .iter()
+            .filter(|h| match h.line {
+                Some(line) if returned_lines > 0 => {
+                    let l = line as usize;
+                    l >= page_start_line && l <= page_end_line
+                }
+                Some(_) => false,
+                None => true,
+            })
+            .collect();
+        let findings_truncated =
+            page_hits.len() > MAX_RETURNED_FINDINGS || page_hits.len() < total_findings;
+        let findings: Vec<Value> = page_hits
+            .into_iter()
+            .take(MAX_RETURNED_FINDINGS)
+            .map(finding)
+            .collect();
+
+        let scan_summary = summary(&scan);
+        let mut out = report_with_summary(&scan, scan_summary.clone());
+        out["findings"] = Value::Array(findings);
+        out["total_findings"] = json!(total_findings);
+        out["findings_truncated"] = json!(findings_truncated);
+        out["redacted_text"] = json!(sliced);
+        out["redacted_count"] = json!(result.redacted_count);
+        out["mode"] = json!(mode_str);
+        out["total_lines"] = json!(total_lines);
+        out["returned_lines"] = json!(returned_lines);
+        out["partial_line"] = json!(partial_line);
+        out["next_byte_offset"] = json!(next_byte_offset);
+        out["truncated"] = json!(truncated);
+        out["summary"] = json!(format!(
+            "{scan_summary} Redacted {} finding(s) (mode: {mode_str}, lines: {returned_lines}/{total_lines}{}).",
+            result.redacted_count,
+            if truncated { ", truncated" } else { "" }
+        ));
+        Ok(out)
+    }
+
+    fn scan_file(&self, path: &str) -> Result<Value, String> {
+        let (real, shown, metadata) = self.resolve_confined_file(path)?;
         let extension = real
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -333,15 +589,7 @@ impl Server {
         if off && OPENED_EXTENSIONS.contains(&extension.as_str()) {
             return unread("containers_off");
         }
-        if metadata.len() > MAX_FILE_BYTES {
-            return Err(format!("'{path}' is too large to check (over 10 MB)"));
-        }
-        let Some(content) = std::fs::File::open(&real)
-            .and_then(|f| crate::agent_hook::read_bounded(f, MAX_FILE_BYTES))
-            .map_err(|e| format!("'{path}' cannot be read: {}", e.kind()))?
-        else {
-            return Err(format!("'{path}' is too large to check (over 10 MB)"));
-        };
+        let content = self.read_confined_bytes(path, &real, &metadata)?;
         if off && OPENED_MAGIC.iter().any(|m| content.starts_with(m)) {
             return unread("containers_off");
         }
@@ -364,6 +612,61 @@ impl Server {
         }
         let scan = self.scanner.scan_units(units)?;
         Ok(report(&scan))
+    }
+}
+
+fn mode_name(mode: RedactMode) -> &'static str {
+    match mode {
+        RedactMode::Marker => "marker",
+        RedactMode::Pseudonymize => "pseudonymize",
+    }
+}
+
+fn parse_mode(value: Option<&Value>, default: RedactMode) -> Result<RedactMode, Failure> {
+    match value {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::String(s)) => match s.as_str() {
+            "marker" => Ok(RedactMode::Marker),
+            "pseudonymize" => Ok(RedactMode::Pseudonymize),
+            _ => Err((
+                INVALID_PARAMS,
+                "'mode' must be 'marker' or 'pseudonymize'".to_string(),
+            )),
+        },
+        _ => Err((
+            INVALID_PARAMS,
+            "'mode' must be a string ('marker' or 'pseudonymize')".to_string(),
+        )),
+    }
+}
+
+fn parse_positive_int(value: Option<&Value>, key: &str, default: usize) -> Result<usize, Failure> {
+    match value {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(v) if v >= 1 => {
+                usize::try_from(v).map_err(|_| (INVALID_PARAMS, format!("'{key}' is too large")))
+            }
+            _ => Err((INVALID_PARAMS, format!("'{key}' must be an integer >= 1"))),
+        },
+        _ => Err((INVALID_PARAMS, format!("'{key}' must be an integer >= 1"))),
+    }
+}
+
+fn parse_non_negative_int(
+    value: Option<&Value>,
+    key: &str,
+    default: usize,
+) -> Result<usize, Failure> {
+    match value {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(v) => {
+                usize::try_from(v).map_err(|_| (INVALID_PARAMS, format!("'{key}' is too large")))
+            }
+            None => Err((INVALID_PARAMS, format!("'{key}' must be an integer >= 0"))),
+        },
+        _ => Err((INVALID_PARAMS, format!("'{key}' must be an integer >= 0"))),
     }
 }
 
@@ -413,12 +716,21 @@ fn tools(roots: &[PathBuf]) -> Value {
         "description": "A file name for the text, such as people.csv: the extension picks \
                         rules for tables and file types",
     });
-    let tool = |name: &str, description: &str, input: Value, redacts: bool| {
+    let read_redacted_desc = format!(
+        "Safely read a UTF-8 text file inside the allowed folders ({folders}) with personal \
+         and card data replaced (default mode: pseudonymize, preserving structure and links \
+         across lines and calls within the session, or across runs when VERIPII_FINGERPRINT_KEY \
+         is set). Scans and validates the entire file before slicing. Binary, container, and \
+         excluded_paths files are refused without leaking bytes. Lines or files explicitly \
+         suppressed by veripii:allow, path_ignores, or built-in metadata ignores (such as \
+         LICENSE or AUTHORS) are left unredacted."
+    );
+    let tool = |name: &str, description: &str, input: Value, output: Value| {
         json!({
             "name": name,
             "description": description,
             "inputSchema": input,
-            "outputSchema": output_schema(redacts),
+            "outputSchema": output,
             "annotations": {"readOnlyHint": true, "openWorldHint": false},
         })
     };
@@ -431,7 +743,7 @@ fn tools(roots: &[PathBuf]) -> Value {
                 "text": {"type": "string", "description": "The text to check"},
                 "name": name,
             }, "required": ["text"]}),
-            false,
+            output_schema(OutputKind::Scan),
         ),
         tool(
             "scan_file",
@@ -439,7 +751,7 @@ fn tools(roots: &[PathBuf]) -> Value {
             json!({"type": "object", "properties": {
                 "path": {"type": "string", "description": path},
             }, "required": ["path"]}),
-            false,
+            output_schema(OutputKind::Scan),
         ),
         tool(
             "scan_diff",
@@ -448,17 +760,63 @@ fn tools(roots: &[PathBuf]) -> Value {
             json!({"type": "object", "properties": {
                 "diff": {"type": "string", "description": "The diff to check"},
             }, "required": ["diff"]}),
-            false,
+            output_schema(OutputKind::Scan),
         ),
         tool(
             "redact_text",
             "Return a copy of the text with personal and card data replaced by markers \
-             such as [veripii:pci.pan].",
+             such as [veripii:pci.pan] or consistent pseudonyms (mode: pseudonymize).",
             json!({"type": "object", "properties": {
                 "text": {"type": "string", "description": "The text to redact"},
                 "name": name,
+                "mode": {
+                    "type": "string",
+                    "enum": ["marker", "pseudonymize"],
+                    "default": "marker",
+                    "description": "Replacement mode: static markers or consistent format-safe pseudonyms"
+                },
             }, "required": ["text"]}),
-            true,
+            output_schema(OutputKind::RedactText),
+        ),
+        tool(
+            "read_redacted_file",
+            &read_redacted_desc,
+            json!({"type": "object", "properties": {
+                "path": {"type": "string", "description": path},
+                "mode": {
+                    "type": "string",
+                    "enum": ["pseudonymize", "marker"],
+                    "default": "pseudonymize",
+                    "description": "Replacement mode: consistent format-safe pseudonyms (default) or static markers"
+                },
+                "offset_lines": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": DEFAULT_OFFSET_LINES,
+                    "description": "1-based starting line to return after full-file redaction"
+                },
+                "offset_bytes": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 0,
+                    "description": "0-based byte offset within the sliced lines, used with next_byte_offset to continue reading truncated lines"
+                },
+                "limit_lines": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_LIMIT_LINES,
+                    "default": DEFAULT_LIMIT_LINES,
+                    "description": "Maximum number of lines to return (capped at 2000)"
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_MAX_BYTES,
+                    "default": DEFAULT_MAX_BYTES,
+                    "description": "Maximum number of UTF-8 bytes of redacted text to return (capped at 262144)"
+                },
+            }, "required": ["path"]}),
+            output_schema(OutputKind::ReadRedactedFile),
         ),
     ])
 }
@@ -484,7 +842,14 @@ fn prompts() -> Value {
     ])
 }
 
-fn output_schema(redacts: bool) -> Value {
+#[derive(Clone, Copy)]
+enum OutputKind {
+    Scan,
+    RedactText,
+    ReadRedactedFile,
+}
+
+fn output_schema(kind: OutputKind) -> Value {
     let mut properties = json!({
         "verdict": {"type": "string",
                     "enum": ["clean", "warn", "block", "hard_block", "unchecked"],
@@ -507,9 +872,38 @@ fn output_schema(redacts: bool) -> Value {
         "summary": {"type": "string"},
     });
     let mut required = vec!["verdict", "findings", "skipped", "summary"];
-    if redacts {
-        properties["redacted_text"] = json!({"type": "string"});
-        required.push("redacted_text");
+    match kind {
+        OutputKind::Scan => {}
+        OutputKind::RedactText => {
+            properties["redacted_text"] = json!({"type": "string"});
+            properties["redacted_count"] = json!({"type": "integer"});
+            properties["mode"] = json!({"type": "string", "enum": ["marker", "pseudonymize"]});
+            required.extend(["redacted_text", "redacted_count", "mode"]);
+        }
+        OutputKind::ReadRedactedFile => {
+            properties["redacted_text"] = json!({"type": "string"});
+            properties["redacted_count"] = json!({"type": "integer"});
+            properties["mode"] = json!({"type": "string", "enum": ["marker", "pseudonymize"]});
+            properties["total_lines"] = json!({"type": "integer"});
+            properties["returned_lines"] = json!({"type": "integer"});
+            properties["total_findings"] = json!({"type": "integer"});
+            properties["findings_truncated"] = json!({"type": "boolean"});
+            properties["partial_line"] = json!({"type": "boolean"});
+            properties["next_byte_offset"] = json!({"type": ["integer", "null"]});
+            properties["truncated"] = json!({"type": "boolean"});
+            required.extend([
+                "redacted_text",
+                "redacted_count",
+                "mode",
+                "total_lines",
+                "returned_lines",
+                "total_findings",
+                "findings_truncated",
+                "partial_line",
+                "next_byte_offset",
+                "truncated",
+            ]);
+        }
     }
     json!({"type": "object", "properties": properties, "required": required})
 }
@@ -535,6 +929,10 @@ fn rank(verdict: &str) -> u8 {
 
 /// The result of a scan, without any value.
 fn report(scan: &Scan) -> Value {
+    report_with_summary(scan, summary(scan))
+}
+
+fn report_with_summary(scan: &Scan, scan_summary: String) -> Value {
     let findings: Vec<Value> = scan.hits.iter().map(finding).collect();
     let skipped: Vec<Value> = scan
         .skipped
@@ -554,7 +952,7 @@ fn report(scan: &Scan) -> Value {
         "verdict": verdict,
         "findings": findings,
         "skipped": skipped,
-        "summary": summary(scan),
+        "summary": scan_summary,
     })
 }
 
@@ -582,7 +980,9 @@ fn summary(scan: &Scan) -> String {
     if scan.hits.is_empty() {
         parts.push("No personal or card data found.".to_string());
     } else {
+        let mut seen = std::collections::HashSet::new();
         let mut items: Vec<String> = Vec::new();
+        let mut more = 0usize;
         for hit in &scan.hits {
             let item = match (&hit.place, hit.line) {
                 (Some(place), Some(line)) => format!("{} ({place}, line {line})", hit.rule_id),
@@ -590,12 +990,14 @@ fn summary(scan: &Scan) -> String {
                 (None, Some(line)) => format!("{} (line {line})", hit.rule_id),
                 (None, None) => hit.rule_id.clone(),
             };
-            if !items.contains(&item) {
-                items.push(item);
+            if seen.insert(item.clone()) {
+                if items.len() < 10 {
+                    items.push(item);
+                } else {
+                    more += 1;
+                }
             }
         }
-        let more = items.len().saturating_sub(10);
-        items.truncate(10);
         let mut text = format!("Found: {}", items.join(", "));
         if more > 0 {
             text.push_str(&format!(" and {more} more"));
@@ -640,6 +1042,7 @@ mod tests {
         let server = super::Server {
             roots: vec![root.canonicalize().unwrap()],
             scanner: crate::scanner::Scanner::new(&root, None).unwrap(),
+            pseudonym_key: veripii_core::pseudonym_key(),
         };
         let err_existing = server.scan_file(outside.to_str().unwrap()).unwrap_err();
         let err_missing = server.scan_file(missing.to_str().unwrap()).unwrap_err();
@@ -664,10 +1067,296 @@ mod tests {
 
         // Non-ASCII prefix before an email must redact the full address with zero leakage.
         let redacted = server
-            .redact_text("почта: alice.smith@acme-corp.io", "<text>")
+            .redact_text(
+                "почта: alice.smith@acme-corp.io",
+                "<text>",
+                super::RedactMode::Marker,
+            )
             .unwrap();
         let out = redacted["redacted_text"].as_str().unwrap();
         assert_eq!(out, "почта: [veripii:contact.email]");
         assert!(!out.contains("acme-corp.io"));
+    }
+
+    #[test]
+    fn read_redacted_file_pseudonymizes_paginates_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, "secret outside\n").unwrap();
+
+        let pan = format!("{}{}", "45320151", "12830366");
+        let f1 = root.join("a.json");
+        let f2 = root.join("b.json");
+        std::fs::write(
+            &f1,
+            format!(r#"{{"user":"alice.smith@acme-corp.io","card":"{pan}"}}"#),
+        )
+        .unwrap();
+        std::fs::write(&f2, r#"{"user":"alice.smith@acme-corp.io"}"#).unwrap();
+
+        let server = super::Server {
+            roots: vec![root.canonicalize().unwrap()],
+            scanner: crate::scanner::Scanner::new(&root, None).unwrap(),
+            pseudonym_key: zeroize::Zeroizing::new([0x55u8; 32]),
+        };
+
+        // tools/list advertises 5 tools including read_redacted_file with readOnlyHint.
+        let listed = super::tools(&server.roots);
+        let arr = listed.as_array().unwrap();
+        assert_eq!(arr.len(), 5);
+        let rrf = arr
+            .iter()
+            .find(|t| t["name"] == "read_redacted_file")
+            .unwrap();
+        assert_eq!(rrf["annotations"]["readOnlyHint"], true);
+        assert_eq!(rrf["annotations"]["openWorldHint"], false);
+
+        // Consistent pseudonyms across two read_redacted_file calls and redact_text.
+        let r1 = server
+            .read_redacted_file("a.json", super::RedactMode::Pseudonymize, 1, 0, 500, 65536)
+            .unwrap();
+        let r2 = server
+            .read_redacted_file("b.json", super::RedactMode::Pseudonymize, 1, 0, 500, 65536)
+            .unwrap();
+        let rt = server
+            .redact_text(
+                "alice.smith@acme-corp.io",
+                "<text>",
+                super::RedactMode::Pseudonymize,
+            )
+            .unwrap();
+        let j1: serde_json::Value =
+            serde_json::from_str(r1["redacted_text"].as_str().unwrap()).unwrap();
+        let j2: serde_json::Value =
+            serde_json::from_str(r2["redacted_text"].as_str().unwrap()).unwrap();
+        assert_eq!(j1["user"], j2["user"]);
+        assert_eq!(
+            j1["user"].as_str().unwrap(),
+            rt["redacted_text"].as_str().unwrap()
+        );
+        assert!(
+            !r1["redacted_text"]
+                .as_str()
+                .unwrap()
+                .contains("alice.smith")
+        );
+        assert!(!r1["redacted_text"].as_str().unwrap().contains(&pan));
+        assert_eq!(r1["mode"], "pseudonymize");
+        assert!(r1["redacted_count"].as_u64().unwrap() >= 2);
+        assert_eq!(r1["truncated"], false);
+
+        // Pagination slices AFTER full-file redaction (line 2..3).
+        let multi = root.join("lines.txt");
+        std::fs::write(&multi, "l1\nl2 alice.smith@acme-corp.io\nl3\nl4\n").unwrap();
+        let sliced = server
+            .read_redacted_file("lines.txt", super::RedactMode::Pseudonymize, 2, 0, 2, 65536)
+            .unwrap();
+        assert_eq!(sliced["total_lines"], 5);
+        assert_eq!(sliced["returned_lines"], 2);
+        assert_eq!(sliced["truncated"], true);
+        let sliced_text = sliced["redacted_text"].as_str().unwrap();
+        assert!(sliced_text.starts_with("l2 user_"));
+        assert!(!sliced_text.contains("alice.smith"));
+
+        // Single-line file larger than max_bytes returns partial_line + next_byte_offset.
+        let long_line = root.join("long.txt");
+        let content = "a".repeat(120);
+        std::fs::write(&long_line, &content).unwrap();
+        let chunk1 = server
+            .read_redacted_file("long.txt", super::RedactMode::Pseudonymize, 1, 0, 500, 50)
+            .unwrap();
+        assert_eq!(chunk1["truncated"], true);
+        assert_eq!(chunk1["partial_line"], true);
+        let next_off = chunk1["next_byte_offset"].as_u64().unwrap() as usize;
+        assert_eq!(next_off, 50);
+        let chunk2 = server
+            .read_redacted_file(
+                "long.txt",
+                super::RedactMode::Pseudonymize,
+                1,
+                next_off,
+                500,
+                100,
+            )
+            .unwrap();
+        assert_eq!(chunk2["truncated"], false);
+        assert_eq!(chunk2["partial_line"], false);
+        assert_eq!(
+            format!(
+                "{}{}",
+                chunk1["redacted_text"].as_str().unwrap(),
+                chunk2["redacted_text"].as_str().unwrap()
+            ),
+            content
+        );
+
+        // Path traversal refused.
+        assert!(
+            server
+                .read_redacted_file(
+                    "../outside.txt",
+                    super::RedactMode::Pseudonymize,
+                    1,
+                    0,
+                    500,
+                    65536
+                )
+                .is_err()
+        );
+
+        // Symlink escape refused.
+        #[cfg(unix)]
+        {
+            let link = root.join("escape.txt");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(
+                server
+                    .read_redacted_file(
+                        "escape.txt",
+                        super::RedactMode::Pseudonymize,
+                        1,
+                        0,
+                        500,
+                        65536
+                    )
+                    .is_err()
+            );
+        }
+
+        // Binary / ZIP / non-UTF-8 fail closed with unchecked verdict and empty text.
+        let bin = root.join("blob.bin");
+        std::fs::write(&bin, b"\x89PNG\r\n\x1a\n\x00\x01\x02SECRET").unwrap();
+        let bin_res = server
+            .read_redacted_file(
+                "blob.bin",
+                super::RedactMode::Pseudonymize,
+                1,
+                0,
+                500,
+                65536,
+            )
+            .unwrap();
+        assert_eq!(bin_res["verdict"], "unchecked");
+        assert_eq!(bin_res["redacted_text"], "");
+
+        let zip_file = root.join("archive.zip");
+        std::fs::write(&zip_file, b"PK\x03\x04not-text").unwrap();
+        let zip_res = server
+            .read_redacted_file(
+                "archive.zip",
+                super::RedactMode::Pseudonymize,
+                1,
+                0,
+                500,
+                65536,
+            )
+            .unwrap();
+        assert_eq!(zip_res["verdict"], "unchecked");
+        assert_eq!(zip_res["redacted_text"], "");
+    }
+
+    #[test]
+    fn read_redacted_file_fails_closed_on_exclude_paths_and_caps_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(
+            root.join("veripii.toml"),
+            "[scan]\nexclude_paths = [\"data/**\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/secret.txt"),
+            "email: alice.smith@acme-corp.io\n",
+        )
+        .unwrap();
+
+        let server = super::Server {
+            roots: vec![root.canonicalize().unwrap()],
+            scanner: crate::scanner::Scanner::new(&root, None).unwrap(),
+            pseudonym_key: zeroize::Zeroizing::new([0x66u8; 32]),
+        };
+
+        let excluded = server
+            .read_redacted_file(
+                "data/secret.txt",
+                super::RedactMode::Pseudonymize,
+                1,
+                0,
+                500,
+                65536,
+            )
+            .unwrap();
+        assert_eq!(excluded["verdict"], "unchecked");
+        assert_eq!(excluded["redacted_text"], "");
+        assert_eq!(excluded["skipped"][0]["reason"], "excluded");
+
+        // scan_file keeps existing project-config semantics (clean when excluded, since it returns no content).
+        let scanned = server.scan_file("data/secret.txt").unwrap();
+        assert_eq!(scanned["verdict"], "clean");
+
+        let mut many = String::new();
+        for i in 0..250 {
+            many.push_str(&format!("user{i}@acme-corp.io\n"));
+        }
+        std::fs::write(root.join("many.txt"), &many).unwrap();
+        let res = server
+            .read_redacted_file(
+                "many.txt",
+                super::RedactMode::Pseudonymize,
+                1,
+                0,
+                500,
+                65536,
+            )
+            .unwrap();
+        assert!(res["total_findings"].as_u64().unwrap() >= 250);
+        assert_eq!(
+            res["findings"].as_array().unwrap().len(),
+            super::MAX_RETURNED_FINDINGS
+        );
+        assert_eq!(res["findings_truncated"], true);
+
+        // redact_text on an excluded path fails closed (unchecked, empty text).
+        let rt_excluded = server
+            .redact_text(
+                "secret text",
+                "data/secret.txt",
+                super::RedactMode::Pseudonymize,
+            )
+            .unwrap();
+        assert_eq!(rt_excluded["verdict"], "unchecked");
+        assert_eq!(rt_excluded["redacted_text"], "");
+        assert_eq!(rt_excluded["skipped"][0]["reason"], "excluded");
+
+        // offset_bytes spanning a newline advances page_start_line for findings.
+        let nl_file = root.join("offsets.txt");
+        let e1 = format!("{}@{}", "first.person", "acme-corp.io");
+        let e2 = format!("{}@{}", "second.person", "acme-corp.io");
+        std::fs::write(&nl_file, format!("line1 {e1}\nline2 {e2}\n")).unwrap();
+        let first_page = server
+            .read_redacted_file("offsets.txt", super::RedactMode::Pseudonymize, 1, 0, 10, 40)
+            .unwrap();
+        let next = first_page["next_byte_offset"].as_u64().unwrap() as usize;
+        let second_page = server
+            .read_redacted_file(
+                "offsets.txt",
+                super::RedactMode::Pseudonymize,
+                1,
+                next,
+                10,
+                200,
+            )
+            .unwrap();
+        let lines_in_findings: Vec<u64> = second_page["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["line"].as_u64())
+            .collect();
+        assert!(lines_in_findings.contains(&2), "{lines_in_findings:?}");
+        assert!(!lines_in_findings.contains(&1), "{lines_in_findings:?}");
     }
 }

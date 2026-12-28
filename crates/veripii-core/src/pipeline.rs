@@ -2872,50 +2872,92 @@ fn is_csv_or_tsv_header(path: &Path, first_line: &[u8]) -> bool {
         && (first_line.contains(&b',') || first_line.contains(&b'\t') || first_line.contains(&b';'))
 }
 
+/// Classifies a CSV/TSV column header name if it represents a known PII/sensitive column.
+pub fn pii_header_column_kind(raw_col: &str) -> Option<&'static str> {
+    let col = raw_col
+        .trim_start_matches('\u{FEFF}')
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\''))
+        .trim_start_matches('\u{FEFF}')
+        .to_lowercase();
+    match col.as_str() {
+        "email" | "e_mail" | "mail" => Some("email"),
+        "phone" | "phone_number" | "tel" | "mobile" => Some("phone"),
+        "ssn" | "social_security" | "social_security_number" => Some("ssn"),
+        "dob" | "birth_date" | "date_of_birth" | "birthday" => Some("dob"),
+        "address" | "street" | "street_address" | "postal_code" | "zip" => Some("address"),
+        "first_name" | "last_name" | "full_name" | "fio" | "cardholder" | "name" => Some("name"),
+        "passport" | "passport_number" => Some("passport"),
+        "snils" | "снилс" => Some("snils"),
+        "inn" | "инн" => Some("inn"),
+        "card" | "pan" | "card_number" | "iban" => Some("pci"),
+        "maiden_name" | "mothers_maiden_name" => Some("maiden_name"),
+        "security_answer" | "secret_answer" => Some("security_answer"),
+        "ip_address" | "client_ip" | "user_ip" | "remote_addr" => Some("ip"),
+        "mac_address" | "client_mac" | "device_mac" => Some("mac"),
+        "imsi" => Some("imsi"),
+        "imei" => Some("imei"),
+        "vin" | "vehicle_id" => Some("vin"),
+        "licence_plate" | "license_plate" => Some("licence_plate"),
+        "latitude" | "longitude" | "gps" => Some("geo"),
+        "hiv_status" | "diagnosis" | "blood_type" | "medical_condition" => Some("health"),
+        "ethnicity" | "race" => Some("ethnicity"),
+        "religion" => Some("religion"),
+        "sexual_orientation" => Some("sexual_orientation"),
+        "political_views" => Some("political_views"),
+        "income" | "salary" | "net_worth" | "account_balance" => Some("financial"),
+        "marital_status" | "relationship_status" => Some("marital_status"),
+        "employer" | "occupation" | "job_title" => Some("employment"),
+        "nationality" | "place_of_birth" | "gender" => Some("demographics"),
+        _ => None,
+    }
+}
+
+/// Checks whether `path` matches any glob in `exclude_paths`, using the same
+/// normalization rules as [`ScanEngine::run`].
+pub fn is_path_excluded(path: &Path, exclude_paths: &[String]) -> Result<bool, String> {
+    let Some(set) = build_exclude_globset(exclude_paths).map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    let cwd = std::env::current_dir().ok();
+    let canon_cwd = cwd
+        .as_ref()
+        .and_then(|d| d.canonicalize().ok())
+        .filter(|cd| cwd.as_ref() != Some(cd));
+    if set.is_match(path) || set.is_match(normalize_path_for_glob(path)) {
+        return Ok(true);
+    }
+    let norm = lexical_normalize_path(path);
+    if set.is_match(&norm) {
+        return Ok(true);
+    }
+    if path.is_relative() {
+        if let Some(ref d) = cwd
+            && set.is_match(lexical_normalize_path(&d.join(path)))
+        {
+            return Ok(true);
+        }
+        if let Some(ref cd) = canon_cwd
+            && set.is_match(lexical_normalize_path(&cd.join(path)))
+        {
+            return Ok(true);
+        }
+    } else if let (Some(d), Some(cd)) = (cwd.as_ref(), canon_cwd.as_ref())
+        && let Ok(rel) = norm.strip_prefix(d)
+        && set.is_match(cd.join(rel))
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn count_pii_header_columns(header_line: &[u8]) -> usize {
     let Ok(hdr_str) = header_line.to_str() else {
         return 0;
     };
     let mut seen: HashSet<&'static str> = HashSet::new();
     for raw_col in hdr_str.split([',', '\t', ';']) {
-        let col = raw_col
-            .trim()
-            .trim_matches(|c| matches!(c, '"' | '\''))
-            .to_lowercase();
-        let kind = match col.as_str() {
-            "email" | "e_mail" | "mail" => Some("email"),
-            "phone" | "phone_number" | "tel" | "mobile" => Some("phone"),
-            "ssn" | "social_security" | "social_security_number" => Some("ssn"),
-            "dob" | "birth_date" | "date_of_birth" | "birthday" => Some("dob"),
-            "address" | "street" | "street_address" | "postal_code" | "zip" => Some("address"),
-            "first_name" | "last_name" | "full_name" | "fio" | "cardholder" | "name" => {
-                Some("name")
-            }
-            "passport" | "passport_number" => Some("passport"),
-            "snils" | "снилс" => Some("snils"),
-            "inn" | "инн" => Some("inn"),
-            "card" | "pan" | "card_number" | "iban" => Some("pci"),
-            "maiden_name" | "mothers_maiden_name" => Some("maiden_name"),
-            "security_answer" | "secret_answer" => Some("security_answer"),
-            "ip_address" | "client_ip" | "user_ip" | "remote_addr" => Some("ip"),
-            "mac_address" | "client_mac" | "device_mac" => Some("mac"),
-            "imsi" => Some("imsi"),
-            "imei" => Some("imei"),
-            "vin" | "vehicle_id" => Some("vin"),
-            "licence_plate" | "license_plate" => Some("licence_plate"),
-            "latitude" | "longitude" | "gps" => Some("geo"),
-            "hiv_status" | "diagnosis" | "blood_type" | "medical_condition" => Some("health"),
-            "ethnicity" | "race" => Some("ethnicity"),
-            "religion" => Some("religion"),
-            "sexual_orientation" => Some("sexual_orientation"),
-            "political_views" => Some("political_views"),
-            "income" | "salary" | "net_worth" | "account_balance" => Some("financial"),
-            "marital_status" | "relationship_status" => Some("marital_status"),
-            "employer" | "occupation" | "job_title" => Some("employment"),
-            "nationality" | "place_of_birth" | "gender" => Some("demographics"),
-            _ => None,
-        };
-        if let Some(k) = kind {
+        if let Some(k) = pii_header_column_kind(raw_col) {
             seen.insert(k);
         }
     }

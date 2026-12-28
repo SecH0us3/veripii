@@ -317,6 +317,15 @@ pub(crate) enum Commands {
         #[arg(long, value_name = "TEXT")]
         placeholder: Option<String>,
 
+        /// Redaction mode: static markers ([veripii:<rule_id>]) or consistent, format-safe pseudonyms
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = CliRedactMode::Marker,
+            conflicts_with = "placeholder"
+        )]
+        mode: CliRedactMode,
+
         /// Only redact BLOCK and HARD_BLOCK findings, leaving WARN findings untouched
         #[arg(long)]
         block_only: bool,
@@ -346,6 +355,21 @@ pub(crate) enum Commands {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliRedactMode {
+    Marker,
+    Pseudonymize,
+}
+
+impl From<CliRedactMode> for redact::RedactMode {
+    fn from(mode: CliRedactMode) -> Self {
+        match mode {
+            CliRedactMode::Marker => redact::RedactMode::Marker,
+            CliRedactMode::Pseudonymize => redact::RedactMode::Pseudonymize,
+        }
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
