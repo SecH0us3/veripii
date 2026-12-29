@@ -125,6 +125,9 @@
         <input type="radio" name="shot" id="shot-7" aria-label="AI agent">
         <input type="radio" name="shot" id="shot-8" aria-label="Interactive explorer">
         <input type="radio" name="shot" id="shot-9" aria-label="Explorer details">
+        <input type="radio" name="shot" id="shot-10" aria-label="Image redaction">
+        <input type="radio" name="shot" id="shot-11" aria-label="Clipboard &amp; watch">
+        <input type="radio" name="shot" id="shot-12" aria-label="Audit &amp; Git blame">
         <div class="stage">
           <figure>
             <a class="on-dark" href="img/app.png" target="_blank" rel="noopener"><img loading="lazy" src="img/app.png" width="2640" height="1650" alt="Scan results in the desktop app"></a>
@@ -167,9 +170,24 @@
             <figcaption>Interactive terminal explorer listing files by severity</figcaption>
           </figure>
           <figure>
-            <a class="on-dark" href="img/explorer-details.png" target="_blank" rel="noopener"><img loading="lazy" src="img/explorer-details.png" width="2560" height="1600" alt="Interactive explorer details view with redacted findings grouped by category"></a>
-            <a class="on-light" href="img/explorer-details-light.png" target="_blank" rel="noopener"><img loading="lazy" src="img/explorer-details-light.png" width="2560" height="1600" alt="Interactive explorer details view with redacted findings grouped by category"></a>
-            <figcaption>Explorer details view with findings grouped by category</figcaption>
+            <a class="on-dark" href="img/explorer-details.png" target="_blank" rel="noopener"><img loading="lazy" src="img/explorer-details.png" width="2560" height="1600" alt="Interactive explorer details view with masked findings and a Context Preview panel"></a>
+            <a class="on-light" href="img/explorer-details-light.png" target="_blank" rel="noopener"><img loading="lazy" src="img/explorer-details-light.png" width="2560" height="1600" alt="Interactive explorer details view with masked findings and a Context Preview panel"></a>
+            <figcaption>Explorer details: masked findings and the lines around them</figcaption>
+          </figure>
+          <figure>
+            <a class="on-dark" href="img/redact-image.png" target="_blank" rel="noopener"><img loading="lazy" src="img/redact-image.png" width="2560" height="1600" alt="Pseudonymized text and an image with its sensitive values blacked out"></a>
+            <a class="on-light" href="img/redact-image-light.png" target="_blank" rel="noopener"><img loading="lazy" src="img/redact-image-light.png" width="2560" height="1600" alt="Pseudonymized text and an image with its sensitive values blacked out"></a>
+            <figcaption>Pseudonymized text and an image with its sensitive values blacked out</figcaption>
+          </figure>
+          <figure>
+            <a class="on-dark" href="img/clip-watch.png" target="_blank" rel="noopener"><img loading="lazy" src="img/clip-watch.png" width="2560" height="1600" alt="The clipboard guard and the folder watcher, with the detected values masked"></a>
+            <a class="on-light" href="img/clip-watch-light.png" target="_blank" rel="noopener"><img loading="lazy" src="img/clip-watch-light.png" width="2560" height="1600" alt="The clipboard guard and the folder watcher, with the detected values masked"></a>
+            <figcaption>The clipboard guard and the folder watcher, with the detected values masked</figcaption>
+          </figure>
+          <figure>
+            <a class="on-dark" href="img/audit-blame.png" target="_blank" rel="noopener"><img loading="lazy" src="img/audit-blame.png" width="2560" height="1600" alt="Who committed a leak, and a compliance attestation ready to sign"></a>
+            <a class="on-light" href="img/audit-blame-light.png" target="_blank" rel="noopener"><img loading="lazy" src="img/audit-blame-light.png" width="2560" height="1600" alt="Who committed a leak, and a compliance attestation ready to sign"></a>
+            <figcaption>Who committed a leak, and a compliance attestation ready to sign</figcaption>
           </figure>
         </div>
         <div class="thumbs">
@@ -182,6 +200,9 @@
           <label for="shot-7"><img class="on-dark" loading="lazy" src="img/agent.png" width="2560" height="1600" alt=""><img class="on-light" loading="lazy" src="img/agent-light.png" width="2560" height="1600" alt=""><span>AI agent</span></label>
           <label for="shot-8"><img class="on-dark" loading="lazy" src="img/explorer.png" width="2560" height="1600" alt=""><img class="on-light" loading="lazy" src="img/explorer-light.png" width="2560" height="1600" alt=""><span>Interactive explorer</span></label>
           <label for="shot-9"><img class="on-dark" loading="lazy" src="img/explorer-details.png" width="2560" height="1600" alt=""><img class="on-light" loading="lazy" src="img/explorer-details-light.png" width="2560" height="1600" alt=""><span>Explorer details</span></label>
+          <label for="shot-10"><img class="on-dark" loading="lazy" src="img/redact-image.png" width="2560" height="1600" alt=""><img class="on-light" loading="lazy" src="img/redact-image-light.png" width="2560" height="1600" alt=""><span>Image redaction</span></label>
+          <label for="shot-11"><img class="on-dark" loading="lazy" src="img/clip-watch.png" width="2560" height="1600" alt=""><img class="on-light" loading="lazy" src="img/clip-watch-light.png" width="2560" height="1600" alt=""><span>Clipboard &amp; watch</span></label>
+          <label for="shot-12"><img class="on-dark" loading="lazy" src="img/audit-blame.png" width="2560" height="1600" alt=""><img class="on-light" loading="lazy" src="img/audit-blame-light.png" width="2560" height="1600" alt=""><span>Audit &amp; Git blame</span></label>
         </div>
         <p class="small">See it live: <a href="https://github.com/SecH0us3/veripii/pull/94" target="_blank" rel="noopener">a demo pull request that veripii blocks</a></p>
       </section>
@@ -197,8 +218,8 @@ veripii --preset gdpr scan fs .
 <span class="c"># only what a pull request adds, commit by commit</span>
 veripii --ai scan git --base origin/main --head HEAD
 
-<span class="c"># everything that was ever committed</span>
-veripii --ai scan git --all-history
+<span class="c"># everything that was ever committed, and who committed it</span>
+veripii --ai scan git --all-history --blame
 
 <span class="c"># every layer of a container image</span>
 docker save -o app.tar my-image:latest
@@ -206,11 +227,26 @@ veripii --ai scan image --input app.tar
 
 <span class="c"># a pipe</span>
 cat export.csv | veripii --ai --format sarif &gt; report.sarif</pre>
-        <p>You get the rule, file and line. The value is replaced by its length and a fingerprint. <code>--ai</code> rechecks uncertain findings with a scorer built into the binary: nothing leaves your machine. In a local terminal, the <b>interactive explorer</b> opens automatically with dark and light themes: press <code>o</code> to open a file, or <code>b</code>, <code>a</code>, <code>r</code>, <code>-</code> and <code>d</code> to baseline, allow, redact, exclude or delete it (or run <code>veripii config init</code> and <code>veripii triage</code>).</p>
+        <p>You get the rule, file and line. The value is replaced by its length and a fingerprint. <code>--ai</code> rechecks uncertain findings with a scorer built into the binary: nothing leaves your machine. In a local terminal, the <b>interactive explorer</b> opens automatically with dark and light themes. Its details screen has a <b>Context Preview</b> with detected values masked until you press <code>v</code>. Press <code>r</code> to redact or <code>p</code> to pseudonymize a text file after a live dry-run diff; <code>r</code> also blacks out values in PNG, JPEG and WebP images. <code>o</code> opens a file, and <code>b</code>, <code>a</code>, <code>-</code> and <code>d</code> baseline, allow, exclude or delete (or run <code>veripii config init</code> and <code>veripii triage</code>).</p>
         <pre class="out"><span class="w">[BLOCK]</span> contact.email (contact) customers.csv:2 [len=27, fp=927b02b11bf02800, ai_p=0.86]
 <span class="w">[BLOCK]</span> contact.email (contact) customers.csv:3 [len=27, fp=7ae1e3c838757939, ai_p=0.86]
 Summary: units=1 bytes=62 hard_block=0 block=2 warn=0 ... ignored=0</pre>
         <p class="codes"><span><b>0</b> clean or warnings</span><span><b>1</b> blocked</span><span><b>2</b> error</span><span><b>3</b> warnings, with <code>--warn-exit-code</code></span></p>
+        <h3>Clean, guard and prove it</h3>
+        <pre><span class="c"># replace values with consistent pseudonyms</span>
+veripii redact --mode pseudonymize export.csv -o safe.csv
+
+<span class="c"># black out values in an image and strip its metadata</span>
+veripii redact-image scan.png --out clean.png
+
+<span class="c"># check the clipboard before you paste</span>
+veripii clip
+
+<span class="c"># alert on new files, read-only</span>
+veripii watch ~/Downloads
+
+<span class="c"># compliance evidence, ready to sign with Cosign or SSH</span>
+veripii audit --attest --preset pci-dss --out-dir ./audit-evidence</pre>
       </section>
 
       <section class="offline" id="offline">
@@ -255,8 +291,12 @@ exec veripii --ai scan pre-push "$@"</pre>
         <li><b>Offline</b>No account, no upload, no telemetry</li>
         <li><b>Safe reports</b>Found values are redacted by default</li>
         <li><b>Few false alarms</b>Checksums are verified, test values ignored</li>
-        <li><b>Reads inside files</b>Archives, Office, PDF, SQLite, Parquet, e-mail</li>
+        <li><b>Reads inside files</b>Archives, Office, PDF, SQLite, Parquet, Avro, ORC, Arrow/Feather, e-mail</li>
         <li><b>Sees deleted data</b>Old commits, image layers, removed rows</li>
+        <li><b>Safe redaction</b>Consistent pseudonyms, irreversible image redaction</li>
+        <li><b>Safe for AI agents</b>MCP <code>read_redacted_file</code> returns files with detected values replaced</li>
+        <li><b>Guards the desktop</b>Clipboard check and read-only folder watch</li>
+        <li><b>Audit evidence</b>Compliance attestations to sign with Cosign or SSH</li>
         <li><b>Fast</b>Native Rust, linear-time patterns</li>
       </ul>
 
