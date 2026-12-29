@@ -507,22 +507,31 @@ impl Scanner {
         out
     }
 
+    /// Masks any PII/PCI inside an arbitrary text string (such as a Git author,
+    /// branch name, or subject label) by replacing matched spans with `[REDACTED]`.
+    pub(crate) fn mask_text(&self, text: &str) -> String {
+        self.mask_span_text(text.as_bytes(), text, Path::new("text.txt"))
+    }
+
     fn mask_path_component(&self, component: &str) -> String {
         let normalized = veripii_core::normalize_component_for_scan(component);
+        self.mask_span_text(&normalized, component, Path::new("filename.txt"))
+    }
+
+    fn mask_span_text(&self, scan_bytes: &[u8], original: &str, virtual_path: &Path) -> String {
         let mut masking_cfg = self.config.clone();
         masking_cfg.exclude_paths.clear();
         masking_cfg.path_ignores.clear();
         masking_cfg.builtin_path_ignores = false;
         masking_cfg.no_path_ignores = true;
-        let Ok(hits) =
-            self.scan_all_spans_with_config(&normalized, Path::new("filename.txt"), &masking_cfg)
+        let Ok(hits) = self.scan_all_spans_with_config(scan_bytes, virtual_path, &masking_cfg)
         else {
             return "[REDACTED]".to_string();
         };
         if hits.is_empty() {
-            return component.to_string();
+            return original.to_string();
         }
-        if normalized.len() != component.len() {
+        if scan_bytes.len() != original.len() {
             return "[REDACTED]".to_string();
         }
         let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -534,7 +543,7 @@ impl Scanner {
                 && hit.length > 0
                 && let Some(start) = (col as usize).checked_sub(1)
             {
-                let end = start.saturating_add(hit.length).min(component.len());
+                let end = start.saturating_add(hit.length).min(original.len());
                 if start < end {
                     ranges.push((start, end));
                 }
@@ -554,20 +563,20 @@ impl Scanner {
                 merged.push((start, end));
             }
         }
-        let mut masked = String::with_capacity(component.len());
+        let mut masked = String::with_capacity(original.len());
         let mut cursor = 0usize;
         for (start, end) in merged {
-            if !component.is_char_boundary(start)
-                || !component.is_char_boundary(end)
+            if !original.is_char_boundary(start)
+                || !original.is_char_boundary(end)
                 || start < cursor
             {
                 return "[REDACTED]".to_string();
             }
-            masked.push_str(&component[cursor..start]);
+            masked.push_str(&original[cursor..start]);
             masked.push_str("[REDACTED]");
             cursor = end;
         }
-        masked.push_str(&component[cursor..]);
+        masked.push_str(&original[cursor..]);
         masked
     }
 

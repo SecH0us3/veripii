@@ -1,9 +1,10 @@
 //! Compliance evidence attestation (`veripii audit --attest`).
 //!
 //! Runs a deterministic, strictly zero-leak compliance scan (refusing
-//! `--unsafe-unredacted`), masks PII in file paths, and emits a reproducible
-//! JSON attestation bundle (`veripii.attestation/v1`) with SHA-256 digest and
-//! Cosign / SSH signing instructions, plus an optional Markdown report.
+//! `--unsafe-unredacted`), masks PII in file paths and Git branch names using
+//! the full rule set (fail-closed), and emits a reproducible JSON attestation
+//! bundle (`veripii.attestation/v1`) with SHA-256 digest and Cosign 3.x / SSH
+//! signing instructions, plus an optional Markdown report.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -20,15 +21,16 @@ use veripii_core::{
 use veripii_rules::ScanPreset;
 use veripii_sources::{DefaultSourceRegistry, GitHistorySource};
 
-use crate::cli::{CliPreset, GlobalOpts};
+use crate::cli::{CliPreset, GlobalOpts, OutputFormat};
 use crate::commands::{
     load_effective_rules_exact, resolve_config_relative_path, resolve_effective_config_path,
 };
 use crate::fs_atomic::{OverwritePolicy, write_bytes};
 use crate::git_blame::{
-    BlameEnrichingReporter, GIT_SAFE_CONFIG_ARGS, GitBlameMode, GitBlameResolver, sanitize_git_text,
+    BlameEnrichingReporter, GIT_SAFE_CONFIG_ARGS, GitBlameMode, GitBlameResolver,
+    build_full_masker, sanitize_git_text,
 };
-use crate::scanner::{Scanner, ScannerOverrides};
+use crate::scanner::Scanner;
 use crate::{build_verifier, global_config, load_baseline, resolve_explicit_ai_model};
 
 const SCHEMA_VERSION: &str = "veripii.attestation/v1";
@@ -99,7 +101,9 @@ impl AttestationStatement {
                 obj.insert("line".to_string(), json!(f.line));
                 obj.insert("column".to_string(), json!(f.column));
                 obj.insert("length".to_string(), json!(f.length));
-                obj.insert("fingerprint".to_string(), json!(f.fingerprint));
+                if let Some(ref fp) = f.fingerprint {
+                    obj.insert("fingerprint".to_string(), json!(fp));
+                }
                 if let Some(ref attr) = f.git_attribution {
                     obj.insert(
                         "git_attribution".to_string(),
@@ -121,6 +125,19 @@ impl AttestationStatement {
                 "active_rules_count": self.compliance.active_rules_count,
                 "active_rules_sha256": self.compliance.active_rules_sha256,
                 "config_sha256": self.compliance.config_sha256,
+                "deterministic_fingerprints": self.compliance.deterministic_fingerprints,
+                "scope": {
+                    "only": self.compliance.scope.only,
+                    "exclude": self.compliance.scope.exclude,
+                    "exclude_paths": self.compliance.scope.exclude_paths,
+                    "no_path_ignores": self.compliance.scope.no_path_ignores,
+                    "builtin_path_ignores": self.compliance.scope.builtin_path_ignores,
+                    "path_ignores_count": self.compliance.scope.path_ignores_count,
+                    "no_ocr": self.compliance.scope.no_ocr,
+                    "no_scan_filenames": self.compliance.scope.no_scan_filenames,
+                    "extract_containers": self.compliance.scope.extract_containers,
+                    "baseline_sha256": self.compliance.scope.baseline_sha256,
+                },
             },
             "subject": {
                 "target": self.subject.target,
@@ -138,6 +155,8 @@ impl AttestationStatement {
                 "ignored": self.result.ignored,
                 "baseline_ignored": self.result.baseline_ignored,
                 "inline_allow_count": self.result.inline_allow_count,
+                "path_ignored": self.result.path_ignored,
+                "path_ignored_by_reason": self.result.path_ignored_by_reason,
                 "skipped": self.result.skipped,
                 "skipped_by_reason": self.result.skipped_by_reason,
                 "scan_errors": self.result.scan_errors,
@@ -160,6 +179,21 @@ struct ComplianceInfo {
     active_rules_count: usize,
     active_rules_sha256: String,
     config_sha256: Option<String>,
+    deterministic_fingerprints: bool,
+    scope: AuditScopeInfo,
+}
+
+struct AuditScopeInfo {
+    only: Vec<String>,
+    exclude: Vec<String>,
+    exclude_paths: Vec<String>,
+    no_path_ignores: bool,
+    builtin_path_ignores: bool,
+    path_ignores_count: usize,
+    no_ocr: bool,
+    no_scan_filenames: bool,
+    extract_containers: bool,
+    baseline_sha256: Option<String>,
 }
 
 struct SubjectInfo {
@@ -185,6 +219,8 @@ struct ResultInfo {
     ignored: usize,
     baseline_ignored: usize,
     inline_allow_count: usize,
+    path_ignored: usize,
+    path_ignored_by_reason: BTreeMap<String, usize>,
     skipped: usize,
     skipped_by_reason: BTreeMap<String, usize>,
     scan_errors: usize,
@@ -200,7 +236,7 @@ struct AttestationFinding {
     line: Option<u32>,
     column: Option<u32>,
     length: usize,
-    fingerprint: String,
+    fingerprint: Option<String>,
     git_attribution: Option<GitAttribution>,
 }
 
@@ -239,6 +275,25 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
     if global.unsafe_unredacted {
         eprintln!(
             "error: veripii audit refuses --unsafe-unredacted: compliance attestations must remain strictly zero-leak"
+        );
+        return 2;
+    }
+
+    if !global.reports.is_empty() {
+        eprintln!(
+            "error: veripii audit does not support --report; use --out-json, --out-md, or --out-dir"
+        );
+        return 2;
+    }
+
+    if global.write_baseline.is_some() {
+        eprintln!("error: veripii audit does not support --write-baseline");
+        return 2;
+    }
+
+    if global.format != OutputFormat::Human {
+        eprintln!(
+            "error: veripii audit does not support --format; use --attest for JSON, omit for Markdown, or pass --out-json / --out-md / --out-dir"
         );
         return 2;
     }
@@ -316,13 +371,34 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
     let rules = analyzers.rules;
     let scan_binaries = !analyzers.enabled_binary_rules.is_empty();
 
+    if rules.is_empty() && analyzers.enabled_binary_rules.is_empty() {
+        eprintln!(
+            "error: veripii audit refuses to run with 0 active rules (check --preset, --only, and --exclude)"
+        );
+        return 2;
+    }
+
+    let mask_root = if args.path.is_dir() {
+        args.path.as_path()
+    } else {
+        args.path.parent().unwrap_or_else(|| Path::new("."))
+    };
+    // Fail closed: path/branch/author masking must use the full rule set (no preset/only/exclude).
+    let full_masker = match build_full_masker(mask_root, global.config.as_deref()) {
+        Ok(m) => m,
+        Err(msg) => {
+            eprintln!("error: failed to initialize zero-leak PII masker: {msg}");
+            return 2;
+        }
+    };
+
     let active_rules_sha256 = compute_rules_sha256(&rules);
     let config_sha256 = resolved_cfg_path
         .as_deref()
         .and_then(|p| std::fs::read(p).ok())
         .map(|bytes| sha256_hex(&bytes));
 
-    let git_subject = match collect_git_subject(&args.path, args.git_history) {
+    let git_subject = match collect_git_subject(&args.path, args.git_history, &full_masker) {
         Ok(g) => g,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -407,6 +483,10 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
             .as_deref()
             .map(|raw| resolve_config_relative_path(resolved_cfg_path.as_deref(), raw))
     };
+    let baseline_sha256 = effective_baseline_path
+        .as_deref()
+        .and_then(|p| std::fs::read(p).ok())
+        .map(|bytes| sha256_hex(&bytes));
     let loaded_baseline = match effective_baseline_path {
         Some(ref p) => match load_baseline(p) {
             Ok(b) => Some(std::sync::Arc::new(b)),
@@ -460,12 +540,37 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         }
     };
 
+    let reported_exclude_paths: Vec<String> = file_cfg
+        .scan
+        .exclude_paths
+        .iter()
+        .map(|p| sanitize_git_text(&full_masker.mask_text(p)))
+        .collect();
+
+    let mut effective_exclude_paths = file_cfg.scan.exclude_paths;
+    if !args.git_history {
+        add_output_exclusions(&args, &mut effective_exclude_paths);
+    }
+
+    let scope_info = AuditScopeInfo {
+        only: global.only.clone(),
+        exclude: global.exclude.clone(),
+        exclude_paths: reported_exclude_paths,
+        no_path_ignores: global.no_path_ignores,
+        builtin_path_ignores,
+        path_ignores_count: path_ignores.len(),
+        no_ocr: !ocr_enabled,
+        no_scan_filenames: !scan_filenames,
+        extract_containers,
+        baseline_sha256,
+    };
+
     let scan_cfg = ScanConfig {
         ai_enabled,
         block_threshold: ai_threshold,
         unsafe_unredacted: false,
         decode_base64,
-        exclude_paths: file_cfg.scan.exclude_paths,
+        exclude_paths: effective_exclude_paths,
         custom_synthetic_values: file_cfg.allowlist.synthetic_values,
         custom_synthetic_hashes: file_cfg.allowlist.value_hashes.into_iter().collect(),
         allowlist_key,
@@ -512,14 +617,22 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         let collector = AuditCollector {
             findings: Arc::clone(&collected_findings),
         };
-        let resolver = GitBlameResolver::new(
+        let resolver = match GitBlameResolver::new(
             &args.path,
             GitBlameMode::AllHistory,
+            None,
             extract_containers,
             &engine,
             verifier.as_ref(),
             &scan_cfg,
-        );
+            global.config.as_deref(),
+        ) {
+            Ok(r) => r,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return 2;
+            }
+        };
         let mut blamed = BlameEnrichingReporter::new(Box::new(collector), resolver);
         match engine.run(
             source.as_ref(),
@@ -561,27 +674,8 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         return 2;
     }
 
-    let scanner_overrides = ScannerOverrides {
-        no_ocr: global.no_ocr,
-        no_scan_filenames: global.no_scan_filenames,
-        no_extract_containers: !extract_containers,
-        decode_base64: global.decode_base64,
-        preset: effective_preset,
-        only: global.only.clone(),
-        exclude: global.exclude.clone(),
-        no_path_ignores: global.no_path_ignores,
-        name_email_line: Some(name_email_line),
-    };
-    let mask_root = if args.path.is_dir() {
-        args.path.as_path()
-    } else {
-        args.path.parent().unwrap_or_else(|| Path::new("."))
-    };
-    let path_masker =
-        match Scanner::new_with_overrides(mask_root, global.config.as_deref(), scanner_overrides) {
-            Ok(s) => Some(s.without_exclude_paths()),
-            Err(_) => None,
-        };
+    let deterministic_fingerprints =
+        std::env::var_os("VERIPII_FINGERPRINT_KEY").is_some_and(|v| !v.is_empty());
 
     let target_root = args.path.canonicalize().ok();
     let raw_findings = collected_findings
@@ -595,8 +689,9 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
                 &f.location.path,
                 &args.path,
                 target_root.as_deref(),
-                path_masker.as_ref(),
+                &full_masker,
             );
+            let fp = deterministic_fingerprints.then_some(f.redacted.fingerprint);
             AttestationFinding {
                 rule_id: f.rule_id,
                 category: f.category,
@@ -605,7 +700,7 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
                 line: f.location.line,
                 column: f.location.column,
                 length: f.redacted.length,
-                fingerprint: f.redacted.fingerprint,
+                fingerprint: fp,
                 git_attribution: f.git_attribution,
             }
         })
@@ -638,13 +733,7 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         .unwrap_or_else(|| "default".to_string());
     let framework = preset_framework(effective_preset).to_string();
 
-    let subject_target = sanitize_git_text(
-        &path_masker
-            .as_ref()
-            .map(|m| m.mask_path(&args.path))
-            .unwrap_or_else(|| args.path.display().to_string())
-            .replace('\\', "/"),
-    );
+    let subject_target = sanitize_git_text(&full_masker.mask_path(&args.path).replace('\\', "/"));
 
     let statement = AttestationStatement {
         tool: ToolInfo {
@@ -658,6 +747,8 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
             active_rules_count: rules.len(),
             active_rules_sha256,
             config_sha256,
+            deterministic_fingerprints,
+            scope: scope_info,
         },
         subject: SubjectInfo {
             target: subject_target,
@@ -679,6 +770,8 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
             ignored: summary.ignored,
             baseline_ignored: summary.baseline_ignored,
             inline_allow_count: summary.inline_allow_count,
+            path_ignored: summary.path_ignored,
+            path_ignored_by_reason: summary.path_ignored_by_reason,
             skipped: summary.skipped,
             skipped_by_reason: summary.skipped_by_reason,
             scan_errors: summary.scan_errors,
@@ -708,6 +801,8 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
                 .map(|n| n.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| "attestation.json".to_string());
+    let cosign_bundle_name = format!("{json_target_name}.cosign.bundle");
+    let ssh_sig_name = format!("{json_target_name}.sig");
 
     let bundle = AttestationBundle {
         schema_version: SCHEMA_VERSION,
@@ -717,16 +812,23 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
             statement_sha256: statement_sha256.clone(),
             signing: SigningInstructions {
                 cosign_sign: format!(
-                    "cosign sign-blob --output-signature {json_target_name}.sig {json_target_name}"
+                    "cosign sign-blob --bundle {} {}",
+                    shell_quote(&cosign_bundle_name),
+                    shell_quote(&json_target_name)
                 ),
                 cosign_verify: format!(
-                    "cosign verify-blob --signature {json_target_name}.sig {json_target_name}"
+                    "cosign verify-blob --bundle {} --certificate-identity <IDENTITY> --certificate-oidc-issuer <ISSUER> {}",
+                    shell_quote(&cosign_bundle_name),
+                    shell_quote(&json_target_name)
                 ),
                 ssh_sign: format!(
-                    "ssh-keygen -Y sign -f ~/.ssh/id_ed25519 -n veripii-attestation {json_target_name}"
+                    "ssh-keygen -Y sign -f ~/.ssh/id_ed25519 -n veripii-attestation {}",
+                    shell_quote(&json_target_name)
                 ),
                 ssh_verify: format!(
-                    "ssh-keygen -Y verify -f allowed_signers -I <signer> -n veripii-attestation -s {json_target_name}.sig < {json_target_name}"
+                    "ssh-keygen -Y verify -f allowed_signers -I <signer> -n veripii-attestation -s {} < {}",
+                    shell_quote(&ssh_sig_name),
+                    shell_quote(&json_target_name)
                 ),
             },
         },
@@ -785,7 +887,7 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
                 print!("{pretty_json}");
                 if !global.quiet {
                     eprintln!(
-                        "audit={status} statement_sha256={statement_sha256} (sign with `cosign sign-blob` or `ssh-keygen -Y sign -n veripii-attestation`)"
+                        "audit={status} statement_sha256={statement_sha256} (sign with `cosign sign-blob --bundle` or `ssh-keygen -Y sign -n veripii-attestation`)"
                     );
                 }
             } else {
@@ -795,6 +897,47 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
     }
 
     compliance_exit
+}
+
+fn add_output_exclusions(args: &AuditArgs, exclude_paths: &mut Vec<String>) {
+    let target_canon = args.path.canonicalize().ok();
+    let mut push_path = |p: &Path, is_dir: bool| {
+        let abs_or_rel = p
+            .canonicalize()
+            .ok()
+            .or_else(|| std::env::current_dir().ok().map(|cwd| cwd.join(p)));
+        let rel = match (target_canon.as_deref(), abs_or_rel.as_deref()) {
+            (Some(root), Some(cand)) => cand.strip_prefix(root).ok().map(Path::to_path_buf),
+            _ => None,
+        }
+        .unwrap_or_else(|| p.to_path_buf());
+        let posix = rel.to_string_lossy().replace('\\', "/");
+        let trimmed = posix.trim_start_matches("./").trim_end_matches('/');
+        if trimmed.is_empty() {
+            return;
+        }
+        if is_dir {
+            exclude_paths.push(format!("{trimmed}/**"));
+            exclude_paths.push(format!("**/{trimmed}/**"));
+        } else {
+            exclude_paths.push(trimmed.to_string());
+            exclude_paths.push(format!("**/{trimmed}"));
+        }
+    };
+
+    if let Some(ref dir) = args.out_dir {
+        push_path(dir, true);
+    }
+    if let Some(ref p) = args.out_json {
+        push_path(p, false);
+    }
+    if let Some(ref p) = args.out_md {
+        push_path(p, false);
+    }
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
 }
 
 fn find_conflicting_cli_presets() -> Option<(String, String)> {
@@ -852,7 +995,7 @@ fn format_attestation_path(
     finding_path: &Path,
     target_path: &Path,
     target_root: Option<&Path>,
-    masker: Option<&Scanner>,
+    masker: &Scanner,
 ) -> String {
     let rel = if target_path.is_file() {
         finding_path
@@ -870,9 +1013,7 @@ fn format_attestation_path(
         finding_path.to_path_buf()
     };
 
-    let masked = masker
-        .map(|m| m.mask_path(&rel))
-        .unwrap_or_else(|| rel.display().to_string());
+    let masked = masker.mask_path(&rel);
     let posix = masked.replace('\\', "/");
     let stripped = posix.strip_prefix("./").unwrap_or(&posix);
     sanitize_git_text(stripped)
@@ -903,7 +1044,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn collect_git_subject(path: &Path, require_git: bool) -> Result<Option<GitSubject>, String> {
+fn collect_git_subject(
+    path: &Path,
+    require_git: bool,
+    full_masker: &Scanner,
+) -> Result<Option<GitSubject>, String> {
     let repo_dir = if path.is_file() {
         path.parent().unwrap_or_else(|| Path::new("."))
     } else {
@@ -932,6 +1077,24 @@ fn collect_git_subject(path: &Path, require_git: bool) -> Result<Option<GitSubje
         return Ok(None);
     }
 
+    if require_git {
+        let shallow_out = Command::new("git")
+            .arg("-C")
+            .arg(repo_dir)
+            .args(GIT_SAFE_CONFIG_ARGS)
+            .args(["rev-parse", "--is-shallow-repository"])
+            .output()
+            .map_err(|e| format!("failed to check git shallow status: {e}"))?;
+        if shallow_out.status.success()
+            && String::from_utf8_lossy(&shallow_out.stdout).trim() == "true"
+        {
+            return Err(
+                "veripii audit --git-history refuses shallow clones: full commit history is required for compliance attestation"
+                    .to_string(),
+            );
+        }
+    }
+
     let head_commit = Command::new("git")
         .arg("-C")
         .arg(repo_dir)
@@ -950,7 +1113,10 @@ fn collect_git_subject(path: &Path, require_git: bool) -> Result<Option<GitSubje
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| sanitize_git_text(&String::from_utf8_lossy(&o.stdout)))
+        .map(|o| {
+            let raw = String::from_utf8_lossy(&o.stdout);
+            sanitize_git_text(&full_masker.mask_text(raw.trim()))
+        })
         .filter(|s| !s.is_empty());
 
     let dirty = Command::new("git")
@@ -977,6 +1143,11 @@ fn escape_md_inline(s: &str) -> String {
         .replace('`', "\\`")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace('(', "\\(")
+        .replace(')', "\\)")
+        .replace('@', "&#64;")
 }
 
 fn render_markdown_report(bundle: &AttestationBundle) -> String {
@@ -1042,6 +1213,7 @@ fn render_markdown_report(bundle: &AttestationBundle) -> String {
         "| Inline Allow Count | {} |\n",
         st.result.inline_allow_count
     ));
+    out.push_str(&format!("| Path Ignored | {} |\n", st.result.path_ignored));
     out.push_str(&format!("| Skipped | {} |\n", st.result.skipped));
 
     if !st.result.by_category.is_empty() || !st.result.by_rule.is_empty() {
@@ -1072,6 +1244,11 @@ fn render_markdown_report(bundle: &AttestationBundle) -> String {
                 (Some(l), None) => format!("{l}"),
                 _ => "-".to_string(),
             };
+            let fp = f
+                .fingerprint
+                .as_deref()
+                .map(escape_md_inline)
+                .unwrap_or_else(|| "ephemeral".to_string());
             out.push_str(&format!(
                 "| {:?} | {} | {} | {} | {} | {} |\n",
                 f.verdict,
@@ -1079,7 +1256,7 @@ fn render_markdown_report(bundle: &AttestationBundle) -> String {
                 escape_md_inline(f.category.as_str()),
                 escape_md_inline(&f.path),
                 loc,
-                escape_md_inline(&f.fingerprint),
+                fp,
             ));
         }
         out.push('\n');
@@ -1209,10 +1386,17 @@ mod tests {
 
     #[test]
     fn markdown_escaping_neutralizes_injection() {
-        let escaped = escape_md_inline("feat/a|b`<script>alert(1)</script>\x1b[31m");
+        let escaped = escape_md_inline("feat/a|b`<script>alert(1)</script>[x](y)@bob\x1b[31m");
         assert!(!escaped.contains('|') || escaped.contains("\\|"));
         assert!(!escaped.contains('<'));
         assert!(!escaped.contains('>'));
         assert!(!escaped.contains('\x1b'));
+        assert!(!escaped.contains('@'));
+        assert!(escaped.contains("\\[x\\]\\(y\\)"));
+    }
+
+    #[test]
+    fn shell_quote_escapes_single_quotes_and_spaces() {
+        assert_eq!(shell_quote("a'b c.json"), "'a'\"'\"'b c.json'");
     }
 }

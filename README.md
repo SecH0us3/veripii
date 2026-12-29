@@ -291,9 +291,11 @@ veripii scan git --base origin/main --head HEAD --blame
 veripii scan git --all-history --blame
 
 # 3b. Compliance audit & deterministic zero-leak attestation bundle (PCI-DSS, GDPR, HIPAA, Strict)
+#     Set VERIPII_FINGERPRINT_KEY to include deterministic finding fingerprints in statement;
+#     integrity.statement_sha256 is computed over the compact JSON of `statement` in original key order.
 veripii audit --attest --preset pci-dss --out-dir ./audit-evidence
-# Sign the attestation with Cosign or SSH:
-cosign sign-blob --output-signature audit-evidence/attestation.json.sig audit-evidence/attestation.json
+# Sign the attestation with Cosign (3.x bundle) or SSH:
+cosign sign-blob --bundle audit-evidence/attestation.json.cosign.bundle audit-evidence/attestation.json
 ssh-keygen -Y sign -f ~/.ssh/id_ed25519 -n veripii-attestation audit-evidence/attestation.json
 
 # 3a. Container image saved to a file: every layer and the image settings

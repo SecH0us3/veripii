@@ -1,5 +1,5 @@
 # Small files from real writers (pyarrow, fastavro) for crates/veripii-sources/tests/datalake.rs.
-# Usage: python -I fixtures.py <path to datalake.rs> <out dir>; PAN and EMAIL are read from the test's constants.
+# Usage: python -I generate_datalake.py <path to datalake.rs> <out dir>; PAN and EMAIL are read from the test's constants.
 import sys,re,os,warnings; warnings.simplefilter('ignore')
 import pyarrow as pa,pyarrow.ipc as ipc,pyarrow.orc as orc,pyarrow.feather as fe,fastavro
 src=open(sys.argv[1]).read(); O=sys.argv[2]; os.makedirs(O,exist_ok=True)

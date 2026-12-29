@@ -924,15 +924,23 @@ fn run_scan_with_reports(
         };
         let reporter = track_hook(reporter, hook_state, &reporter_opts);
         let mut reporter: Box<dyn Reporter + '_> =
-            if let Some((repo, blame_mode)) = git_blame_target(&cli.command) {
-                let resolver = git_blame::GitBlameResolver::new(
+            if let Some((repo, blame_mode, target_head)) = git_blame_target(&cli.command) {
+                let resolver = match git_blame::GitBlameResolver::new(
                     repo,
                     blame_mode,
+                    target_head,
                     extract_containers,
                     &engine,
                     verifier.as_ref(),
                     &scan_cfg,
-                );
+                    resolved_cfg_path.as_deref(),
+                ) {
+                    Ok(r) => r,
+                    Err(msg) => {
+                        eprintln!("blame error: {msg}");
+                        return 2;
+                    }
+                };
                 Box::new(git_blame::BlameEnrichingReporter::new(reporter, resolver))
             } else {
                 reporter
@@ -1008,15 +1016,18 @@ fn run_scan_with_reports(
         };
         let multi = track_hook(multi, hook_state, &reporter_opts);
         let mut multi: Box<dyn Reporter + '_> =
-            if let Some((repo, blame_mode)) = git_blame_target(&cli.command) {
+            if let Some((repo, blame_mode, target_head)) = git_blame_target(&cli.command) {
                 let resolver = git_blame::GitBlameResolver::new(
                     repo,
                     blame_mode,
+                    target_head,
                     extract_containers,
                     &engine,
                     verifier.as_ref(),
                     &scan_cfg,
-                );
+                    resolved_cfg_path.as_deref(),
+                )
+                .map_err(|msg| format!("blame error: {msg}"))?;
                 Box::new(git_blame::BlameEnrichingReporter::new(multi, resolver))
             } else {
                 multi
@@ -1069,12 +1080,15 @@ fn run_scan_with_reports(
     }
 }
 
-fn git_blame_target(command: &Option<Commands>) -> Option<(&Path, git_blame::GitBlameMode)> {
+fn git_blame_target(
+    command: &Option<Commands>,
+) -> Option<(&Path, git_blame::GitBlameMode, Option<&str>)> {
     match command {
         Some(Commands::Scan {
             target:
                 Some(ScanTarget::Git {
                     repo,
+                    head,
                     mode,
                     all_history,
                     blame: true,
@@ -1084,6 +1098,7 @@ fn git_blame_target(command: &Option<Commands>) -> Option<(&Path, git_blame::Git
         }) => Some((
             repo.as_path(),
             git_blame::GitBlameMode::from_diff_mode(*all_history, mode.map(Into::into)),
+            if *all_history { None } else { head.as_deref() },
         )),
         _ => None,
     }

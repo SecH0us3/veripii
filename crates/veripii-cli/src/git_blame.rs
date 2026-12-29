@@ -1,10 +1,12 @@
 //! Git leak attribution (`veripii scan git --blame` and `veripii audit --git-history`).
 //!
-//! Resolves each Git finding's `introducing_commit`, sanitized `author`/`date`,
-//! `HEAD` presence (`in_head`, `history_only`, `staged`), and safe remediation
-//! guidance using a single-pass `git ls-tree` + `git log --reverse --raw` index.
+//! Resolves each Git finding's `introducing_commit`, sanitized & PII-masked
+//! `author`/`date`, target-head presence (`in_head`, `history_only`, `staged`),
+//! and safe remediation guidance using a single-pass `git ls-tree` +
+//! `git log --reverse --raw --diff-merges=separate` index plus per-file cached
+//! `git blame --porcelain --no-textconv`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -15,12 +17,16 @@ use veripii_core::{
 };
 use veripii_sources::StdinSource;
 
+use crate::scanner::{Scanner, ScannerOverrides};
+
 pub(crate) const GIT_SAFE_CONFIG_ARGS: &[&str] = &[
     "--no-replace-objects",
     "-c",
     "log.showSignature=false",
     "-c",
     "core.quotePath=false",
+    "-c",
+    "core.fsmonitor=false",
     "-c",
     "color.ui=false",
     "-c",
@@ -45,7 +51,18 @@ pub(crate) fn remediation_for(presence: GitPresence) -> &'static str {
     }
 }
 
-/// Strips ANSI/CSI escape sequences and all ASCII/Unicode control characters.
+fn is_bidi_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+    )
+}
+
+/// Strips ANSI/CSI escape sequences, Unicode bidi overrides, and control characters.
 pub(crate) fn sanitize_git_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -71,6 +88,9 @@ pub(crate) fn sanitize_git_text(text: &str) -> String {
             }
             continue;
         }
+        if is_bidi_char(c) {
+            continue;
+        }
         if c.is_control() {
             out.push(' ');
         } else {
@@ -88,6 +108,10 @@ fn is_valid_git_rev(rev: &str) -> bool {
     (4..=64).contains(&len) && rev.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn is_safe_git_ref_arg(r: &str) -> bool {
+    !r.is_empty() && !r.starts_with('-') && !r.chars().any(|c| c.is_control() || is_bidi_char(c))
+}
+
 fn normalize_git_path(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
     let trimmed = s.strip_prefix("./").unwrap_or(&s);
@@ -97,6 +121,26 @@ fn normalize_git_path(path: &Path) -> PathBuf {
 fn is_git_metadata_path(path: &Path) -> bool {
     path.to_str()
         .is_some_and(|s| s.starts_with('<') && s.ends_with('>'))
+}
+
+/// Builds a fail-closed full-rule `Scanner` (no preset/only/exclude) for masking PII
+/// in Git authors, branch names, and file paths.
+pub(crate) fn build_full_masker(
+    root: &Path,
+    config_path: Option<&Path>,
+) -> Result<Scanner, String> {
+    let overrides = ScannerOverrides {
+        no_ocr: true,
+        no_scan_filenames: false,
+        no_extract_containers: true,
+        decode_base64: false,
+        preset: None,
+        only: Vec::new(),
+        exclude: Vec::new(),
+        no_path_ignores: true,
+        name_email_line: Some(veripii_core::NameEmailLineMode::Block),
+    };
+    Scanner::new_with_overrides(root, config_path, overrides).map(|s| s.without_exclude_paths())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,51 +171,64 @@ pub(crate) struct GitBlameResolver<'a> {
     engine: &'a ScanEngine,
     verifier: &'a dyn Verifier,
     scan_cfg: ScanConfig,
+    full_masker: Scanner,
+    target_head_oid: Option<String>,
     head_path_to_blob: HashMap<PathBuf, String>,
     commit_meta: HashMap<String, (String, String)>,
     blob_first_commit: HashMap<(PathBuf, String), String>,
     blob_any_first_commit: HashMap<String, String>,
-    /// Cache of `(rule_id, fingerprint)` present in HEAD for each outer path.
-    head_scan_cache: HashMap<PathBuf, HashSet<(String, String)>>,
+    /// Cache of `(rule_id, fingerprint, line)` present in target head for each outer path.
+    head_scan_cache: HashMap<PathBuf, Vec<(String, String, Option<u32>)>>,
     /// Cache of `(commit_oid, outer_path)` -> blob_oid.
     commit_blob_cache: HashMap<(String, PathBuf), Option<String>>,
-    /// Cache of `(rev, outer_path, line)` -> introducing commit OID from `git blame`.
-    blame_line_cache: HashMap<(String, PathBuf, u32), Option<String>>,
+    /// Cache of `(rev, outer_path)` -> 1-based line->commit_oid map from `git blame --porcelain`.
+    blame_file_cache: HashMap<(String, PathBuf), Vec<String>>,
 }
 
 impl<'a> GitBlameResolver<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         repo: &Path,
         mode: GitBlameMode,
+        target_head: Option<&str>,
         extract_containers: bool,
         engine: &'a ScanEngine,
         verifier: &'a dyn Verifier,
         base_scan_cfg: &ScanConfig,
-    ) -> Self {
+        config_path: Option<&Path>,
+    ) -> Result<Self, String> {
+        let full_masker = build_full_masker(repo, config_path)?;
+
         let mut scan_cfg = base_scan_cfg.clone();
         scan_cfg.baseline = None;
         scan_cfg.max_findings_per_file = 0;
         scan_cfg.unsafe_unredacted = false;
 
-        let head_path_to_blob = read_head_tree(repo);
+        let target_head_oid = resolve_target_head_oid(repo, target_head);
+        let head_path_to_blob = match target_head_oid.as_deref() {
+            Some(oid) => read_head_tree(repo, oid),
+            None => HashMap::new(),
+        };
         let (commit_meta, blob_first_commit, blob_any_first_commit) =
             read_commit_history_index(repo);
 
-        Self {
+        Ok(Self {
             repo: repo.to_path_buf(),
             mode,
             extract_containers,
             engine,
             verifier,
             scan_cfg,
+            full_masker,
+            target_head_oid,
             head_path_to_blob,
             commit_meta,
             blob_first_commit,
             blob_any_first_commit,
             head_scan_cache: HashMap::new(),
             commit_blob_cache: HashMap::new(),
-            blame_line_cache: HashMap::new(),
-        }
+            blame_file_cache: HashMap::new(),
+        })
     }
 
     pub(crate) fn resolve(&mut self, finding: &Finding) -> GitAttribution {
@@ -217,11 +274,14 @@ impl<'a> GitBlameResolver<'a> {
         let Some(oid) = commit_oid else {
             return (None, None);
         };
-        if let Some((author, date)) = self.commit_meta.get(oid) {
-            return (
-                (!author.is_empty()).then(|| author.clone()),
-                (!date.is_empty()).then(|| date.clone()),
-            );
+        if let Some((raw_author, date)) = self.commit_meta.get(oid) {
+            let masked_author = if raw_author.is_empty() {
+                None
+            } else {
+                Some(sanitize_git_text(&self.full_masker.mask_text(raw_author)))
+            };
+            let clean_date = (!date.is_empty()).then(|| date.clone());
+            return (masked_author, clean_date);
         }
         (None, None)
     }
@@ -229,11 +289,9 @@ impl<'a> GitBlameResolver<'a> {
     fn determine_presence(&mut self, finding: &Finding, outer_path: &Path) -> GitPresence {
         if self.mode == GitBlameMode::Staged {
             if self.head_path_to_blob.contains_key(outer_path)
-                && self.head_has_finding(
-                    outer_path,
-                    &finding.rule_id,
-                    &finding.redacted.fingerprint,
-                )
+                && self
+                    .head_finding_line(outer_path, &finding.rule_id, &finding.redacted.fingerprint)
+                    .is_some()
             {
                 return GitPresence::InHead;
             }
@@ -261,7 +319,10 @@ impl<'a> GitBlameResolver<'a> {
             GitBlameMode::NetDiff | GitBlameMode::Staged => {}
         }
 
-        if self.head_has_finding(outer_path, &finding.rule_id, &finding.redacted.fingerprint) {
+        if self
+            .head_finding_line(outer_path, &finding.rule_id, &finding.redacted.fingerprint)
+            .is_some()
+        {
             GitPresence::InHead
         } else {
             GitPresence::HistoryOnly
@@ -274,17 +335,50 @@ impl<'a> GitBlameResolver<'a> {
         outer_path: &Path,
         presence: GitPresence,
     ) -> Option<String> {
-        if presence == GitPresence::Staged {
-            return None;
-        }
+        let target_rev = self.target_head_oid.clone();
 
         match self.mode {
-            GitBlameMode::AllHistory => {
-                if presence == GitPresence::InHead
-                    && let Some(line) = finding.location.line
-                    && let Some(blamed) = self.git_blame_line("HEAD", outer_path, line)
+            GitBlameMode::Staged => {
+                if presence != GitPresence::InHead {
+                    return None;
+                }
+                let head_line = self
+                    .head_finding_line(outer_path, &finding.rule_id, &finding.redacted.fingerprint)
+                    .flatten();
+                if let (Some(rev), Some(line)) = (target_rev.as_deref(), head_line)
+                    && let Some(blamed) = self.git_blame_line(rev, outer_path, line)
                 {
                     return Some(blamed);
+                }
+                self.head_path_to_blob
+                    .get(outer_path)
+                    .and_then(|b| {
+                        self.blob_first_commit
+                            .get(&(outer_path.to_path_buf(), b.clone()))
+                            .or_else(|| self.blob_any_first_commit.get(b))
+                    })
+                    .cloned()
+            }
+            GitBlameMode::AllHistory => {
+                if presence == GitPresence::InHead
+                    && let Some(rev) = target_rev.as_deref()
+                {
+                    let head_blob = self.head_path_to_blob.get(outer_path).map(String::as_str);
+                    let head_line = if finding.location.commit_oid.as_deref() == head_blob {
+                        finding.location.line
+                    } else {
+                        self.head_finding_line(
+                            outer_path,
+                            &finding.rule_id,
+                            &finding.redacted.fingerprint,
+                        )
+                        .flatten()
+                    };
+                    if let Some(line) = head_line
+                        && let Some(blamed) = self.git_blame_line(rev, outer_path, line)
+                    {
+                        return Some(blamed);
+                    }
                 }
                 let blob_oid = finding.location.commit_oid.as_deref();
                 blob_oid.and_then(|b| {
@@ -308,10 +402,10 @@ impl<'a> GitBlameResolver<'a> {
                 }
                 commit_oid
             }
-            GitBlameMode::NetDiff | GitBlameMode::Staged => {
-                if let Some(line) = finding.location.line
+            GitBlameMode::NetDiff => {
+                if let (Some(rev), Some(line)) = (target_rev.as_deref(), finding.location.line)
                     && self.head_path_to_blob.contains_key(outer_path)
-                    && let Some(blamed) = self.git_blame_line("HEAD", outer_path, line)
+                    && let Some(blamed) = self.git_blame_line(rev, outer_path, line)
                 {
                     return Some(blamed);
                 }
@@ -327,23 +421,32 @@ impl<'a> GitBlameResolver<'a> {
         }
     }
 
-    fn head_has_finding(&mut self, outer_path: &Path, rule_id: &str, fingerprint: &str) -> bool {
+    /// Returns `Some(line_opt)` if `(rule_id, fingerprint)` is present in the target head
+    /// version of `outer_path`, or `None` if absent.
+    fn head_finding_line(
+        &mut self,
+        outer_path: &Path,
+        rule_id: &str,
+        fingerprint: &str,
+    ) -> Option<Option<u32>> {
         if !self.head_scan_cache.contains_key(outer_path) {
             let scanned = self.scan_head_file(outer_path);
             self.head_scan_cache
                 .insert(outer_path.to_path_buf(), scanned);
         }
         self.head_scan_cache
-            .get(outer_path)
-            .is_some_and(|set| set.contains(&(rule_id.to_string(), fingerprint.to_string())))
+            .get(outer_path)?
+            .iter()
+            .find(|(r, fp, _)| r == rule_id && fp == fingerprint)
+            .map(|(_, _, line)| *line)
     }
 
-    fn scan_head_file(&self, outer_path: &Path) -> HashSet<(String, String)> {
+    fn scan_head_file(&self, outer_path: &Path) -> Vec<(String, String, Option<u32>)> {
         let Some(blob_oid) = self.head_path_to_blob.get(outer_path) else {
-            return HashSet::new();
+            return Vec::new();
         };
         if !is_valid_git_rev(blob_oid) {
-            return HashSet::new();
+            return Vec::new();
         }
         let out = Command::new("git")
             .arg("-C")
@@ -352,17 +455,17 @@ impl<'a> GitBlameResolver<'a> {
             .args(["cat-file", "blob", blob_oid])
             .output();
         let Ok(out) = out else {
-            return HashSet::new();
+            return Vec::new();
         };
         if !out.status.success() {
-            return HashSet::new();
+            return Vec::new();
         }
         let Ok(units) = StdinSource::from_reader_with(
             out.stdout.as_slice(),
             outer_path.to_path_buf(),
             self.extract_containers,
         ) else {
-            return HashSet::new();
+            return Vec::new();
         };
         let source = VecSource {
             units: std::sync::Mutex::new(units),
@@ -405,42 +508,94 @@ impl<'a> GitBlameResolver<'a> {
         blob
     }
 
+    /// Runs `git blame --porcelain --no-textconv <rev> -- <outer_path>` at most once per
+    /// `(rev, outer_path)` and caches the commit OID for every 1-based line.
     fn git_blame_line(&mut self, rev: &str, outer_path: &Path, line: u32) -> Option<String> {
         if line == 0 || !is_valid_git_rev(rev) {
             return None;
         }
-        let key = (rev.to_string(), outer_path.to_path_buf(), line);
-        if let Some(cached) = self.blame_line_cache.get(&key) {
-            return cached.clone();
+        let key = (rev.to_string(), outer_path.to_path_buf());
+        if !self.blame_file_cache.contains_key(&key) {
+            let path_str = outer_path.to_string_lossy();
+            let line_map = Command::new("git")
+                .arg("-C")
+                .arg(&self.repo)
+                .args(GIT_SAFE_CONFIG_ARGS)
+                .args([
+                    "blame",
+                    "--porcelain",
+                    "--no-textconv",
+                    rev,
+                    "--",
+                    &path_str,
+                ])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| parse_blame_porcelain(&o.stdout))
+                .unwrap_or_default();
+            self.blame_file_cache.insert(key.clone(), line_map);
         }
-        let range = format!("{line},{line}");
-        let path_str = outer_path.to_string_lossy();
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&self.repo)
-            .args(GIT_SAFE_CONFIG_ARGS)
-            .args(["blame", "--porcelain", "-L", &range, rev, "--", &path_str])
-            .output()
-            .ok();
-        let result = out.and_then(|o| {
-            if !o.status.success() {
-                return None;
-            }
-            let first_line = String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .to_string();
-            let oid = first_line.split_whitespace().next().unwrap_or_default();
-            if is_valid_git_rev(oid) && !oid.bytes().all(|b| b == b'0') {
-                Some(oid.to_string())
-            } else {
-                None
-            }
-        });
-        self.blame_line_cache.insert(key, result.clone());
-        result
+        self.blame_file_cache
+            .get(&key)
+            .and_then(|lines| lines.get(line as usize))
+            .filter(|oid| {
+                !oid.is_empty() && is_valid_git_rev(oid) && !oid.bytes().all(|b| b == b'0')
+            })
+            .cloned()
     }
+}
+
+fn parse_blame_porcelain(stdout: &[u8]) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    let text = String::from_utf8_lossy(stdout);
+    let mut expecting_header = true;
+    for raw_line in text.lines() {
+        if raw_line.starts_with('\t') {
+            expecting_header = true;
+            continue;
+        }
+        if expecting_header {
+            expecting_header = false;
+            let mut parts = raw_line.split_whitespace();
+            let Some(oid) = parts.next() else {
+                continue;
+            };
+            let _orig_line = parts.next();
+            let Some(final_line_str) = parts.next() else {
+                continue;
+            };
+            if is_valid_git_rev(oid)
+                && let Ok(final_line) = final_line_str.parse::<usize>()
+            {
+                if lines.len() <= final_line {
+                    lines.resize(final_line + 1, String::new());
+                }
+                lines[final_line] = oid.to_string();
+            }
+        }
+    }
+    lines
+}
+
+fn resolve_target_head_oid(repo: &Path, target_head: Option<&str>) -> Option<String> {
+    let rev = target_head.unwrap_or("HEAD");
+    if !is_safe_git_ref_arg(rev) {
+        return None;
+    }
+    let spec = format!("{rev}^{{commit}}");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(GIT_SAFE_CONFIG_ARGS)
+        .args(["rev-parse", "--verify", &spec])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    is_valid_git_rev(&oid).then_some(oid)
 }
 
 fn parse_ls_tree_single(stdout: &[u8]) -> Option<String> {
@@ -451,13 +606,16 @@ fn parse_ls_tree_single(stdout: &[u8]) -> Option<String> {
     is_valid_git_rev(oid).then(|| oid.to_string())
 }
 
-fn read_head_tree(repo: &Path) -> HashMap<PathBuf, String> {
+fn read_head_tree(repo: &Path, head_oid: &str) -> HashMap<PathBuf, String> {
     let mut map = HashMap::new();
+    if !is_valid_git_rev(head_oid) {
+        return map;
+    }
     let Ok(out) = Command::new("git")
         .arg("-C")
         .arg(repo)
         .args(GIT_SAFE_CONFIG_ARGS)
-        .args(["ls-tree", "-r", "--full-tree", "-z", "HEAD"])
+        .args(["ls-tree", "-r", "--full-tree", "-z", head_oid])
         .output()
     else {
         return map;
@@ -505,6 +663,7 @@ fn read_commit_history_index(repo: &Path) -> (CommitMetaMap, BlobPathCommitMap, 
             "--all",
             "--reverse",
             "--raw",
+            "--diff-merges=separate",
             "--no-abbrev",
             "--no-renames",
             "-z",
@@ -551,7 +710,7 @@ fn read_commit_history_index(repo: &Path) -> (CommitMetaMap, BlobPathCommitMap, 
         }
         let author = sanitize_git_text(&String::from_utf8_lossy(author_bytes));
         let date = sanitize_git_text(&String::from_utf8_lossy(date_bytes));
-        commit_meta.insert(oid.clone(), (author, date));
+        commit_meta.entry(oid.clone()).or_insert((author, date));
 
         let mut tokens = rest.split(|&b| b == 0);
         while let Some(tok) = tokens.next() {
@@ -625,14 +784,15 @@ impl Source for VecSource {
 
 #[derive(Default)]
 struct FingerprintCollectorReporter {
-    seen: HashSet<(String, String)>,
+    seen: Vec<(String, String, Option<u32>)>,
 }
 
 impl Reporter for FingerprintCollectorReporter {
     fn write_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
-        self.seen.insert((
+        self.seen.push((
             finding.rule_id.clone(),
             finding.redacted.fingerprint.clone(),
+            finding.location.line,
         ));
         Ok(())
     }
@@ -670,9 +830,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sanitize_git_text_strips_ansi_and_controls() {
-        let dirty = "\x1b[31mEvil\x1b[0m\nAuthor\t<evil@example.com>\x07";
-        assert_eq!(sanitize_git_text(dirty), "Evil Author <evil@example.com>");
+    fn sanitize_git_text_strips_ansi_bidi_and_controls() {
+        let dirty = "\x1b[31mEvil\x1b[0m\u{202E}Author\t<evil@example.com>\u{2066}\x07";
+        assert_eq!(sanitize_git_text(dirty), "EvilAuthor <evil@example.com>");
     }
 
     #[test]

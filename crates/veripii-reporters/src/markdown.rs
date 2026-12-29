@@ -217,6 +217,11 @@ impl<W: Write> Reporter for MarkdownReporter<W> {
                         escape_md_cell(&format!(
                             "`{presence_label}`{commit_part}{meta_part} — {rem}"
                         ))
+                        .replace('[', "\\[")
+                        .replace(']', "\\]")
+                        .replace('(', "\\(")
+                        .replace(')', "\\)")
+                        .replace('@', "&#64;")
                     }
                     None => "—".to_string(),
                 };
