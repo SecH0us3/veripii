@@ -4,7 +4,10 @@
 //! (`report.zip!/data.xlsx!/Sheet1`). Every limit counts bytes actually read,
 //! archive headers are not trusted. Whatever cannot be read becomes `Skipped`.
 
+pub(crate) mod arrow;
+pub(crate) mod avro;
 mod bson;
+mod datalake;
 mod ds_store;
 mod dump_sink;
 mod har;
@@ -14,6 +17,7 @@ mod notebook;
 pub(crate) mod ocr;
 mod office;
 mod ole;
+pub(crate) mod orc;
 #[cfg(feature = "parquet")]
 mod parquet;
 mod pcap;
@@ -92,6 +96,9 @@ enum Format {
     /// A SQLite rollback journal (`-journal`): old page versions.
     SqliteJournal,
     Parquet,
+    Avro,
+    Orc,
+    Arrow,
     Pdf,
     /// An OLE compound file inside an office file or archive (`oleObject1.bin`).
     Ole,
@@ -171,6 +178,12 @@ fn format_of(path: &Path, head: &[u8]) -> Option<Format> {
         Some(Format::Tar)
     } else if head.starts_with(b"PAR1") || head.starts_with(b"PARE") {
         Some(Format::Parquet)
+    } else if avro::is_avro(head) {
+        Some(Format::Avro)
+    } else if orc::is_orc(path, head) {
+        Some(Format::Orc)
+    } else if arrow::is_arrow(path, head) {
+        Some(Format::Arrow)
     } else if is_pdf(head) {
         Some(Format::Pdf)
     } else if head.starts_with(sqlite::MAGIC) {
@@ -254,6 +267,15 @@ fn is_tar(head: &[u8]) -> bool {
 /// Whether `expand` can open a file that starts with `head` (512 bytes are enough).
 pub(crate) fn is_container(path: &Path, head: &[u8]) -> bool {
     format_of(path, head).is_some()
+}
+
+/// Whether `head` (at least 512 bytes when available) is recognized as an
+/// opened data-lake container (`Avro`, `Orc`, or `Arrow`).
+pub fn is_datalake_container(path: &Path, head: &[u8]) -> bool {
+    matches!(
+        format_of(path, head),
+        Some(Format::Avro | Format::Orc | Format::Arrow)
+    )
 }
 
 /// Whether a container is also plain text, so that it is still scanned as such
@@ -522,6 +544,18 @@ impl Walker {
             Format::Parquet => self.parquet(path, bytes, depth),
             #[cfg(not(feature = "parquet"))]
             Format::Parquet => Err("unsupported"),
+            Format::Avro => {
+                avro::read(self, path, bytes, depth);
+                Ok(())
+            }
+            Format::Orc => {
+                orc::read(self, path, bytes, depth);
+                Ok(())
+            }
+            Format::Arrow => {
+                arrow::read(self, path, bytes, depth);
+                Ok(())
+            }
             #[cfg(feature = "pdf")]
             Format::Pdf => self.pdf(path, bytes, depth),
             #[cfg(not(feature = "pdf"))]

@@ -16,8 +16,22 @@ use crate::commands::load_effective_rules_exact;
 
 /// Containers with these documents, archives and tables are opened and judged
 /// by what is inside, so the `binary.*` rule for the file type itself is off.
-/// Database dumps and backups keep theirs: they cannot be opened.
+/// Unopened database dumps and backups keep theirs; opened data-lake
+/// containers (`Avro`, `ORC`, `Arrow`/`Feather`) are checked by content
+/// rather than blindly blocked by `binary.database_backup`.
 const BINARY_RULES_KEPT: &[&str] = &["binary.pg_dump", "binary.database_backup"];
+
+fn read_head_is_datalake(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 512];
+    let Ok(n) = file.take(512).read(&mut head) else {
+        return false;
+    };
+    veripii_sources::is_datalake_container(path, &head[..n])
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct ScannerOverrides {
@@ -289,6 +303,7 @@ impl Scanner {
             inner: veripii_sources::FsSource,
             skipped: std::sync::Arc<Mutex<Vec<(String, String)>>>,
             saw_content: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            opened_datalake_path: Option<std::path::PathBuf>,
         }
         impl Source for RecordingSource {
             fn name(&self) -> &'static str {
@@ -301,16 +316,27 @@ impl Scanner {
             {
                 let skipped = std::sync::Arc::clone(&self.skipped);
                 let saw_content = std::sync::Arc::clone(&self.saw_content);
-                let iter = self.inner.stream()?.inspect(move |item| match item {
-                    Ok(ScanUnit::Skipped { location, reason }) => {
+                let opened_datalake_path = self.opened_datalake_path.clone();
+                let iter = self.inner.stream()?.filter_map(move |item| match item {
+                    Ok(ScanUnit::BinaryArtifact {
+                        detected_kind: veripii_core::BinaryKind::DatabaseBackup,
+                        ref location,
+                        ..
+                    }) if opened_datalake_path.as_deref() == Some(location.path.as_path()) => None,
+                    Ok(ScanUnit::Skipped {
+                        ref location,
+                        ref reason,
+                    }) => {
                         if let Ok(mut list) = skipped.lock() {
                             list.push((location.path.display().to_string(), reason.clone()));
                         }
+                        Some(item)
                     }
                     Ok(ScanUnit::Text { .. }) => {
                         saw_content.store(true, std::sync::atomic::Ordering::Relaxed);
+                        Some(item)
                     }
-                    _ => {}
+                    other => Some(other),
                 });
                 Ok(Box::new(iter))
             }
@@ -318,11 +344,14 @@ impl Scanner {
 
         let skipped = std::sync::Arc::new(Mutex::new(Vec::new()));
         let saw_content = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let opened_datalake_path =
+            (self.extract_containers && read_head_is_datalake(path)).then(|| path.to_path_buf());
         let source = RecordingSource {
             inner: veripii_sources::FsSource::new(path, None)
                 .extract_containers(self.extract_containers),
             skipped: std::sync::Arc::clone(&skipped),
             saw_content: std::sync::Arc::clone(&saw_content),
+            opened_datalake_path,
         };
         let mut collect = Collect::default();
         let summary = self
@@ -411,9 +440,21 @@ impl Scanner {
     }
 
     pub(crate) fn scan(&self, content: &[u8], name: &Path) -> Result<Scan, String> {
-        let units =
+        let mut units =
             StdinSource::from_reader_with(content, name.to_path_buf(), self.extract_containers)
                 .map_err(|e| format!("cannot read input: {e}"))?;
+        if self.extract_containers && veripii_sources::is_datalake_container(name, content) {
+            units.retain(|u| {
+                !matches!(
+                    u,
+                    ScanUnit::BinaryArtifact {
+                        detected_kind: veripii_core::BinaryKind::DatabaseBackup,
+                        location,
+                        ..
+                    } if location.path == name
+                )
+            });
+        }
         self.scan_units(units)
     }
 

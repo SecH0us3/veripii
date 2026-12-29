@@ -29,6 +29,7 @@ hex.workspace = true
 parquet = { workspace = true, optional = true }
 brotli = { workspace = true, optional = true }
 lz4_flex.workspace = true
+snap.workspace = true
 bytes = { workspace = true, optional = true }
 hayro-interpret = { workspace = true, optional = true }
 hayro = { workspace = true, optional = true }

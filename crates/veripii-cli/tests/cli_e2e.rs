@@ -12330,4 +12330,208 @@ mod clip_and_watch_e2e {
             "notifier must separate options with --:\n{recorded}"
         );
     }
+
+    #[test]
+    fn datalake_avro_scan_fs_zero_leak_and_hook() {
+        let dir = tempdir().unwrap();
+        let pan = concat!("4532", "0151", "1283", "0366");
+        let schema = r#"{"type":"record","name":"R","fields":[{"name":"card","type":"string"}]}"#;
+        let zz = |n: i64, out: &mut Vec<u8>| {
+            let mut z = ((n << 1) ^ (n >> 63)) as u64;
+            loop {
+                let mut b = (z & 0x7f) as u8;
+                z >>= 7;
+                if z != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if z == 0 {
+                    break;
+                }
+            }
+        };
+        let mut avro = b"Obj\x01".to_vec();
+        zz(1, &mut avro);
+        zz("avro.schema".len() as i64, &mut avro);
+        avro.extend_from_slice(b"avro.schema");
+        zz(schema.len() as i64, &mut avro);
+        avro.extend_from_slice(schema.as_bytes());
+        zz(0, &mut avro);
+        let sync = [0x42u8; 16];
+        avro.extend_from_slice(&sync);
+        let mut payload = Vec::new();
+        zz(pan.len() as i64, &mut payload);
+        payload.extend_from_slice(pan.as_bytes());
+        zz(1, &mut avro);
+        zz(payload.len() as i64, &mut avro);
+        avro.extend_from_slice(&payload);
+        avro.extend_from_slice(&sync);
+        let avro_path = dir.path().join("export.avro");
+        std::fs::write(&avro_path, &avro).unwrap();
+
+        let out = veripii_cmd()
+            .args([
+                "--format",
+                "json",
+                "scan",
+                "fs",
+                dir.path().to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains(pan),
+            "raw PAN leaked in JSON output:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("export.avro!/rows"),
+            "missing Avro rows path in JSON output:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("binary.database_backup"),
+            "missing binary.database_backup for Avro:\n{stdout}"
+        );
+
+        // With extract_containers = false, hook blocks .avro/.orc/.arrow/.feather
+        // but allows ordinary plain text starting with ORACLE / FEA1:.
+        let cfg = dir.path().join("no_containers.toml");
+        std::fs::write(&cfg, "[scan]\nextract_containers = false\n").unwrap();
+        let notes = dir.path().join("notes.txt");
+        std::fs::write(&notes, "ORACLE database\nFEA1: follow up\n").unwrap();
+        let hook_allow = |p: &std::path::Path| {
+            let input = serde_json::json!({
+                "hook_event_name": "PreToolUse",
+                "cwd": dir.path().to_str().unwrap(),
+                "tool_name": "Read",
+                "tool_input": { "file_path": p.to_str().unwrap() }
+            });
+            let mut cmd = veripii_cmd();
+            cmd.args([
+                "--config",
+                cfg.to_str().unwrap(),
+                "hook",
+                "--agent",
+                "claude",
+            ]);
+            cmd.stdin(std::process::Stdio::piped());
+            cmd.stdout(std::process::Stdio::piped());
+            cmd.stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            use std::io::Write as _;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let out_notes = hook_allow(&notes);
+        assert_eq!(
+            out_notes.status.code(),
+            Some(0),
+            "notes blocked: stdout={} stderr={}",
+            String::from_utf8_lossy(&out_notes.stdout),
+            String::from_utf8_lossy(&out_notes.stderr)
+        );
+        let out_avro = hook_allow(&avro_path);
+        assert_eq!(
+            out_avro.status.code(),
+            Some(0),
+            "hook exit 0 with deny JSON for Claude: stdout={} stderr={}",
+            String::from_utf8_lossy(&out_avro.stdout),
+            String::from_utf8_lossy(&out_avro.stderr)
+        );
+        let avro_stdout = String::from_utf8_lossy(&out_avro.stdout);
+        assert!(
+            avro_stdout.contains("deny") && avro_stdout.contains("extract_containers = false"),
+            "hook must deny .avro when extract_containers = false: {avro_stdout}"
+        );
+
+        // With extract_containers = true (default), a clean .avro is allowed by
+        // the hook (judged by contents, not blindly blocked by binary.database_backup),
+        // while the .avro containing a PAN is denied.
+        let mut clean_avro = b"Obj\x01".to_vec();
+        zz(1, &mut clean_avro);
+        zz("avro.schema".len() as i64, &mut clean_avro);
+        clean_avro.extend_from_slice(b"avro.schema");
+        zz(schema.len() as i64, &mut clean_avro);
+        clean_avro.extend_from_slice(schema.as_bytes());
+        zz(0, &mut clean_avro);
+        clean_avro.extend_from_slice(&sync);
+        let mut clean_payload = Vec::new();
+        zz("hello".len() as i64, &mut clean_payload);
+        clean_payload.extend_from_slice(b"hello");
+        zz(1, &mut clean_avro);
+        zz(clean_payload.len() as i64, &mut clean_avro);
+        clean_avro.extend_from_slice(&clean_payload);
+        clean_avro.extend_from_slice(&sync);
+        let clean_path = dir.path().join("clean.avro");
+        std::fs::write(&clean_path, &clean_avro).unwrap();
+
+        let hook_default = |p: &std::path::Path| {
+            let input = serde_json::json!({
+                "hook_event_name": "PreToolUse",
+                "cwd": dir.path().to_str().unwrap(),
+                "tool_name": "Read",
+                "tool_input": { "file_path": p.to_str().unwrap() }
+            });
+            let mut cmd = veripii_cmd();
+            cmd.args(["hook", "--agent", "claude"]);
+            cmd.stdin(std::process::Stdio::piped());
+            cmd.stdout(std::process::Stdio::piped());
+            cmd.stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            use std::io::Write as _;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let clean_out = hook_default(&clean_path);
+        assert_eq!(clean_out.status.code(), Some(0));
+        assert!(
+            !String::from_utf8_lossy(&clean_out.stdout).contains("deny"),
+            "clean .avro must be allowed by hook: {}",
+            String::from_utf8_lossy(&clean_out.stdout)
+        );
+        let dirty_out = hook_default(&avro_path);
+        assert_eq!(dirty_out.status.code(), Some(0));
+        let dirty_stdout = String::from_utf8_lossy(&dirty_out.stdout);
+        assert!(
+            dirty_stdout.contains("deny") && !dirty_stdout.contains(pan),
+            "dirty .avro must be denied without leaking PAN: {dirty_stdout}"
+        );
+
+        // Fake extensions (HDF5 renamed to .arrow, pickle renamed to .avro) and
+        // clean Redis .rdb MUST still be denied by binary.database_backup!
+        let fake_arrow = dir.path().join("fake.arrow");
+        std::fs::write(&fake_arrow, b"\x89HDF\r\n\x1a\nrest").unwrap();
+        let fake_arrow_out = hook_default(&fake_arrow);
+        assert!(
+            String::from_utf8_lossy(&fake_arrow_out.stdout).contains("deny"),
+            "HDF5 disguised as .arrow must be denied: {}",
+            String::from_utf8_lossy(&fake_arrow_out.stdout)
+        );
+        let fake_avro = dir.path().join("fake.avro");
+        std::fs::write(&fake_avro, b"\x80\x04\x95\x05\x00").unwrap();
+        let fake_avro_out = hook_default(&fake_avro);
+        assert!(
+            String::from_utf8_lossy(&fake_avro_out.stdout).contains("deny"),
+            "pickle disguised as .avro must be denied: {}",
+            String::from_utf8_lossy(&fake_avro_out.stdout)
+        );
+        let rdb_path = dir.path().join("dump.rdb");
+        std::fs::write(&rdb_path, b"REDIS0011\xff\x00\x00\x00\x00\x00\x00\x00\x00").unwrap();
+        let rdb_out = hook_default(&rdb_path);
+        assert!(
+            String::from_utf8_lossy(&rdb_out.stdout).contains("deny"),
+            "Redis .rdb must still be denied by binary.database_backup: {}",
+            String::from_utf8_lossy(&rdb_out.stdout)
+        );
+    }
 }
