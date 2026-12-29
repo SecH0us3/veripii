@@ -277,10 +277,83 @@ impl Scanner {
     /// Scans `content` with a collector that retains every finding regardless of
     /// `verdict` (`Ignored`, `SuppressedByAi`, `baseline`) or `inline_allowed`,
     /// for Zero-Leak masking in interactive previews and diffs.
+    /// Scans a single file on disk using `FsSource` so regular files,
+    /// chunked text/UTF-16 streams, containers (up to 512 MiB), and dangerous
+    /// binaries (`binary.*`) follow the exact same rules and limits as `scan fs`.
+    pub(crate) fn scan_file(&self, path: &Path) -> Result<Scan, String> {
+        struct RecordingSource {
+            inner: veripii_sources::FsSource,
+            skipped: std::sync::Arc<Mutex<Vec<(String, String)>>>,
+        }
+        impl Source for RecordingSource {
+            fn name(&self) -> &'static str {
+                "watch"
+            }
+
+            fn stream(
+                &self,
+            ) -> Result<Box<dyn Iterator<Item = Result<ScanUnit, SourceError>> + Send>, SourceError>
+            {
+                let skipped = std::sync::Arc::clone(&self.skipped);
+                let iter = self.inner.stream()?.inspect(move |item| {
+                    if let Ok(ScanUnit::Skipped { location, reason }) = item
+                        && let Ok(mut list) = skipped.lock()
+                    {
+                        list.push((location.path.display().to_string(), reason.clone()));
+                    }
+                });
+                Ok(Box::new(iter))
+            }
+        }
+
+        let skipped = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let source = RecordingSource {
+            inner: veripii_sources::FsSource::new(path, None)
+                .extract_containers(self.extract_containers),
+            skipped: std::sync::Arc::clone(&skipped),
+        };
+        let mut collect = Collect::default();
+        let summary = self
+            .engine
+            .run(
+                &source,
+                &NoopVerifier,
+                &NoProgress,
+                &mut collect,
+                &self.config,
+            )
+            .map_err(|_| "scan failed".to_string())?;
+        if summary.scan_errors > 0 {
+            return Err("scan failed".to_string());
+        }
+        let found = collect
+            .hits
+            .iter()
+            .filter(|h| h.blocks())
+            .map(|h| (h.rule_id.clone(), h.place.clone(), h.line))
+            .collect();
+        let skipped = skipped.lock().map(|l| l.clone()).unwrap_or_default();
+        Ok(Scan {
+            found,
+            hits: collect.hits,
+            inline_allowed_count: collect.inline_allowed_count,
+            skipped,
+        })
+    }
+
     pub(crate) fn scan_all_spans_for_masking(
         &self,
         content: &[u8],
         name: &Path,
+    ) -> Result<Vec<Hit>, String> {
+        self.scan_all_spans_with_config(content, name, &self.config)
+    }
+
+    fn scan_all_spans_with_config(
+        &self,
+        content: &[u8],
+        name: &Path,
+        config: &ScanConfig,
     ) -> Result<Vec<Hit>, String> {
         let units =
             StdinSource::from_reader_with(content, name.to_path_buf(), self.extract_containers)
@@ -319,13 +392,7 @@ impl Scanner {
         let mut collector = AllSpans { hits: Vec::new() };
         let source = Units(Mutex::new(Some(units)));
         self.engine
-            .run(
-                &source,
-                &NoopVerifier,
-                &NoProgress,
-                &mut collector,
-                &self.config,
-            )
+            .run(&source, &NoopVerifier, &NoProgress, &mut collector, config)
             .map_err(|e| format!("scan failed: {e}"))?;
         Ok(collector.hits)
     }
@@ -342,11 +409,6 @@ impl Scanner {
     pub(crate) fn without_exclude_paths(mut self) -> Self {
         self.config.exclude_paths.clear();
         self
-    }
-
-    /// Maximum single-file size in bytes used by filesystem scanning (`FsSource`).
-    pub(crate) fn max_file_size_bytes(&self) -> u64 {
-        10 * 1024 * 1024
     }
 
     /// Masks any PII/PCI inside directory names or filenames across all
@@ -393,7 +455,13 @@ impl Scanner {
 
     fn mask_path_component(&self, component: &str) -> String {
         let normalized = veripii_core::normalize_component_for_scan(component);
-        let Ok(hits) = self.scan_all_spans_for_masking(&normalized, Path::new("filename.txt"))
+        let mut masking_cfg = self.config.clone();
+        masking_cfg.exclude_paths.clear();
+        masking_cfg.path_ignores.clear();
+        masking_cfg.builtin_path_ignores = false;
+        masking_cfg.no_path_ignores = true;
+        let Ok(hits) =
+            self.scan_all_spans_with_config(&normalized, Path::new("filename.txt"), &masking_cfg)
         else {
             return "[REDACTED]".to_string();
         };

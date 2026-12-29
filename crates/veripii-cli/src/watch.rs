@@ -2,8 +2,8 @@
 //! and injection-safe, zero-leak desktop notifications.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -11,7 +11,6 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::json;
 use veripii_core::Verdict;
-use zeroize::Zeroizing;
 
 use crate::scanner::{Scanner, ScannerOverrides};
 use crate::triage::sanitize_terminal;
@@ -503,38 +502,11 @@ where
         return false;
     }
 
-    let max_bytes = scanner.max_file_size_bytes();
-    if meta.len() > max_bytes {
-        summary.events_scanned = summary.events_scanned.saturating_add(1);
-        emit_skipped(opts, out, err, &safe_path, "exceeds max file size limit");
-        return opts
-            .max_events
-            .is_some_and(|limit| summary.events_scanned >= limit);
-    }
-
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = writeln!(err, "warning: could not read {safe_path}: {e}");
-            return false;
-        }
-    };
-    let mut bytes = Zeroizing::new(Vec::new());
-    if let Err(e) = file.take(max_bytes + 1).read_to_end(&mut bytes) {
-        let _ = writeln!(err, "warning: could not read {safe_path}: {e}");
-        return false;
-    }
-    if bytes.len() as u64 > max_bytes {
-        summary.events_scanned = summary.events_scanned.saturating_add(1);
-        emit_skipped(opts, out, err, &safe_path, "exceeds max file size limit");
-        return opts
-            .max_events
-            .is_some_and(|limit| summary.events_scanned >= limit);
-    }
-
     summary.events_scanned = summary.events_scanned.saturating_add(1);
 
-    let scan = match scanner.scan(&bytes, path) {
+    // Delegate file reading, chunking, container limits (512 MiB), and dangerous
+    // binary detection directly to `FsSource` so watch matches `scan fs`.
+    let scan = match scanner.scan_file(path) {
         Ok(s) => s,
         Err(msg) => {
             let _ = writeln!(err, "warning: scan failed for {safe_path}: {msg}");
@@ -1011,12 +983,12 @@ mod tests {
     }
 
     #[test]
-    fn oversized_file_is_skipped_without_reading_full_contents() {
+    fn oversized_iso_is_skipped_without_reading_full_contents() {
         let dir = tempfile::tempdir().unwrap();
-        let big = dir.path().join("huge.bin");
-        let f = File::create(&big).unwrap();
-        // Sparse file > 10 MiB (uses almost no disk space).
-        f.set_len(11 * 1024 * 1024).unwrap();
+        let big = dir.path().join("huge.iso");
+        let f = fs::File::create(&big).unwrap();
+        // Sparse 3 GiB ISO image (uses almost no disk space).
+        f.set_len(3 * 1024 * 1024 * 1024).unwrap();
 
         let scanner = test_scanner(dir.path());
         let notifier = MockNotifier::default();
@@ -1039,12 +1011,96 @@ mod tests {
         let stdout = String::from_utf8_lossy(&out);
         let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
         assert_eq!(parsed["event"], "skipped");
+    }
+
+    #[test]
+    fn exclude_paths_does_not_disable_filename_masking() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("veripii.toml"),
+            "[scan]\nexclude_paths = [\"**/*.txt\"]\n",
+        )
+        .unwrap();
+        let file = dir.path().join(format!("client_{TEST_PAN}.csv"));
+        fs::write(&file, format!("card\n{TEST_PAN}\n")).unwrap();
+
+        let scanner = test_scanner(dir.path());
+        let notifier = MockNotifier::default();
+        let opts = WatchOptions {
+            paths: vec![dir.path().to_path_buf()],
+            interval_secs: 1,
+            scan_existing: true,
+            no_recursive: false,
+            max_depth: None,
+            notify: true,
+            jsonl: true,
+            max_events: Some(1),
+            duration_secs: None,
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let summary = run_with_notifier(&scanner, &opts, &notifier, &mut out, &mut err).unwrap();
+        assert_eq!(summary.events_scanned, 1);
+        assert_eq!(summary.alerts, 1);
+
+        let stdout = String::from_utf8_lossy(&out);
         assert!(
-            parsed["reason"]
-                .as_str()
-                .unwrap()
-                .contains("max file size limit")
+            !stdout.contains(TEST_PAN),
+            "raw PAN leaked in JSONL:\n{stdout}"
         );
+        assert!(
+            stdout.contains("[REDACTED]"),
+            "expected masked path:\n{stdout}"
+        );
+        let msgs = notifier.messages.borrow();
+        assert_eq!(msgs.len(), 1);
+        assert!(!msgs[0].1.contains(TEST_PAN), "raw PAN leaked to notify");
+    }
+
+    #[test]
+    fn zip_over_10mib_container_is_scanned_and_alerts() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("big_export.zip");
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts_stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("pad.bin", opts_stored).unwrap();
+        // Store 12 MiB of harmless padding so the zip file itself is > 10 MiB.
+        let chunk = vec![b'A'; 1024 * 1024];
+        for _ in 0..12 {
+            std::io::Write::write_all(&mut zip, &chunk).unwrap();
+        }
+        zip.start_file("cards.txt", opts_stored).unwrap();
+        std::io::Write::write_all(&mut zip, format!("card={TEST_PAN}\n").as_bytes()).unwrap();
+        zip.finish().unwrap();
+
+        assert!(fs::metadata(&zip_path).unwrap().len() > 10 * 1024 * 1024);
+
+        let scanner = test_scanner(dir.path());
+        let notifier = MockNotifier::default();
+        let opts = WatchOptions {
+            paths: vec![dir.path().to_path_buf()],
+            interval_secs: 1,
+            scan_existing: true,
+            no_recursive: false,
+            max_depth: None,
+            notify: false,
+            jsonl: true,
+            max_events: Some(1),
+            duration_secs: None,
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let summary = run_with_notifier(&scanner, &opts, &notifier, &mut out, &mut err).unwrap();
+        assert_eq!(summary.events_scanned, 1);
+        assert_eq!(
+            summary.alerts, 1,
+            "expected alert for >10 MiB zip container"
+        );
+        let stdout = String::from_utf8_lossy(&out);
+        assert!(!stdout.contains(TEST_PAN));
+        assert!(stdout.contains("pci.pan"));
     }
 
     #[test]

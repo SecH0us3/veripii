@@ -1030,7 +1030,7 @@ veripii clip --name data.csv  # extension hint for table/format rules
 veripii clip --json           # machine-readable JSON (verdict, action, findings_count, rules; never raw values)
 ```
 
-Original clipboard contents are kept strictly in `Zeroizing<String>` RAM during the interactive `[u]` undo prompt and wiped on exit. In non-TTY mode without an explicit action flag, the clipboard is never modified (exit `0` clean, `1` findings, `2` error/oversized).
+Original clipboard contents are kept strictly in `Zeroizing<String>` RAM during the interactive `[u]` undo prompt and wiped on exit. In interactive mode, `veripii clip` re-reads the clipboard before applying changes or undo; if it changed externally, the write is cancelled with exit code `1` so newer clipboard content is never overwritten. In non-TTY mode without an explicit action flag, the clipboard is never modified (exit `0` clean, `1` findings or concurrent change, `2` error/oversized).
 
 ### Folder Watch (`veripii watch`)
 
@@ -1043,7 +1043,7 @@ veripii watch ./drop --scan-existing --notify
 veripii watch ./drop --no-recursive --max-events 10 --duration 60
 ```
 
-By default, existing files at startup are snapshotted without alerting (pass `--scan-existing` to scan them immediately). Temporary download/editor files (`.crdownload`, `.part`, `.download`, `.tmp`, `.partial`, `.swp`, `.swx`, `*~`), `.git/`, symlinks, special files, and `exclude_paths` from `veripii.toml` are skipped. Optional desktop notifications (`--notify`, off by default) contain only the sanitized filename (control chars stripped, max 80 chars), verdict, findings count, and up to 3 rule IDs, passed strictly via `argv` after `--` (`osascript` `on run argv` on macOS, `notify-send --` on Linux) with a 3 s timeout.
+By default, existing files at startup are snapshotted without alerting (pass `--scan-existing` to scan them immediately). File reading reuses `FsSource` with the same limits as `veripii scan fs`: regular text/UTF-16 files are streamed in 10 MiB chunks, containers (ZIP, Office, SQLite, PDF, etc.) are opened up to 512 MiB, and dangerous binary artifacts are reported regardless of size. All displayed paths (stdout, `--jsonl`, warnings, and `--notify`) mask PII inside filenames and parent directories as `[REDACTED]` (even when `exclude_paths` or `path_ignores` match). In `--jsonl` mode, `veripii watch` emits one JSON event per file with findings (`"event":"finding"`) or skipped/unverified file (`"event":"skipped"`). Temporary download/editor files (`.crdownload`, `.part`, `.download`, `.tmp`, `.partial`, `.swp`, `.swx`, `*~`), `.git/`, symlinks, special files, and `exclude_paths` from `veripii.toml` are skipped. Optional desktop notifications (`--notify`, off by default) contain only the sanitized, masked filename (control and Unicode bidi chars stripped, max 80 chars), verdict, findings count, and up to 3 rule IDs, passed strictly via `argv` after `--` (`osascript` `on run argv` on macOS, `notify-send --` with Pango escaping on Linux) with a 3 s timeout.
 
 ## CLI Reference (`--help`)
 

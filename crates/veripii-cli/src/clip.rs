@@ -148,7 +148,7 @@ fn read_candidates() -> Vec<(&'static str, &'static [&'static str])> {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
+                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Out.Write((Get-Clipboard -Raw))",
             ],
         )]
     }
@@ -233,6 +233,9 @@ fn wait_with_timeout(
 fn apply_utf8_locale_env(cmd: &mut Command) {
     #[cfg(target_os = "macos")]
     {
+        // `LC_ALL` overrides `LC_CTYPE` and `LANG`, so set it explicitly to prevent
+        // `LC_ALL=C` / `POSIX` from corrupting non-ASCII clipboard data in pbpaste/pbcopy.
+        cmd.env("LC_ALL", "en_US.UTF-8");
         cmd.env("LC_CTYPE", "UTF-8");
         if std::env::var_os("LANG").is_none_or(|v| v.is_empty()) {
             cmd.env("LANG", "en_US.UTF-8");
@@ -265,7 +268,9 @@ fn run_read_cmd(prog: &str, args: &[&str]) -> Result<Zeroizing<Vec<u8>>, ReadAtt
         .ok_or_else(|| ReadAttemptErr::Failed(format!("failed to capture stdout from '{prog}'")))?;
 
     let reader = thread::spawn(move || {
-        let mut buf = Zeroizing::new(Vec::with_capacity(64 * 1024));
+        // Reserve the full bounded limit up front so `read_to_end` never reallocates
+        // and leaves an unzeroized copy of raw clipboard data on the heap.
+        let mut buf = Zeroizing::new(Vec::with_capacity(MAX_CLIP_BYTES + 1));
         let res = (&mut stdout)
             .take((MAX_CLIP_BYTES + 1) as u64)
             .read_to_end(&mut buf);
@@ -828,9 +833,18 @@ fn write_masked_preview<W: Write>(
             .get(idx)
             .copied()
             .unwrap_or("[veripii: line hidden]");
-        let masked_after = match &after_spans {
-            Ok(spans) => mask_line_zero_leak_preserve_clean(after_line, line_no as u32, spans),
-            Err(_) => "<redacted line>".to_string(),
+        let orig_has_multi_pii = orig_spans.as_ref().is_ok_and(|spans| {
+            spans
+                .iter()
+                .any(|h| h.line == Some(line_no as u32) && h.rule_id == "composite.multi_pii_line")
+        });
+        let masked_after = if orig_has_multi_pii || masked_before == "<redacted line>" {
+            "<redacted line>".to_string()
+        } else {
+            match &after_spans {
+                Ok(spans) => mask_line_zero_leak_preserve_clean(after_line, line_no as u32, spans),
+                Err(_) => "<redacted line>".to_string(),
+            }
         };
         let before_clean = truncate_chars(&sanitize_terminal(&masked_before), MAX_PREVIEW_WIDTH);
         let after_clean = truncate_chars(&sanitize_terminal(&masked_after), MAX_PREVIEW_WIDTH);
@@ -1499,6 +1513,71 @@ mod tests {
         assert!(
             stdout.contains("binary/NUL content"),
             "unexpected message: {stdout}"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_read_command_avoids_trailing_crlf_and_sets_utf8() {
+        let candidates = read_candidates();
+        assert!(!candidates.is_empty());
+        let cmd_str = candidates[0].1.join(" ");
+        assert!(cmd_str.contains("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8"));
+        assert!(cmd_str.contains("[Console]::Out.Write((Get-Clipboard -Raw))"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_utf8_locale_overrides_lc_all_c() {
+        let mut cmd = Command::new("env");
+        cmd.env("LC_ALL", "C");
+        apply_utf8_locale_env(&mut cmd);
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("LC_ALL")).and_then(|v| *v),
+            Some(std::ffi::OsStr::new("en_US.UTF-8"))
+        );
+    }
+
+    #[test]
+    fn multi_pii_line_hides_both_before_and_after_preview_lines() {
+        let line = format!("Иван Петров card={TEST_PAN} email={TEST_EMAIL}");
+        let backend = MockClipboard::with_text(&line);
+        let scanner = test_scanner();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_backend(
+            &backend,
+            &scanner,
+            &base_opts(ClipAction::DryRun),
+            false,
+            &mut out,
+            &mut err,
+            || InteractiveChoice::Keep,
+            || false,
+        );
+        assert_eq!(code, 1);
+        let stdout = String::from_utf8_lossy(&out);
+        assert!(
+            !stdout.contains("Иван Петров"),
+            "raw name leaked:\n{stdout}"
+        );
+        assert!(!stdout.contains(TEST_PAN), "raw PAN leaked:\n{stdout}");
+        assert!(!stdout.contains(TEST_EMAIL), "raw email leaked:\n{stdout}");
+        // Verify `composite.multi_pii_line` always collapses to `<redacted line>`.
+        let synthetic_multi = vec![Hit {
+            rule_id: "composite.multi_pii_line".to_string(),
+            category: "composite".to_string(),
+            verdict: Verdict::Block,
+            place: None,
+            path: "clipboard.txt".to_string(),
+            line: Some(1),
+            column: None,
+            length: 0,
+        }];
+        assert_eq!(
+            mask_line_zero_leak(&line, 1, &synthetic_multi),
+            "<redacted line>"
         );
     }
 }
