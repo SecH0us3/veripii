@@ -50,7 +50,6 @@ pub(crate) struct Scanner {
     engine: ScanEngine,
     config: ScanConfig,
     pub(crate) extract_containers: bool,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) ocr_enabled: bool,
 }
 
@@ -199,22 +198,19 @@ impl Scanner {
             .map(Path::to_path_buf)
             .or_else(|| project_config.exists().then_some(project_config));
         let (file_cfg, cats, all_rules) = load_effective_rules_exact(config_path.as_deref())?;
-        Self::from_loaded_config(file_cfg, cats, all_rules, overrides)
+        let scanner = Self::from_loaded_config(file_cfg, cats, all_rules, overrides)?;
+        veripii_sources::set_ocr_enabled(scanner.ocr_enabled);
+        Ok(scanner)
     }
 
     /// Builds a fail-closed full-rule `Scanner` using compiled-in default rules
-    /// AND custom `[[rules]]` from `veripii.toml`, while ignoring any `preset` or
-    /// overrides of built-in `categories` in `veripii.toml`, for zero-leak masking of paths,
-    /// branches, and Git authors.
+    /// AND custom `[[rules]]` from `file_cfg`, while ignoring any `preset` or
+    /// overrides of built-in `categories` in it, for zero-leak masking of paths,
+    /// branches, and Git authors. It reads only short texts, never images, and
+    /// leaves the OCR switch of the process alone: that belongs to the scan.
     pub(crate) fn new_full_masker(
-        cwd: &Path,
-        explicit_config: Option<&Path>,
+        mut file_cfg: veripii_rules::config::VeripiiConfig,
     ) -> Result<Self, String> {
-        let project_config = cwd.join("veripii.toml");
-        let config_path = explicit_config
-            .map(Path::to_path_buf)
-            .or_else(|| project_config.exists().then_some(project_config));
-        let (mut file_cfg, _, _) = load_effective_rules_exact(config_path.as_deref())?;
         file_cfg.scan.preset = None;
         // Overrides of built-in categories are ignored, but categories that the
         // config defines itself stay: its custom `[[rules]]` may refer to them.
@@ -242,6 +238,7 @@ impl Scanner {
             .map(|s| s.without_exclude_paths())
     }
 
+    /// Must not change any state of the process: maskers are built here too.
     fn from_loaded_config(
         file_cfg: veripii_rules::config::VeripiiConfig,
         cats: veripii_core::DefaultCategoryRegistry,
@@ -286,7 +283,6 @@ impl Scanner {
         } else {
             file_cfg.scan.ocr.unwrap_or(true)
         };
-        veripii_sources::set_ocr_enabled(ocr_enabled);
         let scan_filenames = if overrides.no_scan_filenames {
             false
         } else {
@@ -728,5 +724,40 @@ mod tests {
         assert!(!scanner.config.scan_filenames);
         assert!(!scanner.ocr_enabled);
         veripii_sources::set_ocr_enabled(true);
+    }
+
+    /// The OCR switch belongs to the whole process, and other tests set it at the
+    /// same time, so the check runs alone in a process of its own.
+    #[test]
+    fn building_a_masker_keeps_the_ocr_switch() {
+        const CHILD: &str = "VERIPII_TEST_OCR_SWITCH_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "scanner::tests::building_a_masker_keeps_the_ocr_switch",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{stdout}");
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("veripii.toml");
+        for text in ["", "[scan]\nocr = true\n", "[scan]\nocr = false\n"] {
+            std::fs::write(&config, text).unwrap();
+            for enabled in [true, false] {
+                veripii_sources::set_ocr_enabled(enabled);
+                crate::git_blame::RunConfigs::find(dir.path(), Some(&config))
+                    .unwrap()
+                    .build_masker()
+                    .unwrap();
+                assert_eq!(veripii_sources::ocr_enabled(), enabled, "{text:?}");
+            }
+        }
     }
 }

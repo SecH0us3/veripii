@@ -906,14 +906,21 @@ Custom `[[rules]]` can attach a built-in `checksum` template (mutually exclusive
 
 ### Configs Used by `veripii audit` and `--blame`
 
-`veripii audit` and `veripii scan git --blame` can read two configs:
+`veripii audit` and `veripii scan git --blame` can read several configs:
 
 * **Effective config:** `--config <PATH>`, or else `./veripii.toml` in the current directory. It controls the scan.
-* **Target config:** `veripii.toml` directly in the audited folder (for a single file, in its folder; for `--blame`, in `--repo`). When it is a different file, only its custom `[[rules]]` are used, and only to mask values in the report: commit authors, and for `audit` also branch names and paths. It adds no findings. Parent folders are not searched.
+* **Target configs:** every `veripii.toml` from the audited folder up to the root of its Git repository (for a single file, from its folder; for `--blame`, from `--repo`). Only their custom `[[rules]]` are used, and only to mask values in the report: commit authors, and for `audit` also branch names and paths. They add no findings. Folders above the repository root are never searched. Outside a Git repository only the audited folder itself is checked.
 
-Matches of both rule sets are hidden, including overlapping ones. A target config that cannot be read or is invalid stops the command with exit code `2`, even with `--config`, because values that it should hide could otherwise appear in the report.
+Matches of all rule sets are hidden, including overlapping ones. A target config that cannot be read or is invalid stops the command with exit code `2`, even with `--config`, because values that it should hide could otherwise appear in the report.
 
-From outside the project, pass its config so that its rules also apply to the scan. This also covers a subfolder, where the config in the project root is not found by itself:
+The scanned project is not trusted, so these cases also stop the command with exit code `2`:
+
+* a target config is not a regular file, or it is a link that leads out of the repository (outside Git: out of the audited folder). Links that stay inside are followed;
+* the Git setting `core.worktree` names another working tree than the folder that holds `.git`. Submodules and linked worktrees are not affected.
+
+Errors in a target config give its level, the kind of error and, for TOML errors, the line number, but never quote the file. This also applies to `./veripii.toml` when the current directory is inside the scanned project. For the full message, run `veripii --config <PATH> config check`. A config passed with `--config` is trusted: it may be anywhere, and its errors quote the affected line.
+
+From outside the project, pass its config so that its rules also apply to the scan:
 
 ```bash
 veripii --config project/veripii.toml audit project/sub --attest

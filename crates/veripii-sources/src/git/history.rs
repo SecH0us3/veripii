@@ -111,6 +111,30 @@ impl GitHistorySource {
     }
 }
 
+/// Paths of one blob in the order they were found, each once. Thousands of files
+/// can have the same content, so the check for a known path is a hash lookup.
+#[derive(Default)]
+pub(super) struct UniquePaths {
+    ordered: Vec<PathBuf>,
+    seen: HashSet<PathBuf>,
+}
+
+impl UniquePaths {
+    pub(super) fn push(&mut self, path: PathBuf) {
+        if self.seen.insert(path.clone()) {
+            self.ordered.push(path);
+        }
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.seen.contains(path)
+    }
+
+    pub(super) fn into_vec(self) -> Vec<PathBuf> {
+        self.ordered
+    }
+}
+
 pub(super) struct GitCatFileIterator {
     pub(super) pending_messages: std::vec::IntoIter<(Option<[u8; 10]>, ScanUnit)>,
     pub(super) pending_units: VecDeque<ScanUnit>,
@@ -765,7 +789,7 @@ impl Source for GitHistorySource {
         // 2. Получаем уникальные объекты со всеми неигнорируемыми путями (дедупликация по OID)
         let mut seen_oids = HashSet::new();
         let mut unique_oids = Vec::new();
-        let mut oid_to_paths: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        let mut oid_to_paths: HashMap<String, UniquePaths> = HashMap::new();
         let mut oid_to_date: HashMap<String, [u8; 10]> = HashMap::new();
         let mut current_commit_date: Option<[u8; 10]> = None;
 
@@ -816,10 +840,10 @@ impl Source for GitHistorySource {
                 continue;
             }
             let oid_owned = new_oid.to_string();
-            let entry = oid_to_paths.entry(oid_owned.clone()).or_default();
-            if !entry.contains(&path) {
-                entry.push(path);
-            }
+            oid_to_paths
+                .entry(oid_owned.clone())
+                .or_default()
+                .push(path);
             if seen_oids.insert(oid_owned.clone()) {
                 if let Some(d) = current_commit_date {
                     oid_to_date.insert(oid_owned.clone(), d);
@@ -894,6 +918,11 @@ impl Source for GitHistorySource {
                 }
             }
         }
+
+        let oid_to_paths = oid_to_paths
+            .into_iter()
+            .map(|(oid, paths)| (oid, paths.into_vec()))
+            .collect();
 
         // 3. Потоковое чтение уникальных блобов через git cat-file --batch
         let iter = GitCatFileIterator::spawn(

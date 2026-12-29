@@ -483,9 +483,26 @@ fn run_scan_with_reports(
     staged_reports: &mut Vec<StagedReport>,
     hook_state: Option<&Arc<HookState>>,
 ) -> i32 {
-    let resolved_cfg_path = resolve_effective_config_path(cli.global.config.as_deref());
-    let (file_cfg, cats, all_rules) = match load_effective_rules_exact(resolved_cfg_path.as_deref())
+    // `--blame` does not trust configs of the scanned repository.
+    let blame_configs = match git_blame_target(&cli.command)
+        .map(|(repo, ..)| git_blame::RunConfigs::find(repo, cli.global.config.as_deref()))
+        .transpose()
     {
+        Ok(configs) => configs,
+        Err(msg) => {
+            eprintln!("config error: {msg}");
+            return 2;
+        }
+    };
+    let resolved_cfg_path = match &blame_configs {
+        Some(configs) => configs.effective_path().map(Path::to_path_buf),
+        None => resolve_effective_config_path(cli.global.config.as_deref()),
+    };
+    let loaded_config = match &blame_configs {
+        Some(configs) => configs.load_effective(),
+        None => load_effective_rules_exact(resolved_cfg_path.as_deref()),
+    };
+    let (file_cfg, cats, all_rules) = match loaded_config {
         Ok(res) => res,
         Err(msg) => {
             eprintln!("config error: {msg}");
@@ -533,6 +550,21 @@ fn run_scan_with_reports(
             eprintln!("error: {e}");
             return 2;
         }
+    };
+    // `--blame` needs the real path of every finding, which the engine masks.
+    let blame_paths = blame_configs
+        .as_ref()
+        .map(|_| git_blame::SharedUnitPaths::default());
+    let blame_masker = match blame_configs.map(|c| c.build_masker()).transpose() {
+        Ok(masker) => masker.map(Arc::new),
+        Err(msg) => {
+            eprintln!("blame error: {msg}");
+            return 2;
+        }
+    };
+    let source: Box<dyn veripii_core::Source> = match &blame_paths {
+        Some(paths) => Box::new(git_blame::PathTaggingSource::new(source, paths)),
+        None => source,
     };
 
     let validators = veripii_validators::default_validators();
@@ -924,8 +956,10 @@ fn run_scan_with_reports(
         };
         let reporter = track_hook(reporter, hook_state, &reporter_opts);
         let mut reporter: Box<dyn Reporter + '_> =
-            if let Some((repo, blame_mode, target_head)) = git_blame_target(&cli.command) {
-                let resolver = match git_blame::GitBlameResolver::new(
+            if let (Some((repo, blame_mode, target_head)), Some(paths), Some(masker)) =
+                (git_blame_target(&cli.command), &blame_paths, &blame_masker)
+            {
+                let resolver = git_blame::GitBlameResolver::new(
                     repo,
                     blame_mode,
                     target_head,
@@ -933,15 +967,13 @@ fn run_scan_with_reports(
                     &engine,
                     verifier.as_ref(),
                     &scan_cfg,
-                    resolved_cfg_path.as_deref(),
-                ) {
-                    Ok(r) => r,
-                    Err(msg) => {
-                        eprintln!("blame error: {msg}");
-                        return 2;
-                    }
-                };
-                Box::new(git_blame::BlameEnrichingReporter::new(reporter, resolver))
+                    Arc::clone(masker),
+                );
+                Box::new(git_blame::BlameEnrichingReporter::new(
+                    reporter,
+                    resolver,
+                    Arc::clone(paths),
+                ))
             } else {
                 reporter
             };
@@ -1016,7 +1048,9 @@ fn run_scan_with_reports(
         };
         let multi = track_hook(multi, hook_state, &reporter_opts);
         let mut multi: Box<dyn Reporter + '_> =
-            if let Some((repo, blame_mode, target_head)) = git_blame_target(&cli.command) {
+            if let (Some((repo, blame_mode, target_head)), Some(paths), Some(masker)) =
+                (git_blame_target(&cli.command), &blame_paths, &blame_masker)
+            {
                 let resolver = git_blame::GitBlameResolver::new(
                     repo,
                     blame_mode,
@@ -1025,10 +1059,13 @@ fn run_scan_with_reports(
                     &engine,
                     verifier.as_ref(),
                     &scan_cfg,
-                    resolved_cfg_path.as_deref(),
-                )
-                .map_err(|msg| format!("blame error: {msg}"))?;
-                Box::new(git_blame::BlameEnrichingReporter::new(multi, resolver))
+                    Arc::clone(masker),
+                );
+                Box::new(git_blame::BlameEnrichingReporter::new(
+                    multi,
+                    resolver,
+                    Arc::clone(paths),
+                ))
             } else {
                 multi
             };
