@@ -13933,4 +13933,434 @@ mod stage6_git_blame_and_audit {
             .expect("new.zip!/a.txt finding");
         assert_eq!(zip_finding["git_attribution"]["introducing_commit"], c_ann);
     }
+
+    #[test]
+    fn round4_audit_masks_custom_rules_when_config_is_outside_the_target() {
+        let token = concat!("CUST-", "123456");
+        let pan = concat!("45320151", "12830366");
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let sub = project.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        init_repo(&project);
+        std::fs::write(
+            project.join("veripii.toml"),
+            "[[rules]]\nid = \"custom.token\"\ncategory = \"contact\"\ndescription = \"Custom token\"\nprefilter_literals = [\"CUST-\"]\npattern = \"CUST-[0-9]{6}\"\nbase_verdict = \"hard_block\"\n",
+        )
+        .unwrap();
+        std::fs::write(sub.join(format!("{token}.txt")), format!("card={pan}\n")).unwrap();
+        git_ok(&project, &["checkout", "-b", &format!("fix/{token}")]);
+        git_ok(&project, &["add", "."]);
+        let commit = git_cmd(&project)
+            .env("GIT_AUTHOR_NAME", token)
+            .env("GIT_AUTHOR_EMAIL", "a@b.test")
+            .args(["commit", "-m", "initial"])
+            .output()
+            .unwrap();
+        assert!(commit.status.success());
+
+        // The last directory has a config of its own that allows the token: it
+        // must not switch off the rules of the project's config.
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            other.join("veripii.toml"),
+            format!("[allowlist]\nsynthetic_values = [\"{token}\"]\n"),
+        )
+        .unwrap();
+
+        for (idx, (cwd, target)) in [
+            (project.as_path(), "sub"),
+            (dir.path(), "project"),
+            (other.as_path(), "../project"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for git_history in [true, false] {
+                let case = format!("target={target} git_history={git_history}");
+                let out_dir = dir.path().join(format!("out-{idx}-{git_history}"));
+                let mut cmd = veripii_cmd();
+                cmd.current_dir(cwd).args(["audit", "--attest"]);
+                if git_history {
+                    cmd.arg("--git-history");
+                }
+                let res = cmd
+                    .args(["--out-dir", out_dir.to_str().unwrap(), target])
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    res.status.code(),
+                    Some(1),
+                    "{case}: {}",
+                    String::from_utf8_lossy(&res.stderr)
+                );
+                let json = std::fs::read_to_string(out_dir.join("attestation.json")).unwrap();
+                let md = std::fs::read_to_string(out_dir.join("attestation.md")).unwrap();
+                assert!(!json.contains(token), "{case}: leaked in JSON: {json}");
+                assert!(!md.contains(token), "{case}: leaked in Markdown: {md}");
+
+                // The masked fields are really there, not just left out.
+                let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+                let branch = parsed["statement"]["subject"]["git"]["branch"]
+                    .as_str()
+                    .unwrap();
+                assert!(branch.starts_with("fix/"), "{case}: {branch}");
+                let findings = parsed["statement"]["findings"].as_array().unwrap();
+                assert!(!findings.is_empty(), "{case}");
+                if git_history {
+                    assert!(
+                        findings
+                            .iter()
+                            .any(|f| f["git_attribution"]["author"].is_string()),
+                        "{case}: {json}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `parent/project` is a repository on branch `fix/<branch_tail>`; both
+    /// directories get their own `veripii.toml`.
+    fn parent_and_project_configs(
+        parent: &std::path::Path,
+        parent_config: &str,
+        project_config: &str,
+        branch_tail: &str,
+    ) {
+        let project = parent.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        init_repo(&project);
+        std::fs::write(parent.join("veripii.toml"), parent_config).unwrap();
+        std::fs::write(project.join("veripii.toml"), project_config).unwrap();
+        std::fs::write(project.join("a.txt"), "hello\n").unwrap();
+        git_ok(&project, &["checkout", "-b", &format!("fix/{branch_tail}")]);
+        git_ok(&project, &["add", "a.txt"]);
+        git_ok(&project, &["commit", "-m", "initial"]);
+    }
+
+    fn custom_rule(prefix: &str) -> String {
+        format!(
+            "[[rules]]\nid = \"custom.token\"\ncategory = \"contact\"\ndescription = \"Custom token\"\nprefilter_literals = [\"{prefix}-\"]\npattern = \"{prefix}-[0-9]{{6}}\"\nbase_verdict = \"hard_block\"\n"
+        )
+    }
+
+    #[test]
+    fn round4_audit_masks_with_the_rules_of_both_configs() {
+        let cust = concat!("CUST-", "123456");
+        let acct = concat!("ACCT-", "654321");
+        let preset = "[scan]\npreset = \"pci-dss\"\n\n";
+        let own_category = format!(
+            "{}\n[categories.internal]\ndisplay_name = \"Internal\"\n",
+            custom_rule("CUST").replace("\"contact\"", "\"internal\"")
+        );
+        for (case, parent_config, project_config, raw_values) in [
+            (
+                "only the target has the rule",
+                preset.to_string(),
+                custom_rule("CUST"),
+                vec![cust],
+            ),
+            (
+                "same rule id, other pattern",
+                format!("{preset}{}", custom_rule("ACCT")),
+                custom_rule("CUST"),
+                vec![cust, acct],
+            ),
+            (
+                "rule in a category of its own",
+                preset.to_string(),
+                own_category,
+                vec![cust],
+            ),
+        ] {
+            let dir = tempdir().unwrap();
+            parent_and_project_configs(
+                dir.path(),
+                &parent_config,
+                &format!("{preset}{project_config}"),
+                &raw_values.join("/"),
+            );
+            let res = veripii_cmd()
+                .current_dir(dir.path())
+                .args(["audit", "--attest", "project"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert_eq!(res.status.code(), Some(0), "{case}: {stderr}");
+            let stdout = String::from_utf8_lossy(&res.stdout);
+            let masked_values = raw_values.len();
+            for raw in raw_values {
+                assert!(!stdout.contains(raw), "{case}: {raw} leaked: {stdout}");
+            }
+            let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            let branch = parsed["statement"]["subject"]["git"]["branch"]
+                .as_str()
+                .unwrap();
+            // Exact text: no rule id or other internal name in place of a value.
+            let expected = format!("fix/{}", vec!["[REDACTED]"; masked_values].join("/"));
+            assert_eq!(branch, expected, "{case}");
+        }
+    }
+
+    /// Rules that match nested or partly overlapping parts of one value must
+    /// hide all of it, however they are spread over the two configs.
+    #[test]
+    fn round5_overlapping_rules_of_two_configs_leave_no_remainder() {
+        let value = concat!("CUST-", "987654-PRIVATE");
+        let pan = concat!("45320151", "12830366");
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        init_repo(root);
+        std::fs::write(
+            sub.join(format!("x-{value}-y.txt")),
+            format!("card={pan}\n"),
+        )
+        .unwrap();
+        git_ok(root, &["checkout", "-b", &format!("feat/{value}")]);
+        git_ok(root, &["add", "sub"]);
+        let commit = git_cmd(root)
+            .env("GIT_AUTHOR_NAME", format!("Ann {value} Lee"))
+            .env("GIT_AUTHOR_EMAIL", "ann@local")
+            .args(["commit", "-m", "initial"])
+            .output()
+            .unwrap();
+        assert!(commit.status.success());
+
+        let rule = |id: &str, literal: &str, pattern: &str| {
+            format!(
+                "[[rules]]\nid = \"{id}\"\ncategory = \"pci\"\ndescription = \"t\"\nprefilter_literals = [\"{literal}\"]\npattern = \"{pattern}\"\nbase_verdict = \"hard_block\"\n\n"
+            )
+        };
+        let long = ("CUST-", "CUST-[0-9]{6}-PRIVATE");
+        let mut failures = Vec::new();
+        for (kind, a, b) in [
+            ("nested, same start", ("CUST-", "CUST-[0-9]{6}"), long),
+            ("nested, short start", ("CUST-", "CUST-"), long),
+            ("nested, middle", ("9876", "9876"), long),
+            ("nested, same end", ("PRIVATE", "PRIVATE"), long),
+            (
+                "partial overlap",
+                ("CUST-", "CUST-[0-9]{6}"),
+                ("PRIVATE", "[0-9]{4}-PRIVATE"),
+            ),
+        ] {
+            let same_id = |r: (&str, &str)| rule("custom.token", r.0, r.1);
+            let both = format!("{}{}", same_id(a), rule("custom.other", b.0, b.1));
+            let both_reversed = format!("{}{}", same_id(b), rule("custom.other", a.0, a.1));
+            for (place, root_config, sub_config) in [
+                ("a in root, b in sub", same_id(a), same_id(b)),
+                ("b in root, a in sub", same_id(b), same_id(a)),
+                ("a and b in root", both.clone(), String::new()),
+                ("b and a in root", both_reversed.clone(), String::new()),
+                ("a and b in sub", String::new(), both),
+                ("b and a in sub", String::new(), both_reversed),
+            ] {
+                std::fs::write(root.join("veripii.toml"), root_config).unwrap();
+                std::fs::write(sub.join("veripii.toml"), sub_config).unwrap();
+                let res = veripii_cmd()
+                    .current_dir(root)
+                    .args(["audit", "sub", "--attest", "--git-history"])
+                    .args(["--preset", "pci-dss"])
+                    .output()
+                    .unwrap();
+                let case = format!("{kind}; {place}");
+                let stderr = String::from_utf8_lossy(&res.stderr);
+                assert_eq!(res.status.code(), Some(1), "{case}: {stderr}");
+                let j: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+                let finding = j["statement"]["findings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|f| f["rule_id"] == "pci.pan")
+                    .unwrap();
+                for (field, got, want) in [
+                    (
+                        "branch",
+                        &j["statement"]["subject"]["git"]["branch"],
+                        "feat/[REDACTED]",
+                    ),
+                    (
+                        "author",
+                        &finding["git_attribution"]["author"],
+                        "Ann [REDACTED] Lee <ann@local>",
+                    ),
+                    ("path", &finding["path"], "x-[REDACTED]-y.txt"),
+                ] {
+                    if got != want {
+                        failures.push(format!("{case}; {field}: {got}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn round4_broken_target_config_is_refused_when_masking() {
+        let bad_regex = custom_rule("CUST").replace("[0-9]{6}", "[0-9");
+        for (case, project_config) in [("syntax", "[[rules]\n"), ("regex", bad_regex.as_str())] {
+            let dir = tempdir().unwrap();
+            parent_and_project_configs(dir.path(), "", project_config, "x");
+            for args in [
+                &["audit", "--attest", "project"][..],
+                &[
+                    "scan",
+                    "git",
+                    "--repo",
+                    "project",
+                    "--all-history",
+                    "--blame",
+                ][..],
+            ] {
+                let res = veripii_cmd()
+                    .current_dir(dir.path())
+                    .args(args)
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8_lossy(&res.stderr);
+                assert_eq!(res.status.code(), Some(2), "{case} {args:?}: {stderr}");
+                assert!(stderr.contains("veripii.toml"), "{case} {args:?}: {stderr}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round4_audit_does_not_execute_filters_with_non_utf8_or_empty_names() {
+        let dir = tempdir().unwrap();
+        let d = dir.path().join("repo");
+        std::fs::create_dir_all(&d).unwrap();
+        init_repo(&d);
+
+        std::fs::write(
+            d.join(".gitattributes"),
+            b"*.txt filter=\xff\n*.md filter=\n",
+        )
+        .unwrap();
+        std::fs::write(d.join("a.txt"), "hello\n").unwrap();
+        std::fs::write(d.join("a.md"), "hello\n").unwrap();
+        git_ok(&d, &["add", "."]);
+        git_ok(&d, &["commit", "-m", "initial"]);
+
+        let raw_marker = dir.path().join("raw_ran");
+        let empty_marker = dir.path().join("empty_ran");
+        let mut config = std::fs::read(d.join(".git/config")).unwrap();
+        config.extend_from_slice(b"[filter \"\xff\"]\n");
+        config.extend_from_slice(
+            format!("\tclean = \"touch '{}' && cat\"\n", raw_marker.display()).as_bytes(),
+        );
+        config.extend_from_slice(b"[filter \"\"]\n");
+        config.extend_from_slice(
+            format!("\tclean = \"touch '{}' && cat\"\n", empty_marker.display()).as_bytes(),
+        );
+        std::fs::write(d.join(".git/config"), config).unwrap();
+
+        // Same size, other content: git has to run the clean filter to compare.
+        std::fs::write(d.join("a.txt"), "hellO\n").unwrap();
+        std::fs::write(d.join("a.md"), "hellO\n").unwrap();
+
+        // In a UTF-8 locale `git config --get-regexp` leaves out a key that is
+        // not UTF-8, so both locales are checked.
+        for locale in ["C", "en_US.UTF-8"] {
+            let res = veripii_cmd()
+                .env("LC_ALL", locale)
+                .args(["audit", "--attest", d.to_str().unwrap()])
+                .output()
+                .unwrap();
+            assert!(
+                !raw_marker.exists(),
+                "{locale}: filter with a non-UTF-8 name was executed"
+            );
+            assert!(
+                !empty_marker.exists(),
+                "{locale}: filter with an empty name was executed"
+            );
+            assert_eq!(
+                res.status.code(),
+                Some(0),
+                "{locale}: {}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+            let j: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+            assert_eq!(j["statement"]["subject"]["git"]["dirty"], true);
+        }
+
+        // The commands do work: plain `git status` runs both of them.
+        assert!(
+            git_cmd(&d)
+                .args(["status", "--porcelain"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(raw_marker.exists() && empty_marker.exists());
+    }
+
+    #[test]
+    fn round4_scan_git_blame_ignores_missing_ignore_revs_file_on_shifted_line() {
+        let dir = tempdir().unwrap();
+        let d = dir.path().join("repo");
+        std::fs::create_dir_all(&d).unwrap();
+        init_repo(&d);
+        let pan = concat!("45320151", "12830366");
+
+        for (author, text) in [
+            ("Ann", format!("card={pan}\n")),
+            ("Bob", format!("first\nsecond\ncard={pan}\n")),
+        ] {
+            std::fs::write(d.join("text.txt"), text).unwrap();
+            git_ok(&d, &["add", "text.txt"]);
+            let out = git_cmd(&d)
+                .env("GIT_AUTHOR_NAME", author)
+                .env("GIT_AUTHOR_EMAIL", format!("{author}@local"))
+                .args(["commit", "-m", "change"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+
+        let assert_ann = |case: &str, global_config: Option<&std::path::Path>| {
+            let mut cmd = veripii_cmd();
+            cmd.current_dir(&d);
+            if let Some(path) = global_config {
+                cmd.env("GIT_CONFIG_GLOBAL", path);
+            }
+            let res = cmd
+                .args([
+                    "--format",
+                    "json",
+                    "scan",
+                    "git",
+                    "--all-history",
+                    "--blame",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(res.status.code(), Some(1), "{case}");
+            let stdout = String::from_utf8_lossy(&res.stdout);
+            let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            let findings = parsed["findings"].as_array().unwrap();
+            let shifted: Vec<_> = findings
+                .iter()
+                .filter(|f| f["location"]["line"] == 3)
+                .collect();
+            assert!(!shifted.is_empty(), "{case}: {stdout}");
+            for finding in findings {
+                let author = finding["git_attribution"]["author"].as_str().unwrap();
+                assert!(author.starts_with("Ann"), "{case}: {stdout}");
+            }
+        };
+
+        let missing = ".git-blame-ignore-revs-missing";
+        let global = dir.path().join("global_gitconfig");
+        std::fs::write(&global, format!("[blame]\n\tignoreRevsFile = {missing}\n")).unwrap();
+        assert_ann("global config", Some(&global));
+
+        git_ok(&d, &["config", "blame.ignoreRevsFile", missing]);
+        assert_ann("repository config", None);
+    }
 }

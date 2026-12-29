@@ -315,6 +315,8 @@ veripii scan git --all-history --blame
 #     Refuses --unsafe-unredacted, shallow clones (--git-history), and 0 active compliance text rules;
 #     excludes only exact generated output files inside the target and records all scope/exclusions in JSON & Markdown.
 veripii audit --attest --preset pci-dss --out-dir ./audit-evidence
+# From outside the project, name its config (see "Configs Used by `veripii audit` and `--blame`"):
+veripii --config project/veripii.toml audit project --attest --preset pci-dss
 # Sign the attestation with Cosign (3.x bundle) or SSH:
 cosign sign-blob --bundle audit-evidence/attestation.json.cosign.bundle audit-evidence/attestation.json
 ssh-keygen -Y sign -f ~/.ssh/id_ed25519 -n veripii-attestation audit-evidence/attestation.json
@@ -901,6 +903,22 @@ Custom `[[rules]]` can attach a built-in `checksum` template (mutually exclusive
 * `mod11`: strips spaces/hyphens/zero-width chars and uppercases ASCII (length >= 2); body is ASCII digits and trailing check character is `'0'..'9'` or `'X'` (10). Body digits are weighted right-to-left cycling `2..=7` (`(idx_from_right % 6) + 2`), check character has weight `1`, and `(weighted_sum + check_val) % 11 == 0`.
 * `mod97`: strips spaces/hyphens/zero-width chars and uppercases ASCII (length >= 3, ASCII alphanumeric); ISO 7064 Mod 97-10 evaluated left-to-right (`rem = (rem * 10 + digit) % 97`, letters `A..=Z` as `10..=35` via `rem * 100 + val`) requiring `rem == 1`.
 * `verhoeff`: digits-only (length >= 2), Verhoeff dihedral group D5 check.
+
+### Configs Used by `veripii audit` and `--blame`
+
+`veripii audit` and `veripii scan git --blame` can read two configs:
+
+* **Effective config:** `--config <PATH>`, or else `./veripii.toml` in the current directory. It controls the scan.
+* **Target config:** `veripii.toml` directly in the audited folder (for a single file, in its folder; for `--blame`, in `--repo`). When it is a different file, only its custom `[[rules]]` are used, and only to mask values in the report: commit authors, and for `audit` also branch names and paths. It adds no findings. Parent folders are not searched.
+
+Matches of both rule sets are hidden, including overlapping ones. A target config that cannot be read or is invalid stops the command with exit code `2`, even with `--config`, because values that it should hide could otherwise appear in the report.
+
+From outside the project, pass its config so that its rules also apply to the scan. This also covers a subfolder, where the config in the project root is not found by itself:
+
+```bash
+veripii --config project/veripii.toml audit project/sub --attest
+veripii --config project/veripii.toml scan git --repo project --all-history --blame
+```
 
 ### Path Ignores, Commit Trailers, and Name+Email Lines
 

@@ -2,11 +2,12 @@
 //!
 //! Runs a deterministic, strictly zero-leak compliance scan (refusing
 //! `--unsafe-unredacted`), masks PII in file paths and Git branch names using
-//! the compiled-in full rule set (fail-closed), and emits a reproducible JSON
-//! attestation bundle (`veripii.attestation/v1`) with SHA-256 digest and
+//! the compiled-in default rules and custom `[[rules]]` (fail-closed), and emits a
+//! reproducible JSON attestation bundle (`veripii.attestation/v1`) with SHA-256 digest and
 //! Cosign 3.x / SSH signing instructions, plus an optional Markdown report.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -27,10 +28,9 @@ use crate::commands::{
 };
 use crate::fs_atomic::{OverwritePolicy, write_bytes};
 use crate::git_blame::{
-    BlameEnrichingReporter, GIT_SAFE_CONFIG_ARGS, GitBlameMode, GitBlameResolver,
+    BlameEnrichingReporter, FullMasker, GIT_SAFE_CONFIG_ARGS, GitBlameMode, GitBlameResolver,
     build_full_masker, sanitize_git_text,
 };
-use crate::scanner::Scanner;
 use crate::{build_verifier, global_config, load_baseline, resolve_explicit_ai_model};
 
 const SCHEMA_VERSION: &str = "veripii.attestation/v1";
@@ -393,8 +393,9 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
     } else {
         args.path.parent().unwrap_or_else(|| Path::new("."))
     };
-    // Fail closed: path/branch/author masking must use the compiled-in full rule set.
-    let full_masker = match build_full_masker(mask_root, global.config.as_deref()) {
+    // Fail closed: path/branch/author masking must use the compiled-in default rules
+    // and the custom `[[rules]]` of the config that the scan uses and of the target's own config.
+    let full_masker = match build_full_masker(mask_root, resolved_cfg_path.as_deref()) {
         Ok(m) => m,
         Err(msg) => {
             eprintln!("error: failed to initialize zero-leak PII masker: {msg}");
@@ -645,12 +646,19 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         }
     };
 
+    let unit_paths = Arc::new(Mutex::new(UnitPaths::default()));
+    let source = PathTaggingSource {
+        inner: source,
+        paths: Arc::clone(&unit_paths),
+    };
+    let target_root = args.path.canonicalize().ok();
+
     let collected_findings = Arc::new(Mutex::new(Vec::new()));
-    let summary = if args.git_history {
-        let collector = AuditCollector {
-            findings: Arc::clone(&collected_findings),
-        };
-        let resolver = match GitBlameResolver::new(
+    let collector = Box::new(AuditCollector {
+        findings: Arc::clone(&collected_findings),
+    });
+    let inner: Box<dyn Reporter + '_> = if args.git_history {
+        match GitBlameResolver::new(
             &args.path,
             GitBlameMode::AllHistory,
             None,
@@ -658,46 +666,40 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
             &engine,
             verifier.as_ref(),
             &scan_cfg,
-            global.config.as_deref(),
+            resolved_cfg_path.as_deref(),
         ) {
-            Ok(r) => r,
+            Ok(resolver) => Box::new(BlameEnrichingReporter::new(collector, resolver)),
             Err(msg) => {
                 eprintln!("error: {msg}");
                 return 2;
             }
-        };
-        let mut blamed = BlameEnrichingReporter::new(Box::new(collector), resolver);
-        match engine.run(
-            source.as_ref(),
-            verifier.as_ref(),
-            &veripii_core::SilentProgressSink,
-            &mut blamed,
-            &scan_cfg,
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("scan error: {e}");
-                return 2;
-            }
         }
     } else {
-        let mut collector = AuditCollector {
-            findings: Arc::clone(&collected_findings),
-        };
-        match engine.run(
-            source.as_ref(),
-            verifier.as_ref(),
-            &veripii_core::SilentProgressSink,
-            &mut collector,
-            &scan_cfg,
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("scan error: {e}");
-                return 2;
-            }
+        collector
+    };
+    let mut reporter = PathRestoringReporter {
+        inner,
+        paths: unit_paths,
+        format: |path: &Path| {
+            format_attestation_path(path, &args.path, target_root.as_deref(), &full_masker)
+        },
+        formatted: HashMap::new(),
+        report_paths: Vec::new(),
+    };
+    let summary = match engine.run(
+        &source,
+        verifier.as_ref(),
+        &veripii_core::SilentProgressSink,
+        &mut reporter,
+        &scan_cfg,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("scan error: {e}");
+            return 2;
         }
     };
+    let report_paths = std::mem::take(&mut reporter.report_paths);
 
     if summary.scan_errors > 0 || (fail_on_skipped && summary.skipped > 0) {
         eprintln!(
@@ -710,20 +712,18 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
     let deterministic_fingerprints =
         std::env::var_os("VERIPII_FINGERPRINT_KEY").is_some_and(|v| !v.is_empty());
 
-    let target_root = args.path.canonicalize().ok();
     let raw_findings = collected_findings
         .lock()
         .map(|mut g| std::mem::take(&mut *g))
         .unwrap_or_default();
+    if raw_findings.len() != report_paths.len() {
+        eprintln!("error: audit could not collect all findings");
+        return 2;
+    }
     let mut findings: Vec<AttestationFinding> = raw_findings
         .into_iter()
-        .map(|f| {
-            let masked_path = format_attestation_path(
-                &f.location.path,
-                &args.path,
-                target_root.as_deref(),
-                &full_masker,
-            );
+        .zip(report_paths)
+        .map(|(f, masked_path)| {
             let fp = deterministic_fingerprints.then_some(f.redacted.fingerprint);
             AttestationFinding {
                 rule_id: f.rule_id,
@@ -1001,7 +1001,7 @@ fn escape_glob_literal(s: &str) -> String {
 fn build_exact_output_exclusions(
     target: &Path,
     output_files: &[PathBuf],
-    full_masker: &Scanner,
+    full_masker: &FullMasker,
     exclude_paths: &mut Vec<String>,
 ) -> (Vec<String>, BTreeSet<PathBuf>) {
     let Ok(target_canon) = target.canonicalize() else {
@@ -1040,6 +1040,215 @@ fn build_exact_output_exclusions(
     (excluded_rel, excluded_canon)
 }
 
+/// Original paths of the scanned units. The engine replaces matches of the scan
+/// rules in the paths of findings, but the rules of the full masker need the
+/// original text. `PathTaggingSource` puts the number of the path into the
+/// `commit_oid` of a unit, the engine copies that field to every finding of the
+/// unit, and `PathRestoringReporter` takes the number out again. So the path of
+/// a finding is looked up directly and not guessed from its masked form.
+#[derive(Default)]
+struct UnitPaths {
+    entries: Vec<UnitPath>,
+    index: HashMap<UnitPath, usize>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct UnitPath {
+    path: PathBuf,
+    container: Option<PathBuf>,
+}
+
+const PATH_TAG: &str = "veripii-audit-path:";
+
+impl UnitPaths {
+    fn tag(&mut self, location: &mut veripii_core::Location) {
+        let entry = UnitPath {
+            path: location.path.clone(),
+            container: location.container.clone(),
+        };
+        let number = *self.index.entry(entry).or_insert_with_key(|entry| {
+            self.entries.push(entry.clone());
+            self.entries.len() - 1
+        });
+        let commit = location.commit_oid.take();
+        location.commit_oid = Some(match commit {
+            Some(oid) => format!("{PATH_TAG}{number}:{oid}"),
+            None => format!("{PATH_TAG}{number}"),
+        });
+    }
+
+    /// Restores `commit_oid` and returns the original of `location.path`, or
+    /// `None` when it is not certain.
+    fn untag(&self, location: &mut veripii_core::Location) -> Option<PathBuf> {
+        let tag = location.commit_oid.as_deref()?.strip_prefix(PATH_TAG)?;
+        let (number, oid) = match tag.split_once(':') {
+            Some((number, oid)) => (number.parse::<usize>(), Some(oid.to_string())),
+            None => (tag.parse::<usize>(), None),
+        };
+        location.commit_oid = oid;
+        let unit = self.entries.get(number.ok()?)?;
+        // A finding in a directory name has the path of that directory.
+        let depth = location.path.components().count();
+        std::iter::once(&unit.path)
+            .chain(unit.container.as_ref())
+            .filter_map(|raw| {
+                let above = raw.components().count().checked_sub(depth)?;
+                raw.ancestors().nth(above)
+            })
+            .find(|raw| is_masked_form_of(&location.path, raw))
+            .map(Path::to_path_buf)
+    }
+}
+
+struct PathTaggingSource {
+    inner: Box<dyn Source>,
+    paths: Arc<Mutex<UnitPaths>>,
+}
+
+impl Source for PathTaggingSource {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn stream(
+        &self,
+    ) -> Result<
+        Box<dyn Iterator<Item = Result<veripii_core::ScanUnit, veripii_core::SourceError>> + Send>,
+        veripii_core::SourceError,
+    > {
+        let paths = Arc::clone(&self.paths);
+        let iter = self.inner.stream()?.map(move |res| {
+            let mut unit = res?;
+            // Without a tag the masked parts of the path are hidden as a whole.
+            if let Ok(mut paths) = paths.lock() {
+                paths.tag(unit_location_mut(&mut unit));
+            }
+            Ok(unit)
+        });
+        Ok(Box::new(iter))
+    }
+
+    fn summarize(&self, summary: &mut ScanSummary) {
+        self.inner.summarize(summary);
+    }
+
+    fn scan_root(&self) -> Option<&Path> {
+        self.inner.scan_root()
+    }
+
+    fn progress_label(&self) -> Option<String> {
+        self.inner.progress_label()
+    }
+}
+
+/// Gives the findings to `inner` without the tag of `PathTaggingSource`, and
+/// adds the masked path for the report to `report_paths`, one per finding.
+struct PathRestoringReporter<'a, F> {
+    inner: Box<dyn Reporter + 'a>,
+    paths: Arc<Mutex<UnitPaths>>,
+    /// Masks an original path for the report.
+    format: F,
+    formatted: HashMap<PathBuf, String>,
+    report_paths: Vec<String>,
+}
+
+impl<F: Fn(&Path) -> String> Reporter for PathRestoringReporter<'_, F> {
+    fn write_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
+        let mut finding = finding.clone();
+        let original = self
+            .paths
+            .lock()
+            .ok()
+            .and_then(|paths| paths.untag(&mut finding.location))
+            .unwrap_or_else(|| hide_masked_components(&finding.location.path));
+        let report_path = match self.formatted.get(&original) {
+            Some(done) => done.clone(),
+            None => {
+                let done = (self.format)(&original);
+                self.formatted.insert(original, done.clone());
+                done
+            }
+        };
+        self.inner.write_finding(&finding)?;
+        self.report_paths.push(report_path);
+        Ok(())
+    }
+
+    fn finish(&mut self, summary: &ScanSummary) -> Result<(), ReportError> {
+        self.inner.finish(summary)
+    }
+}
+
+fn unit_location(unit: &veripii_core::ScanUnit) -> &veripii_core::Location {
+    match unit {
+        veripii_core::ScanUnit::Text { location, .. }
+        | veripii_core::ScanUnit::Correlation { location, .. }
+        | veripii_core::ScanUnit::GitMessage { location, .. }
+        | veripii_core::ScanUnit::DiffLines { location, .. }
+        | veripii_core::ScanUnit::BinaryArtifact { location, .. }
+        | veripii_core::ScanUnit::Skipped { location, .. } => location,
+    }
+}
+
+fn unit_location_mut(unit: &mut veripii_core::ScanUnit) -> &mut veripii_core::Location {
+    match unit {
+        veripii_core::ScanUnit::Text { location, .. }
+        | veripii_core::ScanUnit::Correlation { location, .. }
+        | veripii_core::ScanUnit::GitMessage { location, .. }
+        | veripii_core::ScanUnit::DiffLines { location, .. }
+        | veripii_core::ScanUnit::BinaryArtifact { location, .. }
+        | veripii_core::ScanUnit::Skipped { location, .. } => location,
+    }
+}
+
+const PATH_MARKER: &str = "[REDACTED]";
+
+/// Whether the engine can have made `masked` out of `raw` by replacing parts of
+/// path components with `[REDACTED]`.
+fn is_masked_form_of(masked: &Path, raw: &Path) -> bool {
+    let component_matches = |masked: &str, raw: &str| {
+        let Some((first, rest)) = masked.split_once(PATH_MARKER) else {
+            return masked == raw;
+        };
+        let Some(mut raw) = raw.strip_prefix(first) else {
+            return false;
+        };
+        let mut pieces: Vec<&str> = rest.split(PATH_MARKER).collect();
+        let last = pieces.pop().unwrap_or("");
+        for piece in pieces {
+            let Some(at) = raw.find(piece) else {
+                return false;
+            };
+            raw = &raw[at + piece.len()..];
+        }
+        raw.ends_with(last)
+    };
+    let mut raw = raw.components();
+    masked.components().all(|m| {
+        raw.next().is_some_and(|r| {
+            component_matches(
+                &m.as_os_str().to_string_lossy(),
+                &r.as_os_str().to_string_lossy(),
+            )
+        })
+    }) && raw.next().is_none()
+}
+
+/// Used when the original path is not known for sure: every component with a
+/// replaced part is hidden as a whole, because another rule may match across the
+/// replaced part.
+fn hide_masked_components(path: &Path) -> PathBuf {
+    path.components()
+        .map(|c| {
+            if c.as_os_str().to_string_lossy().contains(PATH_MARKER) {
+                std::path::Component::Normal(PATH_MARKER.as_ref())
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 struct ExcludingOutputSource {
     inner: Box<dyn Source>,
     excluded_canon_files: BTreeSet<PathBuf>,
@@ -1061,14 +1270,7 @@ impl Source for ExcludingOutputSource {
             let Ok(unit) = res else {
                 return true;
             };
-            let loc = match unit {
-                veripii_core::ScanUnit::Text { location, .. }
-                | veripii_core::ScanUnit::Correlation { location, .. }
-                | veripii_core::ScanUnit::GitMessage { location, .. }
-                | veripii_core::ScanUnit::DiffLines { location, .. }
-                | veripii_core::ScanUnit::BinaryArtifact { location, .. }
-                | veripii_core::ScanUnit::Skipped { location, .. } => location,
-            };
+            let loc = unit_location(unit);
             let outer = loc.container.as_deref().unwrap_or(&loc.path);
             let Some(cand) = resolve_lexical_with_canon_ancestor(outer) else {
                 return true;
@@ -1150,7 +1352,7 @@ fn format_attestation_path(
     finding_path: &Path,
     target_path: &Path,
     target_root: Option<&Path>,
-    masker: &Scanner,
+    masker: &FullMasker,
 ) -> String {
     let rel = if target_path.is_file() {
         finding_path
@@ -1205,7 +1407,28 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn collect_git_filter_env_overrides(repo_dir: &Path) -> Vec<(String, String)> {
+/// Turns bytes printed by git into an environment value without changing them.
+#[cfg(unix)]
+fn git_bytes_to_os_string(bytes: Vec<u8>) -> Result<OsString, String> {
+    use std::os::unix::ffi::OsStringExt;
+    Ok(OsString::from_vec(bytes))
+}
+
+/// Outside Unix the environment cannot carry arbitrary bytes, so a name that is
+/// not UTF-8 is an error: the filter could not be switched off.
+#[cfg(not(unix))]
+fn git_bytes_to_os_string(bytes: Vec<u8>) -> Result<OsString, String> {
+    String::from_utf8(bytes)
+        .map(OsString::from)
+        .map_err(|_| "a git filter name in the git config is not valid UTF-8".to_string())
+}
+
+/// Config overrides that switch off every `filter.<name>.*` command, so that
+/// `git status` runs none of them. Fails closed when the names cannot be read.
+///
+/// Uses `--list` and not `--get-regexp '^filter\.'`: in a UTF-8 locale the
+/// regex does not match a key that is not UTF-8, and git leaves it out silently.
+fn collect_git_filter_env_overrides(repo_dir: &Path) -> Result<Vec<(OsString, OsString)>, String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_dir)
@@ -1215,40 +1438,46 @@ fn collect_git_filter_env_overrides(repo_dir: &Path) -> Vec<(String, String)> {
             "-c",
             "core.hooksPath=/dev/null",
             "config",
+            "--list",
             "--name-only",
-            "--get-regexp",
-            "^filter\\.",
+            "-z",
         ])
-        .output();
-    let Ok(out) = out else {
-        return Vec::new();
-    };
+        .output()
+        .map_err(|e| format!("failed to run git config: {e}"))?;
     if !out.status.success() {
-        return Vec::new();
+        return Err(format!(
+            "git config failed while listing git filters: {}",
+            sanitize_git_text(&String::from_utf8_lossy(&out.stderr))
+        ));
     }
     let mut names = BTreeSet::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if let Some(rest) = line.trim().strip_prefix("filter.")
-            && let Some((name, _)) = rest.rsplit_once('.')
-            && !name.is_empty()
+    for key in out.stdout.split(|&b| b == 0) {
+        // The name may be empty (`[filter ""]`, used by a `filter=` attribute).
+        if let Some(rest) = key.strip_prefix(b"filter.")
+            && let Some(dot) = rest.iter().rposition(|&b| b == b'.')
         {
-            names.insert(name.to_string());
+            names.insert(&rest[..dot]);
         }
     }
     let mut entries = Vec::new();
     for name in names {
-        for key in ["clean", "smudge", "process"] {
-            entries.push((format!("filter.{name}.{key}"), String::new()));
+        for (variable, value) in [
+            ("clean", ""),
+            ("smudge", ""),
+            ("process", ""),
+            ("required", "false"),
+        ] {
+            let key = [b"filter.", name, b".", variable.as_bytes()].concat();
+            entries.push((git_bytes_to_os_string(key)?, OsString::from(value)));
         }
-        entries.push((format!("filter.{name}.required"), "false".to_string()));
     }
-    entries
+    Ok(entries)
 }
 
 fn collect_git_subject(
     path: &Path,
     require_git: bool,
-    full_masker: &Scanner,
+    full_masker: &FullMasker,
     output_files: &[PathBuf],
 ) -> Result<Option<GitSubject>, String> {
     let repo_dir = if path.is_file() {
@@ -1347,7 +1576,7 @@ fn collect_git_subject(
         }
     }
 
-    let filter_env_entries = collect_git_filter_env_overrides(repo_dir);
+    let filter_env_entries = collect_git_filter_env_overrides(repo_dir)?;
     let mut status_cmd = Command::new("git");
     status_cmd
         .arg("-C")
@@ -1737,5 +1966,88 @@ mod tests {
             escape_glob_literal("a/*/b{c}?[0]"),
             "a/[*]/b[{]c[}][?][[]0[]]"
         );
+    }
+
+    fn location(path: &str, container: Option<&str>, oid: Option<&str>) -> veripii_core::Location {
+        veripii_core::Location {
+            path: PathBuf::from(path),
+            line: None,
+            column: None,
+            commit_oid: oid.map(str::to_string),
+            is_binary: false,
+            container: container.map(PathBuf::from),
+        }
+    }
+
+    #[test]
+    fn masked_paths_are_bound_to_the_unit_they_come_from() {
+        let mut paths = UnitPaths::default();
+        // All of these could be the original of `d/x-[REDACTED].txt`.
+        let raw = ["d/x-AAA.txt", "d/x-BBB.txt", "d/x-plain.txt"];
+        let tagged: Vec<_> = raw
+            .iter()
+            .map(|path| {
+                let mut unit = location(path, None, Some("c0ffee"));
+                paths.tag(&mut unit);
+                unit
+            })
+            .collect();
+        for (mut found, raw) in tagged.into_iter().zip(raw) {
+            found.path = PathBuf::from("d/x-[REDACTED].txt");
+            assert_eq!(paths.untag(&mut found), Some(PathBuf::from(raw)));
+            assert_eq!(found.commit_oid.as_deref(), Some("c0ffee"));
+        }
+
+        // The same path in many commits is kept once.
+        for oid in [None, Some("a"), Some("b")] {
+            let mut unit = location("d/x-AAA.txt", None, oid);
+            paths.tag(&mut unit);
+            assert_eq!(paths.untag(&mut unit), Some(PathBuf::from("d/x-AAA.txt")));
+            assert_eq!(unit.commit_oid.as_deref(), oid);
+        }
+        assert_eq!(paths.entries.len(), 3);
+
+        // A directory name, and the file that holds an archive entry.
+        let mut unit = location("AAA/b.zip!/c/d.txt", Some("AAA/b.zip"), None);
+        paths.tag(&mut unit);
+        for (masked, raw) in [("[REDACTED]", "AAA"), ("[REDACTED]/b.zip", "AAA/b.zip")] {
+            let mut found = unit.clone();
+            found.path = PathBuf::from(masked);
+            assert_eq!(paths.untag(&mut found), Some(PathBuf::from(raw)));
+        }
+    }
+
+    #[test]
+    fn uncertain_original_paths_are_not_returned() {
+        let mut paths = UnitPaths::default();
+        let mut unit = location("d/x-AAA-y.txt", None, None);
+        paths.tag(&mut unit);
+        let tag = unit.commit_oid.clone();
+        for (path, oid) in [
+            // Not a masked form of the path of the unit.
+            ("d/z-[REDACTED]-y.txt", tag.as_deref()),
+            ("d/e/x-[REDACTED]-y.txt", tag.as_deref()),
+            // No tag, or a number that does not exist.
+            ("d/x-[REDACTED]-y.txt", None),
+            ("d/x-[REDACTED]-y.txt", Some("c0ffee")),
+            ("d/x-[REDACTED]-y.txt", Some("veripii-audit-path:7")),
+        ] {
+            assert_eq!(paths.untag(&mut location(path, None, oid)), None, "{path}");
+        }
+        assert_eq!(
+            hide_masked_components(Path::new("d/x-[REDACTED]-PRIVATE.txt")),
+            PathBuf::from("d/[REDACTED]")
+        );
+    }
+
+    #[test]
+    fn masked_form_matches_only_possible_originals() {
+        let check = |masked: &str, raw: &str| is_masked_form_of(Path::new(masked), Path::new(raw));
+        assert!(check("a/[REDACTED]", "a/anything"));
+        assert!(check("a/x-[REDACTED]_[REDACTED].txt", "a/x-1_2.txt"));
+        assert!(!check("a/x-[REDACTED]_[REDACTED].txt", "a/x-12.txt"));
+        assert!(!check("a/[REDACTED]", "a/b/c"));
+        assert!(!check("a/[REDACTED]/c", "a/b"));
+        assert!(!check("a/xy[REDACTED]yz", "a/xyz"));
     }
 }
