@@ -13,6 +13,7 @@ mod mcp;
 mod mcp_install;
 mod push_hook;
 mod redact;
+mod redact_image;
 mod reports;
 mod scanner;
 mod source;
@@ -222,6 +223,95 @@ fn run(cli: Cli) -> i32 {
             cli.global.config.as_deref(),
             overrides,
         );
+    }
+
+    if let Some(Commands::RedactImage {
+        file,
+        out,
+        in_place,
+        label,
+        fill,
+        block_only,
+    }) = &cli.command
+    {
+        let fill_rgba = match redact_image::parse_hex_color(fill) {
+            Ok(c) => c,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return 2;
+            }
+        };
+        let cwd = match std::env::current_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                eprintln!("error: cannot determine current directory: {e}");
+                return 2;
+            }
+        };
+        overrides.no_extract_containers = false;
+        overrides.no_scan_filenames = true;
+        let scanner = match scanner::Scanner::new_with_overrides(
+            &cwd,
+            cli.global.config.as_deref(),
+            overrides,
+        ) {
+            Ok(s) => s,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return 2;
+            }
+        };
+        if scanner.is_excluded(file) {
+            eprintln!(
+                "error: '{}' is excluded by exclude_paths and cannot be redacted safely",
+                file.display()
+            );
+            return 2;
+        }
+        let opts = redact_image::ImageRedactOptions {
+            label: label.clone(),
+            fill: fill_rgba,
+            block_only: *block_only,
+        };
+        return match redact_image::redact_image_file(
+            &scanner,
+            file,
+            out.as_deref(),
+            *in_place,
+            &opts,
+        ) {
+            Ok((report, dest)) => {
+                if !cli.global.quiet {
+                    let meta_msg = if report.metadata_stripped {
+                        ", stripped metadata"
+                    } else {
+                        ""
+                    };
+                    eprintln!(
+                        "Redacted {} region(s){meta_msg} -> {}",
+                        report.redacted_regions,
+                        dest.display()
+                    );
+                    if report.inline_allowed_count > 0 {
+                        eprintln!(
+                            "warning: {} finding(s) were suppressed by inline veripii:allow and not redacted",
+                            report.inline_allowed_count
+                        );
+                    }
+                    if report.redacted_regions == 0 {
+                        eprintln!(
+                            "warning: OCR found no PII/PCI regions to redact; visually inspect '{}' to confirm nothing sensitive remains",
+                            dest.display()
+                        );
+                    }
+                }
+                0
+            }
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                2
+            }
+        };
     }
 
     if let Some(Commands::Triage {

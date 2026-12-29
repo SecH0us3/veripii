@@ -998,9 +998,26 @@ veripii redact --block-only --only email,card export.csv -o export.clean.csv
 
 If an input file path matches `exclude_paths` in `veripii.toml`, `veripii redact` fails closed with exit code `2` instead of outputting raw content.
 
+### Destructive Image Redaction (`veripii redact-image`)
+
+For **PNG**, **JPEG**, and **WebP** images, `veripii redact-image` performs **irreversible pixel redaction** (no blur, pixelation, or reversible overlays) and **strips all metadata** (EXIF, embedded thumbnails, XMP, IPTC, JPEG `COM`, PNG `tEXt`/`zTXt`/`iTXt`/`eXIf`, WebP `EXIF`/`XMP`):
+
+```bash
+# Redact an image to a new file with the default label ("REDACTED BY VERIPII")
+veripii redact-image screenshot.png --out screenshot.redacted.png
+
+# Redact in place atomically (refuses symlinks) with a custom label and fill color
+veripii redact-image photo.jpg --in-place --label "TOP SECRET" --fill "#111111"
+
+# Passing a PNG/JPEG/WebP file with -o or --in-place to `veripii redact` dispatches here automatically
+veripii redact screenshot.png -o screenshot.redacted.png
+```
+
+Requires a local offline OCR backend (`tesseract` or macOS Apple Vision); if OCR is unavailable, returns an invalid bounding box, or PII remains after up to two verification passes (the second with +50% padding), the command fails closed with exit code `2` without overwriting the source file. Animated images (APNG and animated WebP) are rejected with exit code `2`, RGB channels under fully transparent pixels (`alpha == 0`) are zeroed, and decoded pixel buffers are zeroized on drop. Because OCR can miss stylized, low-contrast, or handwritten text, always visually inspect the output when `veripii redact-image` warns that `0` regions were redacted.
+
 ## CLI Reference (`--help`)
 
-> Keep this section synchronized with the output of `veripii --help`, `veripii triage --help`, `veripii redact --help`, `veripii scan --help`, `veripii scan git --help`, `veripii scan image --help`, `veripii scan pre-push --help`, `veripii scan pre-receive --help`, `veripii config --help`, `veripii config init --help`, `veripii doctor --help`, `veripii hook --help`, `veripii hook install --help`, `veripii mcp --help`, `veripii mcp install --help`, `veripii models --help`, and `veripii rules list`, plus `veripii scan image --help` of the `veripii-net` build (`--features net`) (see [AGENTS.md](AGENTS.md)).
+> Keep this section synchronized with the output of `veripii --help`, `veripii triage --help`, `veripii redact --help`, `veripii redact-image --help`, `veripii scan --help`, `veripii scan git --help`, `veripii scan image --help`, `veripii scan pre-push --help`, `veripii scan pre-receive --help`, `veripii config --help`, `veripii config init --help`, `veripii doctor --help`, `veripii hook --help`, `veripii hook install --help`, `veripii mcp --help`, `veripii mcp install --help`, `veripii models --help`, and `veripii rules list`, plus `veripii scan image --help` of the `veripii-net` build (`--features net`) (see [AGENTS.md](AGENTS.md)).
 
 <details>
 <summary><code>veripii --help</code></summary>
@@ -1011,17 +1028,18 @@ Autonomous offline PII/PCI scanner for Git & CI/CD
 Usage: veripii [OPTIONS] [COMMAND]
 
 Commands:
-  scan         Scan a specific source (fs, git, image, stdin, ci, or '-' for stdin)
-  rules        List or verify built-in and custom rules
-  config       Initialize or validate veripii.toml configuration and run rule self-tests
-  models       Inspect AI verifier metadata, external model bundles, or verify/pack external payloads
-  hook         Hook for AI coding agents: keep personal data away from the model
-  mcp          MCP server over stdio: tools for AI agents to check text, files and diffs
-  redact       Redact PII/PCI in a text file or stdin stream
-  triage       Interactively review findings: add to baseline, path_ignores, inline veripii:allow, or redact
-  completions  Generate shell autocompletion script for fish, zsh, bash, elvish, or powershell
-  doctor       Check local environment, configuration, Git, OCR, and AI agent integrations
-  help         Print this message or the help of the given subcommand(s)
+  scan          Scan a specific source (fs, git, image, stdin, ci, or '-' for stdin)
+  rules         List or verify built-in and custom rules
+  config        Initialize or validate veripii.toml configuration and run rule self-tests
+  models        Inspect AI verifier metadata, external model bundles, or verify/pack external payloads
+  hook          Hook for AI coding agents: keep personal data away from the model
+  mcp           MCP server over stdio: tools for AI agents to check text, files and diffs
+  redact        Redact PII/PCI in a text file, stdin stream, or PNG/JPEG/WebP image
+  redact-image  Destructively redact PII/PCI in an image (PNG, JPEG, WebP) and strip all metadata
+  triage        Interactively review findings: add to baseline, path_ignores, inline veripii:allow, or redact
+  completions   Generate shell autocompletion script for fish, zsh, bash, elvish, or powershell
+  doctor        Check local environment, configuration, Git, OCR, and AI agent integrations
+  help          Print this message or the help of the given subcommand(s)
 
 Options:
       --format <FORMAT>
@@ -2164,7 +2182,7 @@ Options:
 <summary><code>veripii redact --help</code></summary>
 
 ```text
-Redact PII/PCI in a text file or stdin stream
+Redact PII/PCI in a text file, stdin stream, or PNG/JPEG/WebP image
 
 Usage: veripii redact [OPTIONS] [PATH]
 
@@ -2186,6 +2204,98 @@ Options:
           Custom placeholder text for redacted values (default: [veripii:<rule_id>])
       --mode <MODE>
           Redaction mode: static markers ([veripii:<rule_id>]) or consistent, format-safe pseudonyms [default: marker] [possible values: marker, pseudonymize]
+      --quiet
+          Suppress live progress output on stderr
+      --ai
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
+      --block-only
+          Only redact BLOCK and HARD_BLOCK findings, leaving WARN findings untouched
+      --ai-model <PATH>
+          Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
+      --no-ai
+          Force-disable AI verification even if enabled in veripii.toml or via --ai-model
+      --warn-exit-code
+          Exit with code 3 instead of 0 when WARN findings remain
+      --fail-on-inline-allow
+          Exit with code 1 if any inline `veripii:allow` suppression is used
+      --unsafe-unredacted
+          LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF, github, and gitlab-codequality always stay redacted
+      --report <FORMAT=PATH>
+          Write an additional report to a file (FORMAT=PATH; repeatable, does not affect stdout --format)
+      --decode-base64
+          Decode Base64 tokens (recursion depth = 1) and scan decoded text
+      --config <PATH>
+          Path to TOML config file (auto-loads ./veripii.toml if present)
+      --max-ai-calls <N>
+          Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>
+          Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --preset <PRESET>
+          Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
+      --only <LIST>
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+      --exclude <LIST>
+          Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
+      --show-ai-unconfirmed
+          Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
+      --fail-on-skipped
+          Exit with code 2 if any files were skipped (e.g. non-text binary files)
+      --scan-commit-trailers
+          Scan names and emails in Git commit/tag trailers (Signed-off-by, Co-authored-by, etc.)
+      --no-path-ignores
+          Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
+      --name-email-line <NAME_EMAIL_LINE>
+          Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+      --max-findings-per-file <N>
+          Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
+      --no-ocr
+          Disable offline OCR on images and scanned PDF pages
+      --no-scan-filenames
+          Disable PII/PCI scanning of file and directory names
+      --baseline <PATH>
+          Path to a baseline JSON file to suppress known findings (overrides scan.baseline in veripii.toml)
+      --write-baseline <PATH>
+          Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
+      --no-baseline
+          Ignore scan.baseline configured in veripii.toml for this run
+      --interactive
+          Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+      --no-interactive
+          Disable the interactive post-scan explorer on TTY
+      --no-global-config
+          Disable reading the user's global config file (~/.config/veripii/config.toml)
+  -h, --help
+          Print help
+```
+
+</details>
+
+<details>
+<summary><code>veripii redact-image --help</code></summary>
+
+```text
+Destructively redact PII/PCI in an image (PNG, JPEG, WebP) and strip all metadata
+
+Usage: veripii redact-image [OPTIONS] <--out <PATH>|--in-place> <FILE>
+
+Arguments:
+  <FILE>  Image file to redact (PNG, JPEG, or WebP)
+
+Options:
+      --format <FORMAT>
+          Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
+  -o, --out <PATH>
+          Write the redacted image to PATH
+      --color <COLOR>
+          Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+  -i, --in-place
+          Overwrite the input image atomically in place (refuses symlinks)
+      --chart <CHART>
+          Heatmap of findings by category and file at the end of the human report ('auto' shows it when stdout is a terminal) [default: auto] [possible values: auto, always, never]
+      --label <TEXT>
+          Label drawn inside each solid redaction box (clipped to box bounds) [default: "REDACTED BY VERIPII"]
+      --fill <HEX>
+          Solid fill color for redaction boxes as #RRGGBB [default: #000000]
       --quiet
           Suppress live progress output on stderr
       --ai

@@ -547,6 +547,30 @@ pub(super) fn is_gif(head: &[u8]) -> bool {
     head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a")
 }
 
+/// Extracts metadata text (EXIF/XMP/IPTC/tEXt/zTXt/iTXt/COM) from an encoded image
+/// without invoking offline OCR.
+pub fn extract_image_metadata_text(bytes: &[u8]) -> Option<Zeroizing<String>> {
+    let mut walker = Walker::for_metadata();
+    let mut meta_out = MetaOut::new(MAX_META_BYTES);
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        walker.extract_jpeg(bytes, &mut meta_out);
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        walker.extract_png(bytes, &mut meta_out);
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        walker.extract_webp(bytes, &mut meta_out);
+    } else if is_tiff(bytes) {
+        parse_tiff_exif(bytes, &mut meta_out);
+    } else if is_gif(bytes) {
+        walker.extract_gif(bytes, &mut meta_out);
+    } else if is_isobmff_image(bytes) {
+        walker.extract_isobmff_image(bytes, &mut meta_out);
+    } else {
+        return None;
+    }
+    let (out, _) = meta_out.into_parts();
+    (!out.trim().is_empty()).then_some(out)
+}
+
 impl Walker {
     pub(super) fn image_meta(&mut self, path: &Path, bytes: &[u8]) -> Result<(), Reason> {
         let limit = self.bytes_left.min(MAX_META_BYTES as u64) as usize;
