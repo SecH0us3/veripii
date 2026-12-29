@@ -204,7 +204,7 @@ impl Scanner {
 
     /// Builds a fail-closed full-rule `Scanner` using compiled-in default rules
     /// AND custom `[[rules]]` from `veripii.toml`, while ignoring any `preset` or
-    /// disabled `categories` in `veripii.toml`, for zero-leak masking of paths,
+    /// overrides of built-in `categories` in `veripii.toml`, for zero-leak masking of paths,
     /// branches, and Git authors.
     pub(crate) fn new_full_masker(
         cwd: &Path,
@@ -216,7 +216,16 @@ impl Scanner {
             .or_else(|| project_config.exists().then_some(project_config));
         let (mut file_cfg, _, _) = load_effective_rules_exact(config_path.as_deref())?;
         file_cfg.scan.preset = None;
-        file_cfg.categories.clear();
+        // Overrides of built-in categories are ignored, but categories that the
+        // config defines itself stay: its custom `[[rules]]` may refer to them.
+        let (builtin_cats, _) = veripii_rules::load_default_rules_and_categories();
+        file_cfg.categories.retain(|id, _| {
+            veripii_core::CategoryRegistry::get(
+                &builtin_cats,
+                &veripii_core::CategoryId::new(id.clone()),
+            )
+            .is_none()
+        });
         let (cats, all_rules) = crate::commands::validate_rules(&file_cfg)?;
         let overrides = ScannerOverrides {
             no_ocr: true,

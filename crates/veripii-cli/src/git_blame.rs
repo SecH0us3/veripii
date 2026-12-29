@@ -124,14 +124,64 @@ fn is_git_metadata_path(path: &Path) -> bool {
         .is_some_and(|s| s.starts_with('<') && s.ends_with('>'))
 }
 
-/// Builds a fail-closed full-rule `Scanner` (compiled-in default rules +
-/// custom `[[rules]]` from `veripii.toml`, ignoring any `preset` or disabled
-/// `categories`) for masking PII in Git authors, branch names, and file paths.
+/// Masks PII in Git authors, branch names and file paths with one or two
+/// full-rule scanners. They run one after another, so the second config can only
+/// add masking and never unmask a value (for example with its allowlist).
+pub(crate) struct FullMasker {
+    effective: Scanner,
+    target: Option<Scanner>,
+}
+
+impl FullMasker {
+    pub(crate) fn mask_text(&self, text: &str) -> String {
+        let masked = self.effective.mask_text(text);
+        match &self.target {
+            Some(target) => target.mask_text(&masked),
+            None => masked,
+        }
+    }
+
+    pub(crate) fn mask_path(&self, path: &Path) -> String {
+        let masked = self.effective.mask_path(path);
+        match &self.target {
+            Some(target) => target.mask_path(Path::new(&masked)),
+            None => masked,
+        }
+    }
+}
+
+/// Builds a fail-closed `FullMasker`: compiled-in default rules + custom
+/// `[[rules]]` from the effective config and from `veripii.toml` in `root` when
+/// that is another file, ignoring any `preset` or overrides of built-in `categories`. A
+/// `veripii.toml` in `root` that cannot be loaded is an error.
 pub(crate) fn build_full_masker(
     root: &Path,
     config_path: Option<&Path>,
-) -> Result<Scanner, String> {
-    Scanner::new_full_masker(root, config_path)
+) -> Result<FullMasker, String> {
+    let root_config = root.join("veripii.toml");
+    // Not `exists()`: it also says "no" for a file that cannot be reached.
+    let root_config_present = match std::fs::symlink_metadata(&root_config) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("cannot read '{}': {e}", root_config.display())),
+    };
+    let same_file = |config: &Path| match (config.canonicalize(), root_config.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    let load = |config: &Path| {
+        Scanner::new_full_masker(root, Some(config))
+            .map_err(|e| format!("config '{}': {e}", config.display()))
+    };
+    let (effective, target) = match config_path {
+        Some(config) if root_config_present && !same_file(config) => {
+            (load(config)?, Some(load(&root_config)?))
+        }
+        Some(config) => (load(config)?, None),
+        None if root_config_present => (load(&root_config)?, None),
+        None => (Scanner::new_full_masker(root, None)?, None),
+    };
+    Ok(FullMasker { effective, target })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,7 +214,7 @@ pub(crate) struct GitBlameResolver<'a> {
     engine: &'a ScanEngine,
     verifier: &'a dyn Verifier,
     scan_cfg: ScanConfig,
-    full_masker: Scanner,
+    full_masker: FullMasker,
     target_head_oid: Option<String>,
     head_path_to_blob: HashMap<PathBuf, String>,
     commit_meta: HashMap<String, (String, String)>,

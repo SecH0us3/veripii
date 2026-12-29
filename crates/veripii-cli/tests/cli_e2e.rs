@@ -13959,9 +13959,23 @@ mod stage6_git_blame_and_audit {
             .unwrap();
         assert!(commit.status.success());
 
-        for (idx, (cwd, target)) in [(project.as_path(), "sub"), (dir.path(), "project")]
-            .into_iter()
-            .enumerate()
+        // The last directory has a config of its own that allows the token: it
+        // must not switch off the rules of the project's config.
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            other.join("veripii.toml"),
+            format!("[allowlist]\nsynthetic_values = [\"{token}\"]\n"),
+        )
+        .unwrap();
+
+        for (idx, (cwd, target)) in [
+            (project.as_path(), "sub"),
+            (dir.path(), "project"),
+            (other.as_path(), "../project"),
+        ]
+        .into_iter()
+        .enumerate()
         {
             for git_history in [true, false] {
                 let case = format!("target={target} git_history={git_history}");
@@ -14002,6 +14016,118 @@ mod stage6_git_blame_and_audit {
                         "{case}: {json}"
                     );
                 }
+            }
+        }
+    }
+
+    /// `parent/project` is a repository on branch `fix/<branch_tail>`; both
+    /// directories get their own `veripii.toml`.
+    fn parent_and_project_configs(
+        parent: &std::path::Path,
+        parent_config: &str,
+        project_config: &str,
+        branch_tail: &str,
+    ) {
+        let project = parent.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        init_repo(&project);
+        std::fs::write(parent.join("veripii.toml"), parent_config).unwrap();
+        std::fs::write(project.join("veripii.toml"), project_config).unwrap();
+        std::fs::write(project.join("a.txt"), "hello\n").unwrap();
+        git_ok(&project, &["checkout", "-b", &format!("fix/{branch_tail}")]);
+        git_ok(&project, &["add", "a.txt"]);
+        git_ok(&project, &["commit", "-m", "initial"]);
+    }
+
+    fn custom_rule(prefix: &str) -> String {
+        format!(
+            "[[rules]]\nid = \"custom.token\"\ncategory = \"contact\"\ndescription = \"Custom token\"\nprefilter_literals = [\"{prefix}-\"]\npattern = \"{prefix}-[0-9]{{6}}\"\nbase_verdict = \"hard_block\"\n"
+        )
+    }
+
+    #[test]
+    fn round4_audit_masks_with_the_rules_of_both_configs() {
+        let cust = concat!("CUST-", "123456");
+        let acct = concat!("ACCT-", "654321");
+        let preset = "[scan]\npreset = \"pci-dss\"\n\n";
+        let own_category = format!(
+            "{}\n[categories.internal]\ndisplay_name = \"Internal\"\n",
+            custom_rule("CUST").replace("\"contact\"", "\"internal\"")
+        );
+        for (case, parent_config, project_config, raw_values) in [
+            (
+                "only the target has the rule",
+                preset.to_string(),
+                custom_rule("CUST"),
+                vec![cust],
+            ),
+            (
+                "same rule id, other pattern",
+                format!("{preset}{}", custom_rule("ACCT")),
+                custom_rule("CUST"),
+                vec![cust, acct],
+            ),
+            (
+                "rule in a category of its own",
+                preset.to_string(),
+                own_category,
+                vec![cust],
+            ),
+        ] {
+            let dir = tempdir().unwrap();
+            parent_and_project_configs(
+                dir.path(),
+                &parent_config,
+                &format!("{preset}{project_config}"),
+                &raw_values.join("/"),
+            );
+            let res = veripii_cmd()
+                .current_dir(dir.path())
+                .args(["audit", "--attest", "project"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert_eq!(res.status.code(), Some(0), "{case}: {stderr}");
+            let stdout = String::from_utf8_lossy(&res.stdout);
+            let masked_values = raw_values.len();
+            for raw in raw_values {
+                assert!(!stdout.contains(raw), "{case}: {raw} leaked: {stdout}");
+            }
+            let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            let branch = parsed["statement"]["subject"]["git"]["branch"]
+                .as_str()
+                .unwrap();
+            // Exact text: no rule id or other internal name in place of a value.
+            let expected = format!("fix/{}", vec!["[REDACTED]"; masked_values].join("/"));
+            assert_eq!(branch, expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn round4_broken_target_config_is_refused_when_masking() {
+        let bad_regex = custom_rule("CUST").replace("[0-9]{6}", "[0-9");
+        for (case, project_config) in [("syntax", "[[rules]\n"), ("regex", bad_regex.as_str())] {
+            let dir = tempdir().unwrap();
+            parent_and_project_configs(dir.path(), "", project_config, "x");
+            for args in [
+                &["audit", "--attest", "project"][..],
+                &[
+                    "scan",
+                    "git",
+                    "--repo",
+                    "project",
+                    "--all-history",
+                    "--blame",
+                ][..],
+            ] {
+                let res = veripii_cmd()
+                    .current_dir(dir.path())
+                    .args(args)
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8_lossy(&res.stderr);
+                assert_eq!(res.status.code(), Some(2), "{case} {args:?}: {stderr}");
+                assert!(stderr.contains("veripii.toml"), "{case} {args:?}: {stderr}");
             }
         }
     }

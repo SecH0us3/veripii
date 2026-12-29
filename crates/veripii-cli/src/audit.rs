@@ -28,10 +28,9 @@ use crate::commands::{
 };
 use crate::fs_atomic::{OverwritePolicy, write_bytes};
 use crate::git_blame::{
-    BlameEnrichingReporter, GIT_SAFE_CONFIG_ARGS, GitBlameMode, GitBlameResolver,
+    BlameEnrichingReporter, FullMasker, GIT_SAFE_CONFIG_ARGS, GitBlameMode, GitBlameResolver,
     build_full_masker, sanitize_git_text,
 };
-use crate::scanner::Scanner;
 use crate::{build_verifier, global_config, load_baseline, resolve_explicit_ai_model};
 
 const SCHEMA_VERSION: &str = "veripii.attestation/v1";
@@ -395,7 +394,7 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         args.path.parent().unwrap_or_else(|| Path::new("."))
     };
     // Fail closed: path/branch/author masking must use the compiled-in default rules
-    // and the custom `[[rules]]` of the same config file that the scan uses.
+    // and the custom `[[rules]]` of the config that the scan uses and of the target's own config.
     let full_masker = match build_full_masker(mask_root, resolved_cfg_path.as_deref()) {
         Ok(m) => m,
         Err(msg) => {
@@ -1003,7 +1002,7 @@ fn escape_glob_literal(s: &str) -> String {
 fn build_exact_output_exclusions(
     target: &Path,
     output_files: &[PathBuf],
-    full_masker: &Scanner,
+    full_masker: &FullMasker,
     exclude_paths: &mut Vec<String>,
 ) -> (Vec<String>, BTreeSet<PathBuf>) {
     let Ok(target_canon) = target.canonicalize() else {
@@ -1152,7 +1151,7 @@ fn format_attestation_path(
     finding_path: &Path,
     target_path: &Path,
     target_root: Option<&Path>,
-    masker: &Scanner,
+    masker: &FullMasker,
 ) -> String {
     let rel = if target_path.is_file() {
         finding_path
@@ -1277,7 +1276,7 @@ fn collect_git_filter_env_overrides(repo_dir: &Path) -> Result<Vec<(OsString, Os
 fn collect_git_subject(
     path: &Path,
     require_git: bool,
-    full_masker: &Scanner,
+    full_masker: &FullMasker,
     output_files: &[PathBuf],
 ) -> Result<Option<GitSubject>, String> {
     let repo_dir = if path.is_file() {
