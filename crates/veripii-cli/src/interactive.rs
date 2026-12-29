@@ -1001,18 +1001,99 @@ fn build_file_mask_info_excluding_pseudonyms(
     Ok(info)
 }
 
-fn mask_single_line(mask_info: &FileMaskInfo, line_no: usize, line: &str) -> String {
+fn mask_single_line_with_focus(
+    mask_info: &FileMaskInfo,
+    line_no: usize,
+    line: &str,
+    target_orig_byte: Option<usize>,
+) -> (String, usize) {
     if mask_info.mask_all_lines || mask_info.masked_lines.contains(&line_no) {
-        return "<redacted line>".to_string();
+        return ("<redacted line>".to_string(), 0);
     }
-    match mask_info.line_spans.get(&line_no) {
-        Some(spans) if !spans.is_empty() => {
-            let span_refs: Vec<(usize, usize, &str)> =
-                spans.iter().map(|(s, e, r)| (*s, *e, r.as_str())).collect();
-            mask_line_with_spans(line, &span_refs)
+    let Some(spans) = mask_info.line_spans.get(&line_no) else {
+        let sanitized = sanitize_terminal(line);
+        let focus = target_orig_byte
+            .filter(|&b| b <= line.len())
+            .map(|b| {
+                let mut end = b;
+                while end > 0 && !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                sanitize_terminal(&line[..end]).len()
+            })
+            .unwrap_or(0);
+        return (sanitized, focus);
+    };
+    if spans.is_empty() {
+        return (sanitize_terminal(line), 0);
+    }
+
+    let mut sorted: Vec<(usize, usize, &str)> =
+        spans.iter().map(|(s, e, r)| (*s, *e, r.as_str())).collect();
+    sorted.sort_by_key(|s| (s.0, s.1));
+    let mut merged: Vec<(usize, usize, String)> = Vec::with_capacity(sorted.len());
+    for (start, end, rule_id) in sorted {
+        if start > line.len()
+            || end > line.len()
+            || start >= end
+            || !line.is_char_boundary(start)
+            || !line.is_char_boundary(end)
+        {
+            return ("<redacted line>".to_string(), 0);
         }
-        _ => sanitize_terminal(line),
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            if end > last.1 {
+                last.1 = end;
+            }
+            continue;
+        }
+        merged.push((start, end, sanitize_terminal(rule_id)));
     }
+
+    let mut out = String::with_capacity(line.len());
+    let mut at = 0usize;
+    let mut focus_out: Option<usize> = None;
+    for (start, end, rule) in merged {
+        out.push_str(&sanitize_terminal(&line[at..start]));
+        if let Some(target) = target_orig_byte
+            && focus_out.is_none()
+        {
+            if target < start {
+                let mut t = target;
+                while t > at && !line.is_char_boundary(t) {
+                    t -= 1;
+                }
+                focus_out = Some(sanitize_terminal(&line[..t]).len());
+            } else if target >= start && target < end {
+                focus_out = Some(out.len());
+            }
+        }
+        out.push_str(&format!("<{rule}:{}>", end - start));
+        at = end;
+    }
+    let tail_start = out.len();
+    out.push_str(&sanitize_terminal(&line[at..]));
+    let focus = focus_out.unwrap_or_else(|| {
+        if let Some(target) = target_orig_byte
+            && target >= at
+            && target <= line.len()
+        {
+            let mut t = target;
+            while t > at && !line.is_char_boundary(t) {
+                t -= 1;
+            }
+            tail_start + sanitize_terminal(&line[at..t]).len()
+        } else {
+            out.find('<').unwrap_or(0)
+        }
+    });
+    (out, focus)
+}
+
+fn mask_single_line(mask_info: &FileMaskInfo, line_no: usize, line: &str) -> String {
+    mask_single_line_with_focus(mask_info, line_no, line, None).0
 }
 
 fn first_diff_byte(a: &str, b: &str) -> Option<usize> {
@@ -1238,7 +1319,18 @@ fn build_item_diff_preview(
             if let Some(spans) = orig_mask.line_spans.get(&(line_no as usize)) {
                 for (s, e, r) in spans {
                     if *s < end_in_line && *e > start_in_line {
-                        // Overlaps the target match that is now replaced with `[veripii:...]`.
+                        // Mask any remainder of an overlapping span left outside the replaced
+                        // target range `[start_in_line, end_in_line)` so zero head/tail bytes leak.
+                        if *s < start_in_line {
+                            other_spans.push((*s, start_in_line, r.as_str()));
+                        }
+                        if *e > end_in_line {
+                            let ns = (end_in_line as isize + delta).max(0) as usize;
+                            let ne = (*e as isize + delta).max(0) as usize;
+                            if ne > ns {
+                                other_spans.push((ns, ne, r.as_str()));
+                            }
+                        }
                         continue;
                     }
                     if *e <= start_in_line {
@@ -1961,7 +2053,10 @@ fn window_around_focus(text: &str, focus_byte: usize, max_width: usize) -> Strin
     if max_width == 1 {
         return "…".to_string();
     }
-    let focus = focus_byte.min(text.len());
+    let mut focus = focus_byte.min(text.len());
+    while focus > 0 && !text.is_char_boundary(focus) {
+        focus -= 1;
+    }
     let prefix_w = measure_text_width(&text[..focus]);
     if prefix_w + 4 < max_width {
         return truncate_to_width(text, max_width);
@@ -2072,7 +2167,11 @@ fn push_diff_preview_lines(
         let prefix_p = format!("+ L{}: ", dl.line_no);
         let avail_m = cols.saturating_sub(measure_text_width(&prefix_m));
         let avail_p = cols.saturating_sub(measure_text_width(&prefix_p));
-        let focus = dl.focus_col.unwrap_or(0);
+        let focus = if view.show_values {
+            first_diff_byte(before, after).unwrap_or(0)
+        } else {
+            first_diff_byte(before, after).or(dl.focus_col).unwrap_or(0)
+        };
         let minus = format!("{prefix_m}{}", window_around_focus(before, focus, avail_m));
         let plus = format!("{prefix_p}{}", window_around_focus(after, focus, avail_p));
         footer.push(p.hard_block.apply_to(minus).to_string());
@@ -2666,17 +2765,26 @@ fn build_context_preview_lines(
             return String::new();
         }
         let raw_line = &cache.lines[ln - 1];
-        let content = if show_values {
-            sanitize_terminal(raw_line)
-        } else {
-            mask_single_line(&cache.mask_info, ln, raw_line)
-        };
-        let focus = selected_finding
+        let target_orig_col = selected_finding
             .filter(|f| f.location.line == Some(ln as u32))
             .and_then(|f| f.location.column)
-            .and_then(|c| (c as usize).checked_sub(1))
-            .or_else(|| content.find('<'))
-            .unwrap_or(0);
+            .and_then(|c| (c as usize).checked_sub(1));
+        let (content, focus) = if show_values {
+            let sanitized = sanitize_terminal(raw_line);
+            let f = target_orig_col
+                .filter(|&b| b <= raw_line.len())
+                .map(|b| {
+                    let mut end = b;
+                    while end > 0 && !raw_line.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    sanitize_terminal(&raw_line[..end]).len()
+                })
+                .unwrap_or(0);
+            (sanitized, f)
+        } else {
+            mask_single_line_with_focus(&cache.mask_info, ln, raw_line, target_orig_col)
+        };
         let marker = if is_current { "▸" } else { " " };
         let prefix = format!("{marker} {ln:>4} │ ");
         let avail = cols.saturating_sub(measure_text_width(&prefix));
@@ -6474,5 +6582,238 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("file changed since preview"), "{err}");
+    }
+
+    #[test]
+    fn window_around_focus_never_panics_on_any_utf8_byte_offset() {
+        let s = "Привет мир 😀🔐 проверка длинной строки с кириллицей и эмодзи 🚀✨ конец строки! Привет ещё раз 😀🔥";
+        for offset in 0..=s.len() {
+            let win = window_around_focus(s, offset, 24);
+            assert!(
+                measure_text_width(&win) <= 24,
+                "offset={offset} width={}: {win}",
+                measure_text_width(&win)
+            );
+        }
+        // Also test beyond string length.
+        let win_end = window_around_focus(s, s.len() + 50, 24);
+        assert!(measure_text_width(&win_end) <= 24, "{win_end}");
+    }
+
+    #[test]
+    fn context_preview_cyrillic_emoji_three_findings_both_visibility_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("utf8_ctx.txt");
+        let e1 = format!("{}@{}", "a", "acme-billing.org");
+        let e2 = format!("{}@{}", "longer.person.name", "acme-billing.org");
+        let e3 = format!("{}@{}", "z9", "acme-billing.org");
+        let pad = "Кириллица😀 ";
+        let line = format!(
+            "{p}{p}{p}{e1} {p}{p}{p}{e2} {p}{p}{p}{e3} {p}{p}{p}\n",
+            p = pad
+        );
+        std::fs::write(&file, &line).unwrap();
+
+        let scanner = Scanner::new_with_overrides(dir.path(), None, ScannerOverrides::default())
+            .expect("scanner init");
+        let make_email_finding = |raw: &str| {
+            let byte_pos = line.find(raw).unwrap();
+            let mut f = make_test_finding(
+                file.to_str().unwrap(),
+                "contact.email",
+                Verdict::Warn,
+                Some(1),
+                raw,
+            );
+            f.category = veripii_core::CategoryId::new("contact");
+            f.location.column = Some((byte_pos + 1) as u32);
+            f.redacted = RedactedMatch::from_raw("contact.email", &SensitiveText::new(raw), false);
+            DetailFinding {
+                finding: f,
+                status: FindingStatus::Active,
+                allowed_hash: None,
+            }
+        };
+        let group = FileGroup {
+            filesystem_source: true,
+            path: file.clone(),
+            display_path: "utf8_ctx.txt".to_string(),
+            container: None,
+            commit_oid: None,
+            findings: vec![
+                make_email_finding(&e1),
+                make_email_finding(&e2),
+                make_email_finding(&e3),
+            ],
+            status: FileStatus::Active,
+        };
+        let cache = build_context_cache(&group, Some(&scanner));
+        let cats = veripii_core::DefaultCategoryRegistry::new();
+        let plain = UiPalette::for_theme(ResolvedTheme::Dark, false);
+
+        for width in [40usize, 80] {
+            for show_values in [false, true] {
+                for cursor_idx in 0..3 {
+                    let view = ViewState {
+                        in_filter: false,
+                        is_tty: false,
+                        rows: 22,
+                        cols: width,
+                        theme: ResolvedTheme::Dark,
+                        palette: &plain,
+                        confirm: None,
+                        show_help: false,
+                        show_values,
+                        status_msg: None,
+                    };
+                    let mut buf = Vec::new();
+                    let mut scroll = 0usize;
+                    render_screen_2(
+                        &mut buf,
+                        &view,
+                        &group,
+                        &cats,
+                        cursor_idx,
+                        &mut scroll,
+                        show_values,
+                        None,
+                        Some(&cache),
+                    )
+                    .unwrap();
+                    let out = String::from_utf8(buf).unwrap();
+                    assert_eq!(out.lines().count(), 22);
+                    if !show_values {
+                        assert!(
+                            !out.contains(&e1),
+                            "leaked e1 at w={width} idx={cursor_idx}"
+                        );
+                        assert!(
+                            !out.contains(&e2),
+                            "leaked e2 at w={width} idx={cursor_idx}"
+                        );
+                        assert!(
+                            !out.contains(&e3),
+                            "leaked e3 at w={width} idx={cursor_idx}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn build_item_diff_preview_masks_overlapping_remainders_left_right_and_enclosing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("veripii.toml");
+        std::fs::write(
+            &cfg,
+            r#"
+[[rules]]
+id = "custom.short_zq"
+description = "short ZQ prefix"
+category = "pci"
+base_verdict = "uncertain"
+pattern = "ZQ[0-9]{8}"
+
+[[rules]]
+id = "custom.long_q"
+description = "long Q digits"
+category = "pci"
+base_verdict = "uncertain"
+pattern = "Q[0-9]{20}"
+
+[[rules]]
+id = "custom.mid_d"
+description = "middle digits"
+category = "pci"
+base_verdict = "uncertain"
+pattern = "999999"
+"#,
+        )
+        .unwrap();
+        let scanner =
+            Scanner::new_with_overrides(dir.path(), Some(&cfg), ScannerOverrides::default())
+                .expect("scanner init");
+
+        // 22-char token: "ZQ" + 20 digits.
+        // - `custom.short_zq`: bytes 0..10  (overlaps left of `custom.long_q`)
+        // - `custom.long_q`:   bytes 1..22  (overlaps right of `custom.short_zq` and encloses `custom.mid_d`)
+        // - `custom.mid_d`:    bytes 6..12  (strictly nested inside `custom.long_q`)
+        let token = "ZQ12349999995678901234";
+        let file = dir.path().join("overlap_plus.txt");
+        std::fs::write(&file, format!("v={token} ok\n")).unwrap();
+
+        let make_custom = |rule_id: &str, start: usize, slice: &str| {
+            let mut f = make_test_finding(
+                file.to_str().unwrap(),
+                rule_id,
+                Verdict::Warn,
+                Some(1),
+                slice,
+            );
+            f.location.column = Some((start + 1) as u32);
+            f.redacted = RedactedMatch::from_raw(rule_id, &SensitiveText::new(slice), false);
+            DetailFinding {
+                finding: f,
+                status: FindingStatus::Active,
+                allowed_hash: None,
+            }
+        };
+
+        let group = FileGroup {
+            filesystem_source: true,
+            path: file.clone(),
+            display_path: "overlap_plus.txt".to_string(),
+            container: None,
+            commit_oid: None,
+            findings: vec![
+                make_custom("custom.short_zq", 2, &token[0..10]),
+                make_custom("custom.long_q", 3, &token[1..22]),
+                make_custom("custom.mid_d", 8, "999999"),
+            ],
+            status: FileStatus::Active,
+        };
+
+        // 1. Selecting `custom.short_zq`: right remainder of `custom.long_q` ("5678901234") MUST be masked!
+        let p_left = build_item_diff_preview(&scanner, &group, 0).unwrap();
+        let after_left = p_left.lines[0].after_masked.as_str();
+        assert!(
+            after_left.contains("[veripii:custom.short_zq]"),
+            "{after_left}"
+        );
+        assert!(
+            !after_left.contains("5678901234"),
+            "right tail leaked: {after_left}"
+        );
+        assert!(
+            !after_left.contains("999999"),
+            "middle leaked: {after_left}"
+        );
+
+        // 2. Selecting `custom.long_q`: left remainder of `custom.short_zq` ("Z") MUST be masked!
+        let p_right = build_item_diff_preview(&scanner, &group, 1).unwrap();
+        let after_right = p_right.lines[0].after_masked.as_str();
+        assert!(
+            after_right.contains("[veripii:custom.long_q]"),
+            "{after_right}"
+        );
+        assert!(
+            !after_right.contains("v=Z["),
+            "left head leaked: {after_right}"
+        );
+        assert!(!after_right.contains("1234"), "{after_right}");
+
+        // 3. Selecting nested `custom.mid_d`: both left ("ZQ1234") and right ("5678901234") MUST be masked!
+        let p_mid = build_item_diff_preview(&scanner, &group, 2).unwrap();
+        let after_mid = p_mid.lines[0].after_masked.as_str();
+        assert!(after_mid.contains("[veripii:custom.mid_d]"), "{after_mid}");
+        assert!(
+            !after_mid.contains("ZQ1234"),
+            "enclosing left leaked: {after_mid}"
+        );
+        assert!(
+            !after_mid.contains("5678901234"),
+            "enclosing right leaked: {after_mid}"
+        );
     }
 }
