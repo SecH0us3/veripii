@@ -180,9 +180,9 @@
             <figcaption>Pseudonymized text and an image with its sensitive values blacked out</figcaption>
           </figure>
           <figure>
-            <a class="on-dark" href="img/clip-watch.png" target="_blank" rel="noopener"><img loading="lazy" src="img/clip-watch.png" width="2560" height="1600" alt="The clipboard guard and the folder watcher, with every value masked"></a>
-            <a class="on-light" href="img/clip-watch-light.png" target="_blank" rel="noopener"><img loading="lazy" src="img/clip-watch-light.png" width="2560" height="1600" alt="The clipboard guard and the folder watcher, with every value masked"></a>
-            <figcaption>The clipboard guard and the folder watcher, with every value masked</figcaption>
+            <a class="on-dark" href="img/clip-watch.png" target="_blank" rel="noopener"><img loading="lazy" src="img/clip-watch.png" width="2560" height="1600" alt="The clipboard guard and the folder watcher, with the detected values masked"></a>
+            <a class="on-light" href="img/clip-watch-light.png" target="_blank" rel="noopener"><img loading="lazy" src="img/clip-watch-light.png" width="2560" height="1600" alt="The clipboard guard and the folder watcher, with the detected values masked"></a>
+            <figcaption>The clipboard guard and the folder watcher, with the detected values masked</figcaption>
           </figure>
           <figure>
             <a class="on-dark" href="img/audit-blame.png" target="_blank" rel="noopener"><img loading="lazy" src="img/audit-blame.png" width="2560" height="1600" alt="Who committed a leak, and a compliance attestation ready to sign"></a>
@@ -227,7 +227,7 @@ veripii --ai scan image --input app.tar
 
 <span class="c"># a pipe</span>
 cat export.csv | veripii --ai --format sarif &gt; report.sarif</pre>
-        <p>You get the rule, file and line. The value is replaced by its length and a fingerprint. <code>--ai</code> rechecks uncertain findings with a scorer built into the binary: nothing leaves your machine. In a local terminal, the <b>interactive explorer</b> opens automatically with dark and light themes. Its details screen has a <b>Context Preview</b> with values masked until you press <code>v</code>. Press <code>r</code> to redact or <code>p</code> to pseudonymize a text file after a live dry-run diff; <code>r</code> also blacks out values in PNG, JPEG and WebP images. <code>o</code> opens a file, and <code>b</code>, <code>a</code>, <code>-</code> and <code>d</code> baseline, allow, exclude or delete (or run <code>veripii config init</code> and <code>veripii triage</code>).</p>
+        <p>You get the rule, file and line. The value is replaced by its length and a fingerprint. <code>--ai</code> rechecks uncertain findings with a scorer built into the binary: nothing leaves your machine. In a local terminal, the <b>interactive explorer</b> opens automatically with dark and light themes. Its details screen has a <b>Context Preview</b> with detected values masked until you press <code>v</code>. Press <code>r</code> to redact or <code>p</code> to pseudonymize a text file after a live dry-run diff; <code>r</code> also blacks out values in PNG, JPEG and WebP images. <code>o</code> opens a file, and <code>b</code>, <code>a</code>, <code>-</code> and <code>d</code> baseline, allow, exclude or delete (or run <code>veripii config init</code> and <code>veripii triage</code>).</p>
         <pre class="out"><span class="w">[BLOCK]</span> contact.email (contact) customers.csv:2 [len=27, fp=927b02b11bf02800, ai_p=0.86]
 <span class="w">[BLOCK]</span> contact.email (contact) customers.csv:3 [len=27, fp=7ae1e3c838757939, ai_p=0.86]
 Summary: units=1 bytes=62 hard_block=0 block=2 warn=0 ... ignored=0</pre>
@@ -294,7 +294,7 @@ exec veripii --ai scan pre-push "$@"</pre>
         <li><b>Reads inside files</b>Archives, Office, PDF, SQLite, Parquet, Avro, ORC, Arrow/Feather, e-mail</li>
         <li><b>Sees deleted data</b>Old commits, image layers, removed rows</li>
         <li><b>Safe redaction</b>Consistent pseudonyms, irreversible image redaction</li>
-        <li><b>Safe for AI agents</b>MCP <code>read_redacted_file</code> returns files with values replaced</li>
+        <li><b>Safe for AI agents</b>MCP <code>read_redacted_file</code> returns files with detected values replaced</li>
         <li><b>Guards the desktop</b>Clipboard check and read-only folder watch</li>
         <li><b>Audit evidence</b>Compliance attestations to sign with Cosign or SSH</li>
         <li><b>Fast</b>Native Rust, linear-time patterns</li>

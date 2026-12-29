@@ -8,12 +8,12 @@
 - Containers opened in memory: archives, Office, PDF with OCR, SQLite, Parquet, Avro, ORC, Arrow and Feather, e-mail
 - `veripii redact --mode pseudonymize`: replaces values with consistent, format-safe pseudonyms (the default mode writes `[veripii:<rule_id>]` markers)
 - `veripii redact-image`: overwrites the pixels of found values in PNG, JPEG and WebP images and strips all metadata
-- MCP tool `read_redacted_file`: an AI agent reads a text file with personal and payment data already replaced
+- MCP tool `read_redacted_file`: an AI agent reads a text file with the detected personal and payment data replaced
 - Interactive terminal explorer: masked Context Preview, and a live dry-run diff before a file is redacted (`r`) or pseudonymized (`p`)
 - `veripii clip`: checks the system clipboard, then redacts, pseudonymizes or clears it, with an undo kept only in memory
 - `veripii watch`: read-only watcher that alerts on new or modified files with personal or payment data
-- `veripii scan git --blame`: the commit, date and author (e-mail masked) of each leak, and whether it is still in HEAD
-- `veripii audit --attest`: deterministic compliance evidence without raw values (`pci-dss`, `gdpr`, `hipaa`, `strict`), ready to sign with Cosign or SSH
+- `veripii scan git --blame`: the commit, date and author of each leak (author details are masked by the loaded rules), and whether it is still in HEAD
+- `veripii audit --attest`: deterministic compliance evidence (`pci-dss`, `gdpr`, `hipaa`, `strict`) to sign with Cosign or SSH. Metadata is masked by the loaded rules, so review the attestation before you publish it
 
 ## Documentation
 
