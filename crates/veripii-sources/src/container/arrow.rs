@@ -679,6 +679,7 @@ impl DictValues {
 
 enum ColKind {
     Strings(Vec<Zeroizing<String>>),
+    Bools(Vec<bool>),
     Blobs(Vec<Zeroizing<Vec<u8>>>),
     /// Dictionary reference: indices stay small without cloning large strings/blobs.
     Dict {
@@ -697,6 +698,7 @@ impl DecodedCol {
     fn len(&self) -> usize {
         match &self.kind {
             ColKind::Strings(v) => v.len(),
+            ColKind::Bools(v) => v.len(),
             ColKind::Blobs(v) => v.len(),
             ColKind::Dict { indices, .. } => indices.len(),
             ColKind::Empty(n) => *n,
@@ -728,6 +730,11 @@ impl DecodedCol {
             ColKind::Strings(v) => {
                 if let Some(s) = v.get(row) {
                     budget.push_sanitized(out, s)?;
+                }
+            }
+            ColKind::Bools(v) => {
+                if let Some(&b) = v.get(row) {
+                    budget.push_str(out, if b { "true" } else { "false" })?;
                 }
             }
             ColKind::Blobs(v) => {
@@ -904,7 +911,8 @@ fn decode_field(
     st.node_idx += 1;
     let len = node.length;
 
-    // Pre-charge declared node length (1 byte for Null/Bool so 25M bools fit in 512 MiB).
+    // Pre-charge declared node length against the 512 MiB unpacked budget.
+    // `Null` and compact `Bool` (`Vec<bool>`) cost 1 byte per element in memory.
     let elem_cost = match &field.ty {
         ArrowType::Null | ArrowType::Bool => 1,
         _ => VALUE_COST,
@@ -943,17 +951,17 @@ fn decode_field(
             let dbuf = batch.read_buffer(budget, st.buf_idx)?;
             st.buf_idx += 1;
             let validity = decode_validity(&vbuf, len, budget)?;
+            if dbuf.len() < len.div_ceil(8) {
+                return Err("corrupt");
+            }
             let mut values = Vec::with_capacity(len.min(4096));
             for i in 0..len {
-                let b = dbuf.get(i / 8).copied().unwrap_or(0);
-                let bit = (b >> (i % 8)) & 1 != 0;
-                values.push(Zeroizing::new(
-                    if bit { "true" } else { "false" }.to_string(),
-                ));
+                let b = dbuf[i / 8];
+                values.push((b >> (i % 8)) & 1 != 0);
             }
             Ok(DecodedCol {
                 validity,
-                kind: ColKind::Strings(values),
+                kind: ColKind::Bools(values),
             })
         }
         ArrowType::Int {
@@ -2219,10 +2227,22 @@ fn read_feather_v1(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
         return;
     }
 
+    enum FeatherCol {
+        Strings(Vec<Zeroizing<String>>),
+        Bools {
+            validity: Option<Vec<bool>>,
+            values: Vec<bool>,
+        },
+        Category {
+            levels: Vec<Zeroizing<String>>,
+            indices: Vec<Option<usize>>,
+        },
+    }
+
     let address = join(path, "rows");
     let mut attachments = AttachmentCollector::new(walker);
     let mut names = Vec::with_capacity(num_cols);
-    let mut cols: Vec<Vec<Zeroizing<String>>> = Vec::with_capacity(num_cols);
+    let mut cols: Vec<FeatherCol> = Vec::with_capacity(num_cols);
     let mut unsupported_skipped = false;
 
     for ci in 0..num_cols {
@@ -2284,20 +2304,18 @@ fn read_feather_v1(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
             None
         };
 
-        let mut col_vals = Vec::with_capacity(length.min(4096));
-        match vtype {
+        let col = match vtype {
             0 => {
-                for i in 0..length {
-                    if validity.as_ref().is_some_and(|v| !v[i]) {
-                        col_vals.push(Zeroizing::new(String::new()));
-                    } else {
-                        let b = data.get(i / 8).copied().unwrap_or(0);
-                        let bit = (b >> (i % 8)) & 1 != 0;
-                        col_vals.push(Zeroizing::new(
-                            if bit { "true" } else { "false" }.to_string(),
-                        ));
-                    }
+                if data.len() < length.div_ceil(8) {
+                    walker.skip(path, "corrupt");
+                    return;
                 }
+                let mut values = Vec::with_capacity(length.min(4096));
+                for i in 0..length {
+                    let b = data[i / 8];
+                    values.push((b >> (i % 8)) & 1 != 0);
+                }
+                FeatherCol::Bools { validity, values }
             }
             1..=8 | 13 => {
                 // `pyarrow` writes pandas Categorical columns as INT* with CategoryMetadata.
@@ -2318,31 +2336,44 @@ fn read_feather_v1(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
                     7 => (32, false),
                     _ => (64, false),
                 };
-                for i in 0..length {
-                    if validity.as_ref().is_some_and(|v| !v[i]) {
-                        col_vals.push(Zeroizing::new(String::new()));
-                    } else {
-                        let v = match read_int_at(data, i, bw, signed) {
-                            Ok(v) => v,
-                            Err(r) => {
-                                walker.skip(path, r);
-                                return;
-                            }
-                        };
-                        if let Some(ref lv) = levels {
-                            let val = usize::try_from(v)
-                                .ok()
-                                .and_then(|u| lv.get(u))
-                                .cloned()
-                                .unwrap_or_default();
-                            col_vals.push(val);
+                if let Some(levels) = levels {
+                    let mut indices = Vec::with_capacity(length.min(4096));
+                    for i in 0..length {
+                        if validity.as_ref().is_some_and(|v| !v[i]) {
+                            indices.push(None);
                         } else {
+                            let v = match read_int_at(data, i, bw, signed) {
+                                Ok(v) => v,
+                                Err(r) => {
+                                    walker.skip(path, r);
+                                    return;
+                                }
+                            };
+                            indices.push(usize::try_from(v).ok());
+                        }
+                    }
+                    FeatherCol::Category { levels, indices }
+                } else {
+                    let mut col_vals = Vec::with_capacity(length.min(4096));
+                    for i in 0..length {
+                        if validity.as_ref().is_some_and(|v| !v[i]) {
+                            col_vals.push(Zeroizing::new(String::new()));
+                        } else {
+                            let v = match read_int_at(data, i, bw, signed) {
+                                Ok(v) => v,
+                                Err(r) => {
+                                    walker.skip(path, r);
+                                    return;
+                                }
+                            };
                             col_vals.push(Zeroizing::new(v.to_string()));
                         }
                     }
+                    FeatherCol::Strings(col_vals)
                 }
             }
             9 => {
+                let mut col_vals = Vec::with_capacity(length.min(4096));
                 for i in 0..length {
                     if validity.as_ref().is_some_and(|v| !v[i]) {
                         col_vals.push(Zeroizing::new(String::new()));
@@ -2356,8 +2387,10 @@ fn read_feather_v1(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
                         return;
                     }
                 }
+                FeatherCol::Strings(col_vals)
             }
             10 => {
+                let mut col_vals = Vec::with_capacity(length.min(4096));
                 for i in 0..length {
                     if validity.as_ref().is_some_and(|v| !v[i]) {
                         col_vals.push(Zeroizing::new(String::new()));
@@ -2371,6 +2404,7 @@ fn read_feather_v1(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
                         return;
                     }
                 }
+                FeatherCol::Strings(col_vals)
             }
             11 | 12 | 17 | 18 => {
                 let large = matches!(vtype, 17 | 18);
@@ -2392,6 +2426,7 @@ fn read_feather_v1(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
                         return;
                     }
                 };
+                let mut col_vals = Vec::with_capacity(length.min(4096));
                 for i in 0..length {
                     let next = match read_int_at(obuf, i + 1, bits, true)
                         .and_then(|v| usize::try_from(v).map_err(|_| "corrupt"))
@@ -2433,15 +2468,14 @@ fn read_feather_v1(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
                     }
                     prev = next;
                 }
+                FeatherCol::Strings(col_vals)
             }
             _ => {
                 unsupported_skipped = true;
-                for _ in 0..length {
-                    col_vals.push(Zeroizing::new(String::new()));
-                }
+                FeatherCol::Strings(vec![Zeroizing::new(String::new()); length])
             }
-        }
-        cols.push(col_vals);
+        };
+        cols.push(col);
     }
 
     let header = names
@@ -2464,9 +2498,34 @@ fn read_feather_v1(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
                 row_res = Err(e);
                 break;
             }
-            if let Some(s) = col.get(r)
-                && let Err(e) = budget.push_sanitized(&mut chunk, s)
-            {
+            let cell_res = match col {
+                FeatherCol::Strings(v) => match v.get(r) {
+                    Some(s) => budget.push_sanitized(&mut chunk, s),
+                    None => Ok(()),
+                },
+                FeatherCol::Bools { validity, values } => {
+                    if validity
+                        .as_ref()
+                        .is_some_and(|v| !v.get(r).copied().unwrap_or(false))
+                    {
+                        Ok(())
+                    } else if let Some(&b) = values.get(r) {
+                        budget.push_str(&mut chunk, if b { "true" } else { "false" })
+                    } else {
+                        Ok(())
+                    }
+                }
+                FeatherCol::Category { levels, indices } => {
+                    if let Some(Some(idx)) = indices.get(r)
+                        && let Some(s) = levels.get(*idx)
+                    {
+                        budget.push_sanitized(&mut chunk, s)
+                    } else {
+                        Ok(())
+                    }
+                }
+            };
+            if let Err(e) = cell_res {
                 row_res = Err(e);
                 break;
             }

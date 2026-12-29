@@ -1360,3 +1360,147 @@ fn feather_v1_int32_category_metadata_decodes_strings() {
     assert_eq!(header.as_deref(), Some("cat"));
     assert!(rows.contains(PAN) && rows.contains(EMAIL), "{rows}");
 }
+
+// --- Round 4 Review Bot regression tests ---
+
+#[test]
+fn arrow_bool_truncated_buffer_is_corrupt() {
+    // Declare 1000 bools but supply only 1 data byte -> must return corrupt (never pad false).
+    let mut fb = FbBuild::new();
+    let (msg_tbl, msg_f) = fb.reserve_table(&[
+        (2, &4i16.to_le_bytes()),
+        (1, &[1]),
+        (4, &[]),
+        (8, &0i64.to_le_bytes()),
+    ]);
+    let (schema_tbl, schema_f) = fb.reserve_table(&[(2, &0i16.to_le_bytes()), (4, &[])]);
+    fb.patch_u32_rel(msg_f[2], schema_tbl);
+    let (fields_vec, field_slots) = fb.add_vec_offsets_reserved(1);
+    fb.patch_u32_rel(schema_f[1], fields_vec);
+    let (f0, f0p) = fb.reserve_table(&[(4, &[]), (1, &[1]), (1, &[6]), (4, &[])]); // Bool (6)
+    fb.patch_u32_rel(field_slots[0], f0);
+    let n0 = fb.add_string_at_end("b");
+    fb.patch_u32_rel(f0p[0], n0);
+    let (t0, _) = fb.reserve_table(&[]);
+    fb.patch_u32_rel(f0p[3], t0);
+    let schema_meta = fb.finish(msg_tbl);
+
+    let body = vec![0xFFu8; 1];
+    let mut fb = FbBuild::new();
+    let (msg_tbl, msg_f) = fb.reserve_table(&[
+        (2, &4i16.to_le_bytes()),
+        (1, &[3]),
+        (4, &[]),
+        (8, &(body.len() as i64).to_le_bytes()),
+    ]);
+    let (rb_tbl, rb_f) = fb.reserve_table(&[(8, &1000i64.to_le_bytes()), (4, &[]), (4, &[])]);
+    fb.patch_u32_rel(msg_f[2], rb_tbl);
+    let mut nodes = Vec::new();
+    nodes.extend_from_slice(&1000i64.to_le_bytes());
+    nodes.extend_from_slice(&0i64.to_le_bytes());
+    let nodes_vec = fb.add_vec_bytes_at_end(&nodes, 1);
+    fb.patch_u32_rel(rb_f[1], nodes_vec);
+    let mut bufs = Vec::new();
+    bufs.extend_from_slice(&[0u8; 16]); // validity
+    bufs.extend_from_slice(&0i64.to_le_bytes()); // data offset
+    bufs.extend_from_slice(&1i64.to_le_bytes()); // only 1 byte for 1000 bools!
+    let bufs_vec = fb.add_vec_bytes_at_end(&bufs, 2);
+    fb.patch_u32_rel(rb_f[2], bufs_vec);
+    let rb_meta = fb.finish(msg_tbl);
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&(schema_meta.len() as u32).to_le_bytes());
+    out.extend_from_slice(&schema_meta);
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&(rb_meta.len() as u32).to_le_bytes());
+    out.extend_from_slice(&rb_meta);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    let sk = skipped(&units("trunc_bool.arrows", &out));
+    assert!(sk.iter().any(|(_, r)| r == "corrupt"), "{sk:?}");
+}
+
+#[test]
+fn feather_v1_bool_truncated_and_category_bomb() {
+    // 1. Feather v1 bool column declaring 1000 values with only 1 data byte -> corrupt.
+    let mut body = b"FEA1\0\0\0\0".to_vec();
+    let off = body.len() as i64;
+    body.push(0x01);
+    let mut fb = FbBuild::new();
+    let (ctable, ct_f) = fb.reserve_table(&[(0, &[]), (8, &1000i64.to_le_bytes()), (4, &[])]);
+    let (cols_vec, col_slots) = fb.add_vec_offsets_reserved(1);
+    fb.patch_u32_rel(ct_f[2], cols_vec);
+    let (col_tbl, col_f) = fb.reserve_table(&[(4, &[]), (4, &[])]);
+    fb.patch_u32_rel(col_slots[0], col_tbl);
+    let cname = fb.add_string_at_end("b");
+    fb.patch_u32_rel(col_f[0], cname);
+    let (arr, _) = fb.reserve_table(&[
+        (1, &[0]), // BOOL
+        (1, &[0]),
+        (8, &off.to_le_bytes()),
+        (8, &1000i64.to_le_bytes()),
+        (8, &0i64.to_le_bytes()),
+        (8, &1i64.to_le_bytes()),
+    ]);
+    fb.patch_u32_rel(col_f[1], arr);
+    let meta = fb.finish(ctable);
+    body.extend_from_slice(&meta);
+    body.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+    body.extend_from_slice(b"FEA1");
+    let sk = skipped(&units("trunc_bool.feather", &body));
+    assert!(sk.iter().any(|(_, r)| r == "corrupt"), "{sk:?}");
+
+    // 2. Feather v1 category column: 600 rows referencing one 1 MiB category -> limit_size.
+    let one_mb = "c".repeat(1024 * 1024);
+    let mut cbody = b"FEA1\0\0\0\0".to_vec();
+    let idx_off = cbody.len() as i64;
+    for _ in 0..600 {
+        cbody.extend_from_slice(&0i32.to_le_bytes());
+    }
+    let idx_total = (600 * 4) as i64;
+    let lv_off = cbody.len() as i64;
+    let mut lv_buf = Vec::new();
+    lv_buf.extend_from_slice(&0i32.to_le_bytes());
+    lv_buf.extend_from_slice(&(one_mb.len() as i32).to_le_bytes());
+    lv_buf.extend_from_slice(one_mb.as_bytes());
+    let lv_total = lv_buf.len() as i64;
+    cbody.extend_from_slice(&lv_buf);
+
+    let mut fb = FbBuild::new();
+    let (ctable, ct_f) = fb.reserve_table(&[(0, &[]), (8, &600i64.to_le_bytes()), (4, &[])]);
+    let (cols_vec, col_slots) = fb.add_vec_offsets_reserved(1);
+    fb.patch_u32_rel(ct_f[2], cols_vec);
+    let (col_tbl, col_f) = fb.reserve_table(&[(4, &[]), (4, &[]), (1, &[1]), (4, &[])]);
+    fb.patch_u32_rel(col_slots[0], col_tbl);
+    let cname = fb.add_string_at_end("cat");
+    fb.patch_u32_rel(col_f[0], cname);
+    let (arr, _) = fb.reserve_table(&[
+        (1, &[3]), // INT32
+        (1, &[0]),
+        (8, &idx_off.to_le_bytes()),
+        (8, &600i64.to_le_bytes()),
+        (8, &0i64.to_le_bytes()),
+        (8, &idx_total.to_le_bytes()),
+    ]);
+    fb.patch_u32_rel(col_f[1], arr);
+    let (cat_meta, cm_f) = fb.reserve_table(&[(4, &[])]);
+    fb.patch_u32_rel(col_f[3], cat_meta);
+    let (larr, _) = fb.reserve_table(&[
+        (1, &[11]), // UTF8
+        (1, &[0]),
+        (8, &lv_off.to_le_bytes()),
+        (8, &1i64.to_le_bytes()),
+        (8, &0i64.to_le_bytes()),
+        (8, &lv_total.to_le_bytes()),
+    ]);
+    fb.patch_u32_rel(cm_f[0], larr);
+    let meta = fb.finish(ctable);
+    cbody.extend_from_slice(&meta);
+    cbody.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+    cbody.extend_from_slice(b"FEA1");
+    let sk = skipped(&units("bomb_cat.feather", &cbody));
+    assert!(sk.iter().any(|(_, r)| r == "limit_size"), "{sk:?}");
+}
