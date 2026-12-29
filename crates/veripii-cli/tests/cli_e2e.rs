@@ -12020,4 +12020,97 @@ printf "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidt
             .unwrap();
         assert_eq!(no_dest.status.code(), Some(2));
     }
+
+    #[test]
+    fn interactive_tui_redacts_standalone_image_and_pseudonymizes_text_zero_leak() {
+        let dir = tempdir().unwrap();
+        let pan = concat!("45320151", "12830366");
+        let input = dir.path().join("tui_card.png");
+        let state = dir.path().join("tui_ocr_calls.txt");
+
+        let png = build_solid_png_with_text(140, 60, [255, 0, 128, 255], "Comment", pan);
+        std::fs::write(&input, &png).unwrap();
+
+        let script = format!(
+            r#"if [ "$1" = "--version" ]; then echo "tesseract 5.3.0"; exit 0; fi
+if [ "$1" = "--list-langs" ]; then printf "List of available languages:\neng\n"; exit 0; fi
+cat >/dev/null
+last=""
+for arg in "$@"; do last="$arg"; done
+if [ "$last" = "tsv" ]; then
+  printf "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+  if [ ! -f "{state}" ]; then
+    echo 1 > "{state}"
+    printf "5\t1\t1\t1\t1\t1\t20\t20\t90\t20\t98\t{pan}\n"
+  fi
+else
+  if [ ! -f "{state}" ]; then
+    printf "{pan}\n"
+  fi
+fi"#,
+            state = state.display(),
+            pan = pan
+        );
+        let fake_bin = write_fake_tesseract(dir.path(), &script);
+
+        // Screen 1 `r` on standalone PNG opens RedactImage confirm, `y` overwrites pixels & strips metadata.
+        let mut child = veripii_cmd()
+            .env("VERIPII_TESSERACT_BIN", &fake_bin)
+            .args(["--interactive", "scan", "fs", input.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(b"r y q\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stdout={stdout}\nstderr={stderr}"
+        );
+        assert!(!stdout.contains(pan), "raw PAN leaked to stdout");
+        assert!(!stderr.contains(pan), "raw PAN leaked to stderr");
+        let stderr_flat = stderr.replace('\n', " ");
+        assert!(
+            stderr_flat.contains("REDACTED BY VERIPII"),
+            "stderr={stderr}"
+        );
+        let redacted_bytes = std::fs::read(&input).unwrap();
+        assert_ne!(redacted_bytes, png, "image file was not modified");
+
+        // Text file `p` (pseudonymize) shows masked diff preview and replaces PII consistently.
+        let email = format!("{}@{}", "tui.user", "acme-billing.org");
+        let txt = dir.path().join("notes.txt");
+        std::fs::write(&txt, format!("owner={email}\nbackup={email}\n")).unwrap();
+        let mut c_pseudo = veripii_cmd()
+            .args(["--interactive", "scan", "fs", txt.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c_pseudo
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"p y q\n")
+            .unwrap();
+        let out_p = c_pseudo.wait_with_output().unwrap();
+        let out_p_err = String::from_utf8_lossy(&out_p.stderr);
+        assert_eq!(out_p.status.code(), Some(0), "stderr={out_p_err}");
+        assert!(
+            !out_p_err.contains(&email),
+            "raw email leaked in TUI diff!\n{out_p_err}"
+        );
+        assert!(
+            out_p_err.contains("<contact.email:"),
+            "expected masked span:\n{out_p_err}"
+        );
+        let after_txt = std::fs::read_to_string(&txt).unwrap();
+        assert!(!after_txt.contains(&email), "{after_txt}");
+        assert!(after_txt.contains("@example.invalid"), "{after_txt}");
+    }
 }

@@ -8,6 +8,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use console::{Color, Key, Style, Term, measure_text_width};
 use veripii_core::{
@@ -21,8 +22,15 @@ use crate::baseline_key;
 use crate::cli::{Commands, GlobalOpts, OutputFormat, ScanTarget};
 use crate::fs_atomic::{self, OverwritePolicy};
 use crate::global_config;
+use crate::redact::{self, RedactMode, RedactOptions};
+use crate::redact_image::{self, ImageRedactOptions};
 use crate::scanner::{Scanner, ScannerOverrides};
-use crate::triage::{redact_file_in_place, sanitize_terminal};
+use crate::triage::sanitize_terminal;
+
+/// Maximum text file size loaded into memory for live diff & context previews (2 MiB).
+const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum number of changed lines shown inside the inline diff confirmation panel.
+const MAX_DIFF_LINES: usize = 6;
 
 const CI_ENV_VARS: &[&str] = &[
     "CI",
@@ -222,15 +230,65 @@ struct DetailFinding {
     allowed_hash: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+struct DiffLine {
+    line_no: usize,
+    /// Original line with detected PII/PCI spans masked (`<{rule_id}:{len}>`).
+    before_masked: Zeroizing<String>,
+    /// Original line unmasked (sanitized for terminal); rendered ONLY when `show_values == true`.
+    before_raw: Option<Zeroizing<String>>,
+    /// Resulting redacted/pseudonymized line (sanitized for terminal).
+    after: Zeroizing<String>,
+}
+
+struct DiffPreview {
+    lines: Vec<DiffLine>,
+    total_changed_lines: usize,
+    total_findings: usize,
+    oversized: bool,
+    file_len: u64,
+    file_modified: Option<SystemTime>,
+    /// BLAKE3 hex digest of the exact file contents when the preview was generated.
+    file_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImageInfo {
+    path: PathBuf,
+    format_label: &'static str,
+    width: u32,
+    height: u32,
+    animated: bool,
+}
+
+struct ContextCache {
+    path: PathBuf,
+    lines: Zeroizing<Vec<String>>,
+    line_spans: BTreeMap<usize, Vec<(usize, usize, String)>>,
+    image_info: Option<ImageInfo>,
+    unavailable_reason: Option<&'static str>,
+}
+
 enum ConfirmAction {
     Delete,
-    RedactFile,
+    RedactFile {
+        preview: Box<DiffPreview>,
+    },
+    PseudonymizeFile {
+        preview: Box<DiffPreview>,
+    },
     RedactItem {
         finding_idx: usize,
         rule_id: String,
         line: u32,
         column: u32,
+        preview: Box<DiffPreview>,
+    },
+    RedactImage {
+        image_path: PathBuf,
+        format_label: &'static str,
+        width: u32,
+        height: u32,
+        finding_count: usize,
     },
     AllowValue {
         rule_id: String,
@@ -357,6 +415,7 @@ enum InputEvent {
     Delete,
     Redact,
     RedactFile,
+    Pseudonymize,
     Baseline,
     BaselineFile,
     AllowValue,
@@ -406,7 +465,7 @@ impl InputSource {
                 }
                 if in_confirm_mode {
                     return match key {
-                        Key::Char('y' | 'Y') => Some(InputEvent::Yes),
+                        Key::Char('y' | 'Y') | Key::Enter => Some(InputEvent::Yes),
                         Key::Char('n' | 'N') | Key::Escape => Some(InputEvent::No),
                         _ => continue,
                     };
@@ -426,6 +485,7 @@ impl InputSource {
                     Key::Char('d' | 'D') => Some(InputEvent::Delete),
                     Key::Char('r') => Some(InputEvent::Redact),
                     Key::Char('R') => Some(InputEvent::RedactFile),
+                    Key::Char('p' | 'P') => Some(InputEvent::Pseudonymize),
                     Key::Char('b') => Some(InputEvent::Baseline),
                     Key::Char('B') => Some(InputEvent::BaselineFile),
                     Key::Char('a' | 'A') => Some(InputEvent::AllowValue),
@@ -467,6 +527,7 @@ impl InputSource {
                     "u" => Some(InputEvent::UndoExclude),
                     "d" => Some(InputEvent::Delete),
                     "r" => Some(InputEvent::Redact),
+                    "p" | "pseudonymize" => Some(InputEvent::Pseudonymize),
                     "b" => Some(InputEvent::Baseline),
                     "a" => Some(InputEvent::AllowValue),
                     "v" => Some(InputEvent::ToggleValue),
@@ -634,6 +695,467 @@ fn delete_regular_file(path: &Path) -> Result<(), String> {
         return Err(format!("'{}' is not a regular file", path.display()));
     }
     std::fs::remove_file(path).map_err(|e| format!("cannot delete '{}': {e}", path.display()))
+}
+
+fn is_image_place_suffix(suffix: &str) -> bool {
+    !suffix.contains("!/")
+        && !suffix.contains("::")
+        && matches!(
+            suffix,
+            "ocr" | "metadata" | "exif" | "xmp" | "iptc" | "text_chunk" | "comment"
+        )
+}
+
+/// Resolves the backing disk path when `group` represents a standalone image file
+/// directly on disk (PNG, JPEG, WebP), NOT inside an archive/container or Git source.
+fn redactable_image_disk_path(group: &FileGroup) -> Option<PathBuf> {
+    if !group.filesystem_source || group.commit_oid.is_some() {
+        return None;
+    }
+    if group
+        .findings
+        .iter()
+        .any(|f| f.finding.rule_id == "binary.archive")
+    {
+        return None;
+    }
+    let disk_path = if let Some(ref cont) = group.container {
+        let cont_str = cont.to_string_lossy();
+        if cont_str.contains("!/") || cont_str.contains("::") {
+            return None;
+        }
+        let path_str = group.path.to_string_lossy();
+        let prefix = format!("{cont_str}!/");
+        let suffix = path_str.strip_prefix(&prefix)?;
+        if !is_image_place_suffix(suffix) {
+            return None;
+        }
+        cont.clone()
+    } else {
+        let path_str = group.path.to_string_lossy();
+        if path_str.contains("!/") || path_str.contains("::") {
+            return None;
+        }
+        group.path.clone()
+    };
+    let meta = std::fs::symlink_metadata(&disk_path).ok()?;
+    if meta.file_type().is_symlink() || meta.is_dir() || !meta.file_type().is_file() {
+        return None;
+    }
+    if meta.len() > redact_image::MAX_INPUT_BYTES as u64 {
+        return None;
+    }
+    Some(disk_path)
+}
+
+fn inspect_redactable_image(group: &FileGroup) -> Option<ImageInfo> {
+    let disk_path = redactable_image_disk_path(group)?;
+    let bytes = Zeroizing::new(std::fs::read(&disk_path).ok()?);
+    if !redact_image::is_supported_image_bytes(&bytes) {
+        return None;
+    }
+    let hdr = redact_image::inspect_image_header(&bytes)?;
+    Some(ImageInfo {
+        path: disk_path,
+        format_label: hdr.format_label,
+        width: hdr.width,
+        height: hdr.height,
+        animated: hdr.animated,
+    })
+}
+
+#[cfg(test)]
+fn is_redactable_image_file(group: &FileGroup) -> bool {
+    inspect_redactable_image(group).is_some_and(|info| !info.animated)
+}
+
+/// Replaces byte ranges `(start, end, rule_id)` in `line` with `<rule_id:len>` so raw
+/// PII/PCI never reaches the terminal when `show_values == false`.
+fn mask_line_with_spans(line: &str, spans: &[(usize, usize, &str)]) -> String {
+    if spans.is_empty() {
+        return sanitize_terminal(line);
+    }
+    let mut sorted: Vec<(usize, usize, &str)> = spans.to_vec();
+    sorted.sort_by_key(|s| (s.0, s.1));
+    let mut out = String::with_capacity(line.len());
+    let mut at = 0usize;
+    for (start, end, rule_id) in sorted {
+        if start > line.len()
+            || end > line.len()
+            || start >= end
+            || !line.is_char_boundary(start)
+            || !line.is_char_boundary(end)
+        {
+            return "<redacted line>".to_string();
+        }
+        if start < at {
+            continue;
+        }
+        out.push_str(&sanitize_terminal(&line[at..start]));
+        let rule = sanitize_terminal(rule_id);
+        out.push_str(&format!("<{rule}:{}>", end - start));
+        at = end;
+    }
+    out.push_str(&sanitize_terminal(&line[at..]));
+    out
+}
+
+fn build_file_diff_preview(
+    scanner: &Scanner,
+    group: &FileGroup,
+    mode: RedactMode,
+    pseudonym_key: Option<&[u8; 32]>,
+) -> Result<DiffPreview, String> {
+    let meta = std::fs::symlink_metadata(&group.path)
+        .map_err(|e| format!("cannot inspect '{}': {e}", group.path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "'{}' is a symlink; refusing to overwrite",
+            group.path.display()
+        ));
+    }
+    if meta.is_dir() || !meta.file_type().is_file() {
+        return Err(format!("'{}' is not a regular file", group.path.display()));
+    }
+    let file_len = meta.len();
+    let file_modified = meta.modified().ok();
+    if file_len > MAX_PREVIEW_BYTES as u64 {
+        return Ok(DiffPreview {
+            lines: Vec::new(),
+            total_changed_lines: 0,
+            total_findings: group.total_active_findings(),
+            oversized: true,
+            file_len,
+            file_modified,
+            file_hash: None,
+        });
+    }
+
+    let raw = Zeroizing::new(
+        std::fs::read(&group.path)
+            .map_err(|e| format!("cannot read '{}': {e}", group.path.display()))?,
+    );
+    if raw.contains(&0) {
+        return Err("skipped non-text file during redact".to_string());
+    }
+    let text =
+        std::str::from_utf8(&raw).map_err(|_| "skipped non-text file during redact".to_string())?;
+    let file_hash = Some(veripii_core::hash_redacted_line(text));
+
+    let scan = scanner.scan(text.as_bytes(), &group.path)?;
+    if !scan.skipped.is_empty() {
+        return Err("skipped non-text file during redact".to_string());
+    }
+
+    let mut line_spans: BTreeMap<usize, Vec<(usize, usize, &str)>> = BTreeMap::new();
+    for hit in &scan.hits {
+        if let (Some(line), Some(col)) = (hit.line, hit.column)
+            && hit.length > 0
+            && let Some(start) = (col as usize).checked_sub(1)
+        {
+            line_spans.entry(line as usize).or_default().push((
+                start,
+                start.saturating_add(hit.length),
+                hit.rule_id.as_str(),
+            ));
+        }
+    }
+
+    let opts = RedactOptions {
+        mode,
+        pseudonym_key,
+        ..RedactOptions::default()
+    };
+    let result = redact::redact_with_options(scanner, text, &group.path, &scan, &opts);
+    let after_text = Zeroizing::new(result.text);
+
+    let orig_lines: Vec<&str> = text.split('\n').collect();
+    let new_lines: Vec<&str> = after_text.split('\n').collect();
+    let max_lines = orig_lines.len().max(new_lines.len());
+
+    let mut lines = Vec::new();
+    let mut total_changed_lines = 0usize;
+    for i in 0..max_lines {
+        let orig = orig_lines.get(i).copied().unwrap_or("");
+        let next = new_lines.get(i).copied().unwrap_or("");
+        if orig != next {
+            total_changed_lines += 1;
+            if lines.len() < MAX_DIFF_LINES {
+                let line_no = i + 1;
+                let orig_trim = orig.trim_end_matches('\r');
+                let next_trim = next.trim_end_matches('\r');
+                let before_masked = match line_spans.get(&line_no) {
+                    Some(spans) if !spans.is_empty() => mask_line_with_spans(orig_trim, spans),
+                    // Table dumps / multi-line rules without single-line span hits: fail closed.
+                    _ => "<redacted line>".to_string(),
+                };
+                lines.push(DiffLine {
+                    line_no,
+                    before_masked: Zeroizing::new(before_masked),
+                    before_raw: Some(Zeroizing::new(sanitize_terminal(orig_trim))),
+                    after: Zeroizing::new(sanitize_terminal(next_trim)),
+                });
+            }
+        }
+    }
+
+    Ok(DiffPreview {
+        lines,
+        total_changed_lines,
+        total_findings: result.redacted_count,
+        oversized: false,
+        file_len,
+        file_modified,
+        file_hash,
+    })
+}
+
+fn build_item_diff_preview(group: &FileGroup, finding_idx: usize) -> Result<DiffPreview, String> {
+    let meta = std::fs::symlink_metadata(&group.path)
+        .map_err(|e| format!("cannot inspect '{}': {e}", group.path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "'{}' is a symlink; refusing to overwrite",
+            group.path.display()
+        ));
+    }
+    if meta.is_dir() || !meta.file_type().is_file() {
+        return Err(format!("'{}' is not a regular file", group.path.display()));
+    }
+    let file_len = meta.len();
+    let file_modified = meta.modified().ok();
+    let f = &group.findings[finding_idx].finding;
+    let line_no = f
+        .location
+        .line
+        .ok_or_else(|| "missing line number".to_string())?;
+    let col_no = f
+        .location
+        .column
+        .ok_or_else(|| "missing column number".to_string())?;
+    let len = f.redacted.length;
+    if line_no == 0 || col_no == 0 || len == 0 {
+        return Err("invalid finding span".to_string());
+    }
+    if file_len > MAX_PREVIEW_BYTES as u64 {
+        return Ok(DiffPreview {
+            lines: Vec::new(),
+            total_changed_lines: 1,
+            total_findings: 1,
+            oversized: true,
+            file_len,
+            file_modified,
+            file_hash: None,
+        });
+    }
+
+    let raw = Zeroizing::new(
+        std::fs::read(&group.path)
+            .map_err(|e| format!("cannot read '{}': {e}", group.path.display()))?,
+    );
+    if raw.contains(&0) {
+        return Err("cannot redact binary file in place".to_string());
+    }
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| "cannot redact non-UTF-8 file in place".to_string())?;
+    let file_hash = Some(veripii_core::hash_redacted_line(text));
+
+    let (line_start, line_end) = find_line_byte_range(text, line_no as usize)
+        .ok_or_else(|| format!("line {line_no} no longer exists in file"))?;
+    let line_slice = &text[line_start..line_end];
+    let start_in_line = (col_no as usize) - 1;
+    let end_in_line = start_in_line.saturating_add(len);
+    if end_in_line > line_slice.len()
+        || !line_slice.is_char_boundary(start_in_line)
+        || !line_slice.is_char_boundary(end_in_line)
+    {
+        return Err("finding byte range does not align with UTF-8 boundaries".to_string());
+    }
+
+    let before_masked =
+        mask_line_with_spans(line_slice, &[(start_in_line, end_in_line, &f.rule_id)]);
+    let replacement = format!("[veripii:{}]", f.rule_id);
+    let mut after = Zeroizing::new(String::with_capacity(
+        line_slice.len() + replacement.len().saturating_sub(len),
+    ));
+    after.push_str(&sanitize_terminal(&line_slice[..start_in_line]));
+    after.push_str(&sanitize_terminal(&replacement));
+    after.push_str(&sanitize_terminal(&line_slice[end_in_line..]));
+
+    Ok(DiffPreview {
+        lines: vec![DiffLine {
+            line_no: line_no as usize,
+            before_masked: Zeroizing::new(before_masked),
+            before_raw: Some(Zeroizing::new(sanitize_terminal(line_slice))),
+            after,
+        }],
+        total_changed_lines: 1,
+        total_findings: 1,
+        oversized: false,
+        file_len,
+        file_modified,
+        file_hash,
+    })
+}
+
+fn verify_preview_fresh(
+    path: &Path,
+    preview: &DiffPreview,
+) -> Result<std::fs::Permissions, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot inspect '{}': {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "'{}' is a symlink; refusing to overwrite",
+            path.display()
+        ));
+    }
+    if meta.is_dir() || !meta.file_type().is_file() {
+        return Err(format!("'{}' is not a regular file", path.display()));
+    }
+    if meta.len() != preview.file_len || meta.modified().ok() != preview.file_modified {
+        return Err("file changed since preview; refusing to write stale edit".to_string());
+    }
+    Ok(meta.permissions())
+}
+
+fn apply_file_edit_with_preview(
+    scanner: &Scanner,
+    path: &Path,
+    preview: &DiffPreview,
+    mode: RedactMode,
+    pseudonym_key: Option<&[u8; 32]>,
+) -> Result<bool, String> {
+    let perms = verify_preview_fresh(path, preview)?;
+    let raw = Zeroizing::new(
+        std::fs::read(path).map_err(|e| format!("cannot read '{}': {e}", path.display()))?,
+    );
+    if raw.contains(&0) {
+        return Ok(false);
+    }
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return Ok(false);
+    };
+    if let Some(ref expected_hash) = preview.file_hash {
+        let current_hash = veripii_core::hash_redacted_line(text);
+        if &current_hash != expected_hash {
+            return Err("file changed since preview; refusing to write stale edit".to_string());
+        }
+    }
+    let scan = scanner.scan(text.as_bytes(), path)?;
+    if !scan.skipped.is_empty() {
+        return Ok(false);
+    }
+    let opts = RedactOptions {
+        mode,
+        pseudonym_key,
+        ..RedactOptions::default()
+    };
+    let result = redact::redact_with_options(scanner, text, path, &scan, &opts);
+    let out = Zeroizing::new(result.text);
+    fs_atomic::write_bytes(path, out.as_bytes(), OverwritePolicy::Force)
+        .map_err(|e| e.to_string())?;
+    std::fs::set_permissions(path, perms)
+        .map_err(|e| format!("cannot restore permissions on '{}': {e}", path.display()))?;
+    Ok(true)
+}
+
+fn build_context_cache(group: &FileGroup) -> ContextCache {
+    if let Some(info) = inspect_redactable_image(group) {
+        return ContextCache {
+            path: group.path.clone(),
+            lines: Zeroizing::new(Vec::new()),
+            line_spans: BTreeMap::new(),
+            image_info: Some(info),
+            unavailable_reason: None,
+        };
+    }
+    if group.protected_source() {
+        return ContextCache {
+            path: group.path.clone(),
+            lines: Zeroizing::new(Vec::new()),
+            line_spans: BTreeMap::new(),
+            image_info: None,
+            unavailable_reason: Some("Preview unavailable for container/Git entry"),
+        };
+    }
+    let meta = match std::fs::symlink_metadata(&group.path) {
+        Ok(m) if !m.file_type().is_symlink() && m.file_type().is_file() => m,
+        _ => {
+            return ContextCache {
+                path: group.path.clone(),
+                lines: Zeroizing::new(Vec::new()),
+                line_spans: BTreeMap::new(),
+                image_info: None,
+                unavailable_reason: Some("Preview unavailable for non-regular file"),
+            };
+        }
+    };
+    if meta.len() > MAX_PREVIEW_BYTES as u64 {
+        return ContextCache {
+            path: group.path.clone(),
+            lines: Zeroizing::new(Vec::new()),
+            line_spans: BTreeMap::new(),
+            image_info: None,
+            unavailable_reason: Some("Preview unavailable for large file (> 2 MiB)"),
+        };
+    }
+    let Ok(raw) = std::fs::read(&group.path).map(Zeroizing::new) else {
+        return ContextCache {
+            path: group.path.clone(),
+            lines: Zeroizing::new(Vec::new()),
+            line_spans: BTreeMap::new(),
+            image_info: None,
+            unavailable_reason: Some("Preview unavailable (cannot read file)"),
+        };
+    };
+    if raw.contains(&0) {
+        return ContextCache {
+            path: group.path.clone(),
+            lines: Zeroizing::new(Vec::new()),
+            line_spans: BTreeMap::new(),
+            image_info: None,
+            unavailable_reason: Some("Preview unavailable for binary file"),
+        };
+    }
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return ContextCache {
+            path: group.path.clone(),
+            lines: Zeroizing::new(Vec::new()),
+            line_spans: BTreeMap::new(),
+            image_info: None,
+            unavailable_reason: Some("Preview unavailable for non-UTF-8 file"),
+        };
+    };
+
+    let lines = Zeroizing::new(
+        text.split('\n')
+            .map(|l| l.trim_end_matches('\r').to_string())
+            .collect(),
+    );
+    let mut line_spans: BTreeMap<usize, Vec<(usize, usize, String)>> = BTreeMap::new();
+    for df in &group.findings {
+        if df.status != FindingStatus::Active {
+            continue;
+        }
+        if let (Some(line), Some(col)) = (df.finding.location.line, df.finding.location.column)
+            && df.finding.redacted.length > 0
+            && let Some(start) = (col as usize).checked_sub(1)
+        {
+            line_spans.entry(line as usize).or_default().push((
+                start,
+                start.saturating_add(df.finding.redacted.length),
+                df.finding.rule_id.clone(),
+            ));
+        }
+    }
+    ContextCache {
+        path: group.path.clone(),
+        lines,
+        line_spans,
+        image_info: None,
+        unavailable_reason: None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1084,6 +1606,7 @@ struct ViewState<'a> {
     palette: &'a UiPalette,
     confirm: Option<&'a ConfirmAction>,
     show_help: bool,
+    show_values: bool,
     status_msg: Option<(StatusKind, &'a str)>,
 }
 
@@ -1124,6 +1647,89 @@ fn write_frame(out: &mut impl Write, is_tty: bool, lines: &[String]) -> std::io:
     out.flush()
 }
 
+fn truncate_to_width(text: &str, max_width: usize) -> String {
+    if measure_text_width(text) <= max_width {
+        return text.to_string();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let budget = max_width - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let cw = char_display_width(ch);
+        if used + cw > budget {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push('…');
+    out
+}
+
+fn push_diff_preview_lines(
+    view: &ViewState,
+    preview: &DiffPreview,
+    cols: usize,
+    footer: &mut Vec<String>,
+) {
+    let p = view.palette;
+    if preview.oversized {
+        let msg = format!(
+            "  ({} finding(s) will be updated; file > 2 MiB, inline diff skipped)",
+            preview.total_findings
+        );
+        footer.push(p.muted.apply_to(truncate_to_width(&msg, cols)).to_string());
+        return;
+    }
+    if preview.lines.is_empty() {
+        footer.push(
+            p.muted
+                .apply_to(truncate_to_width("  (no changes detected)", cols))
+                .to_string(),
+        );
+        return;
+    }
+    let max_rows = (view.rows / 3).clamp(2, MAX_DIFF_LINES * 2);
+    let mut used_rows = 0usize;
+    for dl in &preview.lines {
+        if used_rows + 2 > max_rows {
+            break;
+        }
+        let before = if view.show_values {
+            dl.before_raw.as_deref().unwrap_or(&dl.before_masked)
+        } else {
+            &dl.before_masked
+        };
+        let minus = format!("- L{}: {before}", dl.line_no);
+        let plus = format!("+ L{}: {}", dl.line_no, dl.after.as_str());
+        footer.push(
+            p.hard_block
+                .apply_to(truncate_to_width(&minus, cols))
+                .to_string(),
+        );
+        footer.push(
+            p.status_redacted
+                .apply_to(truncate_to_width(&plus, cols))
+                .to_string(),
+        );
+        used_rows += 2;
+    }
+    let shown_lines = used_rows / 2;
+    if preview.total_changed_lines > shown_lines {
+        let more = format!(
+            "  ... and {} more changed line(s)",
+            preview.total_changed_lines - shown_lines
+        );
+        footer.push(p.muted.apply_to(truncate_to_width(&more, cols)).to_string());
+    }
+}
+
 fn build_footer_confirm_or_status(
     view: &ViewState,
     selected_path: &str,
@@ -1135,8 +1741,11 @@ fn build_footer_confirm_or_status(
             ConfirmAction::Delete => {
                 format!("CONFIRM: Delete file '{selected_path}'? [y/N]")
             }
-            ConfirmAction::RedactFile => {
+            ConfirmAction::RedactFile { .. } => {
                 format!("CONFIRM: Redact file in place '{selected_path}'? [y/N]")
+            }
+            ConfirmAction::PseudonymizeFile { .. } => {
+                format!("CONFIRM: Pseudonymize file in place '{selected_path}'? [y/N]")
             }
             ConfirmAction::RedactItem {
                 rule_id,
@@ -1145,6 +1754,15 @@ fn build_footer_confirm_or_status(
                 ..
             } => format!(
                 "CONFIRM: Redact {rule_id} at line {line}:{column} in '{selected_path}'? [y/N]"
+            ),
+            ConfirmAction::RedactImage {
+                format_label,
+                width,
+                height,
+                finding_count,
+                ..
+            } => format!(
+                "CONFIRM: {format_label} {width}x{height} ({finding_count} finding(s)): Overwrite detected PII pixels irreversibly with \"REDACTED BY VERIPII\" and strip all metadata (EXIF/XMP/IPTC). Apply? [y/N]"
             ),
             ConfirmAction::AllowValue {
                 rule_id,
@@ -1159,6 +1777,16 @@ fn build_footer_confirm_or_status(
         };
         for line in wrap_text(&msg, cols) {
             footer.push(view.palette.confirm_banner.apply_to(line).to_string());
+        }
+        match action {
+            ConfirmAction::RedactFile { preview }
+            | ConfirmAction::PseudonymizeFile { preview }
+            | ConfirmAction::RedactItem { preview, .. } => {
+                push_diff_preview_lines(view, preview, cols, footer);
+            }
+            ConfirmAction::Delete
+            | ConfirmAction::RedactImage { .. }
+            | ConfirmAction::AllowValue { .. } => {}
         }
     } else if let Some((kind, msg)) = view.status_msg {
         let style = match kind {
@@ -1227,6 +1855,8 @@ fn build_screen_1_footer(view: &ViewState, selected_path: Option<&str>) -> Vec<S
             format_keycap("Home/End", "jump", &p.keycap),
             format_keycap("Enter/→", "details", &p.keycap),
             format_keycap("o", "open file", &p.keycap),
+            format_keycap("r", "redact file/image", &p.keycap_action),
+            format_keycap("p", "pseudonymize", &p.keycap_action),
             format_keycap("-", "exclude", &p.keycap_action),
             format_keycap("u", "undo", &p.keycap),
             format_keycap("d", "delete", &p.keycap_danger),
@@ -1237,20 +1867,41 @@ fn build_screen_1_footer(view: &ViewState, selected_path: Option<&str>) -> Vec<S
         ];
         footer.extend(pack_segments(&help_items, "  ", cols));
     } else {
-        let key_items = vec![
-            format_keycap("↑/↓", "move", &p.keycap),
-            format_keycap("Enter", "details", &p.keycap),
-            format_keycap("o", "open", &p.keycap),
-            format_keycap("-", "excl", &p.keycap_action),
-            format_keycap("u", "undo", &p.keycap),
-            format_keycap("d", "del", &p.keycap_danger),
-            format_keycap("/", "filter", &p.keycap),
-            format_keycap("s", "sort", &p.keycap),
-            format_keycap("t", "theme", &p.keycap),
-            format_keycap("?", "help", &p.keycap),
-            format_keycap("q", "quit", &p.keycap),
-        ];
-        footer.extend(pack_segments(&key_items, "  ", cols));
+        let sep = if cols <= 50 { " " } else { "  " };
+        let key_items = if cols <= 50 {
+            vec![
+                format_keycap("↑/↓", "mv", &p.keycap),
+                format_keycap("Enter", "info", &p.keycap),
+                format_keycap("o", "open", &p.keycap),
+                format_keycap("r", "red", &p.keycap_action),
+                format_keycap("p", "psd", &p.keycap_action),
+                format_keycap("-", "ex", &p.keycap_action),
+                format_keycap("u", "undo", &p.keycap),
+                format_keycap("d", "del", &p.keycap_danger),
+                format_keycap("/", "flt", &p.keycap),
+                format_keycap("s", "srt", &p.keycap),
+                format_keycap("t", "thm", &p.keycap),
+                format_keycap("?", "", &p.keycap),
+                format_keycap("q", "quit", &p.keycap),
+            ]
+        } else {
+            vec![
+                format_keycap("↑/↓", "move", &p.keycap),
+                format_keycap("Enter", "details", &p.keycap),
+                format_keycap("o", "open", &p.keycap),
+                format_keycap("r", "redact", &p.keycap_action),
+                format_keycap("p", "pseudo", &p.keycap_action),
+                format_keycap("-", "excl", &p.keycap_action),
+                format_keycap("u", "undo", &p.keycap),
+                format_keycap("d", "del", &p.keycap_danger),
+                format_keycap("/", "filter", &p.keycap),
+                format_keycap("s", "sort", &p.keycap),
+                format_keycap("t", "theme", &p.keycap),
+                format_keycap("?", "help", &p.keycap),
+                format_keycap("q", "quit", &p.keycap),
+            ]
+        };
+        footer.extend(pack_segments(&key_items, sep, cols));
     }
 
     footer
@@ -1449,13 +2100,14 @@ fn build_screen_2_footer(view: &ViewState, group: &FileGroup) -> Vec<String> {
                 "allow everywhere (all & future files)",
                 &p.keycap_action,
             ),
-            format_keycap("r", "redact item", &p.keycap_action),
+            format_keycap("r", "redact item/image", &p.keycap_action),
+            format_keycap("R", "redact file", &p.keycap_action),
+            format_keycap("p", "pseudonymize", &p.keycap_action),
             format_keycap("u", "undo allow/excl", &p.keycap),
             format_keycap("o", "open file", &p.keycap),
             format_keycap("-", "exclude file", &p.keycap_action),
             format_keycap("d", "delete file", &p.keycap_danger),
             format_keycap("B", "ignore all in file", &p.keycap),
-            format_keycap("R", "redact all", &p.keycap_action),
             format_keycap("Esc/←", "back", &p.keycap),
             format_keycap("t", "theme", &p.keycap),
             format_keycap("q", "quit", &p.keycap),
@@ -1465,14 +2117,16 @@ fn build_screen_2_footer(view: &ViewState, group: &FileGroup) -> Vec<String> {
         let key_items = vec![
             format_keycap("↑/↓", "select", &p.keycap),
             format_keycap("v", "values", &p.keycap),
-            format_keycap("b", "ignore in file", &p.keycap),
-            format_keycap("a", "allow everywhere", &p.keycap_action),
-            format_keycap("r", "redact item", &p.keycap_action),
+            format_keycap("b", "ignore", &p.keycap),
+            format_keycap("a", "allow", &p.keycap_action),
+            format_keycap("r", "redact", &p.keycap_action),
+            format_keycap("R", "redact file", &p.keycap_action),
+            format_keycap("p", "pseudo", &p.keycap_action),
             p.separator.apply_to("|").to_string(),
             format_keycap("o", "open", &p.keycap),
-            format_keycap("-", "excl file", &p.keycap_action),
-            format_keycap("d", "del file", &p.keycap_danger),
-            format_keycap("B/R", "all", &p.keycap_action),
+            format_keycap("-", "excl", &p.keycap_action),
+            format_keycap("d", "del", &p.keycap_danger),
+            format_keycap("B", "ign all", &p.keycap_action),
             format_keycap("Esc", "back", &p.keycap),
             format_keycap("t", "theme", &p.keycap),
             format_keycap("?", "help", &p.keycap),
@@ -1524,6 +2178,126 @@ fn ordered_detail_categories(
     (cats, ordered_items)
 }
 
+fn build_context_preview_lines(
+    view: &ViewState,
+    group: &FileGroup,
+    selected_finding: Option<&Finding>,
+    context_cache: Option<&ContextCache>,
+    show_values: bool,
+) -> Vec<String> {
+    if view.rows < 18 {
+        return Vec::new();
+    }
+    let cols = view.cols.max(40);
+    let p = view.palette;
+    let label = "─ Context Preview ";
+    let dash_count = cols.saturating_sub(measure_text_width(label));
+    let mut lines = Vec::with_capacity(4);
+    lines.push(
+        p.separator
+            .apply_to(format!("{label}{}", "─".repeat(dash_count)))
+            .to_string(),
+    );
+
+    let Some(cache) = context_cache.filter(|c| c.path == group.path) else {
+        lines.push(
+            p.muted
+                .apply_to(truncate_to_width("  Preview unavailable", cols))
+                .to_string(),
+        );
+        lines.push(String::new());
+        lines.push(String::new());
+        return lines;
+    };
+
+    if let Some(ref img) = cache.image_info {
+        let info = format!(
+            "  Format: {}  Size: {}x{}  Findings: {}",
+            img.format_label,
+            img.width,
+            img.height,
+            group.total_active_findings()
+        );
+        let hint = if img.animated {
+            "  Animated image (APNG/WebP): destructive redaction refused (fail-closed)"
+        } else {
+            "  Press [r] to destructively redact pixels & strip metadata"
+        };
+        lines.push(
+            p.status_info
+                .apply_to(truncate_to_width(&info, cols))
+                .to_string(),
+        );
+        lines.push(p.muted.apply_to(truncate_to_width(hint, cols)).to_string());
+        lines.push(String::new());
+        return lines;
+    }
+
+    if let Some(reason) = cache.unavailable_reason {
+        lines.push(
+            p.muted
+                .apply_to(truncate_to_width(&format!("  {reason}"), cols))
+                .to_string(),
+        );
+        lines.push(String::new());
+        lines.push(String::new());
+        return lines;
+    }
+
+    let Some(line_no) = selected_finding
+        .and_then(|f| f.location.line)
+        .map(|l| l as usize)
+    else {
+        lines.push(
+            p.muted
+                .apply_to(truncate_to_width(
+                    "  No line context for selected finding",
+                    cols,
+                ))
+                .to_string(),
+        );
+        lines.push(String::new());
+        lines.push(String::new());
+        return lines;
+    };
+
+    let format_ctx_line = |ln: usize, is_current: bool| -> String {
+        if ln == 0 || ln > cache.lines.len() {
+            return String::new();
+        }
+        let raw_line = &cache.lines[ln - 1];
+        let content = if show_values {
+            sanitize_terminal(raw_line)
+        } else {
+            match cache.line_spans.get(&ln) {
+                Some(spans) if !spans.is_empty() => {
+                    let span_refs: Vec<(usize, usize, &str)> =
+                        spans.iter().map(|(s, e, r)| (*s, *e, r.as_str())).collect();
+                    mask_line_with_spans(raw_line, &span_refs)
+                }
+                _ => sanitize_terminal(raw_line),
+            }
+        };
+        let marker = if is_current { "▸" } else { " " };
+        let formatted = format!("{marker} {ln:>4} │ {content}");
+        let truncated = truncate_to_width(&formatted, cols);
+        if is_current {
+            if show_values {
+                p.revealed_value.apply_to(truncated).to_string()
+            } else {
+                p.file_name.apply_to(truncated).to_string()
+            }
+        } else {
+            p.muted.apply_to(truncated).to_string()
+        }
+    };
+
+    lines.push(format_ctx_line(line_no.saturating_sub(1), false));
+    lines.push(format_ctx_line(line_no, true));
+    lines.push(format_ctx_line(line_no + 1, false));
+    lines
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_screen_2(
     out: &mut impl Write,
@@ -1534,6 +2308,7 @@ fn render_screen_2(
     detail_scroll: &mut usize,
     show_values: bool,
     scan_root: Option<&Path>,
+    context_cache: Option<&ContextCache>,
 ) -> std::io::Result<usize> {
     if render_too_small_if_needed(out, view)? {
         return Ok(1);
@@ -1549,6 +2324,12 @@ fn render_screen_2(
     } else {
         detail_cursor.min(ordered_items.len() - 1)
     };
+    let selected_finding = ordered_items
+        .get(clamped_cursor)
+        .and_then(|&fi| group.findings.get(fi))
+        .map(|df| &df.finding);
+    let context_lines =
+        build_context_preview_lines(view, group, selected_finding, context_cache, show_values);
 
     let mut body_lines = Vec::new();
     let mut focus_range: Option<(usize, usize)> = None;
@@ -1724,7 +2505,7 @@ fn render_screen_2(
                 format!(
                     "{}{}",
                     p.muted.apply_to("values: "),
-                    p.revealed_value.apply_to("VISIBLE")
+                    p.revealed_value.apply_to("VISIBLE (raw PII)")
                 )
             } else {
                 format!(
@@ -1760,7 +2541,8 @@ fn render_screen_2(
         format!("lines 1–{} / {}", body_lines.len(), body_lines.len())
     };
     let est_header_len = build_header(placeholder_scroll).len();
-    let body_height = rows.saturating_sub(est_header_len + footer.len()).max(1);
+    let chrome_len = est_header_len + context_lines.len() + footer.len();
+    let body_height = rows.saturating_sub(chrome_len).max(1);
 
     if let Some((top_line, bottom_line)) = focus_range {
         if top_line < *detail_scroll {
@@ -1780,9 +2562,12 @@ fn render_screen_2(
         format!("lines {start}–{end} / {}", body_lines.len())
     };
     let header = build_header(scroll_text);
-    let body_height = rows.saturating_sub(header.len() + footer.len()).max(1);
+    let body_height = rows
+        .saturating_sub(header.len() + context_lines.len() + footer.len())
+        .max(1);
 
-    let mut frame = Vec::with_capacity(header.len() + body_height + footer.len());
+    let mut frame =
+        Vec::with_capacity(header.len() + body_height + context_lines.len() + footer.len());
     frame.extend(header);
 
     let end = (*detail_scroll + body_height).min(body_lines.len());
@@ -1795,6 +2580,7 @@ fn render_screen_2(
         frame.push(String::new());
         rendered += 1;
     }
+    frame.extend(context_lines);
     frame.extend(footer);
     write_frame(out, view.is_tty, &frame)?;
     Ok(body_height)
@@ -1851,6 +2637,9 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
     let mut status_msg: Option<(StatusKind, String)> = None;
 
     let mut scanner_cache: Option<Scanner> = None;
+    let mut img_scanner_cache: Option<Scanner> = None;
+    let mut session_pseudonym_key: Option<Zeroizing<[u8; 32]>> = None;
+    let mut context_cache: Option<ContextCache> = None;
     let mut input = InputSource::new(is_tty);
     let _alt_guard = AltScreenGuard::enter(is_tty);
     let mut err = std::io::stderr();
@@ -1870,6 +2659,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
             palette: &palette,
             confirm: confirm.as_ref(),
             show_help,
+            show_values,
             status_msg: status_msg.as_ref().map(|(k, s)| (*k, s.as_str())),
         };
         let render_res = match screen {
@@ -1890,6 +2680,12 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                     if count > 0 && detail_cursor >= count {
                         detail_cursor = count - 1;
                     }
+                    if context_cache
+                        .as_ref()
+                        .is_none_or(|c| c.path != groups[idx].path)
+                    {
+                        context_cache = Some(build_context_cache(&groups[idx]));
+                    }
                     render_screen_2(
                         &mut err,
                         &view,
@@ -1899,8 +2695,10 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                         &mut detail_scroll,
                         show_values,
                         ctx.scan_root.as_deref(),
+                        context_cache.as_ref(),
                     )
                 } else {
+                    context_cache = None;
                     screen = Screen::FileList;
                     continue;
                 }
@@ -1964,7 +2762,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                                     }
                                 }
                             }
-                            ConfirmAction::RedactFile => {
+                            ConfirmAction::RedactFile { preview } => {
                                 let g = &mut groups[idx];
                                 if g.protected_source() {
                                     status_msg = Some((
@@ -1989,13 +2787,22 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                                         }
                                     }
                                     if let Some(ref scanner) = scanner_cache {
-                                        match redact_file_in_place(scanner, &g.path) {
+                                        match apply_file_edit_with_preview(
+                                            scanner,
+                                            &g.path,
+                                            &preview,
+                                            RedactMode::Marker,
+                                            None,
+                                        ) {
                                             Ok(true) => {
                                                 g.status = FileStatus::Redacted;
                                                 for df in &mut g.findings {
                                                     if df.status == FindingStatus::Active {
                                                         df.status = FindingStatus::Redacted;
                                                     }
+                                                }
+                                                if screen == Screen::FileDetails {
+                                                    context_cache = Some(build_context_cache(g));
                                                 }
                                                 status_msg = Some((
                                                     StatusKind::Success,
@@ -2014,15 +2821,162 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                                     }
                                 }
                             }
+                            ConfirmAction::PseudonymizeFile { preview } => {
+                                let g = &mut groups[idx];
+                                if g.protected_source() {
+                                    status_msg = Some((
+                                        StatusKind::Error,
+                                        "cannot pseudonymize container entries or Git sources (including staged files)"
+                                            .to_string(),
+                                    ));
+                                } else {
+                                    if scanner_cache.is_none() {
+                                        let cwd = std::env::current_dir()
+                                            .unwrap_or_else(|_| PathBuf::from("."));
+                                        match Scanner::new_with_overrides(
+                                            &cwd,
+                                            ctx.config_path,
+                                            ctx.scanner_overrides.clone(),
+                                        ) {
+                                            Ok(s) => scanner_cache = Some(s),
+                                            Err(msg) => {
+                                                status_msg = Some((StatusKind::Error, msg));
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    let pkey = session_pseudonym_key
+                                        .get_or_insert_with(veripii_core::pseudonym_key);
+                                    if let Some(ref scanner) = scanner_cache {
+                                        match apply_file_edit_with_preview(
+                                            scanner,
+                                            &g.path,
+                                            &preview,
+                                            RedactMode::Pseudonymize,
+                                            Some(pkey),
+                                        ) {
+                                            Ok(true) => {
+                                                g.status = FileStatus::Redacted;
+                                                for df in &mut g.findings {
+                                                    if df.status == FindingStatus::Active {
+                                                        df.status = FindingStatus::Redacted;
+                                                    }
+                                                }
+                                                if screen == Screen::FileDetails {
+                                                    context_cache = Some(build_context_cache(g));
+                                                }
+                                                status_msg = Some((
+                                                    StatusKind::Success,
+                                                    format!("pseudonymized {}", g.display_path),
+                                                ));
+                                            }
+                                            Ok(false) => {
+                                                status_msg = Some((
+                                                    StatusKind::Info,
+                                                    "skipped non-text file during pseudonymize"
+                                                        .to_string(),
+                                                ));
+                                            }
+                                            Err(msg) => status_msg = Some((StatusKind::Error, msg)),
+                                        }
+                                    }
+                                }
+                            }
+                            ConfirmAction::RedactImage {
+                                image_path,
+                                format_label,
+                                ..
+                            } => {
+                                if img_scanner_cache.is_none() {
+                                    let cwd = std::env::current_dir()
+                                        .unwrap_or_else(|_| PathBuf::from("."));
+                                    let mut img_overrides = ctx.scanner_overrides.clone();
+                                    img_overrides.no_extract_containers = false;
+                                    match Scanner::new_with_overrides(
+                                        &cwd,
+                                        ctx.config_path,
+                                        img_overrides,
+                                    ) {
+                                        Ok(s) => img_scanner_cache = Some(s),
+                                        Err(msg) => {
+                                            status_msg = Some((StatusKind::Error, msg));
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if let Some(ref scanner) = img_scanner_cache {
+                                    match redact_image::redact_image_file(
+                                        scanner,
+                                        &image_path,
+                                        None,
+                                        true,
+                                        &ImageRedactOptions::default(),
+                                    ) {
+                                        Ok((report, _)) => {
+                                            let display_path = groups[idx].display_path.clone();
+                                            if report.redacted_regions > 0
+                                                || report.metadata_stripped
+                                            {
+                                                for grp in &mut groups {
+                                                    if redactable_image_disk_path(grp).as_deref()
+                                                        == Some(image_path.as_path())
+                                                    {
+                                                        grp.status = FileStatus::Redacted;
+                                                        for df in &mut grp.findings {
+                                                            if df.status == FindingStatus::Active {
+                                                                df.status = FindingStatus::Redacted;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if screen == Screen::FileDetails {
+                                                    context_cache =
+                                                        Some(build_context_cache(&groups[idx]));
+                                                }
+                                                let meta_note = if report.metadata_stripped {
+                                                    ", metadata stripped"
+                                                } else {
+                                                    ""
+                                                };
+                                                status_msg = Some((
+                                                    StatusKind::Success,
+                                                    format!(
+                                                        "redacted {format_label} image {display_path}: {} region(s){meta_note}",
+                                                        report.redacted_regions
+                                                    ),
+                                                ));
+                                            } else {
+                                                status_msg = Some((
+                                                    StatusKind::Info,
+                                                    format!(
+                                                        "warning: OCR found no PII/PCI regions to redact in {display_path}; visually inspect it to confirm nothing sensitive remains"
+                                                    ),
+                                                ));
+                                            }
+                                        }
+                                        Err(msg) => status_msg = Some((StatusKind::Error, msg)),
+                                    }
+                                }
+                            }
                             ConfirmAction::RedactItem {
                                 finding_idx,
                                 rule_id,
                                 line,
                                 column,
+                                preview,
                             } => {
                                 let g = &mut groups[idx];
-                                match redact_single_finding_in_place(g, finding_idx) {
+                                match verify_preview_fresh(&g.path, &preview).and_then(|_| {
+                                    redact_single_finding_in_place_checked(
+                                        g,
+                                        finding_idx,
+                                        preview.file_hash.as_deref(),
+                                    )
+                                }) {
                                     Ok(()) => {
+                                        if screen == Screen::FileDetails {
+                                            context_cache = Some(build_context_cache(g));
+                                        }
                                         status_msg = Some((
                                             StatusKind::Success,
                                             format!(
@@ -2099,6 +3053,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
             InputEvent::Back => {
                 if screen == Screen::FileDetails {
                     screen = Screen::FileList;
+                    context_cache = None;
                     show_help = false;
                 } else {
                     break;
@@ -2181,6 +3136,9 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                     detail_cursor = 0;
                     detail_scroll = 0;
                     show_help = false;
+                    if let Some(&idx) = visible.get(cursor) {
+                        context_cache = Some(build_context_cache(&groups[idx]));
+                    }
                 }
             }
             InputEvent::Sort => {
@@ -2210,6 +3168,14 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
             InputEvent::ToggleValue => {
                 if screen == Screen::FileDetails {
                     show_values = !show_values;
+                    status_msg = Some((
+                        StatusKind::Info,
+                        if show_values {
+                            "raw PII values VISIBLE in local terminal (press v to mask)".to_string()
+                        } else {
+                            "raw PII values MASKED".to_string()
+                        },
+                    ));
                 }
             }
             InputEvent::ToggleTheme => {
@@ -2347,16 +3313,56 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                 }
             }
             InputEvent::Redact => {
-                if screen == Screen::FileDetails
-                    && let Some(&idx) = visible.get(cursor)
-                {
+                if let Some(&idx) = visible.get(cursor) {
                     let g = &groups[idx];
-                    if g.protected_source() {
+                    if let Some(info) = inspect_redactable_image(g) {
+                        if info.animated {
+                            status_msg = Some((
+                                StatusKind::Error,
+                                "animated images (APNG / animated WebP) are not supported; refusing to silently drop frames (fail-closed)"
+                                    .to_string(),
+                            ));
+                        } else {
+                            confirm = Some(ConfirmAction::RedactImage {
+                                image_path: info.path,
+                                format_label: info.format_label,
+                                width: info.width,
+                                height: info.height,
+                                finding_count: g.total_active_findings(),
+                            });
+                        }
+                    } else if g.protected_source() {
                         status_msg = Some((
                             StatusKind::Error,
                             "cannot redact container entries or Git sources (including staged files)"
                                 .to_string(),
                         ));
+                    } else if screen == Screen::FileList {
+                        if scanner_cache.is_none() {
+                            let cwd =
+                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                            match Scanner::new_with_overrides(
+                                &cwd,
+                                ctx.config_path,
+                                ctx.scanner_overrides.clone(),
+                            ) {
+                                Ok(s) => scanner_cache = Some(s),
+                                Err(msg) => {
+                                    status_msg = Some((StatusKind::Error, msg));
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Some(ref scanner) = scanner_cache {
+                            match build_file_diff_preview(scanner, g, RedactMode::Marker, None) {
+                                Ok(preview) => {
+                                    confirm = Some(ConfirmAction::RedactFile {
+                                        preview: Box::new(preview),
+                                    });
+                                }
+                                Err(msg) => status_msg = Some((StatusKind::Error, msg)),
+                            }
+                        }
                     } else if let Some(fi) =
                         selected_detail_finding_idx(g, ctx.categories, detail_cursor)
                     {
@@ -2370,30 +3376,17 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                             (df.finding.location.line, df.finding.location.column)
                             && df.finding.redacted.length > 0
                         {
-                            if let Err(msg) = std::fs::symlink_metadata(&g.path).and_then(|m| {
-                                if m.file_type().is_symlink()
-                                    || m.is_dir()
-                                    || !m.file_type().is_file()
-                                {
-                                    Err(std::io::Error::new(
-                                        std::io::ErrorKind::InvalidInput,
-                                        "not a regular file",
-                                    ))
-                                } else {
-                                    Ok(())
+                            match build_item_diff_preview(g, fi) {
+                                Ok(preview) => {
+                                    confirm = Some(ConfirmAction::RedactItem {
+                                        finding_idx: fi,
+                                        rule_id: sanitize_terminal(&df.finding.rule_id),
+                                        line,
+                                        column,
+                                        preview: Box::new(preview),
+                                    });
                                 }
-                            }) {
-                                status_msg = Some((
-                                    StatusKind::Error,
-                                    format!("cannot redact '{}': {msg}", g.display_path),
-                                ));
-                            } else {
-                                confirm = Some(ConfirmAction::RedactItem {
-                                    finding_idx: fi,
-                                    rule_id: sanitize_terminal(&df.finding.rule_id),
-                                    line,
-                                    column,
-                                });
+                                Err(msg) => status_msg = Some((StatusKind::Error, msg)),
                             }
                         } else {
                             status_msg = Some((
@@ -2409,14 +3402,105 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                     && let Some(&idx) = visible.get(cursor)
                 {
                     let g = &groups[idx];
-                    if g.protected_source() {
+                    if let Some(info) = inspect_redactable_image(g) {
+                        if info.animated {
+                            status_msg = Some((
+                                StatusKind::Error,
+                                "animated images (APNG / animated WebP) are not supported; refusing to silently drop frames (fail-closed)"
+                                    .to_string(),
+                            ));
+                        } else {
+                            confirm = Some(ConfirmAction::RedactImage {
+                                image_path: info.path,
+                                format_label: info.format_label,
+                                width: info.width,
+                                height: info.height,
+                                finding_count: g.total_active_findings(),
+                            });
+                        }
+                    } else if g.protected_source() {
                         status_msg = Some((
                             StatusKind::Error,
                             "cannot redact container entries or Git sources (including staged files)"
                                 .to_string(),
                         ));
                     } else {
-                        confirm = Some(ConfirmAction::RedactFile);
+                        if scanner_cache.is_none() {
+                            let cwd =
+                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                            match Scanner::new_with_overrides(
+                                &cwd,
+                                ctx.config_path,
+                                ctx.scanner_overrides.clone(),
+                            ) {
+                                Ok(s) => scanner_cache = Some(s),
+                                Err(msg) => {
+                                    status_msg = Some((StatusKind::Error, msg));
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Some(ref scanner) = scanner_cache {
+                            match build_file_diff_preview(scanner, g, RedactMode::Marker, None) {
+                                Ok(preview) => {
+                                    confirm = Some(ConfirmAction::RedactFile {
+                                        preview: Box::new(preview),
+                                    });
+                                }
+                                Err(msg) => status_msg = Some((StatusKind::Error, msg)),
+                            }
+                        }
+                    }
+                }
+            }
+            InputEvent::Pseudonymize => {
+                if let Some(&idx) = visible.get(cursor) {
+                    let g = &groups[idx];
+                    if inspect_redactable_image(g).is_some() {
+                        status_msg = Some((
+                            StatusKind::Info,
+                            "pseudonymize is only supported for text files; press r to destructively redact images"
+                                .to_string(),
+                        ));
+                    } else if g.protected_source() {
+                        status_msg = Some((
+                            StatusKind::Error,
+                            "cannot pseudonymize container entries or Git sources (including staged files)"
+                                .to_string(),
+                        ));
+                    } else {
+                        if scanner_cache.is_none() {
+                            let cwd =
+                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                            match Scanner::new_with_overrides(
+                                &cwd,
+                                ctx.config_path,
+                                ctx.scanner_overrides.clone(),
+                            ) {
+                                Ok(s) => scanner_cache = Some(s),
+                                Err(msg) => {
+                                    status_msg = Some((StatusKind::Error, msg));
+                                    continue;
+                                }
+                            }
+                        }
+                        let pkey =
+                            session_pseudonym_key.get_or_insert_with(veripii_core::pseudonym_key);
+                        if let Some(ref scanner) = scanner_cache {
+                            match build_file_diff_preview(
+                                scanner,
+                                g,
+                                RedactMode::Pseudonymize,
+                                Some(pkey),
+                            ) {
+                                Ok(preview) => {
+                                    confirm = Some(ConfirmAction::PseudonymizeFile {
+                                        preview: Box::new(preview),
+                                    });
+                                }
+                                Err(msg) => status_msg = Some((StatusKind::Error, msg)),
+                            }
+                        }
                     }
                 }
             }
@@ -2515,6 +3599,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
         }
     }
 
+    drop(context_cache);
     drop(_alt_guard);
 
     let mut excluded = 0usize;
@@ -2576,7 +3661,16 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
     }
 }
 
+#[cfg(test)]
 fn redact_single_finding_in_place(group: &mut FileGroup, finding_idx: usize) -> Result<(), String> {
+    redact_single_finding_in_place_checked(group, finding_idx, None)
+}
+
+fn redact_single_finding_in_place_checked(
+    group: &mut FileGroup,
+    finding_idx: usize,
+    expected_file_hash: Option<&str>,
+) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(&group.path)
         .map_err(|e| format!("cannot inspect '{}': {e}", group.path.display()))?;
     if meta.file_type().is_symlink() {
@@ -2620,6 +3714,12 @@ fn redact_single_finding_in_place(group: &mut FileGroup, finding_idx: usize) -> 
     }
     let text = std::str::from_utf8(&raw)
         .map_err(|_| "cannot redact non-UTF-8 file in place".to_string())?;
+    if let Some(expected_hash) = expected_file_hash {
+        let current_hash = veripii_core::hash_redacted_line(text);
+        if current_hash != expected_hash {
+            return Err("file changed since preview; refusing to write stale edit".to_string());
+        }
+    }
 
     let (line_start, line_end) = find_line_byte_range(text, line_no as usize)
         .ok_or_else(|| format!("line {line_no} no longer exists in file"))?;
@@ -3387,6 +4487,7 @@ mod tests {
             palette: &plain,
             confirm: None,
             show_help: false,
+            show_values: false,
             status_msg: None,
         };
         render_screen_1(
@@ -3420,6 +4521,7 @@ mod tests {
                 palette: &dark,
                 confirm: None,
                 show_help: false,
+                show_values: false,
                 status_msg: None,
             };
             render_screen_1(
@@ -3452,6 +4554,7 @@ mod tests {
             palette: &light,
             confirm: None,
             show_help: false,
+            show_values: false,
             status_msg: None,
         };
         render_screen_1(
@@ -3503,6 +4606,7 @@ mod tests {
             &mut detail_scroll,
             true,
             None,
+            None,
         )
         .unwrap();
         let out2 = String::from_utf8(buf2).unwrap();
@@ -3546,6 +4650,7 @@ mod tests {
             palette: &plain,
             confirm: None,
             show_help: false,
+            show_values: false,
             status_msg: None,
         };
         let mut buf = Vec::new();
@@ -3587,6 +4692,7 @@ mod tests {
             0,
             &mut scroll,
             false,
+            None,
             None,
         )
         .unwrap();
@@ -3802,6 +4908,7 @@ mod tests {
                 palette: &plain,
                 confirm: None,
                 show_help,
+                show_values: false,
                 status_msg: None,
             };
             let s1 = build_screen_1_footer(&view, Some("notes.txt")).join("\n");
@@ -4335,5 +5442,344 @@ mod tests {
                 "{bad_path}"
             );
         }
+    }
+
+    #[test]
+    fn context_preview_and_diff_enforce_zero_leak_and_sanitize_ansi() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("leak_check.txt");
+        let email = format!("{}@{}", "jane.doe", "corp-test.invalid");
+        let content = format!("header line\ncontact=\x1b[31m{email}\x1b[0m ok\nfooter line\n");
+        std::fs::write(&file, &content).unwrap();
+
+        let col = "contact=\x1b[31m".len() as u32 + 1;
+        let mut f = make_test_finding(
+            file.to_str().unwrap(),
+            "contact.email",
+            Verdict::Warn,
+            Some(2),
+            &email,
+        );
+        f.category = veripii_core::CategoryId::new("contact");
+        f.location.column = Some(col);
+        f.redacted = RedactedMatch::from_raw("contact.email", &SensitiveText::new(&email), false);
+
+        let group = FileGroup {
+            filesystem_source: true,
+            path: file.clone(),
+            display_path: "leak_check.txt".to_string(),
+            container: None,
+            commit_oid: None,
+            findings: vec![DetailFinding {
+                finding: f,
+                status: FindingStatus::Active,
+                allowed_hash: None,
+            }],
+            status: FileStatus::Active,
+        };
+
+        let cache = build_context_cache(&group);
+        let preview = build_item_diff_preview(&group, 0).unwrap();
+        let confirm = ConfirmAction::RedactItem {
+            finding_idx: 0,
+            rule_id: "contact.email".to_string(),
+            line: 2,
+            column: col,
+            preview: Box::new(preview),
+        };
+        let cats = veripii_core::DefaultCategoryRegistry::new();
+        let plain = UiPalette::for_theme(ResolvedTheme::Dark, false);
+
+        // show_values == false: raw email MUST NOT appear in Screen 2 or diff confirm!
+        let view_masked = ViewState {
+            in_filter: false,
+            is_tty: false,
+            rows: 22,
+            cols: 100,
+            theme: ResolvedTheme::Dark,
+            palette: &plain,
+            confirm: Some(&confirm),
+            show_help: false,
+            show_values: false,
+            status_msg: None,
+        };
+        let mut buf_masked = Vec::new();
+        let mut scroll = 0usize;
+        render_screen_2(
+            &mut buf_masked,
+            &view_masked,
+            &group,
+            &cats,
+            0,
+            &mut scroll,
+            false,
+            None,
+            Some(&cache),
+        )
+        .unwrap();
+        let out_masked = String::from_utf8(buf_masked).unwrap();
+        assert_eq!(out_masked.lines().count(), 22, "{out_masked}");
+        assert!(
+            !out_masked.contains(&email),
+            "Zero-Leak violated!\n{out_masked}"
+        );
+        assert!(!out_masked.contains("\x1b["), "ANSI leak!\n{out_masked}");
+        assert!(out_masked.contains("Context Preview"), "{out_masked}");
+        assert!(out_masked.contains("<contact.email:"), "{out_masked}");
+        assert!(
+            out_masked.contains("[veripii:contact.email]"),
+            "{out_masked}"
+        );
+
+        // show_values == true: raw email appears, ANSI escapes MUST still be sanitized.
+        let view_raw = ViewState {
+            show_values: true,
+            ..view_masked
+        };
+        let mut buf_raw = Vec::new();
+        render_screen_2(
+            &mut buf_raw,
+            &view_raw,
+            &group,
+            &cats,
+            0,
+            &mut scroll,
+            true,
+            None,
+            Some(&cache),
+        )
+        .unwrap();
+        let out_raw = String::from_utf8(buf_raw).unwrap();
+        assert_eq!(out_raw.lines().count(), 22, "{out_raw}");
+        assert!(out_raw.contains(&email), "{out_raw}");
+        assert!(!out_raw.contains("\x1b["), "ANSI leak!\n{out_raw}");
+    }
+
+    #[test]
+    fn file_diff_preview_marker_pseudonymize_and_toctou_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("contacts.txt");
+        let email = format!("{}@{}", "bob.sample", "acme-billing.org");
+        let orig = format!("owner={email}\nbackup={email}\n");
+        std::fs::write(&file, &orig).unwrap();
+
+        let scanner = Scanner::new_with_overrides(dir.path(), None, ScannerOverrides::default())
+            .expect("scanner init");
+        let group = FileGroup {
+            filesystem_source: true,
+            path: file.clone(),
+            display_path: "contacts.txt".to_string(),
+            container: None,
+            commit_oid: None,
+            findings: vec![],
+            status: FileStatus::Active,
+        };
+
+        // 1. Dry-run marker diff does not mutate disk and masks raw email.
+        let marker_preview =
+            build_file_diff_preview(&scanner, &group, RedactMode::Marker, None).unwrap();
+        assert_eq!(marker_preview.total_changed_lines, 2);
+        assert!(
+            marker_preview.lines[0]
+                .before_masked
+                .contains("<contact.email:")
+        );
+        assert!(!marker_preview.lines[0].before_masked.contains(&email));
+        assert!(
+            marker_preview.lines[0]
+                .after
+                .contains("[veripii:contact.email]")
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), orig);
+
+        // 2. Pseudonymize diff uses deterministic session key and produces consistent tokens.
+        let key = Zeroizing::new([42u8; 32]);
+        let pseudo_preview =
+            build_file_diff_preview(&scanner, &group, RedactMode::Pseudonymize, Some(&*key))
+                .unwrap();
+        assert_eq!(pseudo_preview.total_changed_lines, 2);
+        let tok1 = pseudo_preview.lines[0]
+            .after
+            .strip_prefix("owner=")
+            .unwrap()
+            .to_string();
+        let tok2 = pseudo_preview.lines[1]
+            .after
+            .strip_prefix("backup=")
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            tok1, tok2,
+            "same session key must yield consistent pseudonyms"
+        );
+        assert!(!tok1.contains(&email));
+        assert!(tok1.contains("@example.invalid"), "{tok1}");
+
+        // 3. TOCTOU guard rejects write when file changes after preview.
+        let modified = format!("owner={email}\nchanged=yes\n");
+        std::fs::write(&file, &modified).unwrap();
+        let err = apply_file_edit_with_preview(
+            &scanner,
+            &file,
+            &pseudo_preview,
+            RedactMode::Pseudonymize,
+            Some(&*key),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("file changed since preview"),
+            "unexpected TOCTOU error: {err}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), modified);
+
+        // 4. Fresh preview applies pseudonymization atomically.
+        let fresh_preview =
+            build_file_diff_preview(&scanner, &group, RedactMode::Pseudonymize, Some(&*key))
+                .unwrap();
+        let applied = apply_file_edit_with_preview(
+            &scanner,
+            &file,
+            &fresh_preview,
+            RedactMode::Pseudonymize,
+            Some(&*key),
+        )
+        .unwrap();
+        assert!(applied);
+        let after_disk = std::fs::read_to_string(&file).unwrap();
+        assert!(!after_disk.contains(&email));
+        assert!(after_disk.contains(&tok1));
+    }
+
+    #[test]
+    fn is_redactable_image_file_distinguishes_standalone_from_archives_apng_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let png_path = dir.path().join("photo.png");
+        let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([255, 255, 255, 255]));
+        let mut png_bytes = Vec::new();
+        {
+            use image::ImageEncoder;
+            let enc = image::codecs::png::PngEncoder::new(&mut png_bytes);
+            enc.write_image(img.as_raw(), 40, 20, image::ColorType::Rgba8.into())
+                .unwrap();
+        }
+        std::fs::write(&png_path, &png_bytes).unwrap();
+
+        let make_img_group = |path: PathBuf, container: Option<PathBuf>, fs_src: bool| FileGroup {
+            filesystem_source: fs_src,
+            path,
+            display_path: "img".to_string(),
+            container,
+            commit_oid: None,
+            findings: vec![],
+            status: FileStatus::Active,
+        };
+
+        // Standalone PNG OCR and metadata entries are redactable.
+        assert!(is_redactable_image_file(&make_img_group(
+            PathBuf::from(format!("{}!/ocr", png_path.display())),
+            Some(png_path.clone()),
+            true,
+        )));
+        assert!(is_redactable_image_file(&make_img_group(
+            PathBuf::from(format!("{}!/metadata", png_path.display())),
+            Some(png_path.clone()),
+            true,
+        )));
+        assert!(is_redactable_image_file(&make_img_group(
+            png_path.clone(),
+            None,
+            true,
+        )));
+
+        // Image inside an archive (nested `!/`) is NOT redactable.
+        assert!(!is_redactable_image_file(&make_img_group(
+            PathBuf::from(format!(
+                "{}/archive.zip!/photo.png!/ocr",
+                dir.path().display()
+            )),
+            Some(dir.path().join("archive.zip")),
+            true,
+        )));
+
+        // Git source is NOT redactable.
+        assert!(!is_redactable_image_file(&make_img_group(
+            PathBuf::from(format!("{}!/ocr", png_path.display())),
+            Some(png_path.clone()),
+            false,
+        )));
+        let mut commit_grp = make_img_group(png_path.clone(), None, true);
+        commit_grp.commit_oid = Some("deadbeef".to_string());
+        assert!(!is_redactable_image_file(&commit_grp));
+
+        // Symlink to PNG is NOT redactable.
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.png");
+            std::os::unix::fs::symlink(&png_path, &link).unwrap();
+            assert!(!is_redactable_image_file(&make_img_group(
+                PathBuf::from(format!("{}!/ocr", link.display())),
+                Some(link),
+                true,
+            )));
+        }
+
+        // APNG (contains `acTL` chunk) is rejected (animated == true).
+        let apng_path = dir.path().join("anim.png");
+        let mut apng_bytes = png_bytes[..33].to_vec(); // sig + IHDR (8 + 25)
+        apng_bytes.extend_from_slice(&8u32.to_be_bytes());
+        apng_bytes.extend_from_slice(b"acTL");
+        apng_bytes.extend_from_slice(&2u32.to_be_bytes()); // num_frames
+        apng_bytes.extend_from_slice(&0u32.to_be_bytes()); // num_plays
+        apng_bytes.extend_from_slice(&0u32.to_be_bytes()); // dummy CRC
+        apng_bytes.extend_from_slice(&png_bytes[33..]);
+        std::fs::write(&apng_path, &apng_bytes).unwrap();
+        let apng_grp = make_img_group(apng_path.clone(), None, true);
+        let apng_info = inspect_redactable_image(&apng_grp).unwrap();
+        assert!(apng_info.animated);
+        assert!(!is_redactable_image_file(&apng_grp));
+    }
+
+    #[test]
+    fn screen_2_context_preview_omitted_on_short_terminal_and_exact_height_preserved() {
+        let cats = veripii_core::DefaultCategoryRegistry::new();
+        let plain = UiPalette::for_theme(ResolvedTheme::Dark, false);
+        let group = FileGroup {
+            filesystem_source: true,
+            path: PathBuf::from("nonexistent.txt"),
+            display_path: "nonexistent.txt".to_string(),
+            container: None,
+            commit_oid: None,
+            findings: vec![],
+            status: FileStatus::Active,
+        };
+        let view_short = ViewState {
+            in_filter: false,
+            is_tty: false,
+            rows: 15,
+            cols: 80,
+            theme: ResolvedTheme::Dark,
+            palette: &plain,
+            confirm: None,
+            show_help: false,
+            show_values: false,
+            status_msg: None,
+        };
+        let mut buf = Vec::new();
+        let mut scroll = 0usize;
+        render_screen_2(
+            &mut buf,
+            &view_short,
+            &group,
+            &cats,
+            0,
+            &mut scroll,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        assert_eq!(out.lines().count(), 15, "{out}");
+        assert!(!out.contains("Context Preview"), "{out}");
     }
 }
