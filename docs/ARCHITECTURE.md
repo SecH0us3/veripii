@@ -8,7 +8,7 @@ The diagrams are [Mermaid](https://mermaid.js.org/); GitHub and GitLab draw them
 
 ```mermaid
 flowchart TD
-    DEV["Developer machine<br/>CLI, pre-commit, pre-push"]
+    DEV["Developer machine<br/>CLI, clip, watch, pre-commit, pre-push"]
     SERVER["Git server<br/>pre-receive"]
     CI["CI<br/>GitHub Action, GitLab job"]
     AGENT["AI coding agent<br/>Claude Code, Codex, Cursor hooks,<br/>MCP server"]

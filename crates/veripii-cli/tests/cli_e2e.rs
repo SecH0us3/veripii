@@ -12165,3 +12165,169 @@ fi"#
         );
     }
 }
+
+#[cfg(unix)]
+mod clip_and_watch_e2e {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_exec(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = std::fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&p, perms).unwrap();
+        p
+    }
+
+    fn setup_fake_clipboard(
+        dir: &std::path::Path,
+        initial: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let bin = dir.join("fake_bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let state = dir.join("clipboard_state.txt");
+        std::fs::write(&state, initial).unwrap();
+        let state_str = state.to_str().unwrap();
+
+        let paste_body = format!("cat '{state_str}'");
+        let copy_body = format!("cat > '{state_str}'");
+
+        if cfg!(target_os = "macos") {
+            write_exec(&bin, "pbpaste", &paste_body);
+            write_exec(&bin, "pbcopy", &copy_body);
+        } else {
+            write_exec(&bin, "wl-paste", &paste_body);
+            write_exec(&bin, "wl-copy", &copy_body);
+            write_exec(
+                &bin,
+                "xclip",
+                &format!(
+                    "for a in \"$@\"; do if [ \"$a\" = \"-o\" ]; then cat '{state_str}'; exit 0; fi; done\ncat > '{state_str}'"
+                ),
+            );
+        }
+        (bin, state)
+    }
+
+    fn path_with_prefix(prefix: &std::path::Path) -> String {
+        let base = std::env::var("PATH").unwrap_or_default();
+        format!("{}:{base}", prefix.to_str().unwrap())
+    }
+
+    #[test]
+    fn clip_e2e_redact_dry_run_clear_and_zero_leak() {
+        let dir = tempdir().unwrap();
+        let pan = concat!("4532", "0151", "1283", "0366");
+        let (bin, state) = setup_fake_clipboard(dir.path(), &format!("card={pan}\n"));
+        let env_path = path_with_prefix(&bin);
+
+        // Non-TTY default prompt leaves clipboard unchanged and exits 1 without leaking PAN.
+        let out_prompt = veripii_cmd()
+            .env("PATH", &env_path)
+            .env("WAYLAND_DISPLAY", "wayland-0")
+            .args(["clip"])
+            .output()
+            .unwrap();
+        assert_eq!(out_prompt.status.code(), Some(1));
+        assert!(!String::from_utf8_lossy(&out_prompt.stdout).contains(pan));
+        assert!(!String::from_utf8_lossy(&out_prompt.stderr).contains(pan));
+        assert!(std::fs::read_to_string(&state).unwrap().contains(pan));
+
+        // --dry-run --json leaves clipboard unchanged and outputs valid zero-leak JSON.
+        let out_dry = veripii_cmd()
+            .env("PATH", &env_path)
+            .env("WAYLAND_DISPLAY", "wayland-0")
+            .args(["clip", "--dry-run", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(out_dry.status.code(), Some(1));
+        let dry_stdout = String::from_utf8_lossy(&out_dry.stdout);
+        assert!(!dry_stdout.contains(pan));
+        let parsed: serde_json::Value = serde_json::from_str(dry_stdout.trim()).unwrap();
+        assert_eq!(parsed["action"], "dry_run");
+        assert!(std::fs::read_to_string(&state).unwrap().contains(pan));
+
+        // --redact replaces PAN with marker and exits 0.
+        let out_redact = veripii_cmd()
+            .env("PATH", &env_path)
+            .env("WAYLAND_DISPLAY", "wayland-0")
+            .args(["clip", "--redact"])
+            .output()
+            .unwrap();
+        assert_eq!(out_redact.status.code(), Some(0));
+        assert!(!String::from_utf8_lossy(&out_redact.stdout).contains(pan));
+        let after = std::fs::read_to_string(&state).unwrap();
+        assert!(!after.contains(pan));
+        assert!(after.contains("[veripii:pci.pan]"));
+
+        // Clean clipboard exits 0.
+        let out_clean = veripii_cmd()
+            .env("PATH", &env_path)
+            .env("WAYLAND_DISPLAY", "wayland-0")
+            .args(["clip"])
+            .output()
+            .unwrap();
+        assert_eq!(out_clean.status.code(), Some(0));
+        assert!(String::from_utf8_lossy(&out_clean.stdout).contains("Clipboard is clean"));
+    }
+
+    #[test]
+    fn watch_e2e_scan_existing_jsonl_and_temp_file_ignored() {
+        let dir = tempdir().unwrap();
+        let watch_dir = dir.path().join("drop");
+        std::fs::create_dir_all(&watch_dir).unwrap();
+        let pan = concat!("4532", "0151", "1283", "0366");
+        std::fs::write(watch_dir.join("seed.csv"), format!("card\n{pan}\n")).unwrap();
+        std::fs::write(
+            watch_dir.join("pending.csv.crdownload"),
+            format!("card\n{pan}\n"),
+        )
+        .unwrap();
+
+        // Mock notifier records argv to verify zero injection.
+        let bin = dir.path().join("fake_bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let notify_log = dir.path().join("notify_args.txt");
+        let log_str = notify_log.to_str().unwrap();
+        let notify_script = format!("printf '%s\\n' \"$@\" > '{log_str}'");
+        if cfg!(target_os = "macos") {
+            write_exec(&bin, "osascript", &notify_script);
+        } else {
+            write_exec(&bin, "notify-send", &notify_script);
+        }
+
+        let out = veripii_cmd()
+            .env("PATH", path_with_prefix(&bin))
+            .args([
+                "watch",
+                watch_dir.to_str().unwrap(),
+                "--scan-existing",
+                "--jsonl",
+                "--notify",
+                "--max-events",
+                "1",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains(pan),
+            "raw PAN leaked in watch JSONL:\n{stdout}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert_eq!(parsed["event"], "finding");
+        assert!(parsed["path"].as_str().unwrap().ends_with("seed.csv"));
+
+        let recorded = std::fs::read_to_string(&notify_log).unwrap();
+        assert!(
+            !recorded.contains(pan),
+            "raw PAN leaked to notifier argv:\n{recorded}"
+        );
+        assert!(
+            recorded.contains("--"),
+            "notifier must separate options with --:\n{recorded}"
+        );
+    }
+}

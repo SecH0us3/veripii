@@ -135,6 +135,8 @@ pub(crate) fn resolve_source(
             | Commands::Mcp { .. }
             | Commands::Redact { .. }
             | Commands::RedactImage { .. }
+            | Commands::Clip { .. }
+            | Commands::Watch { .. }
             | Commands::Triage { .. }
             | Commands::Completions { .. }
             | Commands::Doctor { .. },
