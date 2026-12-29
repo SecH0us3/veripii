@@ -13334,4 +13334,376 @@ mod stage6_git_blame_and_audit {
             "repo textconv or core.fsmonitor was executed!"
         );
     }
+
+    fn zip_bytes_with_method(entries: &[(&str, &[u8])], method: zip::CompressionMethod) -> Vec<u8> {
+        let buf = std::io::Cursor::new(Vec::new());
+        let mut zw = zip::ZipWriter::new(buf);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(method);
+        for (name, data) in entries {
+            zw.start_file(*name, opts).unwrap();
+            zw.write_all(data).unwrap();
+        }
+        zw.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn scan_git_blame_history_only_line_shift_and_zip_stored_deflated_attribution() {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        init_repo(d);
+
+        let pan_a = concat!("45320151", "12830366");
+        let pan_b = concat!("54252334", "30109903");
+
+        // Commit 1 (Ann): dead.txt line 1 + z_stored.zip(a.txt) + z_deflate.zip(a.txt)
+        std::fs::write(d.join("dead.txt"), format!("card={pan_a}\n")).unwrap();
+        std::fs::write(
+            d.join("z_stored.zip"),
+            zip_bytes_with_method(
+                &[("a.txt", format!("card={pan_a}\n").as_bytes())],
+                zip::CompressionMethod::Stored,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("z_deflate.zip"),
+            zip_bytes_with_method(
+                &[("a.txt", format!("card={pan_a}\n").as_bytes())],
+                zip::CompressionMethod::Deflated,
+            ),
+        )
+        .unwrap();
+        git_ok(d, &["add", "."]);
+        let c_ann = {
+            let out = git_cmd(d)
+                .env("GIT_AUTHOR_NAME", "Ann")
+                .env("GIT_AUTHOR_EMAIL", "ann@local")
+                .args(["commit", "-m", "ann initial"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            git_ok(d, &["rev-parse", "HEAD"])
+        };
+
+        // Commit 2 (Bob): shifts dead.txt lines & rebuilds both zips adding b.txt (without changing a.txt)
+        std::fs::write(d.join("dead.txt"), format!("h1=1\nh2=2\ncard={pan_a}\n")).unwrap();
+        std::fs::write(
+            d.join("z_stored.zip"),
+            zip_bytes_with_method(
+                &[
+                    ("a.txt", format!("card={pan_a}\n").as_bytes()),
+                    ("b.txt", format!("card={pan_b}\n").as_bytes()),
+                ],
+                zip::CompressionMethod::Stored,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("z_deflate.zip"),
+            zip_bytes_with_method(
+                &[
+                    ("a.txt", format!("card={pan_a}\n").as_bytes()),
+                    ("b.txt", format!("card={pan_b}\n").as_bytes()),
+                ],
+                zip::CompressionMethod::Deflated,
+            ),
+        )
+        .unwrap();
+        git_ok(d, &["add", "."]);
+        let c_bob = {
+            let out = git_cmd(d)
+                .env("GIT_AUTHOR_NAME", "Bob")
+                .env("GIT_AUTHOR_EMAIL", "bob@local")
+                .args(["commit", "-m", "bob shifts and rebuilds zips"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            git_ok(d, &["rev-parse", "HEAD"])
+        };
+
+        // Commit 3 (Carl): deletes dead.txt so all versions of dead.txt are history_only
+        git_ok(d, &["rm", "dead.txt"]);
+        git_ok(d, &["commit", "-m", "carl removes dead.txt"]);
+
+        let res = veripii_cmd()
+            .args([
+                "--format",
+                "json",
+                "scan",
+                "git",
+                "--repo",
+                d.to_str().unwrap(),
+                "--all-history",
+                "--blame",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(res.status.code(), Some(1));
+        let json: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        let findings = json["findings"].as_array().unwrap();
+
+        // Every history_only finding in dead.txt must credit Ann (c_ann), never Bob!
+        let dead_findings: Vec<_> = findings
+            .iter()
+            .filter(|f| f["location"]["path"] == "dead.txt")
+            .collect();
+        assert!(!dead_findings.is_empty());
+        for f in dead_findings {
+            assert_eq!(f["git_attribution"]["presence"], "history_only");
+            assert_eq!(f["git_attribution"]["introducing_commit"], c_ann);
+        }
+
+        // Both stored and deflated zips: a.txt -> Ann (c_ann), b.txt -> Bob (c_bob)
+        for zip_name in ["z_stored.zip", "z_deflate.zip"] {
+            let a_findings: Vec<_> = findings
+                .iter()
+                .filter(|f| {
+                    f["location"]["container"] == zip_name
+                        && f["location"]["path"]
+                            .as_str()
+                            .is_some_and(|p| p.ends_with("!/a.txt"))
+                })
+                .collect();
+            assert!(!a_findings.is_empty(), "missing a.txt in {zip_name}");
+            for f in a_findings {
+                assert_eq!(
+                    f["git_attribution"]["introducing_commit"], c_ann,
+                    "{zip_name}!/a.txt must credit Ann"
+                );
+            }
+
+            let b_finding = findings
+                .iter()
+                .find(|f| {
+                    f["location"]["container"] == zip_name
+                        && f["location"]["path"]
+                            .as_str()
+                            .is_some_and(|p| p.ends_with("!/b.txt"))
+                })
+                .unwrap_or_else(|| panic!("missing b.txt in {zip_name}"));
+            assert_eq!(b_finding["git_attribution"]["introducing_commit"], c_bob);
+        }
+    }
+
+    #[test]
+    fn round2_masker_ignores_project_preset_and_sanitizes_bidi_before_masking() {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        init_repo(d);
+
+        let pan = concat!("45320151", "12830366");
+        let email = concat!("ceo.secret", "@corp.example");
+        // veripii.toml enables pci-dss preset (which normally disables contact.email)
+        std::fs::write(d.join("veripii.toml"), "[scan]\npreset = \"pci-dss\"\n").unwrap();
+
+        // Branch with bidi U+202E inside PAN + email
+        let bidi_branch = format!("feat/{}\u{202E}{}-{email}", &pan[..4], &pan[4..]);
+        git_ok(d, &["checkout", "-b", &bidi_branch]);
+
+        // Path with bidi U+202E inside PAN + email
+        let bidi_dir = d.join(format!("dir_{}\u{202E}{}_{email}", &pan[..4], &pan[4..]));
+        std::fs::create_dir_all(&bidi_dir).unwrap();
+        std::fs::write(bidi_dir.join("data.txt"), format!("card={pan}\n")).unwrap();
+        git_ok(d, &["add", "."]);
+        let out = git_cmd(d)
+            .env("GIT_AUTHOR_NAME", format!("Author {email}"))
+            .env("GIT_AUTHOR_EMAIL", email)
+            .args(["commit", "-m", "commit with project preset and bidi"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        let blame_out = veripii_cmd()
+            .current_dir(d)
+            .args([
+                "--format",
+                "json",
+                "scan",
+                "git",
+                "--all-history",
+                "--blame",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(blame_out.status.code(), Some(1));
+        let blame_json: serde_json::Value = serde_json::from_slice(&blame_out.stdout).unwrap();
+        let author = blame_json["findings"][0]["git_attribution"]["author"]
+            .as_str()
+            .unwrap();
+        assert!(
+            !author.contains(email),
+            "email leaked in blame author: {author}"
+        );
+        assert!(
+            !author.contains('\u{202E}'),
+            "bidi char leaked in author: {author}"
+        );
+
+        let audit_out = veripii_cmd()
+            .current_dir(d)
+            .args(["audit", ".", "--attest", "--git-history"])
+            .output()
+            .unwrap();
+        assert_eq!(audit_out.status.code(), Some(1));
+        let audit_str = String::from_utf8_lossy(&audit_out.stdout);
+        assert!(
+            !audit_str.contains(pan),
+            "PAN leaked in audit JSON: {audit_str}"
+        );
+        assert!(
+            !audit_str.contains(email),
+            "email leaked in audit JSON: {audit_str}"
+        );
+        assert!(
+            !audit_str.contains('\u{202E}'),
+            "bidi char leaked in audit: {audit_str}"
+        );
+    }
+
+    #[test]
+    fn round2_audit_exact_output_exclusions_glob_chars_zero_rules_scope_md_and_dirty_stability() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("repo");
+        std::fs::create_dir_all(&target).unwrap();
+        init_repo(&target);
+
+        let pan = concat!("45320151", "12830366");
+        // 1. --out-dir ./reports must NOT hide reports/customers.txt
+        let reports_dir = target.join("reports");
+        std::fs::create_dir_all(&reports_dir).unwrap();
+        std::fs::write(reports_dir.join("customers.txt"), format!("card={pan}\n")).unwrap();
+
+        let res1 = veripii_cmd()
+            .current_dir(&target)
+            .args(["audit", ".", "--attest", "--out-dir", "./reports"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            res1.status.code(),
+            Some(1),
+            "reports/customers.txt must NOT be hidden by --out-dir ./reports"
+        );
+        std::fs::remove_dir_all(&reports_dir).unwrap();
+
+        // 2. Clean repo: --out-dir './*' and './e{v' (glob metacharacters) + dirty stability across runs
+        std::fs::write(target.join("clean.txt"), "hello\n").unwrap();
+        git_ok(&target, &["add", "clean.txt"]);
+        git_ok(&target, &["commit", "-m", "clean"]);
+
+        let evidence_dir = target.join("audit-evidence");
+        let mut shas = Vec::new();
+        for _ in 0..2 {
+            let r = veripii_cmd()
+                .current_dir(&target)
+                .args([
+                    "audit",
+                    ".",
+                    "--attest",
+                    "--preset",
+                    "pci-dss",
+                    "--timestamp",
+                    "2026-01-01T00:00:00Z",
+                    "--out-dir",
+                    "./audit-evidence",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(r.status.code(), Some(0));
+            let j: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(evidence_dir.join("attestation.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(j["statement"]["subject"]["git"]["dirty"], false);
+            assert!(
+                j["statement"]["compliance"]["scope"]["excluded_output_paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v == "audit-evidence/attestation.json")
+            );
+            shas.push(
+                j["integrity"]["statement_sha256"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        assert_eq!(
+            shas[0], shas[1],
+            "dirty flag must not flip between run 1 and run 2"
+        );
+
+        // Markdown must contain Scope & Exclusions
+        let md = std::fs::read_to_string(evidence_dir.join("attestation.md")).unwrap();
+        assert!(md.contains("## Scope & Exclusions"), "{md}");
+        assert!(md.contains("excluded_output_paths"), "{md}");
+
+        // Glob metacharacters in --out-dir
+        for weird in ["./*", "./e{v"] {
+            let r = veripii_cmd()
+                .current_dir(&target)
+                .args(["audit", ".", "--attest", "--out-dir", weird])
+                .output()
+                .unwrap();
+            assert_eq!(r.status.code(), Some(0), "failed for out-dir {weird}");
+        }
+
+        // 3. --preset pci-dss --exclude pci must refuse with exit code 2
+        let r_zero = veripii_cmd()
+            .current_dir(&target)
+            .args(["audit", ".", "--preset", "pci-dss", "--exclude", "pci"])
+            .output()
+            .unwrap();
+        assert_eq!(r_zero.status.code(), Some(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round2_audit_does_not_execute_git_filter_clean_or_post_index_change_hook() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        init_repo(d);
+
+        let filter_marker = dir.path().join("filter_ran.txt");
+        let hook_marker = dir.path().join("hook_ran.txt");
+
+        std::fs::write(d.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+        std::fs::write(d.join("a.txt"), "hello\n").unwrap();
+        git_ok(d, &["add", ".gitattributes", "a.txt"]);
+        git_ok(d, &["commit", "-m", "initial"]);
+
+        git_ok(
+            d,
+            &[
+                "config",
+                "filter.evil.clean",
+                &format!("touch {} && cat", filter_marker.display()),
+            ],
+        );
+        let hooks_dir = d.join(".git/hooks");
+        std::fs::create_dir_all(&hooks_dir).unwrap();
+        let hook_path = hooks_dir.join("post-index-change");
+        std::fs::write(
+            &hook_path,
+            format!("#!/bin/sh\ntouch {}\n", hook_marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Touch a.txt so git status checks stat cache and would invoke clean filter if enabled
+        std::fs::write(d.join("a.txt"), "hello\n").unwrap();
+
+        let res = veripii_cmd()
+            .args(["audit", d.to_str().unwrap(), "--attest"])
+            .output()
+            .unwrap();
+        assert_eq!(res.status.code(), Some(0));
+        assert!(!filter_marker.exists(), "git filter.clean was executed!");
+        assert!(
+            !hook_marker.exists(),
+            "git post-index-change hook was executed!"
+        );
+    }
 }

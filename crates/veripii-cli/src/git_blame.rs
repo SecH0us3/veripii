@@ -4,7 +4,8 @@
 //! `author`/`date`, target-head presence (`in_head`, `history_only`, `staged`),
 //! and safe remediation guidance using a single-pass `git ls-tree` +
 //! `git log --reverse --raw --diff-merges=separate` index plus per-file cached
-//! `git blame --porcelain --no-textconv`.
+//! `git blame --porcelain --no-textconv` (for text files) and earliest-blob
+//! scanning (for container findings).
 
 use std::collections::HashMap;
 use std::io::{BufReader, Read};
@@ -17,7 +18,7 @@ use veripii_core::{
 };
 use veripii_sources::StdinSource;
 
-use crate::scanner::{Scanner, ScannerOverrides};
+use crate::scanner::Scanner;
 
 pub(crate) const GIT_SAFE_CONFIG_ARGS: &[&str] = &[
     "--no-replace-objects",
@@ -123,24 +124,14 @@ fn is_git_metadata_path(path: &Path) -> bool {
         .is_some_and(|s| s.starts_with('<') && s.ends_with('>'))
 }
 
-/// Builds a fail-closed full-rule `Scanner` (no preset/only/exclude) for masking PII
+/// Builds a fail-closed full-rule `Scanner` (compiled-in default rules only,
+/// ignoring any `veripii.toml` preset or disabled categories) for masking PII
 /// in Git authors, branch names, and file paths.
 pub(crate) fn build_full_masker(
-    root: &Path,
-    config_path: Option<&Path>,
+    _root: &Path,
+    _config_path: Option<&Path>,
 ) -> Result<Scanner, String> {
-    let overrides = ScannerOverrides {
-        no_ocr: true,
-        no_scan_filenames: false,
-        no_extract_containers: true,
-        decode_base64: false,
-        preset: None,
-        only: Vec::new(),
-        exclude: Vec::new(),
-        no_path_ignores: true,
-        name_email_line: Some(veripii_core::NameEmailLineMode::Block),
-    };
-    Scanner::new_with_overrides(root, config_path, overrides).map(|s| s.without_exclude_paths())
+    Ok(Scanner::new_default_full_masker())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +155,8 @@ impl GitBlameMode {
     }
 }
 
+type BlobScanHit = (String, String, Option<u32>);
+
 pub(crate) struct GitBlameResolver<'a> {
     repo: PathBuf,
     mode: GitBlameMode,
@@ -177,8 +170,9 @@ pub(crate) struct GitBlameResolver<'a> {
     commit_meta: HashMap<String, (String, String)>,
     blob_first_commit: HashMap<(PathBuf, String), String>,
     blob_any_first_commit: HashMap<String, String>,
-    /// Cache of `(rule_id, fingerprint, line)` present in target head for each outer path.
-    head_scan_cache: HashMap<PathBuf, Vec<(String, String, Option<u32>)>>,
+    path_commit_blobs: HashMap<PathBuf, Vec<(String, String)>>,
+    /// Cache of `(outer_path, blob_oid)` -> `(rule_id, fingerprint, line)`.
+    blob_scan_cache: HashMap<(PathBuf, String), Vec<BlobScanHit>>,
     /// Cache of `(commit_oid, outer_path)` -> blob_oid.
     commit_blob_cache: HashMap<(String, PathBuf), Option<String>>,
     /// Cache of `(rev, outer_path)` -> 1-based line->commit_oid map from `git blame --porcelain`.
@@ -209,7 +203,7 @@ impl<'a> GitBlameResolver<'a> {
             Some(oid) => read_head_tree(repo, oid),
             None => HashMap::new(),
         };
-        let (commit_meta, blob_first_commit, blob_any_first_commit) =
+        let (commit_meta, blob_first_commit, blob_any_first_commit, path_commit_blobs) =
             read_commit_history_index(repo);
 
         Ok(Self {
@@ -225,7 +219,8 @@ impl<'a> GitBlameResolver<'a> {
             commit_meta,
             blob_first_commit,
             blob_any_first_commit,
-            head_scan_cache: HashMap::new(),
+            path_commit_blobs,
+            blob_scan_cache: HashMap::new(),
             commit_blob_cache: HashMap::new(),
             blame_file_cache: HashMap::new(),
         })
@@ -278,7 +273,7 @@ impl<'a> GitBlameResolver<'a> {
             let masked_author = if raw_author.is_empty() {
                 None
             } else {
-                Some(sanitize_git_text(&self.full_masker.mask_text(raw_author)))
+                Some(self.full_masker.mask_text(raw_author))
             };
             let clean_date = (!date.is_empty()).then(|| date.clone());
             return (masked_author, clean_date);
@@ -335,13 +330,28 @@ impl<'a> GitBlameResolver<'a> {
         outer_path: &Path,
         presence: GitPresence,
     ) -> Option<String> {
+        if presence == GitPresence::Staged {
+            return None;
+        }
+
+        // Container findings (e.g. archive.zip!/a.txt): line numbers inside the
+        // extracted entry do not map to the container's raw bytes. Instead, find
+        // the earliest commit whose container blob contains the same (rule_id, fp).
+        if finding.location.container.is_some() {
+            if let Some(earliest) = self.earliest_container_commit(
+                outer_path,
+                &finding.rule_id,
+                &finding.redacted.fingerprint,
+            ) {
+                return Some(earliest);
+            }
+            return self.fallback_commit_for_finding(finding, outer_path);
+        }
+
         let target_rev = self.target_head_oid.clone();
 
         match self.mode {
             GitBlameMode::Staged => {
-                if presence != GitPresence::InHead {
-                    return None;
-                }
                 let head_line = self
                     .head_finding_line(outer_path, &finding.rule_id, &finding.redacted.fingerprint)
                     .flatten();
@@ -380,13 +390,13 @@ impl<'a> GitBlameResolver<'a> {
                         return Some(blamed);
                     }
                 }
-                let blob_oid = finding.location.commit_oid.as_deref();
-                blob_oid.and_then(|b| {
-                    self.blob_first_commit
-                        .get(&(outer_path.to_path_buf(), b.to_string()))
-                        .or_else(|| self.blob_any_first_commit.get(b))
-                        .cloned()
-                })
+                let blob_commit = self.fallback_commit_for_finding(finding, outer_path);
+                if let (Some(rev), Some(line)) = (blob_commit.as_deref(), finding.location.line)
+                    && let Some(blamed) = self.git_blame_line(rev, outer_path, line)
+                {
+                    return Some(blamed);
+                }
+                blob_commit
             }
             GitBlameMode::Commits => {
                 let commit_oid = finding
@@ -421,6 +431,35 @@ impl<'a> GitBlameResolver<'a> {
         }
     }
 
+    fn fallback_commit_for_finding(&self, finding: &Finding, outer_path: &Path) -> Option<String> {
+        let blob_oid = finding.location.commit_oid.as_deref();
+        blob_oid.and_then(|b| {
+            self.blob_first_commit
+                .get(&(outer_path.to_path_buf(), b.to_string()))
+                .or_else(|| self.blob_any_first_commit.get(b))
+                .cloned()
+        })
+    }
+
+    fn earliest_container_commit(
+        &mut self,
+        outer_path: &Path,
+        rule_id: &str,
+        fingerprint: &str,
+    ) -> Option<String> {
+        let history = self.path_commit_blobs.get(outer_path)?.clone();
+        for (commit_oid, blob_oid) in history {
+            let hits = self.scan_blob_cached(outer_path, &blob_oid);
+            if hits
+                .iter()
+                .any(|(r, fp, _)| r == rule_id && fp == fingerprint)
+            {
+                return Some(commit_oid);
+            }
+        }
+        None
+    }
+
     /// Returns `Some(line_opt)` if `(rule_id, fingerprint)` is present in the target head
     /// version of `outer_path`, or `None` if absent.
     fn head_finding_line(
@@ -429,22 +468,34 @@ impl<'a> GitBlameResolver<'a> {
         rule_id: &str,
         fingerprint: &str,
     ) -> Option<Option<u32>> {
-        if !self.head_scan_cache.contains_key(outer_path) {
-            let scanned = self.scan_head_file(outer_path);
-            self.head_scan_cache
-                .insert(outer_path.to_path_buf(), scanned);
-        }
-        self.head_scan_cache
-            .get(outer_path)?
-            .iter()
+        let blob_oid = self.head_path_to_blob.get(outer_path)?.clone();
+        let hits = self.scan_blob_cached(outer_path, &blob_oid);
+        hits.iter()
             .find(|(r, fp, _)| r == rule_id && fp == fingerprint)
             .map(|(_, _, line)| *line)
     }
 
-    fn scan_head_file(&self, outer_path: &Path) -> Vec<(String, String, Option<u32>)> {
-        let Some(blob_oid) = self.head_path_to_blob.get(outer_path) else {
-            return Vec::new();
-        };
+    fn scan_blob_cached(
+        &mut self,
+        outer_path: &Path,
+        blob_oid: &str,
+    ) -> &[(String, String, Option<u32>)] {
+        let key = (outer_path.to_path_buf(), blob_oid.to_string());
+        if !self.blob_scan_cache.contains_key(&key) {
+            let scanned = self.scan_blob_uncached(outer_path, blob_oid);
+            self.blob_scan_cache.insert(key.clone(), scanned);
+        }
+        self.blob_scan_cache
+            .get(&key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn scan_blob_uncached(
+        &self,
+        outer_path: &Path,
+        blob_oid: &str,
+    ) -> Vec<(String, String, Option<u32>)> {
         if !is_valid_git_rev(blob_oid) {
             return Vec::new();
         }
@@ -648,11 +699,20 @@ fn read_head_tree(repo: &Path, head_oid: &str) -> HashMap<PathBuf, String> {
 type CommitMetaMap = HashMap<String, (String, String)>;
 type BlobPathCommitMap = HashMap<(PathBuf, String), String>;
 type BlobCommitMap = HashMap<String, String>;
+type PathCommitBlobVecMap = HashMap<PathBuf, Vec<(String, String)>>;
 
-fn read_commit_history_index(repo: &Path) -> (CommitMetaMap, BlobPathCommitMap, BlobCommitMap) {
+fn read_commit_history_index(
+    repo: &Path,
+) -> (
+    CommitMetaMap,
+    BlobPathCommitMap,
+    BlobCommitMap,
+    PathCommitBlobVecMap,
+) {
     let mut commit_meta = HashMap::new();
     let mut blob_first_commit = HashMap::new();
     let mut blob_any_first_commit = HashMap::new();
+    let mut path_commit_blobs: PathCommitBlobVecMap = HashMap::new();
 
     let Ok(mut child) = Command::new("git")
         .arg("-C")
@@ -673,7 +733,12 @@ fn read_commit_history_index(repo: &Path) -> (CommitMetaMap, BlobPathCommitMap, 
         .stderr(Stdio::null())
         .spawn()
     else {
-        return (commit_meta, blob_first_commit, blob_any_first_commit);
+        return (
+            commit_meta,
+            blob_first_commit,
+            blob_any_first_commit,
+            path_commit_blobs,
+        );
     };
 
     let mut raw_bytes = Vec::new();
@@ -682,10 +747,20 @@ fn read_commit_history_index(repo: &Path) -> (CommitMetaMap, BlobPathCommitMap, 
         let _ = reader.read_to_end(&mut raw_bytes);
     }
     let Ok(status) = child.wait() else {
-        return (commit_meta, blob_first_commit, blob_any_first_commit);
+        return (
+            commit_meta,
+            blob_first_commit,
+            blob_any_first_commit,
+            path_commit_blobs,
+        );
     };
     if !status.success() {
-        return (commit_meta, blob_first_commit, blob_any_first_commit);
+        return (
+            commit_meta,
+            blob_first_commit,
+            blob_any_first_commit,
+            path_commit_blobs,
+        );
     }
 
     for record in raw_bytes.split(|&b| b == 0x1e) {
@@ -739,15 +814,24 @@ fn read_commit_history_index(repo: &Path) -> (CommitMetaMap, BlobPathCommitMap, 
             }
             let path = normalize_git_path(Path::new(String::from_utf8_lossy(path_bytes).as_ref()));
             blob_first_commit
-                .entry((path, new_oid.to_string()))
+                .entry((path.clone(), new_oid.to_string()))
                 .or_insert_with(|| oid.clone());
             blob_any_first_commit
                 .entry(new_oid.to_string())
                 .or_insert_with(|| oid.clone());
+            path_commit_blobs
+                .entry(path)
+                .or_default()
+                .push((oid.clone(), new_oid.to_string()));
         }
     }
 
-    (commit_meta, blob_first_commit, blob_any_first_commit)
+    (
+        commit_meta,
+        blob_first_commit,
+        blob_any_first_commit,
+        path_commit_blobs,
+    )
 }
 
 fn trim_leading_newlines(mut bytes: &[u8]) -> &[u8] {

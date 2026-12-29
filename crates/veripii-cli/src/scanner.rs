@@ -199,6 +199,38 @@ impl Scanner {
             .map(Path::to_path_buf)
             .or_else(|| project_config.exists().then_some(project_config));
         let (file_cfg, cats, all_rules) = load_effective_rules_exact(config_path.as_deref())?;
+        Self::from_loaded_config(file_cfg, cats, all_rules, overrides)
+    }
+
+    /// Builds a fail-closed full-rule `Scanner` using only compiled-in default
+    /// rules and categories, ignoring any `veripii.toml` preset or disabled
+    /// categories, for zero-leak masking of paths, branches, and Git authors.
+    pub(crate) fn new_default_full_masker() -> Self {
+        let (cats, all_rules) = veripii_rules::load_default_rules_and_categories();
+        let file_cfg = veripii_rules::config::VeripiiConfig::default();
+        let overrides = ScannerOverrides {
+            no_ocr: true,
+            no_scan_filenames: false,
+            no_extract_containers: true,
+            decode_base64: false,
+            preset: None,
+            only: Vec::new(),
+            exclude: Vec::new(),
+            no_path_ignores: true,
+            name_email_line: Some(NameEmailLineMode::Block),
+        };
+        // Built-in default rules and categories are infallible.
+        Self::from_loaded_config(file_cfg, cats, all_rules, overrides)
+            .expect("built-in default rules must build full masker")
+            .without_exclude_paths()
+    }
+
+    fn from_loaded_config(
+        file_cfg: veripii_rules::config::VeripiiConfig,
+        cats: veripii_core::DefaultCategoryRegistry,
+        all_rules: Vec<veripii_core::Rule>,
+        overrides: ScannerOverrides,
+    ) -> Result<Self, String> {
         let parsed_cfg_preset = file_cfg
             .scan
             .preset
@@ -508,14 +540,17 @@ impl Scanner {
     }
 
     /// Masks any PII/PCI inside an arbitrary text string (such as a Git author,
-    /// branch name, or subject label) by replacing matched spans with `[REDACTED]`.
+    /// branch name, or subject label) by stripping control/bidi characters first
+    /// and then replacing matched spans with `[REDACTED]`.
     pub(crate) fn mask_text(&self, text: &str) -> String {
-        self.mask_span_text(text.as_bytes(), text, Path::new("text.txt"))
+        let clean = crate::git_blame::sanitize_git_text(text);
+        self.mask_span_text(clean.as_bytes(), &clean, Path::new("text.txt"))
     }
 
     fn mask_path_component(&self, component: &str) -> String {
-        let normalized = veripii_core::normalize_component_for_scan(component);
-        self.mask_span_text(&normalized, component, Path::new("filename.txt"))
+        let clean = crate::git_blame::sanitize_git_text(component);
+        let normalized = veripii_core::normalize_component_for_scan(&clean);
+        self.mask_span_text(&normalized, &clean, Path::new("filename.txt"))
     }
 
     fn mask_span_text(&self, scan_bytes: &[u8], original: &str, virtual_path: &Path) -> String {

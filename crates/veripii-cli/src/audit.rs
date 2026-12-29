@@ -2,11 +2,11 @@
 //!
 //! Runs a deterministic, strictly zero-leak compliance scan (refusing
 //! `--unsafe-unredacted`), masks PII in file paths and Git branch names using
-//! the full rule set (fail-closed), and emits a reproducible JSON attestation
-//! bundle (`veripii.attestation/v1`) with SHA-256 digest and Cosign 3.x / SSH
-//! signing instructions, plus an optional Markdown report.
+//! the compiled-in full rule set (fail-closed), and emits a reproducible JSON
+//! attestation bundle (`veripii.attestation/v1`) with SHA-256 digest and
+//! Cosign 3.x / SSH signing instructions, plus an optional Markdown report.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -130,6 +130,7 @@ impl AttestationStatement {
                     "only": self.compliance.scope.only,
                     "exclude": self.compliance.scope.exclude,
                     "exclude_paths": self.compliance.scope.exclude_paths,
+                    "excluded_output_paths": self.compliance.scope.excluded_output_paths,
                     "no_path_ignores": self.compliance.scope.no_path_ignores,
                     "builtin_path_ignores": self.compliance.scope.builtin_path_ignores,
                     "path_ignores_count": self.compliance.scope.path_ignores_count,
@@ -187,6 +188,7 @@ struct AuditScopeInfo {
     only: Vec<String>,
     exclude: Vec<String>,
     exclude_paths: Vec<String>,
+    excluded_output_paths: Vec<String>,
     no_path_ignores: bool,
     builtin_path_ignores: bool,
     path_ignores_count: usize,
@@ -369,11 +371,13 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         }
     };
     let rules = analyzers.rules;
-    let scan_binaries = !analyzers.enabled_binary_rules.is_empty();
+    let enabled_binary_rules = analyzers.enabled_binary_rules;
+    let scan_binaries = !enabled_binary_rules.is_empty();
+    let total_active_rules = rules.len() + enabled_binary_rules.len();
 
-    if rules.is_empty() && analyzers.enabled_binary_rules.is_empty() {
+    if total_active_rules == 0 || (effective_preset.is_some() && rules.is_empty()) {
         eprintln!(
-            "error: veripii audit refuses to run with 0 active rules (check --preset, --only, and --exclude)"
+            "error: veripii audit refuses to run with 0 active compliance text rules (check --preset, --only, and --exclude)"
         );
         return 2;
     }
@@ -383,7 +387,7 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
     } else {
         args.path.parent().unwrap_or_else(|| Path::new("."))
     };
-    // Fail closed: path/branch/author masking must use the full rule set (no preset/only/exclude).
+    // Fail closed: path/branch/author masking must use the compiled-in full rule set.
     let full_masker = match build_full_masker(mask_root, global.config.as_deref()) {
         Ok(m) => m,
         Err(msg) => {
@@ -392,19 +396,21 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         }
     };
 
-    let active_rules_sha256 = compute_rules_sha256(&rules);
+    let active_rules_sha256 = compute_rules_sha256(&rules, &enabled_binary_rules);
     let config_sha256 = resolved_cfg_path
         .as_deref()
         .and_then(|p| std::fs::read(p).ok())
         .map(|bytes| sha256_hex(&bytes));
 
-    let git_subject = match collect_git_subject(&args.path, args.git_history, &full_masker) {
-        Ok(g) => g,
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            return 2;
-        }
-    };
+    let output_files = collect_exact_output_files(&args);
+    let git_subject =
+        match collect_git_subject(&args.path, args.git_history, &full_masker, &output_files) {
+            Ok(g) => g,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return 2;
+            }
+        };
 
     let extract_containers = file_cfg.scan.extract_containers.unwrap_or(true);
     let ocr_enabled = !global.no_ocr && file_cfg.scan.ocr.unwrap_or(true);
@@ -544,18 +550,26 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         .scan
         .exclude_paths
         .iter()
-        .map(|p| sanitize_git_text(&full_masker.mask_text(p)))
+        .map(|p| full_masker.mask_text(p))
         .collect();
 
     let mut effective_exclude_paths = file_cfg.scan.exclude_paths;
-    if !args.git_history {
-        add_output_exclusions(&args, &mut effective_exclude_paths);
-    }
+    let (excluded_output_paths, excluded_canon_files) = if !args.git_history {
+        build_exact_output_exclusions(
+            &args.path,
+            &output_files,
+            &full_masker,
+            &mut effective_exclude_paths,
+        )
+    } else {
+        (Vec::new(), BTreeSet::new())
+    };
 
     let scope_info = AuditScopeInfo {
         only: global.only.clone(),
         exclude: global.exclude.clone(),
         exclude_paths: reported_exclude_paths,
+        excluded_output_paths,
         no_path_ignores: global.no_path_ignores,
         builtin_path_ignores,
         path_ignores_count: path_ignores.len(),
@@ -576,7 +590,7 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         allowlist_key,
         max_ai_calls: global.max_ai_calls,
         scan_binaries,
-        enabled_binary_rules: Some(analyzers.enabled_binary_rules),
+        enabled_binary_rules: Some(enabled_binary_rules),
         enabled_composite_rules: Some(analyzers.enabled_composite_rules),
         scan_commit_trailers,
         builtin_path_ignores,
@@ -589,7 +603,7 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         ..ScanConfig::default()
     };
 
-    let engine = ScanEngine::new(rules.clone(), veripii_validators::default_validators())
+    let engine = ScanEngine::new(rules, veripii_validators::default_validators())
         .with_all_rules_context(&all_rules);
 
     let source: Box<dyn Source> = if args.git_history {
@@ -597,7 +611,7 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
     } else {
         let registry = DefaultSourceRegistry::default();
         let target_str = format!("fs://{}", args.path.display());
-        match registry.resolve(
+        let fs_source = match registry.resolve(
             Some(&target_str),
             &veripii_core::SourceOptions {
                 skip_containers: !extract_containers,
@@ -609,6 +623,14 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
                 eprintln!("error: {e}");
                 return 2;
             }
+        };
+        if excluded_canon_files.is_empty() {
+            fs_source
+        } else {
+            Box::new(ExcludingOutputSource {
+                inner: fs_source,
+                excluded_canon_files,
+            })
         }
     };
 
@@ -733,7 +755,11 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         .unwrap_or_else(|| "default".to_string());
     let framework = preset_framework(effective_preset).to_string();
 
-    let subject_target = sanitize_git_text(&full_masker.mask_path(&args.path).replace('\\', "/"));
+    let subject_target = full_masker
+        .mask_path(&PathBuf::from(sanitize_git_text(
+            &args.path.display().to_string(),
+        )))
+        .replace('\\', "/");
 
     let statement = AttestationStatement {
         tool: ToolInfo {
@@ -744,7 +770,7 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         compliance: ComplianceInfo {
             preset: preset_name,
             framework,
-            active_rules_count: rules.len(),
+            active_rules_count: total_active_rules,
             active_rules_sha256,
             config_sha256,
             deterministic_fingerprints,
@@ -817,7 +843,7 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
                     shell_quote(&json_target_name)
                 ),
                 cosign_verify: format!(
-                    "cosign verify-blob --bundle {} --certificate-identity <IDENTITY> --certificate-oidc-issuer <ISSUER> {}",
+                    "cosign verify-blob --bundle {} --certificate-identity 'IDENTITY' --certificate-oidc-issuer 'ISSUER' {}",
                     shell_quote(&cosign_bundle_name),
                     shell_quote(&json_target_name)
                 ),
@@ -826,7 +852,7 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
                     shell_quote(&json_target_name)
                 ),
                 ssh_verify: format!(
-                    "ssh-keygen -Y verify -f allowed_signers -I <signer> -n veripii-attestation -s {} < {}",
+                    "ssh-keygen -Y verify -f allowed_signers -I 'signer' -n veripii-attestation -s {} < {}",
                     shell_quote(&ssh_sig_name),
                     shell_quote(&json_target_name)
                 ),
@@ -899,40 +925,146 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
     compliance_exit
 }
 
-fn add_output_exclusions(args: &AuditArgs, exclude_paths: &mut Vec<String>) {
-    let target_canon = args.path.canonicalize().ok();
-    let mut push_path = |p: &Path, is_dir: bool| {
-        let abs_or_rel = p
-            .canonicalize()
-            .ok()
-            .or_else(|| std::env::current_dir().ok().map(|cwd| cwd.join(p)));
-        let rel = match (target_canon.as_deref(), abs_or_rel.as_deref()) {
-            (Some(root), Some(cand)) => cand.strip_prefix(root).ok().map(Path::to_path_buf),
-            _ => None,
-        }
-        .unwrap_or_else(|| p.to_path_buf());
-        let posix = rel.to_string_lossy().replace('\\', "/");
-        let trimmed = posix.trim_start_matches("./").trim_end_matches('/');
-        if trimmed.is_empty() {
-            return;
-        }
-        if is_dir {
-            exclude_paths.push(format!("{trimmed}/**"));
-            exclude_paths.push(format!("**/{trimmed}/**"));
-        } else {
-            exclude_paths.push(trimmed.to_string());
-            exclude_paths.push(format!("**/{trimmed}"));
-        }
-    };
-
+fn collect_exact_output_files(args: &AuditArgs) -> Vec<PathBuf> {
+    let mut files = Vec::new();
     if let Some(ref dir) = args.out_dir {
-        push_path(dir, true);
+        files.push(dir.join("attestation.json"));
+        files.push(dir.join("attestation.md"));
+        files.push(dir.join("attestation.sha256"));
     }
     if let Some(ref p) = args.out_json {
-        push_path(p, false);
+        files.push(p.clone());
+        let s = p.to_string_lossy();
+        files.push(PathBuf::from(format!("{s}.cosign.bundle")));
+        files.push(PathBuf::from(format!("{s}.sig")));
     }
     if let Some(ref p) = args.out_md {
-        push_path(p, false);
+        files.push(p.clone());
+    }
+    files
+}
+
+fn resolve_lexical_with_canon_ancestor(p: &Path) -> Option<PathBuf> {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(p)
+    };
+    let mut existing = abs.as_path();
+    let mut suffix = Vec::new();
+    while !existing.exists() {
+        let name = existing.file_name()?.to_os_string();
+        suffix.push(name);
+        existing = existing.parent()?;
+    }
+    let mut resolved = existing.canonicalize().ok()?;
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    Some(resolved)
+}
+
+fn escape_glob_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[' | ']' | '{' | '}') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn build_exact_output_exclusions(
+    target: &Path,
+    output_files: &[PathBuf],
+    full_masker: &Scanner,
+    exclude_paths: &mut Vec<String>,
+) -> (Vec<String>, BTreeSet<PathBuf>) {
+    let Ok(target_canon) = target.canonicalize() else {
+        return (Vec::new(), BTreeSet::new());
+    };
+    let target_is_file = target.is_file();
+    let mut excluded_rel = Vec::new();
+    let mut excluded_canon = BTreeSet::new();
+    for out_file in output_files {
+        let Some(cand) = resolve_lexical_with_canon_ancestor(out_file) else {
+            continue;
+        };
+        let rel = if target_is_file {
+            if cand == target_canon {
+                cand.file_name().map(PathBuf::from)
+            } else {
+                None
+            }
+        } else {
+            cand.strip_prefix(&target_canon).ok().map(Path::to_path_buf)
+        };
+        let Some(rel_path) = rel else {
+            continue;
+        };
+        let rel_posix = rel_path.to_string_lossy().replace('\\', "/");
+        excluded_rel.push(
+            full_masker
+                .mask_path(&PathBuf::from(&rel_posix))
+                .replace('\\', "/"),
+        );
+
+        let cand_posix = cand.to_string_lossy().replace('\\', "/");
+        exclude_paths.push(escape_glob_literal(&cand_posix));
+        excluded_canon.insert(cand);
+    }
+    (excluded_rel, excluded_canon)
+}
+
+struct ExcludingOutputSource {
+    inner: Box<dyn Source>,
+    excluded_canon_files: BTreeSet<PathBuf>,
+}
+
+impl Source for ExcludingOutputSource {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn stream(
+        &self,
+    ) -> Result<
+        Box<dyn Iterator<Item = Result<veripii_core::ScanUnit, veripii_core::SourceError>> + Send>,
+        veripii_core::SourceError,
+    > {
+        let excluded = self.excluded_canon_files.clone();
+        let iter = self.inner.stream()?.filter(move |res| {
+            let Ok(unit) = res else {
+                return true;
+            };
+            let loc = match unit {
+                veripii_core::ScanUnit::Text { location, .. }
+                | veripii_core::ScanUnit::Correlation { location, .. }
+                | veripii_core::ScanUnit::GitMessage { location, .. }
+                | veripii_core::ScanUnit::DiffLines { location, .. }
+                | veripii_core::ScanUnit::BinaryArtifact { location, .. }
+                | veripii_core::ScanUnit::Skipped { location, .. } => location,
+            };
+            let outer = loc.container.as_deref().unwrap_or(&loc.path);
+            let Some(cand) = resolve_lexical_with_canon_ancestor(outer) else {
+                return true;
+            };
+            !excluded.contains(&cand)
+        });
+        Ok(Box::new(iter))
+    }
+
+    fn summarize(&self, summary: &mut ScanSummary) {
+        self.inner.summarize(summary);
+    }
+
+    fn scan_root(&self) -> Option<&Path> {
+        self.inner.scan_root()
+    }
+
+    fn progress_label(&self) -> Option<String> {
+        self.inner.progress_label()
     }
 }
 
@@ -1029,11 +1161,17 @@ fn preset_framework(preset: Option<ScanPreset>) -> &'static str {
     }
 }
 
-fn compute_rules_sha256(rules: &[veripii_core::Rule]) -> String {
+fn compute_rules_sha256(
+    rules: &[veripii_core::Rule],
+    enabled_binary_rules: &std::collections::HashSet<String>,
+) -> String {
     let mut entries: Vec<String> = rules
         .iter()
         .map(|r| format!("{}:{}:{}", r.id, r.category.as_str(), r.pattern.as_str()))
         .collect();
+    for bin_rule in enabled_binary_rules {
+        entries.push(format!("binary:{bin_rule}"));
+    }
     entries.sort();
     sha256_hex(entries.join("\n").as_bytes())
 }
@@ -1044,10 +1182,51 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn collect_git_filter_disable_args(repo_dir: &Path) -> Vec<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(GIT_SAFE_CONFIG_ARGS)
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "config",
+            "--name-only",
+            "--get-regexp",
+            "^filter\\.",
+        ])
+        .output();
+    let Ok(out) = out else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut names = BTreeSet::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(rest) = line.trim().strip_prefix("filter.")
+            && let Some((name, _)) = rest.rsplit_once('.')
+            && !name.is_empty()
+        {
+            names.insert(name.to_string());
+        }
+    }
+    let mut args = Vec::new();
+    for name in names {
+        for key in ["clean", "smudge", "process"] {
+            args.push("-c".to_string());
+            args.push(format!("filter.{name}.{key}="));
+        }
+    }
+    args
+}
+
 fn collect_git_subject(
     path: &Path,
     require_git: bool,
     full_masker: &Scanner,
+    output_files: &[PathBuf],
 ) -> Result<Option<GitSubject>, String> {
     let repo_dir = if path.is_file() {
         path.parent().unwrap_or_else(|| Path::new("."))
@@ -1059,7 +1238,7 @@ fn collect_git_subject(
         .arg("-C")
         .arg(repo_dir)
         .args(GIT_SAFE_CONFIG_ARGS)
-        .args(["rev-parse", "--is-inside-work-tree"])
+        .args(["--no-optional-locks", "rev-parse", "--is-inside-work-tree"])
         .output();
 
     let is_git = matches!(
@@ -1082,7 +1261,11 @@ fn collect_git_subject(
             .arg("-C")
             .arg(repo_dir)
             .args(GIT_SAFE_CONFIG_ARGS)
-            .args(["rev-parse", "--is-shallow-repository"])
+            .args([
+                "--no-optional-locks",
+                "rev-parse",
+                "--is-shallow-repository",
+            ])
             .output()
             .map_err(|e| format!("failed to check git shallow status: {e}"))?;
         if shallow_out.status.success()
@@ -1099,7 +1282,7 @@ fn collect_git_subject(
         .arg("-C")
         .arg(repo_dir)
         .args(GIT_SAFE_CONFIG_ARGS)
-        .args(["rev-parse", "--verify", "HEAD"])
+        .args(["--no-optional-locks", "rev-parse", "--verify", "HEAD"])
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -1109,30 +1292,75 @@ fn collect_git_subject(
         .arg("-C")
         .arg(repo_dir)
         .args(GIT_SAFE_CONFIG_ARGS)
-        .args(["symbolic-ref", "--short", "HEAD"])
+        .args(["--no-optional-locks", "symbolic-ref", "--short", "HEAD"])
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| {
-            let raw = String::from_utf8_lossy(&o.stdout);
-            sanitize_git_text(&full_masker.mask_text(raw.trim()))
-        })
+        .map(|o| full_masker.mask_text(&String::from_utf8_lossy(&o.stdout)))
         .filter(|s| !s.is_empty());
 
+    let top_level = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(GIT_SAFE_CONFIG_ARGS)
+        .args(["--no-optional-locks", "rev-parse", "--show-toplevel"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            PathBuf::from(String::from_utf8_lossy(&o.stdout).trim())
+                .canonicalize()
+                .ok()
+        });
+
+    let mut excluded_repo_paths = BTreeSet::new();
+    if let Some(ref root) = top_level {
+        for out_file in output_files {
+            if let Some(cand) = resolve_lexical_with_canon_ancestor(out_file)
+                && let Ok(rel) = cand.strip_prefix(root)
+            {
+                excluded_repo_paths.insert(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+
+    let filter_overrides = collect_git_filter_disable_args(repo_dir);
     let dirty = Command::new("git")
         .arg("-C")
         .arg(repo_dir)
         .args(GIT_SAFE_CONFIG_ARGS)
-        .args(["status", "--porcelain"])
+        .args(["--no-optional-locks", "-c", "core.hooksPath=/dev/null"])
+        .args(&filter_overrides)
+        .args(["status", "--porcelain", "-z", "-uall"])
         .output()
         .ok()
-        .is_some_and(|o| o.status.success() && !o.stdout.is_empty());
+        .filter(|o| o.status.success())
+        .is_some_and(|o| has_non_excluded_git_status(&o.stdout, &excluded_repo_paths));
 
     Ok(Some(GitSubject {
         head_commit,
         branch,
         dirty,
     }))
+}
+
+fn has_non_excluded_git_status(stdout: &[u8], excluded_repo_paths: &BTreeSet<String>) -> bool {
+    let mut tokens = stdout.split(|&b| b == 0);
+    while let Some(entry) = tokens.next() {
+        if entry.is_empty() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(entry);
+        let status_code = s.get(..2).unwrap_or("");
+        let path = s.get(3..).unwrap_or("").replace('\\', "/");
+        if status_code.starts_with('R') || status_code.starts_with('C') {
+            let _ = tokens.next();
+        }
+        if !excluded_repo_paths.contains(&path) {
+            return true;
+        }
+    }
+    false
 }
 
 fn escape_md_inline(s: &str) -> String {
@@ -1161,6 +1389,7 @@ fn render_markdown_report(bundle: &AttestationBundle) -> String {
         "- **Schema:** `{}`\n\
          - **Status:** `{}` (`exit={}`)\n\
          - **Preset:** `{}` ({})\n\
+         - **Active rules:** {}\n\
          - **Generated at:** `{}`\n\
          - **Tool:** `{} {}`\n\
          - **Target:** `{}` (`{}`)\n",
@@ -1169,6 +1398,7 @@ fn render_markdown_report(bundle: &AttestationBundle) -> String {
         st.result.exit_code,
         escape_md_inline(&st.compliance.preset),
         escape_md_inline(&st.compliance.framework),
+        st.compliance.active_rules_count,
         escape_md_inline(&st.generated_at),
         st.tool.name,
         st.tool.version,
@@ -1190,6 +1420,53 @@ fn render_markdown_report(bundle: &AttestationBundle) -> String {
             git.dirty
         ));
     }
+
+    let sc = &st.compliance.scope;
+    out.push_str("\n## Scope & Exclusions\n\n");
+    out.push_str("| Setting | Value |\n| :--- | :--- |\n");
+    let fmt_list = |items: &[String], empty_label: &str| -> String {
+        if items.is_empty() {
+            empty_label.to_string()
+        } else {
+            items
+                .iter()
+                .map(|i| format!("`{}`", escape_md_inline(i)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    out.push_str(&format!("| `--only` | {} |\n", fmt_list(&sc.only, "all")));
+    out.push_str(&format!(
+        "| `--exclude` | {} |\n",
+        fmt_list(&sc.exclude, "none")
+    ));
+    out.push_str(&format!(
+        "| `exclude_paths` | {} |\n",
+        fmt_list(&sc.exclude_paths, "none")
+    ));
+    out.push_str(&format!(
+        "| `excluded_output_paths` | {} |\n",
+        fmt_list(&sc.excluded_output_paths, "none")
+    ));
+    out.push_str(&format!(
+        "| `no_path_ignores` / `builtin_path_ignores` | {} / {} |\n",
+        sc.no_path_ignores, sc.builtin_path_ignores
+    ));
+    out.push_str(&format!(
+        "| `path_ignores` rules | {} |\n",
+        sc.path_ignores_count
+    ));
+    out.push_str(&format!(
+        "| `no_ocr` / `no_scan_filenames` / `extract_containers` | {} / {} / {} |\n",
+        sc.no_ocr, sc.no_scan_filenames, sc.extract_containers
+    ));
+    out.push_str(&format!(
+        "| `baseline_sha256` | {} |\n",
+        sc.baseline_sha256
+            .as_deref()
+            .map(escape_md_inline)
+            .unwrap_or_else(|| "none".to_string())
+    ));
 
     out.push_str("\n## Scan Metrics\n\n");
     out.push_str("| Metric | Value |\n| :--- | ---: |\n");
@@ -1398,5 +1675,13 @@ mod tests {
     #[test]
     fn shell_quote_escapes_single_quotes_and_spaces() {
         assert_eq!(shell_quote("a'b c.json"), "'a'\"'\"'b c.json'");
+    }
+
+    #[test]
+    fn escape_glob_literal_escapes_metacharacters() {
+        assert_eq!(
+            escape_glob_literal("a/*/b{c}?[0]"),
+            "a/\\*/b\\{c\\}\\?\\[0\\]"
+        );
     }
 }
