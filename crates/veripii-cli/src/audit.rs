@@ -646,6 +646,12 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         }
     };
 
+    let recorded_paths = Arc::new(Mutex::new(BTreeSet::new()));
+    let source = PathRecordingSource {
+        inner: source,
+        paths: Arc::clone(&recorded_paths),
+    };
+
     let collected_findings = Arc::new(Mutex::new(Vec::new()));
     let summary = if args.git_history {
         let collector = AuditCollector {
@@ -669,7 +675,7 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         };
         let mut blamed = BlameEnrichingReporter::new(Box::new(collector), resolver);
         match engine.run(
-            source.as_ref(),
+            &source,
             verifier.as_ref(),
             &veripii_core::SilentProgressSink,
             &mut blamed,
@@ -686,7 +692,7 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
             findings: Arc::clone(&collected_findings),
         };
         match engine.run(
-            source.as_ref(),
+            &source,
             verifier.as_ref(),
             &veripii_core::SilentProgressSink,
             &mut collector,
@@ -716,15 +722,27 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         .lock()
         .map(|mut g| std::mem::take(&mut *g))
         .unwrap_or_default();
+    let recorded_paths = recorded_paths
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    let mut attestation_paths: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut findings: Vec<AttestationFinding> = raw_findings
         .into_iter()
         .map(|f| {
-            let masked_path = format_attestation_path(
-                &f.location.path,
-                &args.path,
-                target_root.as_deref(),
-                &full_masker,
-            );
+            let masked_path = attestation_paths
+                .entry(f.location.path)
+                .or_insert_with_key(|path| {
+                    original_attestation_path(path, &recorded_paths, |path| {
+                        format_attestation_path(
+                            path,
+                            &args.path,
+                            target_root.as_deref(),
+                            &full_masker,
+                        )
+                    })
+                })
+                .clone();
             let fp = deterministic_fingerprints.then_some(f.redacted.fingerprint);
             AttestationFinding {
                 rule_id: f.rule_id,
@@ -1041,6 +1059,137 @@ fn build_exact_output_exclusions(
     (excluded_rel, excluded_canon)
 }
 
+/// Remembers the paths that the inner source gives to the engine. The engine
+/// replaces matches of the scan rules in the paths of findings, and the rules of
+/// the full masker need the original text (see `original_attestation_path`).
+struct PathRecordingSource {
+    inner: Box<dyn Source>,
+    paths: Arc<Mutex<BTreeSet<PathBuf>>>,
+}
+
+impl Source for PathRecordingSource {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn stream(
+        &self,
+    ) -> Result<
+        Box<dyn Iterator<Item = Result<veripii_core::ScanUnit, veripii_core::SourceError>> + Send>,
+        veripii_core::SourceError,
+    > {
+        let paths = Arc::clone(&self.paths);
+        let iter = self.inner.stream()?.inspect(move |res| {
+            // A path that is not recorded is hidden as a whole later on.
+            if let Ok(unit) = res
+                && let Ok(mut paths) = paths.lock()
+            {
+                let location = unit_location(unit);
+                for path in std::iter::once(&location.path).chain(location.container.as_ref()) {
+                    // A finding in a directory name has the path of the directory.
+                    for path in path.ancestors() {
+                        if !paths.insert(path.to_path_buf()) {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Box::new(iter))
+    }
+
+    fn summarize(&self, summary: &mut ScanSummary) {
+        self.inner.summarize(summary);
+    }
+
+    fn scan_root(&self) -> Option<&Path> {
+        self.inner.scan_root()
+    }
+
+    fn progress_label(&self) -> Option<String> {
+        self.inner.progress_label()
+    }
+}
+
+fn unit_location(unit: &veripii_core::ScanUnit) -> &veripii_core::Location {
+    match unit {
+        veripii_core::ScanUnit::Text { location, .. }
+        | veripii_core::ScanUnit::Correlation { location, .. }
+        | veripii_core::ScanUnit::GitMessage { location, .. }
+        | veripii_core::ScanUnit::DiffLines { location, .. }
+        | veripii_core::ScanUnit::BinaryArtifact { location, .. }
+        | veripii_core::ScanUnit::Skipped { location, .. } => location,
+    }
+}
+
+const PATH_MARKER: &str = "[REDACTED]";
+
+/// Whether the engine can have made `masked` out of `raw` by replacing parts of
+/// path components with `[REDACTED]`.
+fn is_masked_form_of(masked: &Path, raw: &Path) -> bool {
+    let component_matches = |masked: &str, raw: &str| {
+        let Some((first, rest)) = masked.split_once(PATH_MARKER) else {
+            return masked == raw;
+        };
+        let Some(mut raw) = raw.strip_prefix(first) else {
+            return false;
+        };
+        let mut pieces: Vec<&str> = rest.split(PATH_MARKER).collect();
+        let last = pieces.pop().unwrap_or("");
+        for piece in pieces {
+            let Some(at) = raw.find(piece) else {
+                return false;
+            };
+            raw = &raw[at + piece.len()..];
+        }
+        raw.ends_with(last)
+    };
+    let mut raw = raw.components();
+    masked.components().all(|m| {
+        raw.next().is_some_and(|r| {
+            component_matches(
+                &m.as_os_str().to_string_lossy(),
+                &r.as_os_str().to_string_lossy(),
+            )
+        })
+    }) && raw.next().is_none()
+}
+
+/// Path of a finding for the report. When the engine has already replaced a part
+/// of it, the full masker works on the original path. If that path is not known
+/// for sure, every component with a replaced part is hidden as a whole, because
+/// another rule may match across the replaced part.
+fn original_attestation_path(
+    finding_path: &Path,
+    recorded: &BTreeSet<PathBuf>,
+    format: impl Fn(&Path) -> String,
+) -> String {
+    if !finding_path.to_string_lossy().contains(PATH_MARKER) {
+        return format(finding_path);
+    }
+    let mut candidates: BTreeSet<String> = recorded
+        .iter()
+        .filter(|raw| is_masked_form_of(finding_path, raw))
+        .map(|raw| format(raw))
+        .collect();
+    if candidates.len() == 1
+        && let Some(only) = candidates.pop_first()
+    {
+        return only;
+    }
+    let hidden: PathBuf = finding_path
+        .components()
+        .map(|c| {
+            if c.as_os_str().to_string_lossy().contains(PATH_MARKER) {
+                std::path::Component::Normal(PATH_MARKER.as_ref())
+            } else {
+                c
+            }
+        })
+        .collect();
+    format(&hidden)
+}
+
 struct ExcludingOutputSource {
     inner: Box<dyn Source>,
     excluded_canon_files: BTreeSet<PathBuf>,
@@ -1062,14 +1211,7 @@ impl Source for ExcludingOutputSource {
             let Ok(unit) = res else {
                 return true;
             };
-            let loc = match unit {
-                veripii_core::ScanUnit::Text { location, .. }
-                | veripii_core::ScanUnit::Correlation { location, .. }
-                | veripii_core::ScanUnit::GitMessage { location, .. }
-                | veripii_core::ScanUnit::DiffLines { location, .. }
-                | veripii_core::ScanUnit::BinaryArtifact { location, .. }
-                | veripii_core::ScanUnit::Skipped { location, .. } => location,
-            };
+            let loc = unit_location(unit);
             let outer = loc.container.as_deref().unwrap_or(&loc.path);
             let Some(cand) = resolve_lexical_with_canon_ancestor(outer) else {
                 return true;
@@ -1765,5 +1907,38 @@ mod tests {
             escape_glob_literal("a/*/b{c}?[0]"),
             "a/[*]/b[{]c[}][?][[]0[]]"
         );
+    }
+
+    #[test]
+    fn original_path_is_used_or_the_whole_component_is_hidden() {
+        let recorded: BTreeSet<PathBuf> = ["d/x-AAA-y.zip!/in.txt", "d/b-1-c", "d/b-2-c"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let format = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        let run = |p: &str| original_attestation_path(Path::new(p), &recorded, format);
+
+        // No marker: the path is taken as it is.
+        assert_eq!(run("d/other"), "d/other");
+        // One original, and several originals that give the same text.
+        assert_eq!(run("d/x-[REDACTED]-y.zip!/in.txt"), "d/x-AAA-y.zip!/in.txt");
+        let same = original_attestation_path(Path::new("d/b-[REDACTED]-c"), &recorded, |_| {
+            "d/b-[REDACTED]-c".to_string()
+        });
+        assert_eq!(same, "d/b-[REDACTED]-c");
+        // Originals that differ, or none at all: nothing next to the marker stays.
+        assert_eq!(run("d/b-[REDACTED]-c"), "d/[REDACTED]");
+        assert_eq!(run("d/q-[REDACTED]-PRIVATE.txt"), "d/[REDACTED]");
+    }
+
+    #[test]
+    fn masked_form_matches_only_possible_originals() {
+        let check = |masked: &str, raw: &str| is_masked_form_of(Path::new(masked), Path::new(raw));
+        assert!(check("a/[REDACTED]", "a/anything"));
+        assert!(check("a/x-[REDACTED]_[REDACTED].txt", "a/x-1_2.txt"));
+        assert!(!check("a/x-[REDACTED]_[REDACTED].txt", "a/x-12.txt"));
+        assert!(!check("a/[REDACTED]", "a/b/c"));
+        assert!(!check("a/[REDACTED]/c", "a/b"));
+        assert!(!check("a/xy[REDACTED]yz", "a/xyz"));
     }
 }

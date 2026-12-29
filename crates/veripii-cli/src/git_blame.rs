@@ -18,7 +18,7 @@ use veripii_core::{
 };
 use veripii_sources::StdinSource;
 
-use crate::scanner::Scanner;
+use crate::scanner::{Scanner, mask_path_with, mask_text_with};
 
 pub(crate) const GIT_SAFE_CONFIG_ARGS: &[&str] = &[
     "--no-replace-objects",
@@ -125,28 +125,26 @@ fn is_git_metadata_path(path: &Path) -> bool {
 }
 
 /// Masks PII in Git authors, branch names and file paths with one or two
-/// full-rule scanners. They run one after another, so the second config can only
-/// add masking and never unmask a value (for example with its allowlist).
+/// full-rule scanners. All of them read the original text, and everything that
+/// any of them matches is hidden.
 pub(crate) struct FullMasker {
     effective: Scanner,
     target: Option<Scanner>,
 }
 
 impl FullMasker {
+    fn scanners(&self) -> Vec<&Scanner> {
+        std::iter::once(&self.effective)
+            .chain(self.target.as_ref())
+            .collect()
+    }
+
     pub(crate) fn mask_text(&self, text: &str) -> String {
-        let masked = self.effective.mask_text(text);
-        match &self.target {
-            Some(target) => target.mask_text(&masked),
-            None => masked,
-        }
+        mask_text_with(&self.scanners(), text)
     }
 
     pub(crate) fn mask_path(&self, path: &Path) -> String {
-        let masked = self.effective.mask_path(path);
-        match &self.target {
-            Some(target) => target.mask_path(Path::new(&masked)),
-            None => masked,
-        }
+        mask_path_with(&self.scanners(), path)
     }
 }
 

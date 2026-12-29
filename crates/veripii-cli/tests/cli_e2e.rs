@@ -14103,6 +14103,101 @@ mod stage6_git_blame_and_audit {
         }
     }
 
+    /// Rules that match nested or partly overlapping parts of one value must
+    /// hide all of it, however they are spread over the two configs.
+    #[test]
+    fn round5_overlapping_rules_of_two_configs_leave_no_remainder() {
+        let value = concat!("CUST-", "987654-PRIVATE");
+        let pan = concat!("45320151", "12830366");
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        init_repo(root);
+        std::fs::write(
+            sub.join(format!("x-{value}-y.txt")),
+            format!("card={pan}\n"),
+        )
+        .unwrap();
+        git_ok(root, &["checkout", "-b", &format!("feat/{value}")]);
+        git_ok(root, &["add", "sub"]);
+        let commit = git_cmd(root)
+            .env("GIT_AUTHOR_NAME", format!("Ann {value} Lee"))
+            .env("GIT_AUTHOR_EMAIL", "ann@local")
+            .args(["commit", "-m", "initial"])
+            .output()
+            .unwrap();
+        assert!(commit.status.success());
+
+        let rule = |id: &str, literal: &str, pattern: &str| {
+            format!(
+                "[[rules]]\nid = \"{id}\"\ncategory = \"pci\"\ndescription = \"t\"\nprefilter_literals = [\"{literal}\"]\npattern = \"{pattern}\"\nbase_verdict = \"hard_block\"\n\n"
+            )
+        };
+        let long = ("CUST-", "CUST-[0-9]{6}-PRIVATE");
+        let mut failures = Vec::new();
+        for (kind, a, b) in [
+            ("nested, same start", ("CUST-", "CUST-[0-9]{6}"), long),
+            ("nested, short start", ("CUST-", "CUST-"), long),
+            ("nested, middle", ("9876", "9876"), long),
+            ("nested, same end", ("PRIVATE", "PRIVATE"), long),
+            (
+                "partial overlap",
+                ("CUST-", "CUST-[0-9]{6}"),
+                ("PRIVATE", "[0-9]{4}-PRIVATE"),
+            ),
+        ] {
+            let same_id = |r: (&str, &str)| rule("custom.token", r.0, r.1);
+            let both = format!("{}{}", same_id(a), rule("custom.other", b.0, b.1));
+            let both_reversed = format!("{}{}", same_id(b), rule("custom.other", a.0, a.1));
+            for (place, root_config, sub_config) in [
+                ("a in root, b in sub", same_id(a), same_id(b)),
+                ("b in root, a in sub", same_id(b), same_id(a)),
+                ("a and b in root", both.clone(), String::new()),
+                ("b and a in root", both_reversed.clone(), String::new()),
+                ("a and b in sub", String::new(), both),
+                ("b and a in sub", String::new(), both_reversed),
+            ] {
+                std::fs::write(root.join("veripii.toml"), root_config).unwrap();
+                std::fs::write(sub.join("veripii.toml"), sub_config).unwrap();
+                let res = veripii_cmd()
+                    .current_dir(root)
+                    .args(["audit", "sub", "--attest", "--git-history"])
+                    .args(["--preset", "pci-dss"])
+                    .output()
+                    .unwrap();
+                let case = format!("{kind}; {place}");
+                let stderr = String::from_utf8_lossy(&res.stderr);
+                assert_eq!(res.status.code(), Some(1), "{case}: {stderr}");
+                let j: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+                let finding = j["statement"]["findings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|f| f["rule_id"] == "pci.pan")
+                    .unwrap();
+                for (field, got, want) in [
+                    (
+                        "branch",
+                        &j["statement"]["subject"]["git"]["branch"],
+                        "feat/[REDACTED]",
+                    ),
+                    (
+                        "author",
+                        &finding["git_attribution"]["author"],
+                        "Ann [REDACTED] Lee <ann@local>",
+                    ),
+                    ("path", &finding["path"], "x-[REDACTED]-y.txt"),
+                ] {
+                    if got != want {
+                        failures.push(format!("{case}; {field}: {got}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     #[test]
     fn round4_broken_target_config_is_refused_when_masking() {
         let bad_regex = custom_rule("CUST").replace("[0-9]{6}", "[0-9");

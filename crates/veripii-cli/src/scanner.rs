@@ -517,121 +517,129 @@ impl Scanner {
     /// Masks any PII/PCI inside directory names or filenames across all
     /// components of `path` by replacing matched spans with `[REDACTED]`.
     pub(crate) fn mask_path(&self, path: &Path) -> String {
-        let mut out = String::new();
-        let mut need_sep = false;
-        for comp in path.components() {
-            match comp {
-                std::path::Component::Prefix(p) => {
-                    out.push_str(&p.as_os_str().to_string_lossy());
-                    need_sep = false;
-                }
-                std::path::Component::RootDir => {
-                    out.push(std::path::MAIN_SEPARATOR);
-                    need_sep = false;
-                }
-                std::path::Component::CurDir => {
-                    if need_sep {
-                        out.push(std::path::MAIN_SEPARATOR);
-                    }
-                    out.push('.');
-                    need_sep = true;
-                }
-                std::path::Component::ParentDir => {
-                    if need_sep {
-                        out.push(std::path::MAIN_SEPARATOR);
-                    }
-                    out.push_str("..");
-                    need_sep = true;
-                }
-                std::path::Component::Normal(os_str) => {
-                    if need_sep {
-                        out.push(std::path::MAIN_SEPARATOR);
-                    }
-                    let raw = os_str.to_string_lossy();
-                    out.push_str(&self.mask_path_component(&raw));
-                    need_sep = true;
-                }
-            }
-        }
-        out
+        mask_path_with(&[self], path)
     }
 
-    /// Masks any PII/PCI inside an arbitrary text string (such as a Git author,
-    /// branch name, or subject label) by stripping control/bidi characters first
-    /// and then replacing matched spans with `[REDACTED]`.
-    pub(crate) fn mask_text(&self, text: &str) -> String {
-        let clean = crate::git_blame::sanitize_git_text(text);
-        self.mask_span_text(clean.as_bytes(), &clean, Path::new("text.txt"))
-    }
-
-    fn mask_path_component(&self, component: &str) -> String {
-        let clean = crate::git_blame::sanitize_git_text(component);
-        let normalized = veripii_core::normalize_component_for_scan(&clean);
-        self.mask_span_text(&normalized, &clean, Path::new("filename.txt"))
-    }
-
-    fn mask_span_text(&self, scan_bytes: &[u8], original: &str, virtual_path: &Path) -> String {
+    /// Byte ranges of `original` that this scanner wants hidden. `None` means
+    /// that the ranges are not certain and all of `original` must be hidden.
+    fn mask_spans(
+        &self,
+        scan_bytes: &[u8],
+        original: &str,
+        virtual_path: &Path,
+    ) -> Option<Vec<(usize, usize)>> {
         let mut masking_cfg = self.config.clone();
         masking_cfg.exclude_paths.clear();
         masking_cfg.path_ignores.clear();
         masking_cfg.builtin_path_ignores = false;
         masking_cfg.no_path_ignores = true;
-        let Ok(hits) = self.scan_all_spans_with_config(scan_bytes, virtual_path, &masking_cfg)
-        else {
-            return "[REDACTED]".to_string();
-        };
-        if hits.is_empty() {
-            return original.to_string();
+        let hits = self
+            .scan_all_spans_with_config(scan_bytes, virtual_path, &masking_cfg)
+            .ok()?;
+        if !hits.is_empty() && scan_bytes.len() != original.len() {
+            return None;
         }
-        if scan_bytes.len() != original.len() {
-            return "[REDACTED]".to_string();
-        }
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
-        for hit in &hits {
-            if hit.rule_id.starts_with("composite.") {
-                return "[REDACTED]".to_string();
-            }
-            if let Some(col) = hit.column
-                && hit.length > 0
-                && let Some(start) = (col as usize).checked_sub(1)
-            {
-                let end = start.saturating_add(hit.length).min(original.len());
-                if start < end {
-                    ranges.push((start, end));
+        hits.iter()
+            .map(|hit| {
+                if hit.rule_id.starts_with("composite.") || hit.line != Some(1) || hit.length == 0 {
+                    return None;
                 }
-            }
-        }
-        if ranges.is_empty() {
-            return "[REDACTED]".to_string();
-        }
-        ranges.sort_by_key(|(s, e)| (*s, *e));
-        let mut merged: Vec<(usize, usize)> = Vec::new();
-        for (start, end) in ranges {
-            if let Some(last) = merged.last_mut()
-                && start <= last.1
-            {
-                last.1 = last.1.max(end);
-            } else {
-                merged.push((start, end));
-            }
-        }
-        let mut masked = String::with_capacity(original.len());
-        let mut cursor = 0usize;
-        for (start, end) in merged {
-            if !original.is_char_boundary(start)
-                || !original.is_char_boundary(end)
-                || start < cursor
-            {
-                return "[REDACTED]".to_string();
-            }
-            masked.push_str(&original[cursor..start]);
-            masked.push_str("[REDACTED]");
-            cursor = end;
-        }
-        masked.push_str(&original[cursor..]);
-        masked
+                let start = (hit.column? as usize).checked_sub(1)?;
+                let end = start.checked_add(hit.length)?;
+                // `get` also refuses a range outside the text or inside a character.
+                original.get(start..end).map(|_| (start, end))
+            })
+            .collect()
     }
+}
 
+/// Masks any PII/PCI inside an arbitrary text string (such as a Git author,
+/// branch name, or subject label) by stripping control/bidi characters first
+/// and then replacing the spans matched by any of `scanners` with `[REDACTED]`.
+pub(crate) fn mask_text_with(scanners: &[&Scanner], text: &str) -> String {
+    let clean = crate::git_blame::sanitize_git_text(text);
+    mask_spans_with(scanners, clean.as_bytes(), &clean, Path::new("text.txt"))
+}
+
+/// `Scanner::mask_path` with the spans matched by any of `scanners`.
+pub(crate) fn mask_path_with(scanners: &[&Scanner], path: &Path) -> String {
+    let mut out = String::new();
+    let mut need_sep = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => {
+                out.push_str(&p.as_os_str().to_string_lossy());
+                need_sep = false;
+            }
+            std::path::Component::RootDir => {
+                out.push(std::path::MAIN_SEPARATOR);
+                need_sep = false;
+            }
+            std::path::Component::CurDir => {
+                if need_sep {
+                    out.push(std::path::MAIN_SEPARATOR);
+                }
+                out.push('.');
+                need_sep = true;
+            }
+            std::path::Component::ParentDir => {
+                if need_sep {
+                    out.push(std::path::MAIN_SEPARATOR);
+                }
+                out.push_str("..");
+                need_sep = true;
+            }
+            std::path::Component::Normal(os_str) => {
+                if need_sep {
+                    out.push(std::path::MAIN_SEPARATOR);
+                }
+                let raw = os_str.to_string_lossy();
+                out.push_str(&mask_path_component(scanners, &raw));
+                need_sep = true;
+            }
+        }
+    }
+    out
+}
+
+fn mask_path_component(scanners: &[&Scanner], component: &str) -> String {
+    let clean = crate::git_blame::sanitize_git_text(component);
+    let normalized = veripii_core::normalize_component_for_scan(&clean);
+    mask_spans_with(scanners, &normalized, &clean, Path::new("filename.txt"))
+}
+
+/// Every scanner reads the same original text, and the spans are merged before
+/// anything is replaced. Masking step by step would let one rule destroy a part
+/// of the text that another rule needs for its match, and leave the rest visible.
+fn mask_spans_with(
+    scanners: &[&Scanner],
+    scan_bytes: &[u8],
+    original: &str,
+    virtual_path: &Path,
+) -> String {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for scanner in scanners {
+        match scanner.mask_spans(scan_bytes, original, virtual_path) {
+            Some(spans) => ranges.extend(spans),
+            None => return "[REDACTED]".to_string(),
+        }
+    }
+    ranges.sort_unstable();
+    let mut masked = String::with_capacity(original.len());
+    let mut hidden_to = 0usize;
+    for (idx, (start, end)) in ranges.into_iter().enumerate() {
+        // Overlapping, nested and touching spans share one marker.
+        if idx == 0 || start > hidden_to {
+            masked.push_str(&original[hidden_to..start]);
+            masked.push_str("[REDACTED]");
+        }
+        hidden_to = hidden_to.max(end);
+    }
+    masked.push_str(&original[hidden_to..]);
+    masked
+}
+
+impl Scanner {
     /// Checks whether `path` is excluded by `exclude_paths` in the loaded config.
     /// Fails closed (returns `true`) if glob compilation or matching fails.
     pub(crate) fn is_excluded(&self, path: &Path) -> bool {
