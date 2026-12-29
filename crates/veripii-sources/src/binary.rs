@@ -55,6 +55,9 @@ pub fn detect_dangerous_binary(path: &Path, head: &[u8]) -> Option<BinaryKind> {
         || is_redis_rdb_head(head)
         || head.starts_with(ARROW_MAGIC)
         || (head.starts_with(FEATHER_V1_MAGIC) && head.contains(&0))
+        || crate::container::avro::is_avro(head)
+        || crate::container::orc::is_orc(path, head)
+        || crate::container::arrow::is_arrow(path, head)
         || head.starts_with(HDF5_MAGIC)
     {
         return Some(BinaryKind::DatabaseBackup);
@@ -108,7 +111,7 @@ pub fn detect_dangerous_binary(path: &Path, head: &[u8]) -> Option<BinaryKind> {
         Some("dump" | "dmp") => Some(BinaryKind::PgDump),
         Some(
             "bak" | "duckdb" | "rdb" | "bson" | "ldb" | "sst" | "pkl" | "pickle" | "arrow"
-            | "feather" | "h5" | "hdf5" | "hprof" | "mdmp",
+            | "arrows" | "feather" | "avro" | "orc" | "h5" | "hdf5" | "hprof" | "mdmp",
         ) => Some(BinaryKind::DatabaseBackup),
         Some("xlsx" | "xls") => Some(BinaryKind::Excel),
         Some("parquet") => Some(BinaryKind::Parquet),
@@ -418,13 +421,28 @@ mod tests {
             detect_dangerous_binary(Path::new("00002.sst"), b"\x00\x01rocksdb\x00"),
             Some(BinaryKind::DatabaseBackup)
         );
-        for text in [b"FEA1: follow up".as_slice(), b"REDIS2024 notes"] {
+        for text in [
+            b"FEA1: follow up".as_slice(),
+            b"REDIS2024 notes",
+            b"ORACLE database\n",
+            b"ORCHESTRA\n",
+        ] {
             assert_eq!(detect_dangerous_binary(Path::new("notes.txt"), text), None);
         }
         // Plain-text files with these extensions should not trigger binary detection.
+        for name in ["notes.pkl", "notes.avro", "notes.orc"] {
+            assert_eq!(
+                detect_dangerous_binary(Path::new(name), b"plain text notes\n"),
+                None
+            );
+        }
         assert_eq!(
-            detect_dangerous_binary(Path::new("notes.pkl"), b"plain text notes\n"),
-            None
+            detect_dangerous_binary(Path::new("export.avro"), b"Obj\x01\x00\x00"),
+            Some(BinaryKind::DatabaseBackup)
+        );
+        assert_eq!(
+            detect_dangerous_binary(Path::new("export.orc"), b"ORC\x00\x01"),
+            Some(BinaryKind::DatabaseBackup)
         );
     }
 }

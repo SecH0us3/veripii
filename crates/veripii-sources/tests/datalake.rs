@@ -1,0 +1,654 @@
+//! Pure-Rust synthetic tests for Apache Avro, Apache ORC, and Apache Arrow IPC / Feather.
+//! All fixtures are generated in memory with zero network access or external tools.
+
+use std::io::Write as _;
+use std::path::PathBuf;
+
+use veripii_core::{BinaryKind, ScanUnit};
+use veripii_sources::StdinSource;
+
+// Split so the self-scan does not flag the synthetic card.
+const PAN: &str = concat!("45320151", "12830366");
+const EMAIL: &str = concat!("alice", "@example.org");
+
+fn units(name: &str, bytes: &[u8]) -> Vec<ScanUnit> {
+    StdinSource::from_reader(bytes, PathBuf::from(name)).unwrap()
+}
+
+fn text_at(units: &[ScanUnit], address: &str) -> (String, Option<String>) {
+    units
+        .iter()
+        .find_map(|u| match u {
+            ScanUnit::Text {
+                location,
+                content,
+                csv_header,
+                ..
+            } if location.path.to_str() == Some(address) => Some((
+                String::from_utf8_lossy(content).into_owned(),
+                csv_header
+                    .as_ref()
+                    .map(|h| String::from_utf8_lossy(h).into_owned()),
+            )),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no text unit at {address}; {} units returned", units.len()))
+}
+
+fn skipped(units: &[ScanUnit]) -> Vec<(String, String)> {
+    units
+        .iter()
+        .filter_map(|u| match u {
+            ScanUnit::Skipped { location, reason } => {
+                Some((location.path.display().to_string(), reason.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+// --- Avro builder helpers ---
+
+fn avro_zigzag(n: i64, out: &mut Vec<u8>) {
+    let mut z = ((n << 1) ^ (n >> 63)) as u64;
+    loop {
+        let mut b = (z & 0x7f) as u8;
+        z >>= 7;
+        if z != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if z == 0 {
+            break;
+        }
+    }
+}
+
+fn avro_bytes(data: &[u8], out: &mut Vec<u8>) {
+    avro_zigzag(data.len() as i64, out);
+    out.extend_from_slice(data);
+}
+
+fn avro_str(s: &str, out: &mut Vec<u8>) {
+    avro_bytes(s.as_bytes(), out);
+}
+
+fn build_avro(schema_json: &str, codec: &str, block_payload: &[u8], obj_count: i64) -> Vec<u8> {
+    let sync = [0xA1u8; 16];
+    let mut file = Vec::new();
+    file.extend_from_slice(b"Obj\x01");
+    // Metadata map (2 entries: avro.schema, avro.codec)
+    avro_zigzag(2, &mut file);
+    avro_str("avro.schema", &mut file);
+    avro_str(schema_json, &mut file);
+    avro_str("avro.codec", &mut file);
+    avro_str(codec, &mut file);
+    avro_zigzag(0, &mut file);
+    file.extend_from_slice(&sync);
+
+    let compressed = match codec {
+        "null" => block_payload.to_vec(),
+        "deflate" => {
+            let mut enc =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(block_payload).unwrap();
+            enc.finish().unwrap()
+        }
+        "snappy" => {
+            let mut buf = snap::raw::Encoder::new()
+                .compress_vec(block_payload)
+                .unwrap();
+            let mut crc = flate2::Crc::new();
+            crc.update(block_payload);
+            buf.extend_from_slice(&crc.sum().to_be_bytes());
+            buf
+        }
+        "bzip2" => {
+            let mut enc = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+            enc.write_all(block_payload).unwrap();
+            enc.finish().unwrap()
+        }
+        "xz" => {
+            let opts = lzma_rust2::XzOptions::with_preset(1);
+            let mut enc = lzma_rust2::XzWriter::new(Vec::new(), opts).unwrap();
+            enc.write_all(block_payload).unwrap();
+            enc.finish().unwrap()
+        }
+        _ => panic!("unsupported test codec {codec}"),
+    };
+
+    avro_zigzag(obj_count, &mut file);
+    avro_bytes(&compressed, &mut file);
+    file.extend_from_slice(&sync);
+    file
+}
+
+#[test]
+fn avro_all_codecs_and_types() {
+    let schema = r#"{
+        "type": "record",
+        "name": "User",
+        "namespace": "com.example",
+        "fields": [
+            {"name": "id", "type": "int"},
+            {"name": "email", "type": ["null", "string"]},
+            {"name": "card", "type": "string"},
+            {"name": "day", "type": {"type": "int", "logicalType": "date"}},
+            {"name": "tags", "type": {"type": "array", "items": "string"}}
+        ]
+    }"#;
+    let mut payload = Vec::new();
+    avro_zigzag(7, &mut payload);
+    avro_zigzag(1, &mut payload); // union index 1 -> string
+    avro_str(EMAIL, &mut payload);
+    avro_str(PAN, &mut payload);
+    avro_zigzag(19_000, &mut payload); // 2022-01-08
+    avro_zigzag(1, &mut payload);
+    avro_str("vip", &mut payload);
+    avro_zigzag(0, &mut payload);
+
+    for codec in ["null", "deflate", "snappy", "bzip2", "xz"] {
+        let avro = build_avro(schema, codec, &payload, 1);
+        let found = units("export.avro", &avro);
+        assert!(
+            found.iter().any(|u| matches!(
+                u,
+                ScanUnit::BinaryArtifact {
+                    detected_kind: BinaryKind::DatabaseBackup,
+                    ..
+                }
+            )),
+            "missing binary artifact for codec {codec}"
+        );
+        let (rows, header) = text_at(&found, "export.avro!/rows");
+        assert_eq!(header.as_deref(), Some("id\temail\tcard\tday\ttags"));
+        assert!(rows.contains(EMAIL), "codec {codec}: {rows}");
+        assert!(rows.contains(PAN), "codec {codec}: {rows}");
+        assert!(rows.contains("2022-01-08"), "codec {codec}: {rows}");
+        assert!(rows.contains("[vip]"), "codec {codec}: {rows}");
+    }
+}
+
+#[test]
+fn avro_rejects_recursive_schema_and_bad_snappy_crc() {
+    let recursive = r#"{
+        "type": "record",
+        "name": "Node",
+        "fields": [
+            {"name": "val", "type": "string"},
+            {"name": "next", "type": ["null", "Node"]}
+        ]
+    }"#;
+    let avro = build_avro(recursive, "null", &[], 0);
+    let sk = skipped(&units("cycle.avro", &avro));
+    assert!(sk.iter().any(|(_, r)| r == "unsupported"), "{sk:?}");
+
+    let schema = r#"{"type":"record","name":"R","fields":[{"name":"s","type":"string"}]}"#;
+    let mut payload = Vec::new();
+    avro_str("hello", &mut payload);
+    let mut bad_snappy = build_avro(schema, "snappy", &payload, 1);
+    // Flip last CRC byte.
+    let last = bad_snappy.len() - 1;
+    bad_snappy[last] ^= 0xFF;
+    let sk = skipped(&units("badcrc.avro", &bad_snappy));
+    assert!(sk.iter().any(|(_, r)| r == "corrupt"), "{sk:?}");
+}
+
+#[test]
+fn avro_nested_zip_attachment_is_opened() {
+    let mut zip_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut zip_buf);
+        zw.start_file("secret.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(format!("card={PAN}\n").as_bytes()).unwrap();
+        zw.finish().unwrap();
+    }
+    let zip_bytes = zip_buf.into_inner();
+    let schema = r#"{"type":"record","name":"R","fields":[{"name":"blob","type":"bytes"}]}"#;
+    let mut payload = Vec::new();
+    avro_bytes(&zip_bytes, &mut payload);
+    let avro = build_avro(schema, "null", &payload, 1);
+    let found = units("att.avro", &avro);
+    let has_nested = found.iter().any(|u| match u {
+        ScanUnit::Text {
+            location, content, ..
+        } => {
+            location.path.display().to_string().contains("secret.txt")
+                && String::from_utf8_lossy(content).contains(PAN)
+        }
+        _ => false,
+    });
+    assert!(
+        has_nested,
+        "nested zip not extracted ({} units)",
+        found.len()
+    );
+}
+
+// --- ORC builder helpers ---
+
+fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn pb_tag(field: u64, wire: u64, out: &mut Vec<u8>) {
+    pb_varint((field << 3) | wire, out);
+}
+
+fn pb_bytes(field: u64, data: &[u8], out: &mut Vec<u8>) {
+    pb_tag(field, 2, out);
+    pb_varint(data.len() as u64, out);
+    out.extend_from_slice(data);
+}
+
+fn pb_u64(field: u64, val: u64, out: &mut Vec<u8>) {
+    pb_tag(field, 0, out);
+    pb_varint(val, out);
+}
+
+fn orc_chunk_uncompressed(data: &[u8]) -> Vec<u8> {
+    let hdr = ((data.len() as u32) << 1) | 1;
+    let mut out = vec![
+        (hdr & 0xff) as u8,
+        ((hdr >> 8) & 0xff) as u8,
+        ((hdr >> 16) & 0xff) as u8,
+    ];
+    out.extend_from_slice(data);
+    out
+}
+
+fn build_orc_with_strings(col_name: &str, values: &[&str], compression: u64) -> Vec<u8> {
+    let mut data_raw = Vec::new();
+    let mut len_raw = Vec::new();
+    // Use RLEv1 literal run for lengths
+    len_raw.push((-(values.len() as i8)) as u8);
+    for v in values {
+        data_raw.extend_from_slice(v.as_bytes());
+        pb_varint(v.len() as u64, &mut len_raw);
+    }
+    let encode_stream = |raw: &[u8]| -> Vec<u8> {
+        match compression {
+            0 => raw.to_vec(),
+            1 => {
+                let mut enc =
+                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+                enc.write_all(raw).unwrap();
+                let c = enc.finish().unwrap();
+                let hdr = (c.len() as u32) << 1;
+                let mut out = vec![
+                    (hdr & 0xff) as u8,
+                    ((hdr >> 8) & 0xff) as u8,
+                    ((hdr >> 16) & 0xff) as u8,
+                ];
+                out.extend_from_slice(&c);
+                out
+            }
+            2 => {
+                let c = snap::raw::Encoder::new().compress_vec(raw).unwrap();
+                let hdr = (c.len() as u32) << 1;
+                let mut out = vec![
+                    (hdr & 0xff) as u8,
+                    ((hdr >> 8) & 0xff) as u8,
+                    ((hdr >> 16) & 0xff) as u8,
+                ];
+                out.extend_from_slice(&c);
+                out
+            }
+            4 => {
+                let c = lz4_flex::block::compress(raw);
+                let hdr = (c.len() as u32) << 1;
+                let mut out = vec![
+                    (hdr & 0xff) as u8,
+                    ((hdr >> 8) & 0xff) as u8,
+                    ((hdr >> 16) & 0xff) as u8,
+                ];
+                out.extend_from_slice(&c);
+                out
+            }
+            _ => orc_chunk_uncompressed(raw),
+        }
+    };
+
+    let s_data = encode_stream(&data_raw);
+    let s_len = encode_stream(&len_raw);
+
+    let mut sf = Vec::new();
+    let mut st1 = Vec::new();
+    pb_u64(1, 1, &mut st1); // DATA
+    pb_u64(2, 1, &mut st1); // col 1
+    pb_u64(3, s_data.len() as u64, &mut st1);
+    pb_bytes(1, &st1, &mut sf);
+    let mut st2 = Vec::new();
+    pb_u64(1, 2, &mut st2); // LENGTH
+    pb_u64(2, 1, &mut st2); // col 1
+    pb_u64(3, s_len.len() as u64, &mut st2);
+    pb_bytes(1, &st2, &mut sf);
+    let mut ce0 = Vec::new();
+    pb_u64(1, 0, &mut ce0); // DIRECT
+    pb_bytes(2, &ce0, &mut sf);
+    let mut ce1 = Vec::new();
+    pb_u64(1, 0, &mut ce1); // DIRECT (RLEv1)
+    pb_bytes(2, &ce1, &mut sf);
+    let sf_enc = encode_stream(&sf);
+
+    let mut file = Vec::new();
+    file.extend_from_slice(b"ORC");
+    let stripe_offset = file.len() as u64;
+    file.extend_from_slice(&s_data);
+    file.extend_from_slice(&s_len);
+    let data_len = (s_data.len() + s_len.len()) as u64;
+    file.extend_from_slice(&sf_enc);
+
+    let mut stripe = Vec::new();
+    pb_u64(1, stripe_offset, &mut stripe);
+    pb_u64(2, 0, &mut stripe);
+    pb_u64(3, data_len, &mut stripe);
+    pb_u64(4, sf_enc.len() as u64, &mut stripe);
+    pb_u64(5, values.len() as u64, &mut stripe);
+
+    let mut t0 = Vec::new();
+    pb_u64(1, 12, &mut t0); // STRUCT
+    pb_u64(2, 1, &mut t0); // subtype 1
+    pb_bytes(3, col_name.as_bytes(), &mut t0);
+    let mut t1 = Vec::new();
+    pb_u64(1, 7, &mut t1); // STRING
+
+    let mut footer = Vec::new();
+    pb_u64(2, values.len() as u64, &mut footer);
+    pb_bytes(3, &stripe, &mut footer);
+    pb_bytes(4, &t0, &mut footer);
+    pb_bytes(4, &t1, &mut footer);
+    let footer_enc = encode_stream(&footer);
+    file.extend_from_slice(&footer_enc);
+
+    let mut ps = Vec::new();
+    pb_u64(1, footer_enc.len() as u64, &mut ps);
+    pb_u64(2, compression, &mut ps);
+    pb_u64(3, 64 * 1024, &mut ps);
+    pb_bytes(8000, b"ORC", &mut ps);
+    file.extend_from_slice(&ps);
+    file.push(ps.len() as u8);
+    file
+}
+
+#[test]
+fn orc_codecs_none_zlib_snappy_lz4() {
+    for compression in [0u64, 1, 2, 4] {
+        let orc = build_orc_with_strings("card", &[PAN, EMAIL], compression);
+        let found = units("export.orc", &orc);
+        assert!(
+            found.iter().any(|u| matches!(
+                u,
+                ScanUnit::BinaryArtifact {
+                    detected_kind: BinaryKind::DatabaseBackup,
+                    ..
+                }
+            )),
+            "missing binary artifact for ORC compression {compression}"
+        );
+        let (rows, header) = text_at(&found, "export.orc!/rows");
+        assert_eq!(header.as_deref(), Some("card"));
+        assert!(rows.contains(PAN), "compression {compression}: {rows}");
+        assert!(rows.contains(EMAIL), "compression {compression}: {rows}");
+    }
+}
+
+#[test]
+fn orc_rejects_cyclic_types_and_ignores_plain_text() {
+    // Plain text starting with ORC must NOT be detected as ORC.
+    for text in ["ORACLE database\n", "ORCHESTRA music\n"] {
+        let found = units("notes.txt", text.as_bytes());
+        assert!(found.iter().all(|u| matches!(u, ScanUnit::Text { .. })));
+    }
+    let found = units("notes.orc", b"plain text notes\n");
+    assert!(found.iter().all(|u| matches!(u, ScanUnit::Text { .. })));
+
+    // Cyclic ORC type graph: type 0 references type 0.
+    let mut t0 = Vec::new();
+    pb_u64(1, 12, &mut t0);
+    pb_u64(2, 0, &mut t0);
+    pb_bytes(3, b"self", &mut t0);
+    let mut footer = Vec::new();
+    pb_bytes(4, &t0, &mut footer);
+    let mut ps = Vec::new();
+    pb_u64(1, footer.len() as u64, &mut ps);
+    pb_u64(2, 0, &mut ps);
+    pb_bytes(8000, b"ORC", &mut ps);
+    let mut file = b"ORC\0".to_vec();
+    file.extend_from_slice(&footer);
+    file.extend_from_slice(&ps);
+    file.push(ps.len() as u8);
+    let sk = skipped(&units("cycle.orc", &file));
+    assert!(sk.iter().any(|(_, r)| r == "unsupported"), "{sk:?}");
+}
+
+// --- Minimal FlatBuffers builder for Arrow IPC & Feather v1 tests ---
+// In FlatBuffers, offsets are forward (target > field_pos), so parent tables
+// sit at lower addresses than the strings/vectors/tables they reference.
+
+struct FbBuild {
+    buf: Vec<u8>,
+}
+
+impl FbBuild {
+    fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    fn reserve_bytes(&mut self, bytes: &[u8]) -> usize {
+        while !self.buf.len().is_multiple_of(8) {
+            self.buf.push(0);
+        }
+        let pos = self.buf.len();
+        self.buf.extend_from_slice(bytes);
+        pos
+    }
+
+    fn add_string_at_end(&mut self, s: &str) -> usize {
+        while !self.buf.len().is_multiple_of(4) {
+            self.buf.push(0);
+        }
+        let pos = self.buf.len();
+        self.buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        self.buf.extend_from_slice(s.as_bytes());
+        self.buf.push(0);
+        pos
+    }
+
+    fn add_vec_bytes_at_end(&mut self, bytes: &[u8], count: usize) -> usize {
+        while !self.buf.len().is_multiple_of(8) {
+            self.buf.push(0);
+        }
+        let pos = self.buf.len();
+        self.buf.extend_from_slice(&(count as u32).to_le_bytes());
+        self.buf.extend_from_slice(bytes);
+        pos
+    }
+
+    fn patch_u32_rel(&mut self, field_pos: usize, target_pos: usize) {
+        assert!(target_pos >= field_pos, "FlatBuffer offset must be forward");
+        let rel = (target_pos - field_pos) as u32;
+        self.buf[field_pos..field_pos + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+
+    fn add_vec_offsets_reserved(&mut self, count: usize) -> (usize, Vec<usize>) {
+        while !self.buf.len().is_multiple_of(4) {
+            self.buf.push(0);
+        }
+        let pos = self.buf.len();
+        self.buf.extend_from_slice(&(count as u32).to_le_bytes());
+        let mut slots = Vec::with_capacity(count);
+        for _ in 0..count {
+            slots.push(self.buf.len());
+            self.buf.extend_from_slice(&0u32.to_le_bytes());
+        }
+        (pos, slots)
+    }
+
+    /// Reserves a table with `slots` entries of `(byte_size, inline_bytes)`.
+    /// Returns `(table_pos, field_positions)` so forward offsets can be patched.
+    fn reserve_table(&mut self, slots: &[(usize, &[u8])]) -> (usize, Vec<usize>) {
+        while !self.buf.len().is_multiple_of(4) {
+            self.buf.push(0);
+        }
+        let vtable_len = 4 + slots.len() * 2;
+        let vtable_pos = self.buf.len();
+        self.buf.resize(vtable_pos + vtable_len, 0);
+        let obj_pos = self.buf.len();
+        self.buf.extend_from_slice(&0i32.to_le_bytes());
+        let mut cur = 4usize;
+        let mut fpos = Vec::with_capacity(slots.len());
+        for (i, (sz, raw)) in slots.iter().enumerate() {
+            let field_abs = obj_pos + cur;
+            fpos.push(field_abs);
+            if *sz == 0 {
+                continue;
+            }
+            self.buf[vtable_pos + 4 + i * 2..vtable_pos + 6 + i * 2]
+                .copy_from_slice(&(cur as u16).to_le_bytes());
+            if raw.is_empty() {
+                self.buf.resize(self.buf.len() + *sz, 0);
+            } else {
+                self.buf.extend_from_slice(raw);
+            }
+            cur += *sz;
+        }
+        self.buf[vtable_pos..vtable_pos + 2].copy_from_slice(&(vtable_len as u16).to_le_bytes());
+        self.buf[vtable_pos + 2..vtable_pos + 4].copy_from_slice(&(cur as u16).to_le_bytes());
+        let soff = (obj_pos - vtable_pos) as i32;
+        self.buf[obj_pos..obj_pos + 4].copy_from_slice(&soff.to_le_bytes());
+        (obj_pos, fpos)
+    }
+
+    fn finish(self, root: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + self.buf.len());
+        out.extend_from_slice(&((root + 4) as u32).to_le_bytes());
+        out.extend_from_slice(&self.buf);
+        out
+    }
+}
+
+fn build_arrow_stream_single_utf8(col_name: &str, values: &[&str]) -> Vec<u8> {
+    // 1. Schema message (root -> msg_tbl -> schema_tbl -> fields_vec -> field_tbl -> name / utf8)
+    let mut fb = FbBuild::new();
+    let (msg_tbl, msg_f) = fb.reserve_table(&[
+        (2, &4i16.to_le_bytes()),
+        (1, &[1]), // MessageHeader::Schema
+        (4, &[]),  // header offset
+        (8, &0i64.to_le_bytes()),
+    ]);
+    let (schema_tbl, schema_f) = fb.reserve_table(&[
+        (2, &0i16.to_le_bytes()),
+        (4, &[]), // fields vector offset
+    ]);
+    fb.patch_u32_rel(msg_f[2], schema_tbl);
+    let (fields_vec, field_slots) = fb.add_vec_offsets_reserved(1);
+    fb.patch_u32_rel(schema_f[1], fields_vec);
+    let (field_tbl, field_f) = fb.reserve_table(&[
+        (4, &[]), // name
+        (1, &[1]),
+        (1, &[5]), // Utf8
+        (4, &[]),  // type table
+    ]);
+    fb.patch_u32_rel(field_slots[0], field_tbl);
+    let name_pos = fb.add_string_at_end(col_name);
+    fb.patch_u32_rel(field_f[0], name_pos);
+    let (utf8_tbl, _) = fb.reserve_table(&[]);
+    fb.patch_u32_rel(field_f[3], utf8_tbl);
+    let schema_meta = fb.finish(msg_tbl);
+
+    // 2. RecordBatch body
+    let mut offsets = Vec::new();
+    let mut data = Vec::new();
+    offsets.extend_from_slice(&0i32.to_le_bytes());
+    for v in values {
+        data.extend_from_slice(v.as_bytes());
+        offsets.extend_from_slice(&(data.len() as i32).to_le_bytes());
+    }
+    let mut body = Vec::new();
+    let off_start = body.len() as i64;
+    body.extend_from_slice(&offsets);
+    let data_start = body.len() as i64;
+    body.extend_from_slice(&data);
+
+    let mut fb = FbBuild::new();
+    let (msg_tbl, msg_f) = fb.reserve_table(&[
+        (2, &4i16.to_le_bytes()),
+        (1, &[3]), // MessageHeader::RecordBatch
+        (4, &[]),  // header offset
+        (8, &(body.len() as i64).to_le_bytes()),
+    ]);
+    let (rb_tbl, rb_f) = fb.reserve_table(&[
+        (8, &(values.len() as i64).to_le_bytes()),
+        (4, &[]), // nodes
+        (4, &[]), // buffers
+    ]);
+    fb.patch_u32_rel(msg_f[2], rb_tbl);
+    let mut nodes_bytes = Vec::new();
+    nodes_bytes.extend_from_slice(&(values.len() as i64).to_le_bytes());
+    nodes_bytes.extend_from_slice(&0i64.to_le_bytes());
+    let nodes_vec = fb.add_vec_bytes_at_end(&nodes_bytes, 1);
+    fb.patch_u32_rel(rb_f[1], nodes_vec);
+
+    let mut bufs_bytes = Vec::new();
+    // validity (empty)
+    bufs_bytes.extend_from_slice(&0i64.to_le_bytes());
+    bufs_bytes.extend_from_slice(&0i64.to_le_bytes());
+    // offsets
+    bufs_bytes.extend_from_slice(&off_start.to_le_bytes());
+    bufs_bytes.extend_from_slice(&(offsets.len() as i64).to_le_bytes());
+    // data
+    bufs_bytes.extend_from_slice(&data_start.to_le_bytes());
+    bufs_bytes.extend_from_slice(&(data.len() as i64).to_le_bytes());
+    let bufs_vec = fb.add_vec_bytes_at_end(&bufs_bytes, 3);
+    fb.patch_u32_rel(rb_f[2], bufs_vec);
+    let _ = fb.reserve_bytes(&[]);
+    let rb_meta = fb.finish(msg_tbl);
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&(schema_meta.len() as u32).to_le_bytes());
+    out.extend_from_slice(&schema_meta);
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&(rb_meta.len() as u32).to_le_bytes());
+    out.extend_from_slice(&rb_meta);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out
+}
+
+#[test]
+fn arrow_ipc_stream_reads_utf8_rows() {
+    let stream = build_arrow_stream_single_utf8("card", &[PAN, EMAIL]);
+    let found = units("export.arrows", &stream);
+    let (rows, header) = text_at(&found, "export.arrows!/rows");
+    assert_eq!(header.as_deref(), Some("card"));
+    assert!(rows.contains(PAN), "{rows}");
+    assert!(rows.contains(EMAIL), "{rows}");
+}
+
+#[test]
+fn arrow_file_and_feather_v1_reject_corrupt_and_plain_text() {
+    let found = units("notes.txt", b"FEA1: follow up later\n");
+    assert!(found.iter().all(|u| matches!(u, ScanUnit::Text { .. })));
+
+    let corrupt_arrow = b"ARROW1\0\0\x05\x00\x00\x00ARROW1";
+    let sk = skipped(&units("bad.arrow", corrupt_arrow));
+    assert!(sk.iter().any(|(_, r)| r == "corrupt"), "{sk:?}");
+
+    let corrupt_feather = b"FEA1\0\0\x05\x00\x00\x00FEA1";
+    let sk = skipped(&units("bad.feather", corrupt_feather));
+    assert!(sk.iter().any(|(_, r)| r == "corrupt"), "{sk:?}");
+}

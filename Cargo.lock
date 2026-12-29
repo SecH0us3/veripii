@@ -2867,6 +2867,7 @@ dependencies = [
  "serde_json",
  "sevenz-rust2",
  "sha2",
+ "snap",
  "tar",
  "tempfile",
  "veripii-core",

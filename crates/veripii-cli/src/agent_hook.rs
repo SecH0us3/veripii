@@ -25,16 +25,15 @@ const MIN_CLAUDE_VERSION: [u64; 3] = [2, 1, 295];
 /// Documents, archives and databases that often hold customer data but cannot be opened yet.
 /// Keynote files are not listed because `.key` is also a PEM key.
 pub(crate) const UNOPENED_EXTENSIONS: &[&str] = &[
-    "doc", "xls", "xlsb", "ppt", "pages", "numbers", "pst", "mdb", "accdb", "dump", "bak", "avro",
-    "orc",
+    "doc", "xls", "xlsb", "ppt", "pages", "numbers", "pst", "mdb", "accdb", "dump", "bak",
 ];
 
 /// Opened when `extract_containers` is on; denied unread when it is off.
 pub(crate) const OPENED_EXTENSIONS: &[&str] = &[
     "pdf", "docx", "docm", "xlsx", "xlsm", "pptx", "odt", "ods", "odp", "zip", "7z", "rar", "tar",
-    "gz", "tgz", "sqlite", "sqlite3", "db", "parquet", "zst", "zstd", "tzst", "xz", "txz", "bz2",
-    "tbz2", "tbz", "msg", "jar", "war", "ear", "aar", "apk", "aab", "ipa", "whl", "egg", "nupkg",
-    "vsix", "xpi", "jmod",
+    "gz", "tgz", "sqlite", "sqlite3", "db", "parquet", "avro", "orc", "arrow", "arrows", "feather",
+    "zst", "zstd", "tzst", "xz", "txz", "bz2", "tbz2", "tbz", "msg", "jar", "war", "ear", "aar",
+    "apk", "aab", "ipa", "whl", "egg", "nupkg", "vsix", "xpi", "jmod",
 ];
 /// `.eml` and `.mbox` are not listed: they are text and still checked as
 /// such when opening is turned off.
@@ -46,10 +45,31 @@ pub(crate) const OPENED_MAGIC: &[&[u8]] = &[
     b"Rar!\x1A\x07\x01\x00",
     b"SQLite format 3\0",
     b"PAR1",
+    b"Obj\x01",
+    b"ARROW1\0\0",
     b"\x28\xb5\x2f\xfd",
     b"\xfd7zXZ\0",
     b"BZh",
 ];
+
+/// Magic check that also handles formats whose short ASCII prefixes (`ORC`,
+/// `FEA1`) can appear in ordinary text files.
+fn is_opened_magic(content: &[u8]) -> bool {
+    if OPENED_MAGIC.iter().any(|m| content.starts_with(m)) {
+        return true;
+    }
+    if content.starts_with(b"FEA1") && content.contains(&0) {
+        return true;
+    }
+    if content.starts_with(b"ORC")
+        && content.len() >= 4
+        && !content[3].is_ascii_alphabetic()
+        && content.contains(&0)
+    {
+        return true;
+    }
+    false
+}
 
 /// Parts of a file that may stay unchecked: pictures and deleted rows. The
 /// agent reads pictures as pictures, which no hook checks anyway.
@@ -208,7 +228,7 @@ pub(crate) fn check_file(scanner: &Scanner, cwd: &Path, path: &Path) -> Result<F
     else {
         return deny("is too large to check (over 10 MB)");
     };
-    if !scanner.extract_containers && OPENED_MAGIC.iter().any(|m| content.starts_with(m)) {
+    if !scanner.extract_containers && is_opened_magic(&content) {
         return deny(turned_off);
     }
     let scan = scanner.scan(&content, shown)?;
@@ -225,7 +245,7 @@ pub(crate) fn check_file(scanner: &Scanner, cwd: &Path, path: &Path) -> Result<F
         let is_text = !content.contains(&0)
             && std::str::from_utf8(&content).is_ok()
             && !OPENED_EXTENSIONS.contains(&extension.as_str())
-            && !OPENED_MAGIC.iter().any(|m| content.starts_with(m));
+            && !is_opened_magic(&content);
         let hint = if is_text {
             format!(". {READ_REDACTED_HINT}")
         } else {
