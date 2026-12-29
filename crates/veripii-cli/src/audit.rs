@@ -6,7 +6,7 @@
 //! reproducible JSON attestation bundle (`veripii.attestation/v1`) with SHA-256 digest and
 //! Cosign 3.x / SSH signing instructions, plus an optional Markdown report.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -646,18 +646,19 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         }
     };
 
-    let recorded_paths = Arc::new(Mutex::new(BTreeSet::new()));
-    let source = PathRecordingSource {
+    let unit_paths = Arc::new(Mutex::new(UnitPaths::default()));
+    let source = PathTaggingSource {
         inner: source,
-        paths: Arc::clone(&recorded_paths),
+        paths: Arc::clone(&unit_paths),
     };
+    let target_root = args.path.canonicalize().ok();
 
     let collected_findings = Arc::new(Mutex::new(Vec::new()));
-    let summary = if args.git_history {
-        let collector = AuditCollector {
-            findings: Arc::clone(&collected_findings),
-        };
-        let resolver = match GitBlameResolver::new(
+    let collector = Box::new(AuditCollector {
+        findings: Arc::clone(&collected_findings),
+    });
+    let inner: Box<dyn Reporter + '_> = if args.git_history {
+        match GitBlameResolver::new(
             &args.path,
             GitBlameMode::AllHistory,
             None,
@@ -667,44 +668,38 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
             &scan_cfg,
             resolved_cfg_path.as_deref(),
         ) {
-            Ok(r) => r,
+            Ok(resolver) => Box::new(BlameEnrichingReporter::new(collector, resolver)),
             Err(msg) => {
                 eprintln!("error: {msg}");
                 return 2;
             }
-        };
-        let mut blamed = BlameEnrichingReporter::new(Box::new(collector), resolver);
-        match engine.run(
-            &source,
-            verifier.as_ref(),
-            &veripii_core::SilentProgressSink,
-            &mut blamed,
-            &scan_cfg,
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("scan error: {e}");
-                return 2;
-            }
         }
     } else {
-        let mut collector = AuditCollector {
-            findings: Arc::clone(&collected_findings),
-        };
-        match engine.run(
-            &source,
-            verifier.as_ref(),
-            &veripii_core::SilentProgressSink,
-            &mut collector,
-            &scan_cfg,
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("scan error: {e}");
-                return 2;
-            }
+        collector
+    };
+    let mut reporter = PathRestoringReporter {
+        inner,
+        paths: unit_paths,
+        format: |path: &Path| {
+            format_attestation_path(path, &args.path, target_root.as_deref(), &full_masker)
+        },
+        formatted: HashMap::new(),
+        report_paths: Vec::new(),
+    };
+    let summary = match engine.run(
+        &source,
+        verifier.as_ref(),
+        &veripii_core::SilentProgressSink,
+        &mut reporter,
+        &scan_cfg,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("scan error: {e}");
+            return 2;
         }
     };
+    let report_paths = std::mem::take(&mut reporter.report_paths);
 
     if summary.scan_errors > 0 || (fail_on_skipped && summary.skipped > 0) {
         eprintln!(
@@ -717,32 +712,18 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
     let deterministic_fingerprints =
         std::env::var_os("VERIPII_FINGERPRINT_KEY").is_some_and(|v| !v.is_empty());
 
-    let target_root = args.path.canonicalize().ok();
     let raw_findings = collected_findings
         .lock()
         .map(|mut g| std::mem::take(&mut *g))
         .unwrap_or_default();
-    let recorded_paths = recorded_paths
-        .lock()
-        .map(|mut g| std::mem::take(&mut *g))
-        .unwrap_or_default();
-    let mut attestation_paths: BTreeMap<PathBuf, String> = BTreeMap::new();
+    if raw_findings.len() != report_paths.len() {
+        eprintln!("error: audit could not collect all findings");
+        return 2;
+    }
     let mut findings: Vec<AttestationFinding> = raw_findings
         .into_iter()
-        .map(|f| {
-            let masked_path = attestation_paths
-                .entry(f.location.path)
-                .or_insert_with_key(|path| {
-                    original_attestation_path(path, &recorded_paths, |path| {
-                        format_attestation_path(
-                            path,
-                            &args.path,
-                            target_root.as_deref(),
-                            &full_masker,
-                        )
-                    })
-                })
-                .clone();
+        .zip(report_paths)
+        .map(|(f, masked_path)| {
             let fp = deterministic_fingerprints.then_some(f.redacted.fingerprint);
             AttestationFinding {
                 rule_id: f.rule_id,
@@ -1059,15 +1040,72 @@ fn build_exact_output_exclusions(
     (excluded_rel, excluded_canon)
 }
 
-/// Remembers the paths that the inner source gives to the engine. The engine
-/// replaces matches of the scan rules in the paths of findings, and the rules of
-/// the full masker need the original text (see `original_attestation_path`).
-struct PathRecordingSource {
-    inner: Box<dyn Source>,
-    paths: Arc<Mutex<BTreeSet<PathBuf>>>,
+/// Original paths of the scanned units. The engine replaces matches of the scan
+/// rules in the paths of findings, but the rules of the full masker need the
+/// original text. `PathTaggingSource` puts the number of the path into the
+/// `commit_oid` of a unit, the engine copies that field to every finding of the
+/// unit, and `PathRestoringReporter` takes the number out again. So the path of
+/// a finding is looked up directly and not guessed from its masked form.
+#[derive(Default)]
+struct UnitPaths {
+    entries: Vec<UnitPath>,
+    index: HashMap<UnitPath, usize>,
 }
 
-impl Source for PathRecordingSource {
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct UnitPath {
+    path: PathBuf,
+    container: Option<PathBuf>,
+}
+
+const PATH_TAG: &str = "veripii-audit-path:";
+
+impl UnitPaths {
+    fn tag(&mut self, location: &mut veripii_core::Location) {
+        let entry = UnitPath {
+            path: location.path.clone(),
+            container: location.container.clone(),
+        };
+        let number = *self.index.entry(entry).or_insert_with_key(|entry| {
+            self.entries.push(entry.clone());
+            self.entries.len() - 1
+        });
+        let commit = location.commit_oid.take();
+        location.commit_oid = Some(match commit {
+            Some(oid) => format!("{PATH_TAG}{number}:{oid}"),
+            None => format!("{PATH_TAG}{number}"),
+        });
+    }
+
+    /// Restores `commit_oid` and returns the original of `location.path`, or
+    /// `None` when it is not certain.
+    fn untag(&self, location: &mut veripii_core::Location) -> Option<PathBuf> {
+        let tag = location.commit_oid.as_deref()?.strip_prefix(PATH_TAG)?;
+        let (number, oid) = match tag.split_once(':') {
+            Some((number, oid)) => (number.parse::<usize>(), Some(oid.to_string())),
+            None => (tag.parse::<usize>(), None),
+        };
+        location.commit_oid = oid;
+        let unit = self.entries.get(number.ok()?)?;
+        // A finding in a directory name has the path of that directory.
+        let depth = location.path.components().count();
+        std::iter::once(&unit.path)
+            .chain(unit.container.as_ref())
+            .filter_map(|raw| {
+                let above = raw.components().count().checked_sub(depth)?;
+                raw.ancestors().nth(above)
+            })
+            .find(|raw| is_masked_form_of(&location.path, raw))
+            .map(Path::to_path_buf)
+    }
+}
+
+struct PathTaggingSource {
+    inner: Box<dyn Source>,
+    paths: Arc<Mutex<UnitPaths>>,
+}
+
+impl Source for PathTaggingSource {
     fn name(&self) -> &'static str {
         self.inner.name()
     }
@@ -1079,21 +1117,13 @@ impl Source for PathRecordingSource {
         veripii_core::SourceError,
     > {
         let paths = Arc::clone(&self.paths);
-        let iter = self.inner.stream()?.inspect(move |res| {
-            // A path that is not recorded is hidden as a whole later on.
-            if let Ok(unit) = res
-                && let Ok(mut paths) = paths.lock()
-            {
-                let location = unit_location(unit);
-                for path in std::iter::once(&location.path).chain(location.container.as_ref()) {
-                    // A finding in a directory name has the path of the directory.
-                    for path in path.ancestors() {
-                        if !paths.insert(path.to_path_buf()) {
-                            break;
-                        }
-                    }
-                }
+        let iter = self.inner.stream()?.map(move |res| {
+            let mut unit = res?;
+            // Without a tag the masked parts of the path are hidden as a whole.
+            if let Ok(mut paths) = paths.lock() {
+                paths.tag(unit_location_mut(&mut unit));
             }
+            Ok(unit)
         });
         Ok(Box::new(iter))
     }
@@ -1111,7 +1141,56 @@ impl Source for PathRecordingSource {
     }
 }
 
+/// Gives the findings to `inner` without the tag of `PathTaggingSource`, and
+/// adds the masked path for the report to `report_paths`, one per finding.
+struct PathRestoringReporter<'a, F> {
+    inner: Box<dyn Reporter + 'a>,
+    paths: Arc<Mutex<UnitPaths>>,
+    /// Masks an original path for the report.
+    format: F,
+    formatted: HashMap<PathBuf, String>,
+    report_paths: Vec<String>,
+}
+
+impl<F: Fn(&Path) -> String> Reporter for PathRestoringReporter<'_, F> {
+    fn write_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
+        let mut finding = finding.clone();
+        let original = self
+            .paths
+            .lock()
+            .ok()
+            .and_then(|paths| paths.untag(&mut finding.location))
+            .unwrap_or_else(|| hide_masked_components(&finding.location.path));
+        let report_path = match self.formatted.get(&original) {
+            Some(done) => done.clone(),
+            None => {
+                let done = (self.format)(&original);
+                self.formatted.insert(original, done.clone());
+                done
+            }
+        };
+        self.inner.write_finding(&finding)?;
+        self.report_paths.push(report_path);
+        Ok(())
+    }
+
+    fn finish(&mut self, summary: &ScanSummary) -> Result<(), ReportError> {
+        self.inner.finish(summary)
+    }
+}
+
 fn unit_location(unit: &veripii_core::ScanUnit) -> &veripii_core::Location {
+    match unit {
+        veripii_core::ScanUnit::Text { location, .. }
+        | veripii_core::ScanUnit::Correlation { location, .. }
+        | veripii_core::ScanUnit::GitMessage { location, .. }
+        | veripii_core::ScanUnit::DiffLines { location, .. }
+        | veripii_core::ScanUnit::BinaryArtifact { location, .. }
+        | veripii_core::ScanUnit::Skipped { location, .. } => location,
+    }
+}
+
+fn unit_location_mut(unit: &mut veripii_core::ScanUnit) -> &mut veripii_core::Location {
     match unit {
         veripii_core::ScanUnit::Text { location, .. }
         | veripii_core::ScanUnit::Correlation { location, .. }
@@ -1155,30 +1234,11 @@ fn is_masked_form_of(masked: &Path, raw: &Path) -> bool {
     }) && raw.next().is_none()
 }
 
-/// Path of a finding for the report. When the engine has already replaced a part
-/// of it, the full masker works on the original path. If that path is not known
-/// for sure, every component with a replaced part is hidden as a whole, because
-/// another rule may match across the replaced part.
-fn original_attestation_path(
-    finding_path: &Path,
-    recorded: &BTreeSet<PathBuf>,
-    format: impl Fn(&Path) -> String,
-) -> String {
-    if !finding_path.to_string_lossy().contains(PATH_MARKER) {
-        return format(finding_path);
-    }
-    let mut candidates: BTreeSet<String> = recorded
-        .iter()
-        .filter(|raw| is_masked_form_of(finding_path, raw))
-        .map(|raw| format(raw))
-        .collect();
-    if candidates.len() == 1
-        && let Some(only) = candidates.pop_first()
-    {
-        return only;
-    }
-    let hidden: PathBuf = finding_path
-        .components()
+/// Used when the original path is not known for sure: every component with a
+/// replaced part is hidden as a whole, because another rule may match across the
+/// replaced part.
+fn hide_masked_components(path: &Path) -> PathBuf {
+    path.components()
         .map(|c| {
             if c.as_os_str().to_string_lossy().contains(PATH_MARKER) {
                 std::path::Component::Normal(PATH_MARKER.as_ref())
@@ -1186,8 +1246,7 @@ fn original_attestation_path(
                 c
             }
         })
-        .collect();
-    format(&hidden)
+        .collect()
 }
 
 struct ExcludingOutputSource {
@@ -1909,26 +1968,76 @@ mod tests {
         );
     }
 
-    #[test]
-    fn original_path_is_used_or_the_whole_component_is_hidden() {
-        let recorded: BTreeSet<PathBuf> = ["d/x-AAA-y.zip!/in.txt", "d/b-1-c", "d/b-2-c"]
-            .into_iter()
-            .map(PathBuf::from)
-            .collect();
-        let format = |p: &Path| p.to_string_lossy().replace('\\', "/");
-        let run = |p: &str| original_attestation_path(Path::new(p), &recorded, format);
+    fn location(path: &str, container: Option<&str>, oid: Option<&str>) -> veripii_core::Location {
+        veripii_core::Location {
+            path: PathBuf::from(path),
+            line: None,
+            column: None,
+            commit_oid: oid.map(str::to_string),
+            is_binary: false,
+            container: container.map(PathBuf::from),
+        }
+    }
 
-        // No marker: the path is taken as it is.
-        assert_eq!(run("d/other"), "d/other");
-        // One original, and several originals that give the same text.
-        assert_eq!(run("d/x-[REDACTED]-y.zip!/in.txt"), "d/x-AAA-y.zip!/in.txt");
-        let same = original_attestation_path(Path::new("d/b-[REDACTED]-c"), &recorded, |_| {
-            "d/b-[REDACTED]-c".to_string()
-        });
-        assert_eq!(same, "d/b-[REDACTED]-c");
-        // Originals that differ, or none at all: nothing next to the marker stays.
-        assert_eq!(run("d/b-[REDACTED]-c"), "d/[REDACTED]");
-        assert_eq!(run("d/q-[REDACTED]-PRIVATE.txt"), "d/[REDACTED]");
+    #[test]
+    fn masked_paths_are_bound_to_the_unit_they_come_from() {
+        let mut paths = UnitPaths::default();
+        // All of these could be the original of `d/x-[REDACTED].txt`.
+        let raw = ["d/x-AAA.txt", "d/x-BBB.txt", "d/x-plain.txt"];
+        let tagged: Vec<_> = raw
+            .iter()
+            .map(|path| {
+                let mut unit = location(path, None, Some("c0ffee"));
+                paths.tag(&mut unit);
+                unit
+            })
+            .collect();
+        for (mut found, raw) in tagged.into_iter().zip(raw) {
+            found.path = PathBuf::from("d/x-[REDACTED].txt");
+            assert_eq!(paths.untag(&mut found), Some(PathBuf::from(raw)));
+            assert_eq!(found.commit_oid.as_deref(), Some("c0ffee"));
+        }
+
+        // The same path in many commits is kept once.
+        for oid in [None, Some("a"), Some("b")] {
+            let mut unit = location("d/x-AAA.txt", None, oid);
+            paths.tag(&mut unit);
+            assert_eq!(paths.untag(&mut unit), Some(PathBuf::from("d/x-AAA.txt")));
+            assert_eq!(unit.commit_oid.as_deref(), oid);
+        }
+        assert_eq!(paths.entries.len(), 3);
+
+        // A directory name, and the file that holds an archive entry.
+        let mut unit = location("AAA/b.zip!/c/d.txt", Some("AAA/b.zip"), None);
+        paths.tag(&mut unit);
+        for (masked, raw) in [("[REDACTED]", "AAA"), ("[REDACTED]/b.zip", "AAA/b.zip")] {
+            let mut found = unit.clone();
+            found.path = PathBuf::from(masked);
+            assert_eq!(paths.untag(&mut found), Some(PathBuf::from(raw)));
+        }
+    }
+
+    #[test]
+    fn uncertain_original_paths_are_not_returned() {
+        let mut paths = UnitPaths::default();
+        let mut unit = location("d/x-AAA-y.txt", None, None);
+        paths.tag(&mut unit);
+        let tag = unit.commit_oid.clone();
+        for (path, oid) in [
+            // Not a masked form of the path of the unit.
+            ("d/z-[REDACTED]-y.txt", tag.as_deref()),
+            ("d/e/x-[REDACTED]-y.txt", tag.as_deref()),
+            // No tag, or a number that does not exist.
+            ("d/x-[REDACTED]-y.txt", None),
+            ("d/x-[REDACTED]-y.txt", Some("c0ffee")),
+            ("d/x-[REDACTED]-y.txt", Some("veripii-audit-path:7")),
+        ] {
+            assert_eq!(paths.untag(&mut location(path, None, oid)), None, "{path}");
+        }
+        assert_eq!(
+            hide_masked_components(Path::new("d/x-[REDACTED]-PRIVATE.txt")),
+            PathBuf::from("d/[REDACTED]")
+        );
     }
 
     #[test]
