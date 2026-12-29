@@ -7,13 +7,15 @@
 //! `git blame --porcelain --no-textconv` (for text files) and earliest-blob
 //! scanning (for container findings).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 use veripii_core::{
-    Finding, GitAttribution, GitDiffMode, GitPresence, ReportError, Reporter, ScanConfig,
+    Finding, GitAttribution, GitDiffMode, GitPresence, Location, ReportError, Reporter, ScanConfig,
     ScanEngine, ScanSummary, ScanUnit, SilentProgressSink, Source, SourceError, Verifier,
 };
 use veripii_sources::StdinSource;
@@ -124,64 +126,389 @@ fn is_git_metadata_path(path: &Path) -> bool {
         .is_some_and(|s| s.starts_with('<') && s.ends_with('>'))
 }
 
-/// Masks PII in Git authors, branch names and file paths with one or two
-/// full-rule scanners. All of them read the original text, and everything that
+/// Masks PII in Git authors, branch names and file paths with one full-rule
+/// scanner per config. All of them read the original text, and everything that
 /// any of them matches is hidden.
 pub(crate) struct FullMasker {
-    effective: Scanner,
-    target: Option<Scanner>,
+    scanners: Vec<Scanner>,
 }
 
 impl FullMasker {
-    fn scanners(&self) -> Vec<&Scanner> {
-        std::iter::once(&self.effective)
-            .chain(self.target.as_ref())
-            .collect()
-    }
-
     pub(crate) fn mask_text(&self, text: &str) -> String {
-        mask_text_with(&self.scanners(), text)
+        mask_text_with(&self.scanners.iter().collect::<Vec<_>>(), text)
     }
 
     pub(crate) fn mask_path(&self, path: &Path) -> String {
-        mask_path_with(&self.scanners(), path)
+        mask_path_with(&self.scanners.iter().collect::<Vec<_>>(), path)
+    }
+
+    /// Masks a message of git or of the system that may name files. The parts
+    /// between slashes are masked like path components, so a file name in the
+    /// message is hidden by the same matches as in a report.
+    pub(crate) fn mask_message(&self, message: &str) -> String {
+        self.mask_path(Path::new(message))
+    }
+}
+
+/// Turns bytes printed by git into a path or an environment value without
+/// changing them.
+#[cfg(unix)]
+pub(crate) fn git_bytes_to_os_string(bytes: Vec<u8>) -> Result<OsString, String> {
+    use std::os::unix::ffi::OsStringExt;
+    Ok(OsString::from_vec(bytes))
+}
+
+/// Outside Unix the environment cannot carry arbitrary bytes, so a name that is
+/// not UTF-8 is an error: the filter could not be switched off.
+#[cfg(not(unix))]
+pub(crate) fn git_bytes_to_os_string(bytes: Vec<u8>) -> Result<OsString, String> {
+    String::from_utf8(bytes)
+        .map(OsString::from)
+        .map_err(|_| "a git filter name in the git config is not valid UTF-8".to_string())
+}
+
+/// Output of `git rev-parse <option>`, or `None` when git fails.
+fn git_rev_parse(dir: &Path, option: &str) -> Option<OsString> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(GIT_SAFE_CONFIG_ARGS)
+        .args(["rev-parse", option])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let line = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    git_bytes_to_os_string(line.to_vec()).ok()
+}
+
+/// Root of the Git repository that contains `dir` (a canonical path), or `None`
+/// when `dir` is not in a working tree.
+fn git_repo_root(dir: &Path) -> Option<PathBuf> {
+    let Some(git_dir) = git_rev_parse(dir, "--absolute-git-dir") else {
+        // Not a repository, or git refuses to read it (for example because of
+        // its owner). In the second case the project config still has to count.
+        return dir
+            .ancestors()
+            .find(|d| {
+                let dot_git = d.join(".git");
+                dot_git.is_file() || dot_git.join("HEAD").is_file()
+            })
+            .map(Path::to_path_buf);
+    };
+    let git_dir = Path::new(&git_dir).canonicalize().ok();
+    let top = PathBuf::from(git_rev_parse(dir, "--show-toplevel")?)
+        .canonicalize()
+        .ok()?;
+    if !dir.starts_with(&top) {
+        return None;
+    }
+    // `core.worktree` of an untrusted repository can move the top level above
+    // the repository, so the directory that holds `.git` is also a limit.
+    dir.ancestors()
+        .find(|d| {
+            let dot_git = d.join(".git");
+            *d == top
+                || dot_git.is_file()
+                || (git_dir.is_some() && dot_git.canonicalize().ok() == git_dir)
+        })
+        .map(Path::to_path_buf)
+}
+
+/// Every `veripii.toml` from `root` up to the root of its Git repository, with
+/// the number of levels above `root`. Outside a repository only `root` counts,
+/// so a config of an unrelated parent folder is never used.
+fn target_configs(root: &Path) -> Result<Vec<(usize, PathBuf)>, String> {
+    let mut dirs = vec![root.to_path_buf()];
+    let lookup = if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    };
+    if let Ok(canonical) = lookup.canonicalize()
+        && let Some(top) = git_repo_root(&canonical)
+    {
+        dirs.extend(
+            canonical
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| dir.starts_with(&top))
+                .map(Path::to_path_buf),
+        );
+    }
+    let mut configs = Vec::new();
+    for (levels, dir) in dirs.into_iter().enumerate() {
+        let config = dir.join("veripii.toml");
+        // Not `exists()`: it also says "no" for a file that cannot be reached.
+        match std::fs::symlink_metadata(&config) {
+            Ok(_) => configs.push((levels, config)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot read {}: {e}", target_config_label(levels))),
+        }
+    }
+    Ok(configs)
+}
+
+/// Names a config without its path: there is no masker yet to hide PII in it.
+fn target_config_label(levels: usize) -> String {
+    match levels {
+        0 => "'veripii.toml' in the target folder".to_string(),
+        n => format!("'veripii.toml' {n} level(s) above the target folder"),
     }
 }
 
 /// Builds a fail-closed `FullMasker`: compiled-in default rules + custom
-/// `[[rules]]` from the effective config and from `veripii.toml` in `root` when
-/// that is another file, ignoring any `preset` or overrides of built-in `categories`. A
-/// `veripii.toml` in `root` that cannot be loaded is an error.
+/// `[[rules]]` from the effective config and from every `veripii.toml` between
+/// `root` and the root of its Git repository, ignoring any `preset` or overrides
+/// of built-in `categories`. A config that cannot be loaded is an error.
 pub(crate) fn build_full_masker(
     root: &Path,
     config_path: Option<&Path>,
 ) -> Result<FullMasker, String> {
-    let root_config = root.join("veripii.toml");
-    // Not `exists()`: it also says "no" for a file that cannot be reached.
-    let root_config_present = match std::fs::symlink_metadata(&root_config) {
-        Ok(_) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(format!("cannot read '{}': {e}", root_config.display())),
-    };
-    let same_file = |config: &Path| match (config.canonicalize(), root_config.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    };
-    let load = |config: &Path| {
-        Scanner::new_full_masker(root, Some(config))
-            .map_err(|e| format!("config '{}': {e}", config.display()))
-    };
-    let (effective, target) = match config_path {
-        Some(config) if root_config_present && !same_file(config) => {
-            (load(config)?, Some(load(&root_config)?))
+    let mut configs = Vec::new();
+    if let Some(config) = config_path {
+        configs.push(("the effective config".to_string(), config.to_path_buf()));
+    }
+    for (levels, config) in target_configs(root)? {
+        configs.push((target_config_label(levels), config));
+    }
+    let mut loaded: HashSet<PathBuf> = HashSet::new();
+    let mut scanners = Vec::new();
+    for (label, config) in configs {
+        if let Ok(canonical) = config.canonicalize()
+            && !loaded.insert(canonical)
+        {
+            continue;
         }
-        Some(config) => (load(config)?, None),
-        None if root_config_present => (load(&root_config)?, None),
-        None => (Scanner::new_full_masker(root, None)?, None),
-    };
-    Ok(FullMasker { effective, target })
+        scanners.push(
+            Scanner::new_full_masker(root, Some(&config)).map_err(|e| format!("{label}: {e}"))?,
+        );
+    }
+    if scanners.is_empty() {
+        scanners.push(Scanner::new_full_masker(root, None)?);
+    }
+    Ok(FullMasker { scanners })
 }
 
+/// Original paths of the scanned units. The engine replaces matches of the scan
+/// rules in the paths of findings, but blame needs the real path, and the rules
+/// of the full masker need the original text. `PathTaggingSource` puts the
+/// number of the path into the `commit_oid` of a unit, the engine copies that
+/// field to every finding of the unit, and `take_path_tag` takes the number out
+/// again before any reporter sees the finding. So the path of a finding is
+/// looked up directly and not guessed from its masked form.
+#[derive(Default)]
+pub(crate) struct UnitPaths {
+    entries: Vec<UnitPath>,
+    index: HashMap<UnitPath, usize>,
+}
+
+pub(crate) type SharedUnitPaths = Arc<Mutex<UnitPaths>>;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct UnitPath {
+    path: PathBuf,
+    container: Option<PathBuf>,
+}
+
+const PATH_TAG: &str = "veripii-unit-path:";
+
+impl UnitPaths {
+    fn tag(&mut self, location: &mut Location) {
+        let entry = UnitPath {
+            path: location.path.clone(),
+            container: location.container.clone(),
+        };
+        let number = *self.index.entry(entry).or_insert_with_key(|entry| {
+            self.entries.push(entry.clone());
+            self.entries.len() - 1
+        });
+        let commit = location.commit_oid.take();
+        location.commit_oid = Some(match commit {
+            Some(oid) => format!("{PATH_TAG}{number}:{oid}"),
+            None => format!("{PATH_TAG}{number}"),
+        });
+    }
+}
+
+/// Restores `commit_oid` and returns the unit that the finding came from, or
+/// `None` when it is not known.
+pub(crate) fn take_unit_path(paths: &SharedUnitPaths, location: &mut Location) -> Option<UnitPath> {
+    let number = take_path_tag(location)?;
+    paths.lock().ok()?.entries.get(number).cloned()
+}
+
+fn take_path_tag(location: &mut Location) -> Option<usize> {
+    let tag = location.commit_oid.as_deref()?.strip_prefix(PATH_TAG)?;
+    let (number, oid) = match tag.split_once(':') {
+        Some((number, oid)) => (number.parse().ok(), Some(oid.to_string())),
+        None => (tag.parse().ok(), None),
+    };
+    location.commit_oid = oid;
+    number
+}
+
+impl UnitPath {
+    /// The original of the path of a finding in this unit, or `None` when it is
+    /// not certain.
+    pub(crate) fn original_of(&self, finding_path: &Path) -> Option<PathBuf> {
+        // A finding in a directory name has the path of that directory.
+        let depth = finding_path.components().count();
+        std::iter::once(&self.path)
+            .chain(self.container.as_ref())
+            .filter_map(|raw| {
+                let above = raw.components().count().checked_sub(depth)?;
+                raw.ancestors().nth(above)
+            })
+            .find(|raw| is_masked_form_of(finding_path, raw))
+            .map(Path::to_path_buf)
+    }
+
+    /// The file in Git: the unit itself or the container it was read from.
+    fn git_file(&self) -> &Path {
+        self.container.as_deref().unwrap_or(&self.path)
+    }
+
+    /// For a finding in the name of a directory above the file: that directory.
+    fn git_directory_of(&self, finding: &Finding) -> Option<PathBuf> {
+        if finding.location.line.is_some() {
+            return None;
+        }
+        // A stashed file is shown as `stash:<commit>/path`.
+        let label = usize::from(
+            self.container.is_some() && self.path.to_string_lossy().starts_with("stash:"),
+        );
+        let depth = finding.location.path.components().count();
+        let file = self.git_file();
+        let above = file
+            .components()
+            .count()
+            .checked_sub(depth.checked_sub(label)?)?;
+        (above > 0)
+            .then(|| file.ancestors().nth(above).map(Path::to_path_buf))
+            .flatten()
+    }
+}
+
+pub(crate) struct PathTaggingSource {
+    inner: Box<dyn Source>,
+    paths: SharedUnitPaths,
+    /// Masks file names in the errors of `inner`.
+    error_masker: Option<Arc<FullMasker>>,
+}
+
+impl PathTaggingSource {
+    pub(crate) fn new(inner: Box<dyn Source>, paths: &SharedUnitPaths) -> Self {
+        Self {
+            inner,
+            paths: Arc::clone(paths),
+            error_masker: None,
+        }
+    }
+
+    pub(crate) fn mask_errors(mut self, masker: &Arc<FullMasker>) -> Self {
+        self.error_masker = Some(Arc::clone(masker));
+        self
+    }
+}
+
+fn mask_source_error(masker: Option<&FullMasker>, error: SourceError) -> SourceError {
+    let Some(masker) = masker else {
+        return error;
+    };
+    match error {
+        SourceError::Io(e) => SourceError::Io(std::io::Error::new(
+            e.kind(),
+            masker.mask_message(&e.to_string()),
+        )),
+        SourceError::Git(m) => SourceError::Git(masker.mask_message(&m)),
+        SourceError::ShallowClone(m) => SourceError::ShallowClone(masker.mask_message(&m)),
+        SourceError::Config(m) => SourceError::Config(masker.mask_message(&m)),
+    }
+}
+
+impl Source for PathTaggingSource {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn stream(
+        &self,
+    ) -> Result<Box<dyn Iterator<Item = Result<ScanUnit, SourceError>> + Send>, SourceError> {
+        let paths = Arc::clone(&self.paths);
+        let masker = self.error_masker.clone();
+        let iter = self
+            .inner
+            .stream()
+            .map_err(|e| mask_source_error(masker.as_deref(), e))?
+            .map(move |res| {
+                let mut unit = res.map_err(|e| mask_source_error(masker.as_deref(), e))?;
+                // Without a tag the finding is not attributed, and the masked
+                // parts of its path are hidden as a whole.
+                if let Ok(mut paths) = paths.lock() {
+                    paths.tag(unit_location_mut(&mut unit));
+                }
+                Ok(unit)
+            });
+        Ok(Box::new(iter))
+    }
+
+    fn summarize(&self, summary: &mut ScanSummary) {
+        self.inner.summarize(summary);
+    }
+
+    fn scan_root(&self) -> Option<&Path> {
+        self.inner.scan_root()
+    }
+
+    fn progress_label(&self) -> Option<String> {
+        self.inner.progress_label()
+    }
+}
+
+fn unit_location_mut(unit: &mut ScanUnit) -> &mut Location {
+    match unit {
+        ScanUnit::Text { location, .. }
+        | ScanUnit::Correlation { location, .. }
+        | ScanUnit::GitMessage { location, .. }
+        | ScanUnit::DiffLines { location, .. }
+        | ScanUnit::BinaryArtifact { location, .. }
+        | ScanUnit::Skipped { location, .. } => location,
+    }
+}
+
+pub(crate) const PATH_MARKER: &str = "[REDACTED]";
+
+/// Whether the engine can have made `masked` out of `raw` by replacing parts of
+/// path components with `[REDACTED]`.
+fn is_masked_form_of(masked: &Path, raw: &Path) -> bool {
+    let component_matches = |masked: &str, raw: &str| {
+        let Some((first, rest)) = masked.split_once(PATH_MARKER) else {
+            return masked == raw;
+        };
+        let Some(mut raw) = raw.strip_prefix(first) else {
+            return false;
+        };
+        let mut pieces: Vec<&str> = rest.split(PATH_MARKER).collect();
+        let last = pieces.pop().unwrap_or("");
+        for piece in pieces {
+            let Some(at) = raw.find(piece) else {
+                return false;
+            };
+            raw = &raw[at + piece.len()..];
+        }
+        raw.ends_with(last)
+    };
+    let mut raw = raw.components();
+    masked.components().all(|m| {
+        raw.next().is_some_and(|r| {
+            component_matches(
+                &m.as_os_str().to_string_lossy(),
+                &r.as_os_str().to_string_lossy(),
+            )
+        })
+    }) && raw.next().is_none()
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GitBlameMode {
     AllHistory,
@@ -219,6 +546,10 @@ pub(crate) struct GitBlameResolver<'a> {
     blob_first_commit: HashMap<(PathBuf, String), String>,
     blob_any_first_commit: HashMap<String, String>,
     path_commit_blobs: HashMap<PathBuf, Vec<(String, String)>>,
+    dir_first_commit: HashMap<PathBuf, String>,
+    head_dirs: HashSet<PathBuf>,
+    /// Way from `repo` up to the top level (`../`): paths of findings start there.
+    to_top: String,
     /// Cache of `outer_path` -> chronological `(commit_oid, blob_oid, path_at_commit)` via `git log --follow`.
     follow_history_cache: HashMap<PathBuf, Vec<(String, String, PathBuf)>>,
     /// Cache of `(outer_path, blob_oid)` -> `(rule_id, fingerprint, line)`.
@@ -253,8 +584,19 @@ impl<'a> GitBlameResolver<'a> {
             Some(oid) => read_head_tree(repo, oid),
             None => HashMap::new(),
         };
-        let (commit_meta, blob_first_commit, blob_any_first_commit, path_commit_blobs) =
-            read_commit_history_index(repo);
+        let mut head_dirs = HashSet::new();
+        for path in head_path_to_blob.keys() {
+            for dir in path.ancestors().skip(1) {
+                // The directories above a known one are known too.
+                if !head_dirs.insert(dir.to_path_buf()) {
+                    break;
+                }
+            }
+        }
+        let history = read_commit_history_index(repo);
+        let to_top = git_rev_parse(repo, "--show-cdup")
+            .and_then(|cdup| cdup.into_string().ok())
+            .unwrap_or_default();
 
         Ok(Self {
             repo: repo.to_path_buf(),
@@ -266,10 +608,13 @@ impl<'a> GitBlameResolver<'a> {
             full_masker,
             target_head_oid,
             head_path_to_blob,
-            commit_meta,
-            blob_first_commit,
-            blob_any_first_commit,
-            path_commit_blobs,
+            commit_meta: history.commit_meta,
+            blob_first_commit: history.blob_first_commit,
+            blob_any_first_commit: history.blob_any_first_commit,
+            path_commit_blobs: history.path_commit_blobs,
+            dir_first_commit: history.dir_first_commit,
+            head_dirs,
+            to_top,
             follow_history_cache: HashMap::new(),
             blob_scan_cache: HashMap::new(),
             commit_blob_cache: HashMap::new(),
@@ -277,42 +622,65 @@ impl<'a> GitBlameResolver<'a> {
         })
     }
 
-    pub(crate) fn resolve(&mut self, finding: &Finding) -> GitAttribution {
-        if finding.location.container.is_none() && is_git_metadata_path(&finding.location.path) {
-            let introducing_commit = finding
-                .location
-                .commit_oid
-                .as_deref()
-                .filter(|c| is_valid_git_rev(c))
-                .map(str::to_string);
-            let (author, date) = self.meta_for_commit(introducing_commit.as_deref());
-            return GitAttribution {
-                presence: GitPresence::HistoryOnly,
-                introducing_commit,
-                author,
-                date,
-                remediation: remediation_for(GitPresence::HistoryOnly).to_string(),
-            };
-        }
-
-        let outer_path = normalize_git_path(
-            finding
-                .location
-                .container
-                .as_deref()
-                .unwrap_or(&finding.location.path),
-        );
-
-        let presence = self.determine_presence(finding, &outer_path);
-        let introducing_commit = self.determine_introducing_commit(finding, &outer_path, presence);
+    /// Attributes a finding. `unit` has the real path of the file: the path in
+    /// the finding may be masked, and several files can have the same masked path.
+    pub(crate) fn resolve(&mut self, finding: &Finding, unit: &UnitPath) -> GitAttribution {
+        let (presence, introducing_commit) = self.locate(finding, unit);
         let (author, date) = self.meta_for_commit(introducing_commit.as_deref());
-
         GitAttribution {
             presence,
             introducing_commit,
             author,
             date,
             remediation: remediation_for(presence).to_string(),
+        }
+    }
+
+    fn locate(&mut self, finding: &Finding, unit: &UnitPath) -> (GitPresence, Option<String>) {
+        if unit.container.is_none() && is_git_metadata_path(&unit.path) {
+            let commit = finding
+                .location
+                .commit_oid
+                .as_deref()
+                .filter(|c| is_valid_git_rev(c))
+                .map(str::to_string);
+            return (GitPresence::HistoryOnly, commit);
+        }
+
+        if let Some(dir) = unit.git_directory_of(finding) {
+            let dir = normalize_git_path(&dir);
+            let presence = self.name_presence(self.head_dirs.contains(&dir));
+            let commit = (presence != GitPresence::Staged)
+                .then(|| self.dir_first_commit.get(&dir).cloned())
+                .flatten();
+            return (presence, commit);
+        }
+
+        let outer_path = normalize_git_path(unit.git_file());
+        if is_file_name_finding(finding) {
+            let presence = self.name_presence(self.head_path_to_blob.contains_key(&outer_path));
+            // The commit that added the name, not the one that changed the content last.
+            if presence != GitPresence::Staged
+                && let Some((commit, _)) = self
+                    .path_commit_blobs
+                    .get(&outer_path)
+                    .and_then(|commits| commits.first())
+            {
+                return (presence, Some(commit.clone()));
+            }
+        }
+        let presence = self.determine_presence(finding, &outer_path);
+        let commit = self.determine_introducing_commit(finding, &outer_path, presence);
+        (presence, commit)
+    }
+
+    fn name_presence(&self, in_head: bool) -> GitPresence {
+        if in_head {
+            GitPresence::InHead
+        } else if self.mode == GitBlameMode::Staged {
+            GitPresence::Staged
+        } else {
+            GitPresence::HistoryOnly
         }
     }
 
@@ -504,7 +872,7 @@ impl<'a> GitBlameResolver<'a> {
                 .get(outer_path)
                 .and_then(|v| v.last())
                 .map(|(c, _)| c.as_str());
-            let followed = read_follow_history(&self.repo, outer_path, last_commit);
+            let followed = read_follow_history(&self.repo, &self.to_top, outer_path, last_commit);
             self.follow_history_cache
                 .insert(outer_path.to_path_buf(), followed);
         }
@@ -618,7 +986,7 @@ impl<'a> GitBlameResolver<'a> {
                 .arg("-C")
                 .arg(&self.repo)
                 .args(GIT_SAFE_CONFIG_ARGS)
-                .args(["ls-tree", "-z", commit_oid, "--", &path_str])
+                .args(["ls-tree", "--full-tree", "-z", commit_oid, "--", &path_str])
                 .output()
                 .ok();
             out.and_then(|o| {
@@ -642,7 +1010,7 @@ impl<'a> GitBlameResolver<'a> {
         }
         let key = (rev.to_string(), outer_path.to_path_buf());
         if !self.blame_file_cache.contains_key(&key) {
-            let path_str = outer_path.to_string_lossy();
+            let path_str = format!("{}{}", self.to_top, outer_path.to_string_lossy());
             let line_map = Command::new("git")
                 .arg("-C")
                 .arg(&self.repo)
@@ -677,12 +1045,14 @@ impl<'a> GitBlameResolver<'a> {
 
 fn read_follow_history(
     repo: &Path,
+    to_top: &str,
     outer_path: &Path,
     last_commit: Option<&str>,
 ) -> Vec<(String, String, PathBuf)> {
     let mut out_vec = Vec::new();
-    let path_str = outer_path.to_string_lossy();
+    let path_str = format!("{to_top}{}", outer_path.to_string_lossy());
     let mut args = vec![
+        "--literal-pathspecs",
         "log",
         "--follow",
         "--raw",
@@ -867,23 +1237,21 @@ fn read_head_tree(repo: &Path, head_oid: &str) -> HashMap<PathBuf, String> {
     map
 }
 
-type CommitMetaMap = HashMap<String, (String, String)>;
-type BlobPathCommitMap = HashMap<(PathBuf, String), String>;
-type BlobCommitMap = HashMap<String, String>;
-type PathCommitBlobVecMap = HashMap<PathBuf, Vec<(String, String)>>;
+/// What one pass over the log of all refs says, oldest commit first.
+#[derive(Default)]
+struct CommitHistoryIndex {
+    /// Commit -> `(author, date)`.
+    commit_meta: HashMap<String, (String, String)>,
+    blob_first_commit: HashMap<(PathBuf, String), String>,
+    blob_any_first_commit: HashMap<String, String>,
+    /// Path -> `(commit, blob)` of every version.
+    path_commit_blobs: HashMap<PathBuf, Vec<(String, String)>>,
+    /// Directory -> the commit that added its first file.
+    dir_first_commit: HashMap<PathBuf, String>,
+}
 
-fn read_commit_history_index(
-    repo: &Path,
-) -> (
-    CommitMetaMap,
-    BlobPathCommitMap,
-    BlobCommitMap,
-    PathCommitBlobVecMap,
-) {
-    let mut commit_meta = HashMap::new();
-    let mut blob_first_commit = HashMap::new();
-    let mut blob_any_first_commit = HashMap::new();
-    let mut path_commit_blobs: PathCommitBlobVecMap = HashMap::new();
+fn read_commit_history_index(repo: &Path) -> CommitHistoryIndex {
+    let mut index = CommitHistoryIndex::default();
 
     let Ok(mut child) = Command::new("git")
         .arg("-C")
@@ -904,12 +1272,7 @@ fn read_commit_history_index(
         .stderr(Stdio::null())
         .spawn()
     else {
-        return (
-            commit_meta,
-            blob_first_commit,
-            blob_any_first_commit,
-            path_commit_blobs,
-        );
+        return index;
     };
 
     let mut raw_bytes = Vec::new();
@@ -918,20 +1281,10 @@ fn read_commit_history_index(
         let _ = reader.read_to_end(&mut raw_bytes);
     }
     let Ok(status) = child.wait() else {
-        return (
-            commit_meta,
-            blob_first_commit,
-            blob_any_first_commit,
-            path_commit_blobs,
-        );
+        return index;
     };
     if !status.success() {
-        return (
-            commit_meta,
-            blob_first_commit,
-            blob_any_first_commit,
-            path_commit_blobs,
-        );
+        return index;
     }
 
     for record in raw_bytes.split(|&b| b == 0x1e) {
@@ -956,7 +1309,10 @@ fn read_commit_history_index(
         }
         let author = sanitize_git_text(&String::from_utf8_lossy(author_bytes));
         let date = sanitize_git_text(&String::from_utf8_lossy(date_bytes));
-        commit_meta.entry(oid.clone()).or_insert((author, date));
+        index
+            .commit_meta
+            .entry(oid.clone())
+            .or_insert((author, date));
 
         let mut tokens = rest.split(|&b| b == 0);
         while let Some(tok) = tokens.next() {
@@ -984,25 +1340,41 @@ fn read_commit_history_index(
                 continue;
             }
             let path = normalize_git_path(Path::new(String::from_utf8_lossy(path_bytes).as_ref()));
-            blob_first_commit
+            for dir in path.ancestors().skip(1) {
+                // The directories above a known one are known too.
+                if index.dir_first_commit.contains_key(dir) {
+                    break;
+                }
+                index
+                    .dir_first_commit
+                    .insert(dir.to_path_buf(), oid.clone());
+            }
+            index
+                .blob_first_commit
                 .entry((path.clone(), new_oid.to_string()))
                 .or_insert_with(|| oid.clone());
-            blob_any_first_commit
+            index
+                .blob_any_first_commit
                 .entry(new_oid.to_string())
                 .or_insert_with(|| oid.clone());
-            path_commit_blobs
+            index
+                .path_commit_blobs
                 .entry(path)
                 .or_default()
                 .push((oid.clone(), new_oid.to_string()));
         }
     }
 
-    (
-        commit_meta,
-        blob_first_commit,
-        blob_any_first_commit,
-        path_commit_blobs,
-    )
+    index
+}
+
+/// Whether the finding is in the name of a file and not in its content. Only
+/// these have no line, apart from binary files and the count of e-mail addresses.
+fn is_file_name_finding(finding: &Finding) -> bool {
+    finding.location.container.is_none()
+        && finding.location.line.is_none()
+        && !finding.location.is_binary
+        && finding.rule_id != "composite.bulk_emails"
 }
 
 fn trim_leading_newlines(mut bytes: &[u8]) -> &[u8] {
@@ -1057,21 +1429,34 @@ impl Reporter for FingerprintCollectorReporter {
     }
 }
 
+/// Takes the number of the unit out of every finding and adds the attribution.
+/// A finding whose unit is not known gets no attribution at all: a guess could
+/// name the commit and author of another file.
 pub(crate) struct BlameEnrichingReporter<'a> {
     inner: Box<dyn Reporter + 'a>,
     resolver: GitBlameResolver<'a>,
+    paths: SharedUnitPaths,
 }
 
 impl<'a> BlameEnrichingReporter<'a> {
-    pub(crate) fn new(inner: Box<dyn Reporter + 'a>, resolver: GitBlameResolver<'a>) -> Self {
-        Self { inner, resolver }
+    pub(crate) fn new(
+        inner: Box<dyn Reporter + 'a>,
+        resolver: GitBlameResolver<'a>,
+        paths: SharedUnitPaths,
+    ) -> Self {
+        Self {
+            inner,
+            resolver,
+            paths,
+        }
     }
 }
 
 impl Reporter for BlameEnrichingReporter<'_> {
     fn write_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
         let mut enriched = finding.clone();
-        enriched.git_attribution = Some(self.resolver.resolve(finding));
+        let unit = take_unit_path(&self.paths, &mut enriched.location);
+        enriched.git_attribution = unit.map(|unit| self.resolver.resolve(&enriched, &unit));
         self.inner.write_finding(&enriched)
     }
 
@@ -1101,5 +1486,96 @@ mod tests {
             assert!(!msg.is_empty());
             assert!(!msg.contains('\x1b'));
         }
+    }
+
+    fn location(path: &str, container: Option<&str>, oid: Option<&str>) -> Location {
+        Location {
+            path: PathBuf::from(path),
+            line: None,
+            column: None,
+            commit_oid: oid.map(str::to_string),
+            is_binary: false,
+            container: container.map(PathBuf::from),
+        }
+    }
+
+    fn tag(paths: &SharedUnitPaths, location: &mut Location) {
+        paths.lock().unwrap().tag(location);
+    }
+
+    fn untag(paths: &SharedUnitPaths, location: &mut Location) -> Option<PathBuf> {
+        take_unit_path(paths, location)?.original_of(&location.path)
+    }
+
+    #[test]
+    fn masked_paths_are_bound_to_the_unit_they_come_from() {
+        let paths = SharedUnitPaths::default();
+        // All of these could be the original of `d/x-[REDACTED].txt`.
+        let raw = ["d/x-AAA.txt", "d/x-BBB.txt", "d/x-plain.txt"];
+        let tagged: Vec<_> = raw
+            .iter()
+            .map(|path| {
+                let mut unit = location(path, None, Some("c0ffee"));
+                tag(&paths, &mut unit);
+                unit
+            })
+            .collect();
+        for (mut found, raw) in tagged.into_iter().zip(raw) {
+            found.path = PathBuf::from("d/x-[REDACTED].txt");
+            assert_eq!(untag(&paths, &mut found), Some(PathBuf::from(raw)));
+            assert_eq!(found.commit_oid.as_deref(), Some("c0ffee"));
+        }
+
+        // The same path in many commits is kept once.
+        for oid in [None, Some("a"), Some("b")] {
+            let mut unit = location("d/x-AAA.txt", None, oid);
+            tag(&paths, &mut unit);
+            assert_eq!(untag(&paths, &mut unit), Some(PathBuf::from("d/x-AAA.txt")));
+            assert_eq!(unit.commit_oid.as_deref(), oid);
+        }
+        assert_eq!(paths.lock().unwrap().entries.len(), 3);
+
+        // A directory name, and the file that holds an archive entry.
+        let mut unit = location("AAA/b.zip!/c/d.txt", Some("AAA/b.zip"), None);
+        tag(&paths, &mut unit);
+        for (masked, raw) in [("[REDACTED]", "AAA"), ("[REDACTED]/b.zip", "AAA/b.zip")] {
+            let mut found = unit.clone();
+            found.path = PathBuf::from(masked);
+            assert_eq!(untag(&paths, &mut found), Some(PathBuf::from(raw)));
+        }
+    }
+
+    #[test]
+    fn uncertain_original_paths_are_not_returned() {
+        let paths = SharedUnitPaths::default();
+        let mut unit = location("d/x-AAA-y.txt", None, None);
+        tag(&paths, &mut unit);
+        let tag = unit.commit_oid.clone();
+        for (path, oid) in [
+            // Not a masked form of the path of the unit.
+            ("d/z-[REDACTED]-y.txt", tag.as_deref()),
+            ("d/e/x-[REDACTED]-y.txt", tag.as_deref()),
+            // No tag, or a number that does not exist.
+            ("d/x-[REDACTED]-y.txt", None),
+            ("d/x-[REDACTED]-y.txt", Some("c0ffee")),
+            ("d/x-[REDACTED]-y.txt", Some("veripii-unit-path:7")),
+        ] {
+            assert_eq!(
+                untag(&paths, &mut location(path, None, oid)),
+                None,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn masked_form_matches_only_possible_originals() {
+        let check = |masked: &str, raw: &str| is_masked_form_of(Path::new(masked), Path::new(raw));
+        assert!(check("a/[REDACTED]", "a/anything"));
+        assert!(check("a/x-[REDACTED]_[REDACTED].txt", "a/x-1_2.txt"));
+        assert!(!check("a/x-[REDACTED]_[REDACTED].txt", "a/x-12.txt"));
+        assert!(!check("a/[REDACTED]", "a/b/c"));
+        assert!(!check("a/[REDACTED]/c", "a/b"));
+        assert!(!check("a/xy[REDACTED]yz", "a/xyz"));
     }
 }

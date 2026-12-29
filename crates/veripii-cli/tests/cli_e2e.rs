@@ -14363,4 +14363,524 @@ mod stage6_git_blame_and_audit {
         git_ok(&d, &["config", "blame.ignoreRevsFile", missing]);
         assert_ann("repository config", None);
     }
+
+    fn commit_as(repo: &std::path::Path, author: &str) -> String {
+        git_ok(repo, &["add", "-A"]);
+        let out = git_cmd(repo)
+            .env("GIT_AUTHOR_NAME", author)
+            .env("GIT_AUTHOR_EMAIL", "a@local")
+            .args(["commit", "-m", "change"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        git_ok(repo, &["rev-parse", "HEAD"])
+    }
+
+    /// `(rule, path, line, presence, commit, author)` of every finding.
+    type Attributed = (String, String, Option<u64>, String, String, String);
+
+    fn attributed(findings: &serde_json::Value, path_pointer: &str) -> Vec<Attributed> {
+        let line_pointer = path_pointer.replace("path", "line");
+        let text = |v: Option<&serde_json::Value>| {
+            v.and_then(|v| v.as_str()).unwrap_or("none").to_string()
+        };
+        let mut all: Vec<Attributed> = findings
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    text(f.pointer("/rule_id")),
+                    text(f.pointer(path_pointer)),
+                    f.pointer(&line_pointer).and_then(|l| l.as_u64()),
+                    text(f.pointer("/git_attribution/presence")),
+                    text(f.pointer("/git_attribution/introducing_commit")),
+                    text(f.pointer("/git_attribution/author")),
+                )
+            })
+            .collect();
+        all.sort();
+        all
+    }
+
+    fn scan_blame(cwd: &std::path::Path, mode: &[&str]) -> Vec<Attributed> {
+        let res = veripii_cmd()
+            .current_dir(cwd)
+            .args(["--format", "json", "scan", "git", "--blame"])
+            .args(mode)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert_eq!(res.status.code(), Some(1), "{mode:?}: {stderr}");
+        assert!(!String::from_utf8_lossy(&res.stdout).contains("CUST-"));
+        assert!(!stderr.contains("CUST-"), "{stderr}");
+        let parsed: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        attributed(&parsed["findings"], "/location/path")
+    }
+
+    fn audit_history(cwd: &std::path::Path, target: &str) -> Vec<Attributed> {
+        let out = tempdir().unwrap();
+        let res = veripii_cmd()
+            .current_dir(cwd)
+            .args(["audit", "--attest", "--git-history", "--out-dir"])
+            .args([out.path().to_str().unwrap(), target])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert_eq!(res.status.code(), Some(1), "{target}: {stderr}");
+        let json = std::fs::read_to_string(out.path().join("attestation.json")).unwrap();
+        let md = std::fs::read_to_string(out.path().join("attestation.md")).unwrap();
+        for text in [&json, &md, &stderr.to_string()] {
+            assert!(!text.contains("CUST-"), "{target}: {text}");
+            assert!(!text.contains("veripii-unit-path"), "{target}: {text}");
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        attributed(&parsed["statement"]["findings"], "/path")
+    }
+
+    #[test]
+    fn round6_config_of_the_repository_root_masks_an_audited_subfolder() {
+        let token = concat!("CUST-", "123456");
+        let pan = concat!("45320151", "12830366");
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let sub = repo.join("a/sub");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        init_repo(&repo);
+        std::fs::write(repo.join("veripii.toml"), custom_rule("CUST")).unwrap();
+        std::fs::write(sub.join(format!("{token}.txt")), format!("card={pan}\n")).unwrap();
+        git_ok(&repo, &["checkout", "-b", &format!("fix/{token}")]);
+        commit_as(&repo, &format!("Ann {token}"));
+
+        for history in [true, false] {
+            let out = elsewhere.join(format!("out-{history}"));
+            let mut cmd = veripii_cmd();
+            cmd.current_dir(&elsewhere)
+                .args(["audit", "--attest", "--out-dir"])
+                .arg(&out);
+            if history {
+                cmd.arg("--git-history");
+            }
+            let res = cmd.arg(&sub).output().unwrap();
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert_eq!(res.status.code(), Some(1), "{stderr}");
+            let json = std::fs::read_to_string(out.join("attestation.json")).unwrap();
+            let md = std::fs::read_to_string(out.join("attestation.md")).unwrap();
+            assert!(!json.contains(token), "history={history}: {json}");
+            assert!(!md.contains(token), "history={history}: {md}");
+            let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                parsed["statement"]["subject"]["git"]["branch"],
+                "fix/[REDACTED]"
+            );
+            if history {
+                let findings = attributed(&parsed["statement"]["findings"], "/path");
+                assert_eq!(findings[0].5, "Ann [REDACTED] <a@local>");
+            }
+        }
+
+        let res = veripii_cmd()
+            .current_dir(&elsewhere)
+            .args(["--format", "json", "scan", "git", "--all-history"])
+            .args(["--blame", "--repo"])
+            .arg(&sub)
+            .output()
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        let findings = attributed(&parsed["findings"], "/location/path");
+        assert_eq!(findings[0].5, "Ann [REDACTED] <a@local>");
+    }
+
+    #[test]
+    fn round6_overlapping_rules_on_three_levels_leave_no_remainder() {
+        let value = concat!("CUST-", "987654-PRIVATE-77");
+        let pan = concat!("45320151", "12830366");
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let levels = [repo.clone(), repo.join("mid"), repo.join("mid/sub")];
+        std::fs::create_dir_all(&levels[2]).unwrap();
+        init_repo(&repo);
+        std::fs::write(
+            levels[2].join(format!("x-{value}-y.txt")),
+            format!("card={pan}\n"),
+        )
+        .unwrap();
+        git_ok(&repo, &["checkout", "-b", &format!("feat/{value}")]);
+        commit_as(&repo, &format!("Ann {value} Lee"));
+
+        // Each rule needs text that the next one hides.
+        let rules = [
+            ("CUST-", "CUST-[0-9]{6}"),
+            ("PRIVATE", "[0-9]{4}-PRIVATE"),
+            ("PRIVATE", "VATE-[0-9]{2}"),
+        ]
+        .map(|(literal, pattern)| {
+            format!(
+                "[[rules]]\nid = \"custom.token\"\ncategory = \"pci\"\ndescription = \"t\"\nprefilter_literals = [\"{literal}\"]\npattern = \"{pattern}\"\nbase_verdict = \"hard_block\"\n"
+            )
+        });
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            for (level, rule) in levels.iter().zip(order) {
+                std::fs::write(level.join("veripii.toml"), &rules[rule]).unwrap();
+            }
+            let res = veripii_cmd()
+                .current_dir(dir.path())
+                .args(["audit", "repo/mid/sub", "--attest", "--git-history"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert_eq!(res.status.code(), Some(1), "{order:?}: {stderr}");
+            let j: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+            assert_eq!(
+                j["statement"]["subject"]["git"]["branch"], "feat/[REDACTED]",
+                "{order:?}"
+            );
+            let findings = attributed(&j["statement"]["findings"], "/path");
+            assert!(!findings.is_empty());
+            for f in findings {
+                assert_eq!(f.1, "mid/sub/x-[REDACTED]-y.txt", "{order:?}");
+                assert_eq!(f.5, "Ann [REDACTED] Lee <a@local>", "{order:?}");
+            }
+        }
+    }
+
+    /// A broken config makes the command fail, so exit 0 shows it was not read.
+    #[test]
+    fn round6_configs_above_the_repository_root_are_not_read() {
+        let dir = tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        let repo = outside.join("repo");
+        let sub = repo.join("sub");
+        let plain = outside.join("plain/sub");
+        for d in [&sub, &plain] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("a.txt"), "hello\n").unwrap();
+        }
+        std::fs::write(outside.join("veripii.toml"), "[[rules]\n").unwrap();
+        init_repo(&repo);
+        commit_as(&repo, "Ann");
+        let audit = |target: &std::path::Path| {
+            veripii_cmd()
+                .current_dir(dir.path())
+                .args(["audit", "--attest"])
+                .arg(target)
+                .output()
+                .unwrap()
+        };
+        for target in [&sub, &repo, &plain] {
+            let res = audit(target);
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert_eq!(res.status.code(), Some(0), "{target:?}: {stderr}");
+        }
+
+        // An untrusted repository cannot move its root up.
+        git_ok(&repo, &["config", "core.worktree", "../.."]);
+        let res = audit(&sub);
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert_eq!(res.status.code(), Some(0), "core.worktree: {stderr}");
+        git_ok(&repo, &["config", "--unset", "core.worktree"]);
+
+        // The same config inside the repository does count.
+        std::fs::write(repo.join("veripii.toml"), "[[rules]\n").unwrap();
+        let res = audit(&sub);
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert_eq!(res.status.code(), Some(2), "{stderr}");
+        assert!(
+            stderr.contains("'veripii.toml' 1 level(s) above"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("outside"), "{stderr}");
+    }
+
+    #[test]
+    fn round6_files_with_masked_names_get_their_own_attribution() {
+        let pan = concat!("45320151", "12830366");
+        for (raw, masked) in [
+            (
+                concat!("x-CUST-", "322222.txt").to_string(),
+                "x-[REDACTED].txt",
+            ),
+            (format!("client {pan}.txt"), "client [REDACTED].txt"),
+        ] {
+            for folder in ["", "sub/", concat!("dir-CUST-", "333333/")] {
+                let dir = tempdir().unwrap();
+                let repo = dir.path().join("repo");
+                std::fs::create_dir_all(repo.join(folder)).unwrap();
+                init_repo(&repo);
+                std::fs::write(repo.join("veripii.toml"), custom_rule("CUST")).unwrap();
+                let file = repo.join(folder).join(&raw);
+                std::fs::write(&file, format!("card={pan}\n")).unwrap();
+                let ann = commit_as(&repo, concat!("Ann CUST-", "444444"));
+                // The line moves: only a line-by-line blame still finds Ann.
+                std::fs::write(&file, format!("first\nsecond\ncard={pan}\n")).unwrap();
+                commit_as(&repo, "Bob");
+
+                let shown = folder.replace(concat!("CUST-", "333333"), "[REDACTED]");
+                let path = format!("{shown}{masked}");
+                let mut runs = vec![
+                    ("scan", scan_blame(&repo, &["--all-history"])),
+                    ("audit", audit_history(&repo, ".")),
+                ];
+                if !folder.is_empty() {
+                    runs.push(("audit folder", audit_history(&repo, folder)));
+                }
+                for (command, findings) in runs {
+                    // An audited folder is not repeated in the paths of its report.
+                    let path = match command {
+                        "audit folder" => masked,
+                        _ => path.as_str(),
+                    };
+                    let case = format!("{command} {path}: {findings:#?}");
+                    let of_file: Vec<_> = findings.iter().filter(|f| f.1 == path).collect();
+                    assert!(of_file.iter().any(|f| f.2 == Some(3)), "{case}");
+                    assert!(of_file.iter().any(|f| f.2.is_none()), "{case}");
+                    // The name of the directory is a finding too.
+                    let dir_findings = findings.iter().filter(|f| f.1 != path).count();
+                    assert_eq!(dir_findings, usize::from(shown.contains('[')), "{case}");
+                    for f in &findings {
+                        assert_eq!(f.3, "in_head", "{case}");
+                        assert_eq!(f.4, ann, "{case}");
+                        assert_eq!(f.5, "Ann [REDACTED] <a@local>", "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Two files with one masked path and one blob: only the real path tells
+    /// their findings apart.
+    #[test]
+    fn round6_equal_files_with_the_same_masked_name_are_not_mixed_up() {
+        let pan = concat!("45320151", "12830366");
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        init_repo(repo);
+        std::fs::write(repo.join("veripii.toml"), custom_rule("CUST")).unwrap();
+        let first = repo.join(concat!("CUST-", "111111.txt"));
+        let second = repo.join(concat!("CUST-", "222222.txt"));
+        std::fs::write(&first, format!("card={pan}\n")).unwrap();
+        let ann = commit_as(repo, "Ann");
+        std::fs::remove_file(&first).unwrap();
+        commit_as(repo, "Bob");
+        std::fs::write(&second, format!("card={pan}\n")).unwrap();
+        let cat = commit_as(repo, "Cat");
+
+        let mut expected = Vec::new();
+        for (rule, line) in [("custom.token", None), ("pci.pan", Some(1))] {
+            for (presence, commit, author) in
+                [("history_only", &ann, "Ann"), ("in_head", &cat, "Cat")]
+            {
+                expected.push((
+                    rule.to_string(),
+                    "[REDACTED].txt".to_string(),
+                    line,
+                    presence.to_string(),
+                    commit.clone(),
+                    format!("{author} <a@local>"),
+                ));
+            }
+        }
+        assert_eq!(scan_blame(repo, &["--all-history"]), expected);
+        assert_eq!(audit_history(repo, "."), expected);
+
+        // The number of the unit is an internal value of the scan.
+        for format in [
+            "human",
+            "json",
+            "jsonl",
+            "sarif",
+            "markdown",
+            "html",
+            "github",
+            "gitlab-codequality",
+        ] {
+            for mode in [
+                &["--all-history"][..],
+                &["--mode", "commits", "--base", "HEAD~2"][..],
+                &["--mode", "net-diff", "--base", "HEAD~1"][..],
+            ] {
+                let report = dir.path().join(".git/report");
+                let res = veripii_cmd()
+                    .current_dir(repo)
+                    .args(["--format", format, "--report"])
+                    .arg(format!("{format}={}", report.display()))
+                    .args(["scan", "git", "--blame"])
+                    .args(mode)
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8_lossy(&res.stderr);
+                assert_eq!(res.status.code(), Some(1), "{format} {mode:?}: {stderr}");
+                let report = std::fs::read_to_string(&report).unwrap();
+                let stdout = String::from_utf8_lossy(&res.stdout);
+                assert!(stdout.contains("pci.pan"), "{format} {mode:?}: {stdout}");
+                for text in [&*stdout, &*stderr, &*report] {
+                    assert!(!text.contains("unit-path"), "{format} {mode:?}: {text}");
+                    assert!(!text.contains("CUST-"), "{format} {mode:?}: {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round6_masked_names_in_diff_modes_and_containers() {
+        let pan = concat!("45320151", "12830366");
+        let zip = zip_bytes_with_method(
+            &[("a.txt", format!("card={pan}\n").as_bytes())],
+            zip::CompressionMethod::Deflated,
+        );
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        init_repo(repo);
+        std::fs::write(repo.join("veripii.toml"), custom_rule("CUST")).unwrap();
+        commit_as(repo, "Base");
+        let text = repo.join(concat!("t-CUST-", "111111.txt"));
+        let archive = repo.join(concat!("z-CUST-", "222222.zip"));
+        std::fs::write(&text, format!("card={pan}\n")).unwrap();
+        std::fs::write(&archive, &zip).unwrap();
+        let ann = commit_as(repo, "Ann");
+        std::fs::write(repo.join("other.txt"), "hello\n").unwrap();
+        commit_as(repo, "Bob");
+
+        for mode in [
+            &["--all-history"][..],
+            &["--mode", "commits", "--base", "HEAD~2"][..],
+            &["--mode", "net-diff", "--base", "HEAD~2"][..],
+        ] {
+            let findings = scan_blame(repo, mode);
+            for path in ["t-[REDACTED].txt", "z-[REDACTED].zip!/a.txt"] {
+                assert!(
+                    findings.iter().any(|f| f.0 == "pci.pan" && f.1 == path),
+                    "{mode:?} {path}: {findings:#?}"
+                );
+            }
+            for f in &findings {
+                assert_eq!((f.3.as_str(), &f.4), ("in_head", &ann), "{mode:?}: {f:?}");
+            }
+        }
+
+        // Staged: a changed file that is in HEAD, and a new one.
+        std::fs::write(
+            repo.join(concat!("n-CUST-", "333333.txt")),
+            format!("card={pan}\n"),
+        )
+        .unwrap();
+        std::fs::write(&text, format!("card={pan}\nnew card={pan}\n")).unwrap();
+        git_ok(repo, &["add", "-A"]);
+        let findings = scan_blame(repo, &["--mode", "staged"]);
+        let presence = |path: &str| {
+            let mut all: Vec<_> = findings
+                .iter()
+                .filter(|f| f.1 == path)
+                .map(|f| (f.3.as_str(), f.4.as_str()))
+                .collect();
+            all.dedup();
+            all
+        };
+        assert_eq!(presence("t-[REDACTED].txt"), [("in_head", ann.as_str())]);
+        assert_eq!(presence("n-[REDACTED].txt"), [("staged", "none")]);
+    }
+
+    #[test]
+    fn round6_audit_errors_do_not_show_raw_paths() {
+        let pan = concat!("45320151", "12830366");
+        let token = concat!("CUST-", "123456");
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("data/a.txt"), "hello\n").unwrap();
+        std::fs::write(root.join("veripii.toml"), custom_rule("CUST")).unwrap();
+        for raw in [pan, token] {
+            // `_` before the value needs the matching rules for file names.
+            let file = format!("card_{raw}.txt");
+            let folder = format!("folder_{raw}");
+            let broken = format!("broken_{raw}");
+            let missing = format!("missing_{raw}");
+            let inside_file = format!("{file}/out");
+            std::fs::write(root.join(&file), "x\n").unwrap();
+            std::fs::create_dir_all(root.join(&folder)).unwrap();
+            std::fs::create_dir_all(root.join(&broken)).unwrap();
+            std::fs::write(root.join(&broken).join("veripii.toml"), "[[rules]\n").unwrap();
+            for args in [
+                &["--out-dir", file.as_str(), "data"][..],
+                &["--out-dir", inside_file.as_str(), "data"][..],
+                &["--out-json", folder.as_str(), "data"][..],
+                &["--out-md", folder.as_str(), "data"][..],
+                &["--out-json", inside_file.as_str(), "data"][..],
+                &["--git-history", folder.as_str()][..],
+                &[missing.as_str()][..],
+                &[broken.as_str()][..],
+            ] {
+                let res = veripii_cmd()
+                    .current_dir(root)
+                    .args(["audit", "--attest"])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8_lossy(&res.stderr);
+                assert_eq!(res.status.code(), Some(2), "{args:?}: {stderr}");
+                assert!(stderr.contains("error"), "{args:?}: {stderr}");
+                assert!(!stderr.contains(raw), "{args:?}: {stderr}");
+                assert!(res.stdout.is_empty(), "{args:?}");
+            }
+
+            // An excluded path is shown in the scope of the report.
+            let config = custom_rule("CUST");
+            std::fs::write(
+                root.join("data/veripii.toml"),
+                format!(
+                    "[scan]\nexclude_paths = [\"**/x_{raw}.txt\", \"**/veripii.toml\"]\n{config}"
+                ),
+            )
+            .unwrap();
+            let res = veripii_cmd()
+                .current_dir(root.join("data"))
+                .args(["audit", "--attest", "."])
+                .output()
+                .unwrap();
+            assert_eq!(res.status.code(), Some(0));
+            let stdout = String::from_utf8_lossy(&res.stdout);
+            std::fs::remove_file(root.join("data/veripii.toml")).unwrap();
+            assert!(stdout.contains("**/x_[REDACTED].txt"), "{stdout}");
+            assert!(!stdout.contains(raw), "{stdout}");
+
+            // The name of the report is a part of the signing commands.
+            let report = format!("report_{raw}.json");
+            let res = veripii_cmd()
+                .current_dir(root)
+                .args(["audit", "--attest", "--out-json", &report, "data"])
+                .output()
+                .unwrap();
+            assert_eq!(res.status.code(), Some(0));
+            let json = std::fs::read_to_string(root.join(&report)).unwrap();
+            assert!(!json.contains(raw), "{json}");
+        }
+
+        #[cfg(unix)]
+        {
+            let link = format!("link_{pan}");
+            std::os::unix::fs::symlink(root.join("data"), root.join(&link)).unwrap();
+            let res = veripii_cmd()
+                .current_dir(root)
+                .args(["audit", "--attest", "--out-dir", &link, "data"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert_eq!(res.status.code(), Some(2), "{stderr}");
+            assert!(stderr.contains("is a symlink"), "{stderr}");
+            assert!(!stderr.contains(pan), "{stderr}");
+        }
+    }
 }

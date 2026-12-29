@@ -534,6 +534,12 @@ fn run_scan_with_reports(
             return 2;
         }
     };
+    // `--blame` needs the real path of every finding, which the engine masks.
+    let blame_paths = git_blame_target(&cli.command).map(|_| git_blame::SharedUnitPaths::default());
+    let source: Box<dyn veripii_core::Source> = match &blame_paths {
+        Some(paths) => Box::new(git_blame::PathTaggingSource::new(source, paths)),
+        None => source,
+    };
 
     let validators = veripii_validators::default_validators();
     let engine = ScanEngine::new(rules, validators).with_all_rules_context(&all_rules);
@@ -924,7 +930,9 @@ fn run_scan_with_reports(
         };
         let reporter = track_hook(reporter, hook_state, &reporter_opts);
         let mut reporter: Box<dyn Reporter + '_> =
-            if let Some((repo, blame_mode, target_head)) = git_blame_target(&cli.command) {
+            if let (Some((repo, blame_mode, target_head)), Some(paths)) =
+                (git_blame_target(&cli.command), &blame_paths)
+            {
                 let resolver = match git_blame::GitBlameResolver::new(
                     repo,
                     blame_mode,
@@ -941,7 +949,11 @@ fn run_scan_with_reports(
                         return 2;
                     }
                 };
-                Box::new(git_blame::BlameEnrichingReporter::new(reporter, resolver))
+                Box::new(git_blame::BlameEnrichingReporter::new(
+                    reporter,
+                    resolver,
+                    Arc::clone(paths),
+                ))
             } else {
                 reporter
             };
@@ -1016,7 +1028,9 @@ fn run_scan_with_reports(
         };
         let multi = track_hook(multi, hook_state, &reporter_opts);
         let mut multi: Box<dyn Reporter + '_> =
-            if let Some((repo, blame_mode, target_head)) = git_blame_target(&cli.command) {
+            if let (Some((repo, blame_mode, target_head)), Some(paths)) =
+                (git_blame_target(&cli.command), &blame_paths)
+            {
                 let resolver = git_blame::GitBlameResolver::new(
                     repo,
                     blame_mode,
@@ -1028,7 +1042,11 @@ fn run_scan_with_reports(
                     resolved_cfg_path.as_deref(),
                 )
                 .map_err(|msg| format!("blame error: {msg}"))?;
-                Box::new(git_blame::BlameEnrichingReporter::new(multi, resolver))
+                Box::new(git_blame::BlameEnrichingReporter::new(
+                    multi,
+                    resolver,
+                    Arc::clone(paths),
+                ))
             } else {
                 multi
             };

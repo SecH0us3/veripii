@@ -984,3 +984,48 @@ fn staged_empty_added_file_emits_diff_unit_for_filename_scanning() {
             if location.path == Path::new("empty with spaces.txt")
     )));
 }
+
+/// Thousands of files with the same content are one blob with many paths. Each
+/// path is reported once, in the order of the log, also when later commits
+/// bring the same version back.
+#[test]
+fn git_history_keeps_every_path_of_a_blob_once_and_in_order() {
+    let mut paths = UniquePaths::default();
+    for path in ["b", "a", "b", "c", "a"] {
+        paths.push(PathBuf::from(path));
+    }
+    assert_eq!(paths.into_vec(), ["b", "a", "c"].map(PathBuf::from));
+
+    const FILES: usize = 4000;
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "user.name", "Tester"]);
+    let name = |i: usize| format!("f{i:05}.txt");
+    let write_all = |content: &str| {
+        for i in 0..FILES {
+            std::fs::write(repo.join(name(i)), content).unwrap();
+        }
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "change"]);
+    };
+    write_all("same\n");
+    write_all("other\n");
+    write_all("same\n");
+
+    let found: Vec<PathBuf> = GitHistorySource::new(repo, None)
+        .stream()
+        .unwrap()
+        .filter_map(|unit| match unit.unwrap() {
+            ScanUnit::Text {
+                ref location,
+                ref content,
+                ..
+            } if content == b"same\n" => Some(location.path.clone()),
+            _ => None,
+        })
+        .collect();
+    let expected: Vec<PathBuf> = (0..FILES).map(|i| PathBuf::from(name(i))).collect();
+    assert_eq!(found, expected);
+}
