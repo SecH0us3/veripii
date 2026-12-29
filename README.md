@@ -33,7 +33,7 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, 
 
 3. **Configure & resolve findings interactively:**
 
-   In a local terminal, `veripii scan` automatically opens the **Interactive explorer** when findings remain (`Enter` for file details, `o` to open safely, `b`/`a`/`r`/`-`/`d` to baseline, allow everywhere, redact, exclude, or delete, `t` to toggle dark/light theme):
+   In a local terminal, `veripii scan` automatically opens the **Interactive explorer** when findings remain (`Enter` for file details with a masked Context Preview, `r`/`p` to redact or pseudonymize after a live diff, `v` to show or hide raw values, `o` to open safely, `b`/`a`/`-`/`d` to baseline, allow everywhere, exclude, or delete, `t` to toggle dark/light theme):
 
    ```bash
    # Generate a starter veripii.toml for your project
@@ -43,11 +43,30 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, 
    veripii triage .
    ```
 
+4. **Clean, guard and prove it:**
+
+   ```bash
+   # Replace values with consistent pseudonyms, or black them out in an image
+   veripii redact --mode pseudonymize export.csv -o export.pseudonymized.csv
+   veripii redact-image screenshot.png --out screenshot.redacted.png
+
+   # Check the clipboard before pasting, or watch a folder for new files
+   veripii clip
+   veripii watch ~/Downloads
+
+   # Find who committed a leak, and write compliance evidence to sign
+   veripii scan git --all-history --blame
+   veripii audit --attest --preset pci-dss --out-dir ./audit-evidence
+   ```
+
 ### Choose Your Workflow
 
 | Goal | Where to go |
 | :--- | :--- |
-| Local files, Git history & interactive review | [Usage Examples](#usage-examples), [Interactive explorer](#interactive-explorer), [Interactive triage](#interactive-triage), [Redacting Text & Files](#redacting-text--files) |
+| Local files, Git history & interactive review | [Usage Examples](#usage-examples), [Interactive explorer](#interactive-explorer), [Interactive triage](#interactive-triage) |
+| Redact or pseudonymize text and images (`redact --mode pseudonymize`, `redact-image`) | [Redacting Text & Files](#redacting-text--files), [Destructive Image Redaction](#destructive-image-redaction-veripii-redact-image) |
+| Clipboard and downloads (`clip`, `watch`) | [Clipboard Guard](#clipboard-guard-veripii-clip), [Folder Watch](#folder-watch-veripii-watch) |
+| Leak attribution & compliance evidence (`scan git --blame`, `audit --attest`) | [Usage Examples](#usage-examples) |
 | CI/CD pipelines (GitHub Actions, GitLab CI) | [GitHub Action](#github-action), [Documentation & Integrations](#documentation--integrations) |
 | Git hooks (`pre-push`, `pre-receive`, `pre-commit`) | [Git Hooks](#git-hooks-pre-push-and-pre-receive) |
 | AI coding agents & MCP | [AI Agents (Claude Code, Codex, Cursor)](#ai-agents-claude-code-codex-cursor), [MCP Server](#mcp-server) |
@@ -321,6 +340,12 @@ veripii models info
 veripii models verify --file weights.onnx --sha256 <HEX>
 veripii models pack --binary target/release/veripii --weights weights.onnx --output veripii-airgapped
 ```
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="site/img/audit-blame.png">
+  <source media="(prefers-color-scheme: light)" srcset="site/img/audit-blame-light.png">
+  <img alt="veripii Git leak attribution and a compliance attestation with its SHA-256 and signing commands" src="site/img/audit-blame.png" width="800">
+</picture>
 
 ## Archives, Office Files and Databases
 
@@ -985,6 +1010,12 @@ Select the primary output format written to `stdout` via `--format <FORMAT>` (li
   <img alt="veripii interactive explorer listing files by severity" src="site/img/explorer.png" width="800">
 </picture>
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="site/img/explorer-details.png">
+  <source media="(prefers-color-scheme: light)" srcset="site/img/explorer-details-light.png">
+  <img alt="veripii explorer details with masked findings and the Context Preview panel" src="site/img/explorer-details.png" width="800">
+</picture>
+
 After a local human-format scan of files, Git history or an image, the explorer opens when active findings remain and stdin, stdout and stderr are terminals. CI, stdin scans, hooks, baseline generation and machine-readable output skip automatic review. Use `--no-interactive` for a single run or set `interactive = false` under `[scan]`. Use `--interactive` to force review on eligible scans, including scripted input such as `printf 'enter back q\n' | veripii --interactive scan fs .`.
 
 Use the arrow keys (`PgUp`/`PgDn`/`Home`/`End`) to select a file, `/` to filter, `s` to sort, `t` to toggle the Dark/Light color theme, `o` to safely open the selected local file in the OS (macOS: `open -t` for text/scripts, a safe image/PDF allowlist or `open -R` for binary files; Linux: `xdg-open` only for a safe allowlist with `DISPLAY`/`WAYLAND_DISPLAY`, refusing scripts and `+x` files; Windows: `notepad.exe` for text, `explorer.exe /select` for binary files; always refusing symlinks, Git sources, and container entries), `r` to redact a text file (with a live dry-run diff confirmation) or destructively redact a standalone PNG/JPEG/WebP image (`REDACTED BY VERIPII` pixel overwrite + metadata stripping), `p` to pseudonymize a text file with a live diff preview (using a consistent per-session key or `VERIPII_FINGERPRINT_KEY`), and Enter (or `→`) to inspect findings by category. On the details screen (when terminal height is at least 18 rows), a compact **Context Preview** panel shows the surrounding lines (or image format/dimensions/hint for PNG/JPEG/WebP) with detected PII spans masked by default (`<rule_id:len>`) and ANSI escapes sanitized. `↑`/`↓` (`PgUp`/`PgDn`/`Home`/`End`) moves the item cursor across individual findings: press `b` to ignore only the selected finding in this file (baseline), `a` to allow its value everywhere in all current and future files via a zero-leak keyed BLAKE3 hash in global `allowlist.value_hashes` + `allowlist.key_id` (`u` undoes it), or `r` to redact only that finding (or the whole image) with a live diff preview. Use `B` to baseline all remaining findings in the file, `R` to redact the whole file (or image), `p` to pseudonymize the file, `-` to exclude the file globally (`u` to undo), and `d` to delete the file. Text diff previews and context previews mask raw PII by default (`Zero-Leak`); pressing `v` toggles raw value visibility on stderr for the local terminal (always sanitized against control/ANSI sequences). Confirmation prompts accept only `y` (never `Enter`) and verify that the file has not changed since preview (TOCTOU guard checking size, `mtime`, and BLAKE3 content hash for files up to 2 MiB; size and `mtime` only above 2 MiB) before writing atomically; `n`, `Esc`, or `Enter` cancels without modifying disk. Press Esc to go back or `q` to quit. If the global config file is missing or disabled, `-` and `a` leave findings active and write nothing. Deletion, pseudonymization, and in-place redaction are available only for local files (and standalone PNG/JPEG/WebP images for `r`/`R`). Git scans, including staged changes, and archive entries leave the working tree and index untouched. The default baseline file is `.veripii-baseline.json`. To reuse it, pass `--baseline .veripii-baseline.json` or set `baseline = ".veripii-baseline.json"` under `[scan]` in `veripii.toml`. Applied changes persist after quitting. The exit code reflects remaining findings and scan errors.
@@ -1035,6 +1066,12 @@ If an input file path matches `exclude_paths` in `veripii.toml`, `veripii redact
 
 ### Destructive Image Redaction (`veripii redact-image`)
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="site/img/redact-image.png">
+  <source media="(prefers-color-scheme: light)" srcset="site/img/redact-image-light.png">
+  <img alt="veripii pseudonymizing a CSV file and blacking out values in a synthetic invoice image" src="site/img/redact-image.png" width="800">
+</picture>
+
 For **PNG**, **JPEG**, and **WebP** images, `veripii redact-image` performs **irreversible pixel redaction** (no blur, pixelation, or reversible overlays) and **strips all metadata** (EXIF, embedded thumbnails, XMP, IPTC, JPEG `COM`, PNG `tEXt`/`zTXt`/`iTXt`/`eXIf`, WebP `EXIF`/`XMP`):
 
 ```bash
@@ -1051,6 +1088,12 @@ veripii redact screenshot.png -o screenshot.redacted.png
 Requires a local offline OCR backend (`tesseract` or macOS Apple Vision); if OCR is unavailable, returns an invalid bounding box, or PII remains after up to two verification passes (the second with +50% padding), the command fails closed with exit code `2` without overwriting the source file. Animated images (APNG and animated WebP) are rejected with exit code `2`, RGB channels under fully transparent pixels (`alpha == 0`) are zeroed, and decoded pixel buffers are zeroized on drop. Because OCR can miss stylized, low-contrast, or handwritten text, always visually inspect the output when `veripii redact-image` warns that `0` regions were redacted.
 
 ### Clipboard Guard (`veripii clip`)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="site/img/clip-watch.png">
+  <source media="(prefers-color-scheme: light)" srcset="site/img/clip-watch-light.png">
+  <img alt="veripii clipboard guard with a masked diff, and the folder watcher reporting new files" src="site/img/clip-watch.png" width="800">
+</picture>
 
 `veripii clip` inspects the system clipboard offline and never leaves raw PII/PCI in stdout, stderr, JSON output, or on disk. It uses OS utilities (`pbpaste`/`pbcopy` on macOS, `wl-paste`/`wl-copy` with `xclip`/`xsel` fallback on Linux, PowerShell stdin pipe on Windows) with a 5 s timeout and a 10 MiB payload limit. There is **no hidden background daemon** — bind it to your own hotkey or run it manually:
 
