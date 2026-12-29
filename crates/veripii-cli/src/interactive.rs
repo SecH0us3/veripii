@@ -232,12 +232,16 @@ struct DetailFinding {
 
 struct DiffLine {
     line_no: usize,
-    /// Original line with detected PII/PCI spans masked (`<{rule_id}:{len}>`).
+    /// Original line with ALL detected PII/PCI spans masked (`<{rule_id}:{len}>`), or `<redacted line>`.
     before_masked: Zeroizing<String>,
     /// Original line unmasked (sanitized for terminal); rendered ONLY when `show_values == true`.
     before_raw: Option<Zeroizing<String>>,
-    /// Resulting redacted/pseudonymized line (sanitized for terminal).
-    after: Zeroizing<String>,
+    /// Resulting line with any remaining PII/PCI spans (e.g. `veripii:allow`/baseline) masked.
+    after_masked: Zeroizing<String>,
+    /// Resulting line unmasked (sanitized for terminal); rendered ONLY when `show_values == true`.
+    after_raw: Option<Zeroizing<String>>,
+    /// Approximate byte offset of the first difference/marker for windowing long lines.
+    focus_col: Option<usize>,
 }
 
 struct DiffPreview {
@@ -247,8 +251,18 @@ struct DiffPreview {
     oversized: bool,
     file_len: u64,
     file_modified: Option<SystemTime>,
-    /// BLAKE3 hex digest of the exact file contents when the preview was generated.
+    /// BLAKE3 hex digest of the exact file contents when the preview was generated (None if > 2 MiB).
     file_hash: Option<String>,
+}
+
+#[derive(Default)]
+struct FileMaskInfo {
+    /// Set when the entire file must be masked (e.g., `composite.pii_table_dump` or unlocated hit).
+    mask_all_lines: bool,
+    /// 1-based line numbers whose entire content must be masked as `<redacted line>`.
+    masked_lines: HashSet<usize>,
+    /// Per-line `(start, end, rule_id)` byte spans for ALL hits on that line (any status).
+    line_spans: BTreeMap<usize, Vec<(usize, usize, String)>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,12 +272,15 @@ struct ImageInfo {
     width: u32,
     height: u32,
     animated: bool,
+    file_len: u64,
+    file_modified: Option<SystemTime>,
+    file_hash: Option<String>,
 }
 
 struct ContextCache {
     path: PathBuf,
     lines: Zeroizing<Vec<String>>,
-    line_spans: BTreeMap<usize, Vec<(usize, usize, String)>>,
+    mask_info: FileMaskInfo,
     image_info: Option<ImageInfo>,
     unavailable_reason: Option<&'static str>,
 }
@@ -289,6 +306,9 @@ enum ConfirmAction {
         width: u32,
         height: u32,
         finding_count: usize,
+        file_len: u64,
+        file_modified: Option<SystemTime>,
+        file_hash: Option<String>,
     },
     AllowValue {
         rule_id: String,
@@ -465,8 +485,8 @@ impl InputSource {
                 }
                 if in_confirm_mode {
                     return match key {
-                        Key::Char('y' | 'Y') | Key::Enter => Some(InputEvent::Yes),
-                        Key::Char('n' | 'N') | Key::Escape => Some(InputEvent::No),
+                        Key::Char('y' | 'Y') => Some(InputEvent::Yes),
+                        Key::Char('n' | 'N') | Key::Escape | Key::Enter => Some(InputEvent::No),
                         _ => continue,
                     };
                 }
@@ -750,17 +770,25 @@ fn redactable_image_disk_path(group: &FileGroup) -> Option<PathBuf> {
 
 fn inspect_redactable_image(group: &FileGroup) -> Option<ImageInfo> {
     let disk_path = redactable_image_disk_path(group)?;
+    let meta = std::fs::symlink_metadata(&disk_path).ok()?;
+    let file_len = meta.len();
+    let file_modified = meta.modified().ok();
     let bytes = Zeroizing::new(std::fs::read(&disk_path).ok()?);
     if !redact_image::is_supported_image_bytes(&bytes) {
         return None;
     }
     let hdr = redact_image::inspect_image_header(&bytes)?;
+    let file_hash =
+        (bytes.len() <= MAX_PREVIEW_BYTES).then(|| veripii_core::hash_bytes_hex(&bytes));
     Some(ImageInfo {
         path: disk_path,
         format_label: hdr.format_label,
         width: hdr.width,
         height: hdr.height,
         animated: hdr.animated,
+        file_len,
+        file_modified,
+        file_hash,
     })
 }
 
@@ -769,16 +797,94 @@ fn is_redactable_image_file(group: &FileGroup) -> bool {
     inspect_redactable_image(group).is_some_and(|info| !info.animated)
 }
 
+fn is_metadata_image_group(group: &FileGroup) -> bool {
+    if let Some(ref cont) = group.container {
+        let cont_str = cont.to_string_lossy();
+        let path_str = group.path.to_string_lossy();
+        let prefix = format!("{cont_str}!/");
+        if let Some(suffix) = path_str.strip_prefix(&prefix) {
+            return matches!(
+                suffix,
+                "metadata" | "exif" | "xmp" | "iptc" | "text_chunk" | "comment"
+            );
+        }
+    }
+    false
+}
+
+fn ensure_scanner<'a>(
+    cache: &'a mut Option<Scanner>,
+    config_path: Option<&Path>,
+    overrides: &ScannerOverrides,
+) -> Result<&'a Scanner, String> {
+    if cache.is_none() {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let scanner = Scanner::new_with_overrides(&cwd, config_path, overrides.clone())?;
+        *cache = Some(scanner);
+    }
+    Ok(cache.as_ref().expect("scanner just initialized"))
+}
+
+fn build_image_confirm(group: &FileGroup, info: ImageInfo) -> Result<ConfirmAction, String> {
+    if info.animated {
+        return Err(
+            "animated images (APNG / animated WebP) are not supported; refusing to silently drop frames (fail-closed)"
+                .to_string(),
+        );
+    }
+    Ok(ConfirmAction::RedactImage {
+        image_path: info.path,
+        format_label: info.format_label,
+        width: info.width,
+        height: info.height,
+        finding_count: group.total_active_findings(),
+        file_len: info.file_len,
+        file_modified: info.file_modified,
+        file_hash: info.file_hash,
+    })
+}
+
+fn verify_image_preview_fresh(
+    path: &Path,
+    file_len: u64,
+    file_modified: Option<SystemTime>,
+    file_hash: Option<&str>,
+) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot inspect '{}': {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "'{}' is a symlink; refusing to overwrite",
+            path.display()
+        ));
+    }
+    if meta.is_dir() || !meta.file_type().is_file() {
+        return Err(format!("'{}' is not a regular file", path.display()));
+    }
+    if meta.len() != file_len || meta.modified().ok() != file_modified {
+        return Err("file changed since preview; refusing to write stale edit".to_string());
+    }
+    if let Some(expected_hash) = file_hash {
+        let bytes = Zeroizing::new(
+            std::fs::read(path).map_err(|e| format!("cannot read '{}': {e}", path.display()))?,
+        );
+        if veripii_core::hash_bytes_hex(&bytes) != expected_hash {
+            return Err("file changed since preview; refusing to write stale edit".to_string());
+        }
+    }
+    Ok(())
+}
+
 /// Replaces byte ranges `(start, end, rule_id)` in `line` with `<rule_id:len>` so raw
 /// PII/PCI never reaches the terminal when `show_values == false`.
+/// Overlapping or touching ranges are merged so no tail bytes from a second span can leak.
 fn mask_line_with_spans(line: &str, spans: &[(usize, usize, &str)]) -> String {
     if spans.is_empty() {
         return sanitize_terminal(line);
     }
     let mut sorted: Vec<(usize, usize, &str)> = spans.to_vec();
     sorted.sort_by_key(|s| (s.0, s.1));
-    let mut out = String::with_capacity(line.len());
-    let mut at = 0usize;
+    let mut merged: Vec<(usize, usize, String)> = Vec::with_capacity(sorted.len());
     for (start, end, rule_id) in sorted {
         if start > line.len()
             || end > line.len()
@@ -788,16 +894,143 @@ fn mask_line_with_spans(line: &str, spans: &[(usize, usize, &str)]) -> String {
         {
             return "<redacted line>".to_string();
         }
-        if start < at {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            if end > last.1 {
+                last.1 = end;
+            }
             continue;
         }
+        merged.push((start, end, sanitize_terminal(rule_id)));
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut at = 0usize;
+    for (start, end, rule) in merged {
         out.push_str(&sanitize_terminal(&line[at..start]));
-        let rule = sanitize_terminal(rule_id);
         out.push_str(&format!("<{rule}:{}>", end - start));
         at = end;
     }
     out.push_str(&sanitize_terminal(&line[at..]));
     out
+}
+
+fn build_file_mask_info(
+    scanner: &Scanner,
+    text: &str,
+    path: &Path,
+) -> Result<FileMaskInfo, String> {
+    let hits = scanner.scan_all_spans_for_masking(text.as_bytes(), path)?;
+    let mut info = FileMaskInfo::default();
+    for hit in hits {
+        if hit.rule_id == "composite.pii_table_dump" {
+            info.mask_all_lines = true;
+            continue;
+        }
+        if hit.rule_id.starts_with("composite.") {
+            if let Some(line) = hit.line {
+                info.masked_lines.insert(line as usize);
+            } else {
+                info.mask_all_lines = true;
+            }
+            continue;
+        }
+        if let (Some(line), Some(col)) = (hit.line, hit.column)
+            && hit.length > 0
+            && let Some(start) = (col as usize).checked_sub(1)
+        {
+            info.line_spans.entry(line as usize).or_default().push((
+                start,
+                start.saturating_add(hit.length),
+                hit.rule_id,
+            ));
+        } else if let Some(line) = hit.line {
+            info.masked_lines.insert(line as usize);
+        } else {
+            info.mask_all_lines = true;
+        }
+    }
+    Ok(info)
+}
+
+fn build_file_mask_info_excluding_pseudonyms(
+    scanner: &Scanner,
+    text: &str,
+    path: &Path,
+) -> Result<FileMaskInfo, String> {
+    let hits = scanner.scan_all_spans_for_masking(text.as_bytes(), path)?;
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut info = FileMaskInfo::default();
+    for hit in hits {
+        if hit.rule_id == "composite.pii_table_dump" {
+            info.mask_all_lines = true;
+            continue;
+        }
+        if hit.rule_id.starts_with("composite.") {
+            if let Some(line) = hit.line {
+                info.masked_lines.insert(line as usize);
+            } else {
+                info.mask_all_lines = true;
+            }
+            continue;
+        }
+        if let (Some(line), Some(col)) = (hit.line, hit.column)
+            && hit.length > 0
+            && let Some(start) = (col as usize).checked_sub(1)
+        {
+            let end = start.saturating_add(hit.length);
+            if hit.rule_id == "contact.email"
+                && let Some(line_str) = lines.get((line as usize).saturating_sub(1))
+                && let Some(raw_match) = line_str.get(start..end)
+                && raw_match.starts_with("user_")
+                && raw_match.ends_with("@example.invalid")
+            {
+                // Generated pseudonym token: safe to display in the `+` diff line.
+                continue;
+            }
+            info.line_spans
+                .entry(line as usize)
+                .or_default()
+                .push((start, end, hit.rule_id));
+        } else if let Some(line) = hit.line {
+            info.masked_lines.insert(line as usize);
+        } else {
+            info.mask_all_lines = true;
+        }
+    }
+    Ok(info)
+}
+
+fn mask_single_line(mask_info: &FileMaskInfo, line_no: usize, line: &str) -> String {
+    if mask_info.mask_all_lines || mask_info.masked_lines.contains(&line_no) {
+        return "<redacted line>".to_string();
+    }
+    match mask_info.line_spans.get(&line_no) {
+        Some(spans) if !spans.is_empty() => {
+            let span_refs: Vec<(usize, usize, &str)> =
+                spans.iter().map(|(s, e, r)| (*s, *e, r.as_str())).collect();
+            mask_line_with_spans(line, &span_refs)
+        }
+        _ => sanitize_terminal(line),
+    }
+}
+
+fn first_diff_byte(a: &str, b: &str) -> Option<usize> {
+    let mut idx = 0usize;
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let limit = ab.len().min(bb.len());
+    while idx < limit && ab[idx] == bb[idx] {
+        idx += 1;
+    }
+    if idx < ab.len() || idx < bb.len() {
+        while idx > 0 && !a.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        Some(idx)
+    } else {
+        None
+    }
 }
 
 fn build_file_diff_preview(
@@ -846,20 +1079,7 @@ fn build_file_diff_preview(
     if !scan.skipped.is_empty() {
         return Err("skipped non-text file during redact".to_string());
     }
-
-    let mut line_spans: BTreeMap<usize, Vec<(usize, usize, &str)>> = BTreeMap::new();
-    for hit in &scan.hits {
-        if let (Some(line), Some(col)) = (hit.line, hit.column)
-            && hit.length > 0
-            && let Some(start) = (col as usize).checked_sub(1)
-        {
-            line_spans.entry(line as usize).or_default().push((
-                start,
-                start.saturating_add(hit.length),
-                hit.rule_id.as_str(),
-            ));
-        }
-    }
+    let orig_mask = build_file_mask_info(scanner, text, &group.path)?;
 
     let opts = RedactOptions {
         mode,
@@ -868,6 +1088,11 @@ fn build_file_diff_preview(
     };
     let result = redact::redact_with_options(scanner, text, &group.path, &scan, &opts);
     let after_text = Zeroizing::new(result.text);
+    let after_mask = if mode == RedactMode::Pseudonymize {
+        build_file_mask_info_excluding_pseudonyms(scanner, &after_text, &group.path)?
+    } else {
+        build_file_mask_info(scanner, &after_text, &group.path)?
+    };
 
     let orig_lines: Vec<&str> = text.split('\n').collect();
     let new_lines: Vec<&str> = after_text.split('\n').collect();
@@ -884,16 +1109,20 @@ fn build_file_diff_preview(
                 let line_no = i + 1;
                 let orig_trim = orig.trim_end_matches('\r');
                 let next_trim = next.trim_end_matches('\r');
-                let before_masked = match line_spans.get(&line_no) {
-                    Some(spans) if !spans.is_empty() => mask_line_with_spans(orig_trim, spans),
-                    // Table dumps / multi-line rules without single-line span hits: fail closed.
-                    _ => "<redacted line>".to_string(),
+                let before_masked = mask_single_line(&orig_mask, line_no, orig_trim);
+                let after_masked = if orig_mask.mask_all_lines {
+                    "<redacted line>".to_string()
+                } else {
+                    mask_single_line(&after_mask, line_no, next_trim)
                 };
+                let focus_col = first_diff_byte(&before_masked, &after_masked);
                 lines.push(DiffLine {
                     line_no,
                     before_masked: Zeroizing::new(before_masked),
                     before_raw: Some(Zeroizing::new(sanitize_terminal(orig_trim))),
-                    after: Zeroizing::new(sanitize_terminal(next_trim)),
+                    after_masked: Zeroizing::new(after_masked),
+                    after_raw: Some(Zeroizing::new(sanitize_terminal(next_trim))),
+                    focus_col,
                 });
             }
         }
@@ -910,7 +1139,11 @@ fn build_file_diff_preview(
     })
 }
 
-fn build_item_diff_preview(group: &FileGroup, finding_idx: usize) -> Result<DiffPreview, String> {
+fn build_item_diff_preview(
+    scanner: &Scanner,
+    group: &FileGroup,
+    finding_idx: usize,
+) -> Result<DiffPreview, String> {
     let meta = std::fs::symlink_metadata(&group.path)
         .map_err(|e| format!("cannot inspect '{}': {e}", group.path.display()))?;
     if meta.file_type().is_symlink() {
@@ -972,22 +1205,64 @@ fn build_item_diff_preview(group: &FileGroup, finding_idx: usize) -> Result<Diff
         return Err("finding byte range does not align with UTF-8 boundaries".to_string());
     }
 
+    let orig_mask = build_file_mask_info(scanner, text, &group.path)?;
     let before_masked =
-        mask_line_with_spans(line_slice, &[(start_in_line, end_in_line, &f.rule_id)]);
+        if orig_mask.mask_all_lines || orig_mask.masked_lines.contains(&(line_no as usize)) {
+            "<redacted line>".to_string()
+        } else {
+            let mut combined: Vec<(usize, usize, &str)> = orig_mask
+                .line_spans
+                .get(&(line_no as usize))
+                .map(|v| v.iter().map(|(s, e, r)| (*s, *e, r.as_str())).collect())
+                .unwrap_or_default();
+            combined.push((start_in_line, end_in_line, f.rule_id.as_str()));
+            mask_line_with_spans(line_slice, &combined)
+        };
+
     let replacement = format!("[veripii:{}]", f.rule_id);
-    let mut after = Zeroizing::new(String::with_capacity(
+    let mut after_raw_str = Zeroizing::new(String::with_capacity(
         line_slice.len() + replacement.len().saturating_sub(len),
     ));
-    after.push_str(&sanitize_terminal(&line_slice[..start_in_line]));
-    after.push_str(&sanitize_terminal(&replacement));
-    after.push_str(&sanitize_terminal(&line_slice[end_in_line..]));
+    after_raw_str.push_str(&line_slice[..start_in_line]);
+    after_raw_str.push_str(&replacement);
+    after_raw_str.push_str(&line_slice[end_in_line..]);
+
+    let after_masked =
+        if orig_mask.mask_all_lines || orig_mask.masked_lines.contains(&(line_no as usize)) {
+            "<redacted line>".to_string()
+        } else {
+            // Adjust every OTHER span on the line by `delta` and mask them so no sibling PII
+            // (including `baseline`, `ignored`, or `veripii:allow`) leaks in the `+` line.
+            let delta = replacement.len() as isize - len as isize;
+            let mut other_spans: Vec<(usize, usize, &str)> = Vec::new();
+            if let Some(spans) = orig_mask.line_spans.get(&(line_no as usize)) {
+                for (s, e, r) in spans {
+                    if *s < end_in_line && *e > start_in_line {
+                        // Overlaps the target match that is now replaced with `[veripii:...]`.
+                        continue;
+                    }
+                    if *e <= start_in_line {
+                        other_spans.push((*s, *e, r.as_str()));
+                    } else if *s >= end_in_line {
+                        let ns = (*s as isize + delta).max(0) as usize;
+                        let ne = (*e as isize + delta).max(0) as usize;
+                        other_spans.push((ns, ne, r.as_str()));
+                    }
+                }
+            }
+            mask_line_with_spans(&after_raw_str, &other_spans)
+        };
+    let after_raw = Zeroizing::new(sanitize_terminal(&after_raw_str));
+    let focus_col = first_diff_byte(&before_masked, &after_masked);
 
     Ok(DiffPreview {
         lines: vec![DiffLine {
             line_no: line_no as usize,
             before_masked: Zeroizing::new(before_masked),
             before_raw: Some(Zeroizing::new(sanitize_terminal(line_slice))),
-            after,
+            after_masked: Zeroizing::new(after_masked),
+            after_raw: Some(after_raw),
+            focus_col,
         }],
         total_changed_lines: 1,
         total_findings: 1,
@@ -1060,12 +1335,12 @@ fn apply_file_edit_with_preview(
     Ok(true)
 }
 
-fn build_context_cache(group: &FileGroup) -> ContextCache {
+fn build_context_cache(group: &FileGroup, scanner: Option<&Scanner>) -> ContextCache {
     if let Some(info) = inspect_redactable_image(group) {
         return ContextCache {
             path: group.path.clone(),
             lines: Zeroizing::new(Vec::new()),
-            line_spans: BTreeMap::new(),
+            mask_info: FileMaskInfo::default(),
             image_info: Some(info),
             unavailable_reason: None,
         };
@@ -1074,7 +1349,7 @@ fn build_context_cache(group: &FileGroup) -> ContextCache {
         return ContextCache {
             path: group.path.clone(),
             lines: Zeroizing::new(Vec::new()),
-            line_spans: BTreeMap::new(),
+            mask_info: FileMaskInfo::default(),
             image_info: None,
             unavailable_reason: Some("Preview unavailable for container/Git entry"),
         };
@@ -1085,7 +1360,7 @@ fn build_context_cache(group: &FileGroup) -> ContextCache {
             return ContextCache {
                 path: group.path.clone(),
                 lines: Zeroizing::new(Vec::new()),
-                line_spans: BTreeMap::new(),
+                mask_info: FileMaskInfo::default(),
                 image_info: None,
                 unavailable_reason: Some("Preview unavailable for non-regular file"),
             };
@@ -1095,7 +1370,7 @@ fn build_context_cache(group: &FileGroup) -> ContextCache {
         return ContextCache {
             path: group.path.clone(),
             lines: Zeroizing::new(Vec::new()),
-            line_spans: BTreeMap::new(),
+            mask_info: FileMaskInfo::default(),
             image_info: None,
             unavailable_reason: Some("Preview unavailable for large file (> 2 MiB)"),
         };
@@ -1104,7 +1379,7 @@ fn build_context_cache(group: &FileGroup) -> ContextCache {
         return ContextCache {
             path: group.path.clone(),
             lines: Zeroizing::new(Vec::new()),
-            line_spans: BTreeMap::new(),
+            mask_info: FileMaskInfo::default(),
             image_info: None,
             unavailable_reason: Some("Preview unavailable (cannot read file)"),
         };
@@ -1113,7 +1388,7 @@ fn build_context_cache(group: &FileGroup) -> ContextCache {
         return ContextCache {
             path: group.path.clone(),
             lines: Zeroizing::new(Vec::new()),
-            line_spans: BTreeMap::new(),
+            mask_info: FileMaskInfo::default(),
             image_info: None,
             unavailable_reason: Some("Preview unavailable for binary file"),
         };
@@ -1122,9 +1397,27 @@ fn build_context_cache(group: &FileGroup) -> ContextCache {
         return ContextCache {
             path: group.path.clone(),
             lines: Zeroizing::new(Vec::new()),
-            line_spans: BTreeMap::new(),
+            mask_info: FileMaskInfo::default(),
             image_info: None,
             unavailable_reason: Some("Preview unavailable for non-UTF-8 file"),
+        };
+    };
+    let Some(scanner) = scanner else {
+        return ContextCache {
+            path: group.path.clone(),
+            lines: Zeroizing::new(Vec::new()),
+            mask_info: FileMaskInfo::default(),
+            image_info: None,
+            unavailable_reason: Some("Preview unavailable (scanner unavailable)"),
+        };
+    };
+    let Ok(mask_info) = build_file_mask_info(scanner, text, &group.path) else {
+        return ContextCache {
+            path: group.path.clone(),
+            lines: Zeroizing::new(Vec::new()),
+            mask_info: FileMaskInfo::default(),
+            image_info: None,
+            unavailable_reason: Some("Preview unavailable (full scan failed)"),
         };
     };
 
@@ -1133,26 +1426,10 @@ fn build_context_cache(group: &FileGroup) -> ContextCache {
             .map(|l| l.trim_end_matches('\r').to_string())
             .collect(),
     );
-    let mut line_spans: BTreeMap<usize, Vec<(usize, usize, String)>> = BTreeMap::new();
-    for df in &group.findings {
-        if df.status != FindingStatus::Active {
-            continue;
-        }
-        if let (Some(line), Some(col)) = (df.finding.location.line, df.finding.location.column)
-            && df.finding.redacted.length > 0
-            && let Some(start) = (col as usize).checked_sub(1)
-        {
-            line_spans.entry(line as usize).or_default().push((
-                start,
-                start.saturating_add(df.finding.redacted.length),
-                df.finding.rule_id.clone(),
-            ));
-        }
-    }
     ContextCache {
         path: group.path.clone(),
         lines,
-        line_spans,
+        mask_info,
         image_info: None,
         unavailable_reason: None,
     }
@@ -1672,12 +1949,92 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
     out
 }
 
+/// Shows a display-width-bounded window of `text` centered around `focus_byte`,
+/// placing `…` on either side that was trimmed.
+fn window_around_focus(text: &str, focus_byte: usize, max_width: usize) -> String {
+    if measure_text_width(text) <= max_width {
+        return text.to_string();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let focus = focus_byte.min(text.len());
+    let prefix_w = measure_text_width(&text[..focus]);
+    if prefix_w + 4 < max_width {
+        return truncate_to_width(text, max_width);
+    }
+
+    let chars: Vec<(usize, char, usize)> = text
+        .char_indices()
+        .map(|(i, c)| (i, c, char_display_width(c)))
+        .collect();
+    let focus_idx = chars
+        .iter()
+        .position(|(i, _, _)| *i >= focus)
+        .unwrap_or(chars.len().saturating_sub(1));
+
+    let inner_budget = max_width.saturating_sub(2);
+    let left_target = inner_budget / 2;
+    let mut left_idx = focus_idx;
+    let mut used = 0usize;
+    while left_idx > 0 {
+        let cw = chars[left_idx - 1].2;
+        if used + cw > left_target {
+            break;
+        }
+        left_idx -= 1;
+        used += cw;
+    }
+
+    let mut right_idx = left_idx;
+    let mut total_w = 0usize;
+    while right_idx < chars.len() {
+        let cw = chars[right_idx].2;
+        if total_w + cw > inner_budget {
+            break;
+        }
+        total_w += cw;
+        right_idx += 1;
+    }
+    let rem = inner_budget.saturating_sub(total_w);
+    let mut extra = 0usize;
+    while left_idx > 0 {
+        let cw = chars[left_idx - 1].2;
+        if extra + cw > rem {
+            break;
+        }
+        left_idx -= 1;
+        extra += cw;
+    }
+
+    let left_ellipsis = left_idx > 0;
+    let right_ellipsis = right_idx < chars.len();
+    let mut out = String::new();
+    if left_ellipsis {
+        out.push('…');
+    }
+    for &(_, ch, _) in &chars[left_idx..right_idx] {
+        out.push(ch);
+    }
+    if right_ellipsis {
+        out.push('…');
+    }
+    out
+}
+
 fn push_diff_preview_lines(
     view: &ViewState,
     preview: &DiffPreview,
     cols: usize,
+    max_diff_rows: usize,
     footer: &mut Vec<String>,
 ) {
+    if max_diff_rows == 0 {
+        return;
+    }
     let p = view.palette;
     if preview.oversized {
         let msg = format!(
@@ -1695,10 +2052,10 @@ fn push_diff_preview_lines(
         );
         return;
     }
-    let max_rows = (view.rows / 3).clamp(2, MAX_DIFF_LINES * 2);
+    let cap_rows = max_diff_rows.min(MAX_DIFF_LINES * 2);
     let mut used_rows = 0usize;
     for dl in &preview.lines {
-        if used_rows + 2 > max_rows {
+        if used_rows + 2 > cap_rows {
             break;
         }
         let before = if view.show_values {
@@ -1706,22 +2063,24 @@ fn push_diff_preview_lines(
         } else {
             &dl.before_masked
         };
-        let minus = format!("- L{}: {before}", dl.line_no);
-        let plus = format!("+ L{}: {}", dl.line_no, dl.after.as_str());
-        footer.push(
-            p.hard_block
-                .apply_to(truncate_to_width(&minus, cols))
-                .to_string(),
-        );
-        footer.push(
-            p.status_redacted
-                .apply_to(truncate_to_width(&plus, cols))
-                .to_string(),
-        );
+        let after = if view.show_values {
+            dl.after_raw.as_deref().unwrap_or(&dl.after_masked)
+        } else {
+            &dl.after_masked
+        };
+        let prefix_m = format!("- L{}: ", dl.line_no);
+        let prefix_p = format!("+ L{}: ", dl.line_no);
+        let avail_m = cols.saturating_sub(measure_text_width(&prefix_m));
+        let avail_p = cols.saturating_sub(measure_text_width(&prefix_p));
+        let focus = dl.focus_col.unwrap_or(0);
+        let minus = format!("{prefix_m}{}", window_around_focus(before, focus, avail_m));
+        let plus = format!("{prefix_p}{}", window_around_focus(after, focus, avail_p));
+        footer.push(p.hard_block.apply_to(minus).to_string());
+        footer.push(p.status_redacted.apply_to(plus).to_string());
         used_rows += 2;
     }
     let shown_lines = used_rows / 2;
-    if preview.total_changed_lines > shown_lines {
+    if preview.total_changed_lines > shown_lines && used_rows < cap_rows {
         let more = format!(
             "  ... and {} more changed line(s)",
             preview.total_changed_lines - shown_lines
@@ -1734,6 +2093,7 @@ fn build_footer_confirm_or_status(
     view: &ViewState,
     selected_path: &str,
     cols: usize,
+    max_diff_rows: usize,
     footer: &mut Vec<String>,
 ) {
     if let Some(action) = view.confirm {
@@ -1782,7 +2142,7 @@ fn build_footer_confirm_or_status(
             ConfirmAction::RedactFile { preview }
             | ConfirmAction::PseudonymizeFile { preview }
             | ConfirmAction::RedactItem { preview, .. } => {
-                push_diff_preview_lines(view, preview, cols, footer);
+                push_diff_preview_lines(view, preview, cols, max_diff_rows, footer);
             }
             ConfirmAction::Delete
             | ConfirmAction::RedactImage { .. }
@@ -1807,13 +2167,24 @@ fn build_footer_confirm_or_status(
     }
 }
 
+#[cfg(test)]
 fn build_screen_1_footer(view: &ViewState, selected_path: Option<&str>) -> Vec<String> {
+    build_screen_1_footer_with_budget(view, selected_path, MAX_DIFF_LINES * 2)
+}
+
+fn build_screen_1_footer_with_budget(
+    view: &ViewState,
+    selected_path: Option<&str>,
+    max_diff_rows: usize,
+) -> Vec<String> {
     let cols = view.cols.max(40);
     let p = view.palette;
     let mut footer = Vec::new();
     footer.push(p.separator.apply_to("─".repeat(cols)).to_string());
 
-    if let Some(path) = selected_path {
+    if view.confirm.is_none()
+        && let Some(path) = selected_path
+    {
         let wrapped = wrap_text(path, cols.saturating_sub(6));
         let (dir, base) = split_dir_and_basename(path);
         let dir_chars = dir.chars().count();
@@ -1846,9 +2217,21 @@ fn build_screen_1_footer(view: &ViewState, selected_path: Option<&str>) -> Vec<S
         }
     }
 
-    build_footer_confirm_or_status(view, selected_path.unwrap_or(""), cols, &mut footer);
+    build_footer_confirm_or_status(
+        view,
+        selected_path.unwrap_or(""),
+        cols,
+        max_diff_rows,
+        &mut footer,
+    );
 
-    if view.show_help {
+    if view.confirm.is_some() {
+        let confirm_keys = vec![
+            format_keycap("y", "apply", &p.keycap_action),
+            format_keycap("n/Esc/Enter", "cancel", &p.keycap),
+        ];
+        footer.extend(pack_segments(&confirm_keys, "  ", cols));
+    } else if view.show_help {
         let help_items = vec![
             format_keycap("↑/↓", "move", &p.keycap),
             format_keycap("PgUp/PgDn", "page", &p.keycap),
@@ -1929,7 +2312,7 @@ fn render_screen_1(
     let selected_path = visible
         .get(cursor)
         .map(|&i| groups[i].display_path.as_str());
-    let footer = build_screen_1_footer(view, selected_path);
+    let base_footer_len = build_screen_1_footer_with_budget(view, selected_path, 0).len();
 
     let mut total_hb = 0usize;
     let mut total_b = 0usize;
@@ -1994,6 +2377,8 @@ fn render_screen_1(
         format!("1–{} / {}", visible.len(), visible.len())
     };
     let est_header_len = make_header(placeholder_scroll).len();
+    let max_diff_rows = rows.saturating_sub(est_header_len + base_footer_len + 1);
+    let footer = build_screen_1_footer_with_budget(view, selected_path, max_diff_rows);
     let body_height = rows.saturating_sub(est_header_len + footer.len()).max(1);
 
     if visible.is_empty() {
@@ -2081,14 +2466,29 @@ fn render_screen_1(
     Ok(body_height)
 }
 
+#[cfg(test)]
 fn build_screen_2_footer(view: &ViewState, group: &FileGroup) -> Vec<String> {
+    build_screen_2_footer_with_budget(view, group, MAX_DIFF_LINES * 2)
+}
+
+fn build_screen_2_footer_with_budget(
+    view: &ViewState,
+    group: &FileGroup,
+    max_diff_rows: usize,
+) -> Vec<String> {
     let cols = view.cols.max(40);
     let p = view.palette;
     let mut footer = Vec::new();
     footer.push(p.separator.apply_to("─".repeat(cols)).to_string());
-    build_footer_confirm_or_status(view, &group.display_path, cols, &mut footer);
+    build_footer_confirm_or_status(view, &group.display_path, cols, max_diff_rows, &mut footer);
 
-    if view.show_help {
+    if view.confirm.is_some() {
+        let confirm_keys = vec![
+            format_keycap("y", "apply", &p.keycap_action),
+            format_keycap("n/Esc/Enter", "cancel", &p.keycap),
+        ];
+        footer.extend(pack_segments(&confirm_keys, "  ", cols));
+    } else if view.show_help {
         let help_items = vec![
             format_keycap("↑/↓", "select item", &p.keycap),
             format_keycap("PgUp/PgDn", "page", &p.keycap),
@@ -2269,18 +2669,19 @@ fn build_context_preview_lines(
         let content = if show_values {
             sanitize_terminal(raw_line)
         } else {
-            match cache.line_spans.get(&ln) {
-                Some(spans) if !spans.is_empty() => {
-                    let span_refs: Vec<(usize, usize, &str)> =
-                        spans.iter().map(|(s, e, r)| (*s, *e, r.as_str())).collect();
-                    mask_line_with_spans(raw_line, &span_refs)
-                }
-                _ => sanitize_terminal(raw_line),
-            }
+            mask_single_line(&cache.mask_info, ln, raw_line)
         };
+        let focus = selected_finding
+            .filter(|f| f.location.line == Some(ln as u32))
+            .and_then(|f| f.location.column)
+            .and_then(|c| (c as usize).checked_sub(1))
+            .or_else(|| content.find('<'))
+            .unwrap_or(0);
         let marker = if is_current { "▸" } else { " " };
-        let formatted = format!("{marker} {ln:>4} │ {content}");
-        let truncated = truncate_to_width(&formatted, cols);
+        let prefix = format!("{marker} {ln:>4} │ ");
+        let avail = cols.saturating_sub(measure_text_width(&prefix));
+        let windowed = window_around_focus(&content, focus, avail);
+        let truncated = format!("{prefix}{windowed}");
         if is_current {
             if show_values {
                 p.revealed_value.apply_to(truncated).to_string()
@@ -2317,7 +2718,6 @@ fn render_screen_2(
     let cols = view.cols;
     let p = view.palette;
 
-    let footer = build_screen_2_footer(view, group);
     let (sorted_cats, ordered_items) = ordered_detail_categories(group, categories);
     let clamped_cursor = if ordered_items.is_empty() {
         0
@@ -2328,8 +2728,9 @@ fn render_screen_2(
         .get(clamped_cursor)
         .and_then(|&fi| group.findings.get(fi))
         .map(|df| &df.finding);
-    let context_lines =
+    let mut context_lines =
         build_context_preview_lines(view, group, selected_finding, context_cache, show_values);
+    let base_footer_len = build_screen_2_footer_with_budget(view, group, 0).len();
 
     let mut body_lines = Vec::new();
     let mut focus_range: Option<(usize, usize)> = None;
@@ -2541,6 +2942,18 @@ fn render_screen_2(
         format!("lines 1–{} / {}", body_lines.len(), body_lines.len())
     };
     let est_header_len = build_header(placeholder_scroll).len();
+    let min_body = 1usize;
+    if view.confirm.is_some()
+        && est_header_len + min_body + context_lines.len() + base_footer_len > rows
+    {
+        context_lines.clear();
+    }
+    let max_diff_rows = if view.confirm.is_some() {
+        rows.saturating_sub(est_header_len + min_body + context_lines.len() + base_footer_len)
+    } else {
+        0
+    };
+    let footer = build_screen_2_footer_with_budget(view, group, max_diff_rows);
     let chrome_len = est_header_len + context_lines.len() + footer.len();
     let body_height = rows.saturating_sub(chrome_len).max(1);
 
@@ -2684,7 +3097,13 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                         .as_ref()
                         .is_none_or(|c| c.path != groups[idx].path)
                     {
-                        context_cache = Some(build_context_cache(&groups[idx]));
+                        let scanner_ref = ensure_scanner(
+                            &mut scanner_cache,
+                            ctx.config_path,
+                            &ctx.scanner_overrides,
+                        )
+                        .ok();
+                        context_cache = Some(build_context_cache(&groups[idx], scanner_ref));
                     }
                     render_screen_2(
                         &mut err,
@@ -2771,53 +3190,47 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                                             .to_string(),
                                     ));
                                 } else {
-                                    if scanner_cache.is_none() {
-                                        let cwd = std::env::current_dir()
-                                            .unwrap_or_else(|_| PathBuf::from("."));
-                                        match Scanner::new_with_overrides(
-                                            &cwd,
-                                            ctx.config_path,
-                                            ctx.scanner_overrides.clone(),
-                                        ) {
-                                            Ok(s) => scanner_cache = Some(s),
-                                            Err(msg) => {
-                                                status_msg = Some((StatusKind::Error, msg));
-                                                continue;
-                                            }
+                                    let scanner = match ensure_scanner(
+                                        &mut scanner_cache,
+                                        ctx.config_path,
+                                        &ctx.scanner_overrides,
+                                    ) {
+                                        Ok(s) => s,
+                                        Err(msg) => {
+                                            status_msg = Some((StatusKind::Error, msg));
+                                            continue;
                                         }
-                                    }
-                                    if let Some(ref scanner) = scanner_cache {
-                                        match apply_file_edit_with_preview(
-                                            scanner,
-                                            &g.path,
-                                            &preview,
-                                            RedactMode::Marker,
-                                            None,
-                                        ) {
-                                            Ok(true) => {
-                                                g.status = FileStatus::Redacted;
-                                                for df in &mut g.findings {
-                                                    if df.status == FindingStatus::Active {
-                                                        df.status = FindingStatus::Redacted;
-                                                    }
+                                    };
+                                    match apply_file_edit_with_preview(
+                                        scanner,
+                                        &g.path,
+                                        &preview,
+                                        RedactMode::Marker,
+                                        None,
+                                    ) {
+                                        Ok(true) => {
+                                            g.status = FileStatus::Redacted;
+                                            for df in &mut g.findings {
+                                                if df.status == FindingStatus::Active {
+                                                    df.status = FindingStatus::Redacted;
                                                 }
-                                                if screen == Screen::FileDetails {
-                                                    context_cache = Some(build_context_cache(g));
-                                                }
-                                                status_msg = Some((
-                                                    StatusKind::Success,
-                                                    format!("redacted {}", g.display_path),
-                                                ));
                                             }
-                                            Ok(false) => {
-                                                status_msg = Some((
-                                                    StatusKind::Info,
-                                                    "skipped non-text file during redact"
-                                                        .to_string(),
-                                                ));
+                                            if screen == Screen::FileDetails {
+                                                context_cache =
+                                                    Some(build_context_cache(g, Some(scanner)));
                                             }
-                                            Err(msg) => status_msg = Some((StatusKind::Error, msg)),
+                                            status_msg = Some((
+                                                StatusKind::Success,
+                                                format!("redacted {}", g.display_path),
+                                            ));
                                         }
+                                        Ok(false) => {
+                                            status_msg = Some((
+                                                StatusKind::Info,
+                                                "skipped non-text file during redact".to_string(),
+                                            ));
+                                        }
+                                        Err(msg) => status_msg = Some((StatusKind::Error, msg)),
                                     }
                                 }
                             }
@@ -2830,96 +3243,137 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                                             .to_string(),
                                     ));
                                 } else {
-                                    if scanner_cache.is_none() {
-                                        let cwd = std::env::current_dir()
-                                            .unwrap_or_else(|_| PathBuf::from("."));
-                                        match Scanner::new_with_overrides(
-                                            &cwd,
-                                            ctx.config_path,
-                                            ctx.scanner_overrides.clone(),
-                                        ) {
-                                            Ok(s) => scanner_cache = Some(s),
-                                            Err(msg) => {
-                                                status_msg = Some((StatusKind::Error, msg));
-                                                continue;
-                                            }
+                                    let scanner = match ensure_scanner(
+                                        &mut scanner_cache,
+                                        ctx.config_path,
+                                        &ctx.scanner_overrides,
+                                    ) {
+                                        Ok(s) => s,
+                                        Err(msg) => {
+                                            status_msg = Some((StatusKind::Error, msg));
+                                            continue;
                                         }
-                                    }
+                                    };
                                     let pkey = session_pseudonym_key
                                         .get_or_insert_with(veripii_core::pseudonym_key);
-                                    if let Some(ref scanner) = scanner_cache {
-                                        match apply_file_edit_with_preview(
-                                            scanner,
-                                            &g.path,
-                                            &preview,
-                                            RedactMode::Pseudonymize,
-                                            Some(pkey),
-                                        ) {
-                                            Ok(true) => {
-                                                g.status = FileStatus::Redacted;
-                                                for df in &mut g.findings {
-                                                    if df.status == FindingStatus::Active {
-                                                        df.status = FindingStatus::Redacted;
-                                                    }
+                                    match apply_file_edit_with_preview(
+                                        scanner,
+                                        &g.path,
+                                        &preview,
+                                        RedactMode::Pseudonymize,
+                                        Some(pkey),
+                                    ) {
+                                        Ok(true) => {
+                                            g.status = FileStatus::Redacted;
+                                            for df in &mut g.findings {
+                                                if df.status == FindingStatus::Active {
+                                                    df.status = FindingStatus::Redacted;
                                                 }
-                                                if screen == Screen::FileDetails {
-                                                    context_cache = Some(build_context_cache(g));
-                                                }
-                                                status_msg = Some((
-                                                    StatusKind::Success,
-                                                    format!("pseudonymized {}", g.display_path),
-                                                ));
                                             }
-                                            Ok(false) => {
-                                                status_msg = Some((
-                                                    StatusKind::Info,
-                                                    "skipped non-text file during pseudonymize"
-                                                        .to_string(),
-                                                ));
+                                            if screen == Screen::FileDetails {
+                                                context_cache =
+                                                    Some(build_context_cache(g, Some(scanner)));
                                             }
-                                            Err(msg) => status_msg = Some((StatusKind::Error, msg)),
+                                            status_msg = Some((
+                                                StatusKind::Success,
+                                                format!("pseudonymized {}", g.display_path),
+                                            ));
                                         }
+                                        Ok(false) => {
+                                            status_msg = Some((
+                                                StatusKind::Info,
+                                                "skipped non-text file during pseudonymize"
+                                                    .to_string(),
+                                            ));
+                                        }
+                                        Err(msg) => status_msg = Some((StatusKind::Error, msg)),
                                     }
                                 }
                             }
                             ConfirmAction::RedactImage {
                                 image_path,
                                 format_label,
+                                file_len,
+                                file_modified,
+                                file_hash,
                                 ..
                             } => {
-                                if img_scanner_cache.is_none() {
-                                    let cwd = std::env::current_dir()
-                                        .unwrap_or_else(|_| PathBuf::from("."));
-                                    let mut img_overrides = ctx.scanner_overrides.clone();
-                                    img_overrides.no_extract_containers = false;
-                                    match Scanner::new_with_overrides(
-                                        &cwd,
-                                        ctx.config_path,
-                                        img_overrides,
-                                    ) {
-                                        Ok(s) => img_scanner_cache = Some(s),
-                                        Err(msg) => {
-                                            status_msg = Some((StatusKind::Error, msg));
-                                            continue;
-                                        }
-                                    }
+                                if let Err(msg) = verify_image_preview_fresh(
+                                    &image_path,
+                                    file_len,
+                                    file_modified,
+                                    file_hash.as_deref(),
+                                ) {
+                                    status_msg = Some((StatusKind::Error, msg));
+                                    continue;
                                 }
-                                if let Some(ref scanner) = img_scanner_cache {
-                                    match redact_image::redact_image_file(
-                                        scanner,
-                                        &image_path,
-                                        None,
-                                        true,
-                                        &ImageRedactOptions::default(),
-                                    ) {
-                                        Ok((report, _)) => {
-                                            let display_path = groups[idx].display_path.clone();
-                                            if report.redacted_regions > 0
-                                                || report.metadata_stripped
-                                            {
+                                let mut img_overrides = ctx.scanner_overrides.clone();
+                                img_overrides.no_extract_containers = false;
+                                let scanner = match ensure_scanner(
+                                    &mut img_scanner_cache,
+                                    ctx.config_path,
+                                    &img_overrides,
+                                ) {
+                                    Ok(s) => s,
+                                    Err(msg) => {
+                                        status_msg = Some((StatusKind::Error, msg));
+                                        continue;
+                                    }
+                                };
+                                match redact_image::redact_image_file(
+                                    scanner,
+                                    &image_path,
+                                    None,
+                                    true,
+                                    &ImageRedactOptions::default(),
+                                ) {
+                                    Ok((report, _)) => {
+                                        let display_path = groups[idx].display_path.clone();
+                                        let inline_note = if report.inline_allowed_count > 0 {
+                                            format!(
+                                                "; {} finding(s) suppressed by inline veripii:allow",
+                                                report.inline_allowed_count
+                                            )
+                                        } else {
+                                            String::new()
+                                        };
+                                        if report.redacted_regions > 0 {
+                                            for grp in &mut groups {
+                                                if redactable_image_disk_path(grp).as_deref()
+                                                    == Some(image_path.as_path())
+                                                {
+                                                    grp.status = FileStatus::Redacted;
+                                                    for df in &mut grp.findings {
+                                                        if df.status == FindingStatus::Active {
+                                                            df.status = FindingStatus::Redacted;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if screen == Screen::FileDetails {
+                                                context_cache = Some(build_context_cache(
+                                                    &groups[idx],
+                                                    scanner_cache.as_ref(),
+                                                ));
+                                            }
+                                            let meta_note = if report.metadata_stripped {
+                                                ", metadata stripped"
+                                            } else {
+                                                ""
+                                            };
+                                            status_msg = Some((
+                                                StatusKind::Success,
+                                                format!(
+                                                    "redacted {format_label} image {display_path}: {} region(s){meta_note}{inline_note}",
+                                                    report.redacted_regions
+                                                ),
+                                            ));
+                                        } else {
+                                            if report.metadata_stripped {
                                                 for grp in &mut groups {
                                                     if redactable_image_disk_path(grp).as_deref()
                                                         == Some(image_path.as_path())
+                                                        && is_metadata_image_group(grp)
                                                     {
                                                         grp.status = FileStatus::Redacted;
                                                         for df in &mut grp.findings {
@@ -2929,33 +3383,27 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                                                         }
                                                     }
                                                 }
-                                                if screen == Screen::FileDetails {
-                                                    context_cache =
-                                                        Some(build_context_cache(&groups[idx]));
-                                                }
-                                                let meta_note = if report.metadata_stripped {
-                                                    ", metadata stripped"
-                                                } else {
-                                                    ""
-                                                };
-                                                status_msg = Some((
-                                                    StatusKind::Success,
-                                                    format!(
-                                                        "redacted {format_label} image {display_path}: {} region(s){meta_note}",
-                                                        report.redacted_regions
-                                                    ),
-                                                ));
-                                            } else {
-                                                status_msg = Some((
-                                                    StatusKind::Info,
-                                                    format!(
-                                                        "warning: OCR found no PII/PCI regions to redact in {display_path}; visually inspect it to confirm nothing sensitive remains"
-                                                    ),
+                                            }
+                                            if screen == Screen::FileDetails {
+                                                context_cache = Some(build_context_cache(
+                                                    &groups[idx],
+                                                    scanner_cache.as_ref(),
                                                 ));
                                             }
+                                            let meta_note = if report.metadata_stripped {
+                                                " (metadata stripped)"
+                                            } else {
+                                                ""
+                                            };
+                                            status_msg = Some((
+                                                StatusKind::Info,
+                                                format!(
+                                                    "warning: OCR found no PII/PCI regions to redact in {display_path}{meta_note}; visually inspect it to confirm nothing sensitive remains{inline_note}"
+                                                ),
+                                            ));
                                         }
-                                        Err(msg) => status_msg = Some((StatusKind::Error, msg)),
                                     }
+                                    Err(msg) => status_msg = Some((StatusKind::Error, msg)),
                                 }
                             }
                             ConfirmAction::RedactItem {
@@ -2975,7 +3423,14 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                                 }) {
                                     Ok(()) => {
                                         if screen == Screen::FileDetails {
-                                            context_cache = Some(build_context_cache(g));
+                                            let scanner_ref = ensure_scanner(
+                                                &mut scanner_cache,
+                                                ctx.config_path,
+                                                &ctx.scanner_overrides,
+                                            )
+                                            .ok();
+                                            context_cache =
+                                                Some(build_context_cache(g, scanner_ref));
                                         }
                                         status_msg = Some((
                                             StatusKind::Success,
@@ -3054,6 +3509,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                 if screen == Screen::FileDetails {
                     screen = Screen::FileList;
                     context_cache = None;
+                    show_values = ctx.global_opts.unsafe_unredacted;
                     show_help = false;
                 } else {
                     break;
@@ -3137,7 +3593,13 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                     detail_scroll = 0;
                     show_help = false;
                     if let Some(&idx) = visible.get(cursor) {
-                        context_cache = Some(build_context_cache(&groups[idx]));
+                        let scanner_ref = ensure_scanner(
+                            &mut scanner_cache,
+                            ctx.config_path,
+                            &ctx.scanner_overrides,
+                        )
+                        .ok();
+                        context_cache = Some(build_context_cache(&groups[idx], scanner_ref));
                     }
                 }
             }
@@ -3316,20 +3778,9 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                 if let Some(&idx) = visible.get(cursor) {
                     let g = &groups[idx];
                     if let Some(info) = inspect_redactable_image(g) {
-                        if info.animated {
-                            status_msg = Some((
-                                StatusKind::Error,
-                                "animated images (APNG / animated WebP) are not supported; refusing to silently drop frames (fail-closed)"
-                                    .to_string(),
-                            ));
-                        } else {
-                            confirm = Some(ConfirmAction::RedactImage {
-                                image_path: info.path,
-                                format_label: info.format_label,
-                                width: info.width,
-                                height: info.height,
-                                finding_count: g.total_active_findings(),
-                            });
+                        match build_image_confirm(g, info) {
+                            Ok(action) => confirm = Some(action),
+                            Err(msg) => status_msg = Some((StatusKind::Error, msg)),
                         }
                     } else if g.protected_source() {
                         status_msg = Some((
@@ -3338,30 +3789,24 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                                 .to_string(),
                         ));
                     } else if screen == Screen::FileList {
-                        if scanner_cache.is_none() {
-                            let cwd =
-                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                            match Scanner::new_with_overrides(
-                                &cwd,
-                                ctx.config_path,
-                                ctx.scanner_overrides.clone(),
-                            ) {
-                                Ok(s) => scanner_cache = Some(s),
-                                Err(msg) => {
-                                    status_msg = Some((StatusKind::Error, msg));
-                                    continue;
-                                }
+                        let scanner = match ensure_scanner(
+                            &mut scanner_cache,
+                            ctx.config_path,
+                            &ctx.scanner_overrides,
+                        ) {
+                            Ok(s) => s,
+                            Err(msg) => {
+                                status_msg = Some((StatusKind::Error, msg));
+                                continue;
                             }
-                        }
-                        if let Some(ref scanner) = scanner_cache {
-                            match build_file_diff_preview(scanner, g, RedactMode::Marker, None) {
-                                Ok(preview) => {
-                                    confirm = Some(ConfirmAction::RedactFile {
-                                        preview: Box::new(preview),
-                                    });
-                                }
-                                Err(msg) => status_msg = Some((StatusKind::Error, msg)),
+                        };
+                        match build_file_diff_preview(scanner, g, RedactMode::Marker, None) {
+                            Ok(preview) => {
+                                confirm = Some(ConfirmAction::RedactFile {
+                                    preview: Box::new(preview),
+                                });
                             }
+                            Err(msg) => status_msg = Some((StatusKind::Error, msg)),
                         }
                     } else if let Some(fi) =
                         selected_detail_finding_idx(g, ctx.categories, detail_cursor)
@@ -3376,7 +3821,18 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                             (df.finding.location.line, df.finding.location.column)
                             && df.finding.redacted.length > 0
                         {
-                            match build_item_diff_preview(g, fi) {
+                            let scanner = match ensure_scanner(
+                                &mut scanner_cache,
+                                ctx.config_path,
+                                &ctx.scanner_overrides,
+                            ) {
+                                Ok(s) => s,
+                                Err(msg) => {
+                                    status_msg = Some((StatusKind::Error, msg));
+                                    continue;
+                                }
+                            };
+                            match build_item_diff_preview(scanner, g, fi) {
                                 Ok(preview) => {
                                     confirm = Some(ConfirmAction::RedactItem {
                                         finding_idx: fi,
@@ -3403,20 +3859,9 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                 {
                     let g = &groups[idx];
                     if let Some(info) = inspect_redactable_image(g) {
-                        if info.animated {
-                            status_msg = Some((
-                                StatusKind::Error,
-                                "animated images (APNG / animated WebP) are not supported; refusing to silently drop frames (fail-closed)"
-                                    .to_string(),
-                            ));
-                        } else {
-                            confirm = Some(ConfirmAction::RedactImage {
-                                image_path: info.path,
-                                format_label: info.format_label,
-                                width: info.width,
-                                height: info.height,
-                                finding_count: g.total_active_findings(),
-                            });
+                        match build_image_confirm(g, info) {
+                            Ok(action) => confirm = Some(action),
+                            Err(msg) => status_msg = Some((StatusKind::Error, msg)),
                         }
                     } else if g.protected_source() {
                         status_msg = Some((
@@ -3425,30 +3870,24 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                                 .to_string(),
                         ));
                     } else {
-                        if scanner_cache.is_none() {
-                            let cwd =
-                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                            match Scanner::new_with_overrides(
-                                &cwd,
-                                ctx.config_path,
-                                ctx.scanner_overrides.clone(),
-                            ) {
-                                Ok(s) => scanner_cache = Some(s),
-                                Err(msg) => {
-                                    status_msg = Some((StatusKind::Error, msg));
-                                    continue;
-                                }
+                        let scanner = match ensure_scanner(
+                            &mut scanner_cache,
+                            ctx.config_path,
+                            &ctx.scanner_overrides,
+                        ) {
+                            Ok(s) => s,
+                            Err(msg) => {
+                                status_msg = Some((StatusKind::Error, msg));
+                                continue;
                             }
-                        }
-                        if let Some(ref scanner) = scanner_cache {
-                            match build_file_diff_preview(scanner, g, RedactMode::Marker, None) {
-                                Ok(preview) => {
-                                    confirm = Some(ConfirmAction::RedactFile {
-                                        preview: Box::new(preview),
-                                    });
-                                }
-                                Err(msg) => status_msg = Some((StatusKind::Error, msg)),
+                        };
+                        match build_file_diff_preview(scanner, g, RedactMode::Marker, None) {
+                            Ok(preview) => {
+                                confirm = Some(ConfirmAction::RedactFile {
+                                    preview: Box::new(preview),
+                                });
                             }
+                            Err(msg) => status_msg = Some((StatusKind::Error, msg)),
                         }
                     }
                 }
@@ -3469,37 +3908,31 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                                 .to_string(),
                         ));
                     } else {
-                        if scanner_cache.is_none() {
-                            let cwd =
-                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                            match Scanner::new_with_overrides(
-                                &cwd,
-                                ctx.config_path,
-                                ctx.scanner_overrides.clone(),
-                            ) {
-                                Ok(s) => scanner_cache = Some(s),
-                                Err(msg) => {
-                                    status_msg = Some((StatusKind::Error, msg));
-                                    continue;
-                                }
+                        let scanner = match ensure_scanner(
+                            &mut scanner_cache,
+                            ctx.config_path,
+                            &ctx.scanner_overrides,
+                        ) {
+                            Ok(s) => s,
+                            Err(msg) => {
+                                status_msg = Some((StatusKind::Error, msg));
+                                continue;
                             }
-                        }
+                        };
                         let pkey =
                             session_pseudonym_key.get_or_insert_with(veripii_core::pseudonym_key);
-                        if let Some(ref scanner) = scanner_cache {
-                            match build_file_diff_preview(
-                                scanner,
-                                g,
-                                RedactMode::Pseudonymize,
-                                Some(pkey),
-                            ) {
-                                Ok(preview) => {
-                                    confirm = Some(ConfirmAction::PseudonymizeFile {
-                                        preview: Box::new(preview),
-                                    });
-                                }
-                                Err(msg) => status_msg = Some((StatusKind::Error, msg)),
+                        match build_file_diff_preview(
+                            scanner,
+                            g,
+                            RedactMode::Pseudonymize,
+                            Some(pkey),
+                        ) {
+                            Ok(preview) => {
+                                confirm = Some(ConfirmAction::PseudonymizeFile {
+                                    preview: Box::new(preview),
+                                });
                             }
+                            Err(msg) => status_msg = Some((StatusKind::Error, msg)),
                         }
                     }
                 }
@@ -5478,8 +5911,10 @@ mod tests {
             status: FileStatus::Active,
         };
 
-        let cache = build_context_cache(&group);
-        let preview = build_item_diff_preview(&group, 0).unwrap();
+        let scanner = Scanner::new_with_overrides(dir.path(), None, ScannerOverrides::default())
+            .expect("scanner init");
+        let cache = build_context_cache(&group, Some(&scanner));
+        let preview = build_item_diff_preview(&scanner, &group, 0).unwrap();
         let confirm = ConfirmAction::RedactItem {
             finding_idx: 0,
             rule_id: "contact.email".to_string(),
@@ -5587,7 +6022,7 @@ mod tests {
         assert!(!marker_preview.lines[0].before_masked.contains(&email));
         assert!(
             marker_preview.lines[0]
-                .after
+                .after_masked
                 .contains("[veripii:contact.email]")
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), orig);
@@ -5599,12 +6034,12 @@ mod tests {
                 .unwrap();
         assert_eq!(pseudo_preview.total_changed_lines, 2);
         let tok1 = pseudo_preview.lines[0]
-            .after
+            .after_masked
             .strip_prefix("owner=")
             .unwrap()
             .to_string();
         let tok2 = pseudo_preview.lines[1]
-            .after
+            .after_masked
             .strip_prefix("backup=")
             .unwrap()
             .to_string();
@@ -5781,5 +6216,263 @@ mod tests {
         let out = String::from_utf8(buf).unwrap();
         assert_eq!(out.lines().count(), 15, "{out}");
         assert!(!out.contains("Context Preview"), "{out}");
+    }
+
+    #[test]
+    fn mask_line_with_spans_merges_overlapping_ranges_without_leaking_tail() {
+        let line = "pre SECRET_12345_TAIL post";
+        let masked = mask_line_with_spans(line, &[(4, 16, "rule.a"), (11, 21, "rule.b")]);
+        assert!(!masked.contains("SECRET"), "{masked}");
+        assert!(!masked.contains("12345"), "{masked}");
+        assert!(!masked.contains("_TAIL"), "{masked}");
+        assert_eq!(masked, "pre <rule.a:17> post");
+    }
+
+    #[test]
+    fn full_scan_masking_hides_inline_allow_composite_table_and_sibling_on_plus_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = Scanner::new_with_overrides(dir.path(), None, ScannerOverrides::default())
+            .expect("scanner init");
+
+        // (a) Inline veripii:allow email and active email on same line.
+        let f_allow = dir.path().join("inline_allow.txt");
+        let e1 = format!("{}@{}", "active.user", "acme-billing.org");
+        let e2 = format!("{}@{}", "allowed.user", "acme-billing.org");
+        std::fs::write(
+            &f_allow,
+            format!("a={e1} b={e2} // veripii:allow contact.email\n"),
+        )
+        .unwrap();
+        let col1 = "a=".len() as u32 + 1;
+        let mut finding1 = make_test_finding(
+            f_allow.to_str().unwrap(),
+            "contact.email",
+            Verdict::Warn,
+            Some(1),
+            &e1,
+        );
+        finding1.category = veripii_core::CategoryId::new("contact");
+        finding1.location.column = Some(col1);
+        finding1.redacted =
+            RedactedMatch::from_raw("contact.email", &SensitiveText::new(&e1), false);
+        let group_allow = FileGroup {
+            filesystem_source: true,
+            path: f_allow.clone(),
+            display_path: "inline_allow.txt".to_string(),
+            container: None,
+            commit_oid: None,
+            findings: vec![DetailFinding {
+                finding: finding1,
+                status: FindingStatus::Active,
+                allowed_hash: None,
+            }],
+            status: FileStatus::Active,
+        };
+        let cache_allow = build_context_cache(&group_allow, Some(&scanner));
+        let rendered_ctx = mask_single_line(&cache_allow.mask_info, 1, &cache_allow.lines[0]);
+        assert!(!rendered_ctx.contains(&e1), "{rendered_ctx}");
+        assert!(!rendered_ctx.contains(&e2), "{rendered_ctx}");
+
+        let item_prev = build_item_diff_preview(&scanner, &group_allow, 0).unwrap();
+        assert!(!item_prev.lines[0].before_masked.contains(&e1));
+        assert!(!item_prev.lines[0].before_masked.contains(&e2));
+        assert!(
+            !item_prev.lines[0].after_masked.contains(&e2),
+            "sibling PII leaked on `+` line: {}",
+            item_prev.lines[0].after_masked.as_str()
+        );
+        assert!(
+            item_prev.lines[0]
+                .after_masked
+                .contains("[veripii:contact.email]")
+        );
+
+        // (b) CSV table dump masks every data line completely as `<redacted line>`.
+        let f_csv = dir.path().join("dump.csv");
+        let csv_email = format!("{}@{}", "table.person", "acme-billing.org");
+        let csv_pan = concat!("45320151", "12830366");
+        let mut csv_body = String::from("full_name,email,card_number,ssn,city\n");
+        for i in 0..10 {
+            csv_body.push_str(&format!(
+                "Alice Smith,{csv_email},{csv_pan},123-45-{:04},Berlin\n",
+                6700 + i
+            ));
+        }
+        std::fs::write(&f_csv, &csv_body).unwrap();
+        let group_csv = FileGroup {
+            filesystem_source: true,
+            path: f_csv.clone(),
+            display_path: "dump.csv".to_string(),
+            container: None,
+            commit_oid: None,
+            findings: vec![],
+            status: FileStatus::Active,
+        };
+        let cache_csv = build_context_cache(&group_csv, Some(&scanner));
+        let row2 = mask_single_line(&cache_csv.mask_info, 2, &cache_csv.lines[1]);
+        assert_eq!(row2, "<redacted line>");
+        assert!(!row2.contains(&csv_email) && !row2.contains("Alice"));
+        let diff_csv =
+            build_file_diff_preview(&scanner, &group_csv, RedactMode::Marker, None).unwrap();
+        for dl in &diff_csv.lines {
+            assert!(!dl.before_masked.contains(&csv_email));
+            assert!(!dl.before_masked.contains(csv_pan));
+            assert!(!dl.after_masked.contains(&csv_email));
+            assert!(!dl.after_masked.contains(csv_pan));
+        }
+
+        // (c) Unavailable scanner fails closed in ContextCache.
+        let cache_no_scanner = build_context_cache(&group_allow, None);
+        assert!(cache_no_scanner.lines.is_empty());
+        assert!(cache_no_scanner.unavailable_reason.is_some());
+    }
+
+    #[test]
+    fn confirm_mode_fits_within_exact_terminal_height() {
+        let cats = veripii_core::DefaultCategoryRegistry::new();
+        let plain = UiPalette::for_theme(ResolvedTheme::Dark, false);
+        let diff_lines: Vec<DiffLine> = (0..6)
+            .map(|i| DiffLine {
+                line_no: i + 1,
+                before_masked: Zeroizing::new("owner=<contact.email:20>".to_string()),
+                before_raw: None,
+                after_masked: Zeroizing::new("owner=[veripii:contact.email]".to_string()),
+                after_raw: None,
+                focus_col: Some(6),
+            })
+            .collect();
+        let confirm = ConfirmAction::RedactFile {
+            preview: Box::new(DiffPreview {
+                lines: diff_lines,
+                total_changed_lines: 10,
+                total_findings: 10,
+                oversized: false,
+                file_len: 100,
+                file_modified: None,
+                file_hash: None,
+            }),
+        };
+        let group = FileGroup {
+            filesystem_source: true,
+            path: PathBuf::from("dir/long_file_name.txt"),
+            display_path: "dir/long_file_name.txt".to_string(),
+            container: None,
+            commit_oid: None,
+            findings: vec![DetailFinding {
+                finding: make_test_finding(
+                    "dir/long_file_name.txt",
+                    "contact.email",
+                    Verdict::Warn,
+                    Some(1),
+                    "synthetic",
+                ),
+                status: FindingStatus::Active,
+                allowed_hash: None,
+            }],
+            status: FileStatus::Active,
+        };
+        let groups = vec![group];
+        let visible = vec![0usize];
+        for (rows, cols) in [(24, 80), (24, 60), (24, 40), (18, 60), (10, 40)] {
+            let view = ViewState {
+                in_filter: false,
+                is_tty: false,
+                rows,
+                cols,
+                theme: ResolvedTheme::Dark,
+                palette: &plain,
+                confirm: Some(&confirm),
+                show_help: false,
+                show_values: false,
+                status_msg: None,
+            };
+            let mut buf1 = Vec::new();
+            let mut s1 = 0usize;
+            render_screen_1(
+                &mut buf1,
+                &view,
+                &groups,
+                &visible,
+                0,
+                &mut s1,
+                SortMode::Severity,
+                "",
+                None,
+            )
+            .unwrap();
+            let out1 = String::from_utf8(buf1).unwrap();
+            assert!(
+                out1.lines().count() <= rows,
+                "screen1 {cols}x{rows} overflowed ({}):\n{out1}",
+                out1.lines().count()
+            );
+
+            let mut buf2 = Vec::new();
+            let mut s2 = 0usize;
+            render_screen_2(
+                &mut buf2, &view, &groups[0], &cats, 0, &mut s2, false, None, None,
+            )
+            .unwrap();
+            let out2 = String::from_utf8(buf2).unwrap();
+            assert!(
+                out2.lines().count() <= rows,
+                "screen2 {cols}x{rows} overflowed ({}):\n{out2}",
+                out2.lines().count()
+            );
+        }
+    }
+
+    #[test]
+    fn window_around_focus_centers_long_line_around_late_match() {
+        let prefix = "x".repeat(500);
+        let line = format!("{prefix} TARGET_MARKER tail");
+        let win = window_around_focus(&line, 501, 40);
+        assert!(win.starts_with('…'), "{win}");
+        assert!(win.contains("TARGET_MARKER"), "{win}");
+        assert!(measure_text_width(&win) <= 40);
+    }
+
+    #[test]
+    fn verify_image_preview_fresh_rejects_modified_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let png_path = dir.path().join("toctou.png");
+        let img = image::RgbaImage::from_pixel(20, 20, image::Rgba([10, 20, 30, 255]));
+        let mut png_bytes = Vec::new();
+        {
+            use image::ImageEncoder;
+            image::codecs::png::PngEncoder::new(&mut png_bytes)
+                .write_image(img.as_raw(), 20, 20, image::ColorType::Rgba8.into())
+                .unwrap();
+        }
+        std::fs::write(&png_path, &png_bytes).unwrap();
+        let group = FileGroup {
+            filesystem_source: true,
+            path: png_path.clone(),
+            display_path: "toctou.png".to_string(),
+            container: None,
+            commit_oid: None,
+            findings: vec![],
+            status: FileStatus::Active,
+        };
+        let info = inspect_redactable_image(&group).unwrap();
+        verify_image_preview_fresh(
+            &info.path,
+            info.file_len,
+            info.file_modified,
+            info.file_hash.as_deref(),
+        )
+        .unwrap();
+
+        let mut alt = png_bytes.clone();
+        alt.push(0);
+        std::fs::write(&png_path, &alt).unwrap();
+        let err = verify_image_preview_fresh(
+            &info.path,
+            info.file_len,
+            info.file_modified,
+            info.file_hash.as_deref(),
+        )
+        .unwrap_err();
+        assert!(err.contains("file changed since preview"), "{err}");
     }
 }

@@ -23,7 +23,7 @@ pub use pipeline::{
     is_path_excluded, normalize_component_for_scan, pii_header_column_kind,
 };
 pub use sensitive::{
-    RedactedMatch, SensitiveText, hash_redacted_line, pseudonym_for, pseudonym_key,
+    RedactedMatch, SensitiveText, hash_bytes_hex, hash_redacted_line, pseudonym_for, pseudonym_key,
     stable_sarif_fingerprint,
 };
 pub use traits::{

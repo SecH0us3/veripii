@@ -125,6 +125,11 @@ impl RedactedMatch {
     }
 }
 
+/// Computes a BLAKE3 hex digest of arbitrary bytes (for in-memory TOCTOU checks).
+pub fn hash_bytes_hex(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
+
 /// Computes a deterministic BLAKE3 hex digest of a line after all sensitive spans
 /// have been replaced with `<REDACTED>`.
 pub fn hash_redacted_line(redacted_line: &str) -> String {

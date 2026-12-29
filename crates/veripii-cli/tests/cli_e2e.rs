@@ -12113,4 +12113,55 @@ fi"#,
         assert!(!after_txt.contains(&email), "{after_txt}");
         assert!(after_txt.contains("@example.invalid"), "{after_txt}");
     }
+
+    #[test]
+    fn interactive_image_zero_ocr_regions_keeps_ocr_finding_active_and_exits_nonzero() {
+        let dir = tempdir().unwrap();
+        let pan = concat!("45320151", "12830366");
+        let input = dir.path().join("meta_and_ocr.png");
+        let png = build_solid_png_with_text(120, 40, [255, 255, 255, 255], "Comment", pan);
+        std::fs::write(&input, &png).unwrap();
+
+        // Plain OCR (used by scan) returns PAN so `!/ocr` finding exists,
+        // while TSV OCR (used by redact-image) returns 0 boxes -> redacted_regions == 0.
+        let script = format!(
+            r#"if [ "$1" = "--version" ]; then echo "tesseract 5.3.0"; exit 0; fi
+if [ "$1" = "--list-langs" ]; then printf "List of available languages:\neng\n"; exit 0; fi
+cat >/dev/null
+last=""
+for arg in "$@"; do last="$arg"; done
+if [ "$last" = "tsv" ]; then
+  printf "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+else
+  printf "{pan}\n"
+fi"#
+        );
+        let fake_bin = write_fake_tesseract(dir.path(), &script);
+
+        let mut child = veripii_cmd()
+            .env("VERIPII_TESSERACT_BIN", &fake_bin)
+            .args(["--interactive", "scan", "fs", input.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(b"r y q\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected non-zero exit when !/ocr remains active:\n{stderr}"
+        );
+        assert!(!stderr.contains(pan), "raw PAN leaked:\n{stderr}");
+        assert!(
+            stderr.contains("OCR found no PII/PCI regions"),
+            "expected warning:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("remaining=1"),
+            "expected 1 active finding:\n{stderr}"
+        );
+    }
 }
