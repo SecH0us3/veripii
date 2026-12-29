@@ -15,11 +15,15 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use veripii_core::{
-    Finding, GitAttribution, GitDiffMode, GitPresence, Location, ReportError, Reporter, ScanConfig,
-    ScanEngine, ScanSummary, ScanUnit, SilentProgressSink, Source, SourceError, Verifier,
+    DefaultCategoryRegistry, Finding, GitAttribution, GitDiffMode, GitPresence, Location,
+    ReportError, Reporter, Rule, ScanConfig, ScanEngine, ScanSummary, ScanUnit, SilentProgressSink,
+    Source, SourceError, Verifier,
 };
+use veripii_rules::config::{ConfigError, VeripiiConfig};
 use veripii_sources::StdinSource;
 
+use crate::commands::{load_effective_rules_exact, validate_rules_typed};
+use crate::global_config::{load_allowlist_key, load_global_config, merge_with_global};
 use crate::scanner::{Scanner, mask_path_with, mask_text_with};
 
 pub(crate) const GIT_SAFE_CONFIG_ARGS: &[&str] = &[
@@ -169,125 +173,371 @@ pub(crate) fn git_bytes_to_os_string(bytes: Vec<u8>) -> Result<OsString, String>
 
 /// Output of `git rev-parse <option>`, or `None` when git fails.
 fn git_rev_parse(dir: &Path, option: &str) -> Option<OsString> {
-    let out = Command::new("git")
-        .arg("-C")
+    rev_parse_output(git_rev_parse_command(dir, option))
+}
+
+fn git_rev_parse_command(dir: &Path, option: &str) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(dir)
         .args(GIT_SAFE_CONFIG_ARGS)
-        .args(["rev-parse", option])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
+        .args(["rev-parse", option]);
+    cmd
+}
+
+fn rev_parse_output(mut cmd: Command) -> Option<OsString> {
+    let out = cmd.output().ok().filter(|o| o.status.success())?;
     let line = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     git_bytes_to_os_string(line.to_vec()).ok()
 }
 
 /// Root of the Git repository that contains `dir` (a canonical path), or `None`
-/// when `dir` is not in a working tree.
-fn git_repo_root(dir: &Path) -> Option<PathBuf> {
-    let Some(git_dir) = git_rev_parse(dir, "--absolute-git-dir") else {
-        // Not a repository, or git refuses to read it (for example because of
-        // its owner). In the second case the project config still has to count.
-        return dir
-            .ancestors()
-            .find(|d| {
-                let dot_git = d.join(".git");
-                dot_git.is_file() || dot_git.join("HEAD").is_file()
-            })
-            .map(Path::to_path_buf);
+/// when `dir` is not in a working tree. The folder that holds `.git` is the
+/// root. The settings of an untrusted repository (`core.worktree`) cannot name
+/// another one: with a higher root foreign configs would be read, and with a
+/// lower root the project's own rules would be missed, so both are an error.
+fn git_repo_root(dir: &Path) -> Result<Option<PathBuf>, String> {
+    let top_level = |cmd| rev_parse_output(cmd).and_then(|t| PathBuf::from(t).canonicalize().ok());
+    let holder = dir.ancestors().find(|d| {
+        let dot_git = d.join(".git");
+        dot_git.is_file() || dot_git.join("HEAD").symlink_metadata().is_ok()
+    });
+    let Some(holder) = holder else {
+        // `GIT_WORK_TREE` is set by the user and overrides `core.worktree`.
+        // Otherwise this is a bare repository or no repository at all.
+        return Ok(std::env::var_os("GIT_WORK_TREE")
+            .and_then(|_| top_level(git_rev_parse_command(dir, "--show-toplevel")))
+            .filter(|top| dir.starts_with(top)));
     };
-    let git_dir = Path::new(&git_dir).canonicalize().ok();
-    let top = PathBuf::from(git_rev_parse(dir, "--show-toplevel")?)
-        .canonicalize()
-        .ok()?;
-    if !dir.starts_with(&top) {
-        return None;
+    // Inside a Git hook `GIT_DIR` is set, and git then takes `dir` for the root.
+    let mut cmd = git_rev_parse_command(dir, "--show-toplevel");
+    cmd.env_remove("GIT_DIR").env_remove("GIT_WORK_TREE");
+    match top_level(cmd) {
+        Some(top) if top != holder => Err(
+            "the Git settings of the target (core.worktree) name another working tree than the folder that holds '.git'"
+                .to_string(),
+        ),
+        // Git may refuse to answer, for example because of the owner of the
+        // repository. The configs of the project still have to count.
+        _ => Ok(Some(holder.to_path_buf())),
     }
-    // `core.worktree` of an untrusted repository can move the top level above
-    // the repository, so the directory that holds `.git` is also a limit.
-    dir.ancestors()
-        .find(|d| {
-            let dot_git = d.join(".git");
-            *d == top
-                || dot_git.is_file()
-                || (git_dir.is_some() && dot_git.canonicalize().ok() == git_dir)
-        })
-        .map(Path::to_path_buf)
 }
 
-/// Every `veripii.toml` from `root` up to the root of its Git repository, with
-/// the number of levels above `root`. Outside a repository only `root` counts,
-/// so a config of an unrelated parent folder is never used.
-fn target_configs(root: &Path) -> Result<Vec<(usize, PathBuf)>, String> {
-    let mut dirs = vec![root.to_path_buf()];
-    let lookup = if root.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        root
-    };
-    if let Ok(canonical) = lookup.canonicalize()
-        && let Some(top) = git_repo_root(&canonical)
-    {
-        dirs.extend(
-            canonical
-                .ancestors()
-                .skip(1)
-                .take_while(|dir| dir.starts_with(&top))
-                .map(Path::to_path_buf),
-        );
+/// A `veripii.toml` that takes part in a run.
+struct ConfigFile {
+    /// Names the config without its path: there is no masker yet to hide PII in it.
+    label: String,
+    path: PathBuf,
+    /// The checked content of a config that belongs to the scanned project.
+    /// `None` for a config of the user (`--config`, or in the current folder
+    /// outside the project), which is read by its path.
+    checked: Option<CheckedConfig>,
+}
+
+struct CheckedConfig {
+    real_path: PathBuf,
+    text: String,
+}
+
+/// Configs of one run of `veripii audit` or `scan git --blame`. A config that is
+/// found in the scanned project is not trusted: it is read once, only when it
+/// really lies inside the project, and its errors do not quote it.
+pub(crate) struct RunConfigs {
+    effective: Option<ConfigFile>,
+    /// Every other `veripii.toml` from the target up to the repository root.
+    targets: Vec<ConfigFile>,
+}
+
+type LoadedRules = (VeripiiConfig, DefaultCategoryRegistry, Vec<Rule>);
+
+impl RunConfigs {
+    /// Finds the config that controls the scan and every `veripii.toml` from
+    /// `root` up to the root of its Git repository. Outside a repository only
+    /// `root` counts, so a config of an unrelated parent folder is never used.
+    pub(crate) fn find(root: &Path, explicit: Option<&Path>) -> Result<Self, String> {
+        let mut configs = Self {
+            effective: explicit.map(|path| ConfigFile {
+                label: "the effective config".to_string(),
+                path: path.to_path_buf(),
+                checked: None,
+            }),
+            targets: Vec::new(),
+        };
+        let lookup = if root.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            root
+        };
+        let boundary = match lookup.canonicalize() {
+            Ok(dir) => {
+                let boundary = git_repo_root(&dir)?.unwrap_or_else(|| dir.clone());
+                configs.find_targets(&dir, &boundary, explicit)?;
+                Some(boundary)
+            }
+            // The scan itself reports a missing target.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("cannot read the target folder: {}", e.kind())),
+        };
+        if explicit.is_none() {
+            configs.find_effective(boundary.as_deref())?;
+        }
+        Ok(configs)
     }
-    let mut configs = Vec::new();
-    for (levels, dir) in dirs.into_iter().enumerate() {
-        let config = dir.join("veripii.toml");
-        // Not `exists()`: it also says "no" for a file that cannot be reached.
-        match std::fs::symlink_metadata(&config) {
-            Ok(_) => configs.push((levels, config)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("cannot read {}: {e}", target_config_label(levels))),
+
+    fn find_targets(
+        &mut self,
+        dir: &Path,
+        boundary: &Path,
+        explicit: Option<&Path>,
+    ) -> Result<(), String> {
+        // The user named this file, so it needs no check and is not read twice.
+        let mut seen: HashSet<PathBuf> = explicit
+            .and_then(|path| path.canonicalize().ok())
+            .into_iter()
+            .collect();
+        let dirs = dir.ancestors().take_while(|d| d.starts_with(boundary));
+        for (levels, dir) in dirs.enumerate() {
+            let label = match levels {
+                0 => "'veripii.toml' in the target folder".to_string(),
+                n => format!("'veripii.toml' {n} level(s) above the target folder"),
+            };
+            let path = dir.join("veripii.toml");
+            // Not `exists()`: it also says "no" for a file that cannot be reached.
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("{label}: cannot read it: {}", e.kind())),
+            }
+            if path.canonicalize().is_ok_and(|real| seen.contains(&real)) {
+                continue;
+            }
+            let checked =
+                CheckedConfig::read(&path, boundary, || {}).map_err(|e| format!("{label}: {e}"))?;
+            if seen.insert(checked.real_path.clone()) {
+                self.targets.push(ConfigFile {
+                    label,
+                    path,
+                    checked: Some(checked),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// `./veripii.toml`. It belongs to the scanned project when the current
+    /// folder or the real place of the file is inside `boundary`.
+    fn find_effective(&mut self, boundary: Option<&Path>) -> Result<(), String> {
+        let label = "'veripii.toml' in the current folder";
+        let path = Path::new("veripii.toml");
+        let Ok(real) = path.canonicalize() else {
+            return Ok(());
+        };
+        let of_project = boundary.is_some_and(|boundary| {
+            real.starts_with(boundary)
+                || Path::new(".")
+                    .canonicalize()
+                    .is_ok_and(|cwd| cwd.starts_with(boundary))
+        });
+        let known = self
+            .targets
+            .iter()
+            .position(|t| t.checked.as_ref().is_some_and(|c| c.real_path == real));
+        self.effective = Some(match (known, boundary) {
+            (Some(known), _) => ConfigFile {
+                path: path.to_path_buf(),
+                ..self.targets.remove(known)
+            },
+            (None, Some(boundary)) if of_project => ConfigFile {
+                label: label.to_string(),
+                path: path.to_path_buf(),
+                checked: Some(
+                    CheckedConfig::read(path, boundary, || {})
+                        .map_err(|e| format!("{label}: {e}"))?,
+                ),
+            },
+            _ => ConfigFile {
+                label: "the effective config".to_string(),
+                path: path.to_path_buf(),
+                checked: None,
+            },
+        });
+        Ok(())
+    }
+
+    pub(crate) fn effective_path(&self) -> Option<&Path> {
+        self.effective.as_ref().map(|config| config.path.as_path())
+    }
+
+    pub(crate) fn effective_bytes(&self) -> Option<Vec<u8>> {
+        let config = self.effective.as_ref()?;
+        match &config.checked {
+            Some(checked) => Some(checked.text.clone().into_bytes()),
+            None => std::fs::read(&config.path).ok(),
         }
     }
-    Ok(configs)
+
+    /// Loads the config that controls the scan.
+    pub(crate) fn load_effective(&self) -> Result<LoadedRules, String> {
+        match &self.effective {
+            Some(ConfigFile {
+                label,
+                checked: Some(checked),
+                ..
+            }) => checked.load().map_err(|e| format!("{label}: {e}")),
+            config => load_effective_rules_exact(config.as_ref().map(|c| c.path.as_path())),
+        }
+    }
+
+    /// Builds a fail-closed `FullMasker`: compiled-in default rules + custom
+    /// `[[rules]]` from every config, ignoring any `preset` or overrides of
+    /// built-in `categories`. A config that cannot be loaded is an error.
+    pub(crate) fn build_masker(&self) -> Result<FullMasker, String> {
+        let mut scanners = Vec::new();
+        for config in self.effective.iter().chain(&self.targets) {
+            let scanner = match &config.checked {
+                Some(checked) => checked.masker(),
+                None => load_effective_rules_exact(Some(&config.path))
+                    .and_then(|(cfg, _, _)| Scanner::new_full_masker(cfg)),
+            };
+            scanners.push(scanner.map_err(|e| format!("{}: {e}", config.label))?);
+        }
+        if scanners.is_empty() {
+            let (cfg, _, _) = load_effective_rules_exact(None)?;
+            scanners.push(Scanner::new_full_masker(cfg)?);
+        }
+        Ok(FullMasker { scanners })
+    }
 }
 
-/// Names a config without its path: there is no masker yet to hide PII in it.
-fn target_config_label(levels: usize) -> String {
-    match levels {
-        0 => "'veripii.toml' in the target folder".to_string(),
-        n => format!("'veripii.toml' {n} level(s) above the target folder"),
-    }
-}
-
-/// Builds a fail-closed `FullMasker`: compiled-in default rules + custom
-/// `[[rules]]` from the effective config and from every `veripii.toml` between
-/// `root` and the root of its Git repository, ignoring any `preset` or overrides
-/// of built-in `categories`. A config that cannot be loaded is an error.
-pub(crate) fn build_full_masker(
-    root: &Path,
-    config_path: Option<&Path>,
-) -> Result<FullMasker, String> {
-    let mut configs = Vec::new();
-    if let Some(config) = config_path {
-        configs.push(("the effective config".to_string(), config.to_path_buf()));
-    }
-    for (levels, config) in target_configs(root)? {
-        configs.push((target_config_label(levels), config));
-    }
-    let mut loaded: HashSet<PathBuf> = HashSet::new();
-    let mut scanners = Vec::new();
-    for (label, config) in configs {
-        if let Ok(canonical) = config.canonicalize()
-            && !loaded.insert(canonical)
+impl CheckedConfig {
+    /// Reads a config that must really lie inside `boundary` (a canonical path).
+    /// `before_open` runs between the check and the opening, for tests.
+    fn read(path: &Path, boundary: &Path, before_open: impl FnOnce()) -> Result<Self, String> {
+        let cannot_read = |e: std::io::Error| format!("cannot read it: {}", e.kind());
+        let not_regular = || "it is not a regular file".to_string();
+        let real_path = path.canonicalize().map_err(cannot_read)?;
+        if !real_path.starts_with(boundary) {
+            return Err(
+                "it is a link to a file outside the repository (or outside the target folder, when that is not in a repository)"
+                    .to_string(),
+            );
+        }
+        // Opening a pipe or a device could wait forever or have side effects.
+        if !std::fs::symlink_metadata(&real_path)
+            .map_err(cannot_read)?
+            .is_file()
         {
-            continue;
+            return Err(not_regular());
         }
-        scanners.push(
-            Scanner::new_full_masker(root, Some(&config)).map_err(|e| format!("{label}: {e}"))?,
-        );
+        before_open();
+        let mut file = open_without_waiting(&real_path).map_err(cannot_read)?;
+        let opened = file.metadata().map_err(cannot_read)?;
+        if !opened.is_file() {
+            return Err(not_regular());
+        }
+        // A part of the path can have become a link since the check. The opened
+        // file counts only if it is the one inside the boundary.
+        let unchanged = real_path.canonicalize().is_ok_and(|now| now == real_path)
+            && std::fs::symlink_metadata(&real_path).is_ok_and(|now| is_same_file(&opened, &now));
+        if !unchanged {
+            return Err("it was replaced while it was read".to_string());
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(cannot_read)?;
+        let text = String::from_utf8(bytes).map_err(|_| "it is not valid UTF-8".to_string())?;
+        Ok(Self { real_path, text })
     }
-    if scanners.is_empty() {
-        scanners.push(Scanner::new_full_masker(root, None)?);
+
+    fn load(&self) -> Result<LoadedRules, String> {
+        let own = VeripiiConfig::from_toml_str(&self.text)
+            .map_err(|e| describe_config_error(&e, &self.text))?;
+        let cfg = merge_with_global(load_global_config()?, own).map_err(|_| {
+            "it repeats a rule id, or its allowlist key differs from the global config".to_string()
+        })?;
+        let (cats, rules) =
+            validate_rules_typed(&cfg).map_err(|e| describe_config_error(&e, &self.text))?;
+        Ok((cfg, cats, rules))
     }
-    Ok(FullMasker { scanners })
+
+    fn masker(&self) -> Result<Scanner, String> {
+        let (cfg, _, _) = self.load()?;
+        if load_allowlist_key(&cfg.allowlist).is_err() {
+            return Err("the key for its 'allowlist.value_hashes' is not available".to_string());
+        }
+        Scanner::new_full_masker(cfg).map_err(|_| "it cannot be used for masking".to_string())
+    }
+}
+
+#[cfg(unix)]
+fn open_without_waiting(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const O_NONBLOCK: i32 = 0o4000;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    const O_NONBLOCK: i32 = 0x0004;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_without_waiting(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+#[cfg(unix)]
+fn is_same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+/// The standard library has no stable file identity here.
+#[cfg(not(unix))]
+fn is_same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    a.len() == b.len()
+        && a.modified().ok() == b.modified().ok()
+        && a.created().ok() == b.created().ok()
+}
+
+/// Names the kind of an error without any text of the config: the messages of
+/// the parser and of the rule checks quote its lines and values.
+fn describe_config_error(error: &ConfigError, text: &str) -> String {
+    let kind = match error {
+        ConfigError::Io(e) => return format!("cannot read it: {}", e.kind()),
+        ConfigError::Toml(e) => {
+            let kind = match e.message() {
+                m if m.starts_with("unknown field") => "unknown key",
+                m if m.starts_with("missing field") => "missing key",
+                m if m.starts_with("invalid type") => "value of a wrong type",
+                _ => "invalid TOML",
+            };
+            let line = e
+                .span()
+                .and_then(|span| text.as_bytes().get(..span.start))
+                .map(|before| before.iter().filter(|&&b| b == b'\n').count() + 1);
+            return match line {
+                Some(line) => format!("{kind} at line {line}"),
+                None => kind.to_string(),
+            };
+        }
+        ConfigError::Regex { .. } => "a custom rule has an invalid regular expression",
+        ConfigError::UnknownCategory { .. } => "a custom rule names an unknown category",
+        ConfigError::UnknownValidator { .. } => "a custom rule names an unknown validator",
+        ConfigError::UnknownChecksum { .. } => "a custom rule names an unknown checksum",
+        ConfigError::ConflictingValidatorAndChecksum { .. } => {
+            "a custom rule has both 'validator_id' and 'checksum'"
+        }
+        ConfigError::DuplicateRuleId(_) => "a rule id is used twice",
+        ConfigError::InvalidGlob { .. } => "invalid pattern in 'exclude_paths'",
+        ConfigError::UnknownPathIgnoreRule { .. } => "'path_ignores' names an unknown rule",
+        ConfigError::MissingAllowlistKeyId => {
+            "'allowlist.value_hashes' requires 'allowlist.key_id'"
+        }
+        _ => "a setting has an invalid value",
+    };
+    kind.to_string()
 }
 
 /// Original paths of the scanned units. The engine replaces matches of the scan
@@ -539,7 +789,7 @@ pub(crate) struct GitBlameResolver<'a> {
     engine: &'a ScanEngine,
     verifier: &'a dyn Verifier,
     scan_cfg: ScanConfig,
-    full_masker: FullMasker,
+    full_masker: Arc<FullMasker>,
     target_head_oid: Option<String>,
     head_path_to_blob: HashMap<PathBuf, String>,
     commit_meta: HashMap<String, (String, String)>,
@@ -551,13 +801,15 @@ pub(crate) struct GitBlameResolver<'a> {
     /// Way from `repo` up to the top level (`../`): paths of findings start there.
     to_top: String,
     /// Cache of `outer_path` -> chronological `(commit_oid, blob_oid, path_at_commit)` via `git log --follow`.
-    follow_history_cache: HashMap<PathBuf, Vec<(String, String, PathBuf)>>,
+    follow_history_cache: HashMap<PathBuf, Vec<FileVersion>>,
     /// Cache of `(outer_path, blob_oid)` -> `(rule_id, fingerprint, line)`.
     blob_scan_cache: HashMap<(PathBuf, String), Vec<BlobScanHit>>,
     /// Cache of `(commit_oid, outer_path)` -> blob_oid.
     commit_blob_cache: HashMap<(String, PathBuf), Option<String>>,
     /// Cache of `(rev, outer_path)` -> 1-based line->commit_oid map from `git blame --porcelain`.
     blame_file_cache: HashMap<(String, PathBuf), Vec<String>>,
+    /// Cache of commit -> renames in it, new path -> old path.
+    commit_renames_cache: HashMap<String, HashMap<PathBuf, PathBuf>>,
 }
 
 impl<'a> GitBlameResolver<'a> {
@@ -570,10 +822,8 @@ impl<'a> GitBlameResolver<'a> {
         engine: &'a ScanEngine,
         verifier: &'a dyn Verifier,
         base_scan_cfg: &ScanConfig,
-        config_path: Option<&Path>,
-    ) -> Result<Self, String> {
-        let full_masker = build_full_masker(repo, config_path)?;
-
+        full_masker: Arc<FullMasker>,
+    ) -> Self {
         let mut scan_cfg = base_scan_cfg.clone();
         scan_cfg.baseline = None;
         scan_cfg.max_findings_per_file = 0;
@@ -598,7 +848,7 @@ impl<'a> GitBlameResolver<'a> {
             .and_then(|cdup| cdup.into_string().ok())
             .unwrap_or_default();
 
-        Ok(Self {
+        Self {
             repo: repo.to_path_buf(),
             mode,
             extract_containers,
@@ -619,7 +869,8 @@ impl<'a> GitBlameResolver<'a> {
             blob_scan_cache: HashMap::new(),
             commit_blob_cache: HashMap::new(),
             blame_file_cache: HashMap::new(),
-        })
+            commit_renames_cache: HashMap::new(),
+        }
     }
 
     /// Attributes a finding. `unit` has the real path of the file: the path in
@@ -867,12 +1118,7 @@ impl<'a> GitBlameResolver<'a> {
         fingerprint: &str,
     ) -> Option<String> {
         if !self.follow_history_cache.contains_key(outer_path) {
-            let last_commit = self
-                .path_commit_blobs
-                .get(outer_path)
-                .and_then(|v| v.last())
-                .map(|(c, _)| c.as_str());
-            let followed = read_follow_history(&self.repo, &self.to_top, outer_path, last_commit);
+            let followed = self.follow_file_name(outer_path);
             self.follow_history_cache
                 .insert(outer_path.to_path_buf(), followed);
         }
@@ -901,6 +1147,50 @@ impl<'a> GitBlameResolver<'a> {
             }
         }
         None
+    }
+
+    /// Versions of a file through its renames, oldest first. A copy is a new
+    /// file: its history starts at the commit that added it.
+    fn follow_file_name(&mut self, outer_path: &Path) -> Vec<FileVersion> {
+        let mut start = self
+            .path_commit_blobs
+            .get(outer_path)
+            .and_then(|commits| commits.last())
+            .map(|(commit, _)| commit.clone());
+        let mut path = outer_path.to_path_buf();
+        let mut newest_first = Vec::new();
+        let mut seen = HashSet::new();
+        loop {
+            let (versions, came_from_other) =
+                read_follow_history(&self.repo, &self.to_top, &path, start.as_deref());
+            newest_first.extend(versions);
+            // `git log --follow` looks at one file only: it can take any equal
+            // file for the source, and when a file was both renamed and copied,
+            // it calls every new file a rename. The whole commit tells them apart.
+            let Some((commit, new_path)) = came_from_other else {
+                break;
+            };
+            let Some(old_path) = self.renames_in(&commit).get(&new_path).cloned() else {
+                break;
+            };
+            if !seen.insert((commit.clone(), new_path)) {
+                break;
+            }
+            path = old_path;
+            start = Some(format!("{commit}^"));
+        }
+        newest_first.reverse();
+        newest_first
+    }
+
+    /// Renames in a commit: the old file is gone and the new one is similar to it.
+    fn renames_in(&mut self, commit: &str) -> &HashMap<PathBuf, PathBuf> {
+        if !self.commit_renames_cache.contains_key(commit) {
+            let renames = read_commit_renames(&self.repo, commit);
+            self.commit_renames_cache
+                .insert(commit.to_string(), renames);
+        }
+        &self.commit_renames_cache[commit]
     }
 
     /// Returns `Some(line_opt)` if `(rule_id, fingerprint)` is present in the target head
@@ -1043,12 +1333,45 @@ impl<'a> GitBlameResolver<'a> {
     }
 }
 
+/// Renames in a commit (new path -> old path), without copies.
+fn read_commit_renames(repo: &Path, commit: &str) -> HashMap<PathBuf, PathBuf> {
+    let mut renames = HashMap::new();
+    if !is_valid_git_rev(commit) {
+        return renames;
+    }
+    let Some(out) = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(GIT_SAFE_CONFIG_ARGS)
+        .args(["diff-tree", "-r", "--find-renames", "--diff-filter=R"])
+        .args(["--name-status", "--no-commit-id", "-z", commit])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+    else {
+        return renames;
+    };
+    let as_path =
+        |bytes: &[u8]| normalize_git_path(Path::new(String::from_utf8_lossy(bytes).as_ref()));
+    let mut tokens = out.stdout.split(|&b| b == 0);
+    while let (Some(status), Some(old), Some(new)) = (tokens.next(), tokens.next(), tokens.next()) {
+        if status.starts_with(b"R") {
+            renames.insert(as_path(new), as_path(old));
+        }
+    }
+    renames
+}
+
+type FileVersion = (String, String, PathBuf);
+
+/// Versions of a file, newest first, up to the commit where git takes it for a
+/// renamed or copied file. That commit and the path in it are returned too.
 fn read_follow_history(
     repo: &Path,
     to_top: &str,
     outer_path: &Path,
     last_commit: Option<&str>,
-) -> Vec<(String, String, PathBuf)> {
+) -> (Vec<FileVersion>, Option<(String, PathBuf)>) {
     let mut out_vec = Vec::new();
     let path_str = format!("{to_top}{}", outer_path.to_string_lossy());
     let mut args = vec![
@@ -1061,7 +1384,7 @@ fn read_follow_history(
         "--format=%x1e%H%x1f",
     ];
     if let Some(c) = last_commit
-        && is_valid_git_rev(c)
+        && is_valid_git_rev(c.strip_suffix('^').unwrap_or(c))
     {
         args.push(c);
     }
@@ -1075,10 +1398,10 @@ fn read_follow_history(
         .args(&args)
         .output()
     else {
-        return out_vec;
+        return (out_vec, None);
     };
     if !out.status.success() {
-        return out_vec;
+        return (out_vec, None);
     }
 
     for record in out.stdout.split(|&b| b == 0x1e) {
@@ -1131,11 +1454,13 @@ fn read_follow_history(
             let path = normalize_git_path(Path::new(
                 String::from_utf8_lossy(target_path_bytes).as_ref(),
             ));
-            out_vec.push((oid.clone(), new_oid.to_string(), path));
+            out_vec.push((oid.clone(), new_oid.to_string(), path.clone()));
+            if status_flag.starts_with(['R', 'C']) {
+                return (out_vec, Some((oid, path)));
+            }
         }
     }
-    out_vec.reverse();
-    out_vec
+    (out_vec, None)
 }
 
 fn parse_blame_porcelain(stdout: &[u8]) -> Vec<String> {
@@ -1577,5 +1902,46 @@ mod tests {
         assert!(!check("a/[REDACTED]", "a/b/c"));
         assert!(!check("a/[REDACTED]/c", "a/b"));
         assert!(!check("a/xy[REDACTED]yz", "a/xyz"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_replaced_between_check_and_open_is_refused() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        for d in [&root.join("etc"), &outside] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("veripii.toml"), "").unwrap();
+        }
+        let config = root.join("etc/veripii.toml");
+        assert!(CheckedConfig::read(&config, &root, || {}).is_ok());
+
+        let swaps: [&dyn Fn(); 3] = [
+            // The folder above the file becomes a link.
+            &|| {
+                std::fs::rename(root.join("etc"), root.join("old")).unwrap();
+                symlink(&outside, root.join("etc")).unwrap();
+            },
+            // The file itself becomes a link.
+            &|| {
+                std::fs::remove_file(&config).unwrap();
+                symlink(outside.join("veripii.toml"), &config).unwrap();
+            },
+            // The file becomes a pipe: opening it must not wait for a writer.
+            &|| {
+                std::fs::remove_file(&config).unwrap();
+                let made = Command::new("mkfifo").arg(&config).status().unwrap();
+                assert!(made.success());
+            },
+        ];
+        for (n, swap) in swaps.iter().enumerate() {
+            assert!(CheckedConfig::read(&config, &root, swap).is_err(), "{n}");
+            let _ = std::fs::remove_file(root.join("etc"));
+            let _ = std::fs::remove_dir_all(root.join("etc"));
+            std::fs::create_dir_all(root.join("etc")).unwrap();
+            std::fs::write(&config, "").unwrap();
+        }
     }
 }

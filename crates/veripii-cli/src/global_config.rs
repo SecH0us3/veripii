@@ -241,20 +241,29 @@ pub(crate) fn load_merged_config(
         Some(path) => VeripiiConfig::from_file(path).map_err(|e| e.to_string())?,
         None => VeripiiConfig::default(),
     };
+    merge_with_global(load_global_config()?, project_cfg)
+}
 
+/// The user's global config, or `None` when it is disabled or does not exist.
+pub(crate) fn load_global_config() -> Result<Option<(PathBuf, VeripiiConfig)>, String> {
     if is_global_config_disabled() {
-        return Ok(project_cfg);
+        return Ok(None);
     }
+    let Some(path) = global_config_path().filter(|path| path.exists()) else {
+        return Ok(None);
+    };
+    let cfg = VeripiiConfig::from_file(&path)
+        .map_err(|e| format!("global config '{}': {e}", path.display()))?;
+    Ok(Some((path, cfg)))
+}
 
-    let Some(global_path) = global_config_path() else {
+pub(crate) fn merge_with_global(
+    global: Option<(PathBuf, VeripiiConfig)>,
+    project_cfg: VeripiiConfig,
+) -> Result<VeripiiConfig, String> {
+    let Some((global_path, global_cfg)) = global else {
         return Ok(project_cfg);
     };
-    if !global_path.exists() {
-        return Ok(project_cfg);
-    }
-
-    let global_cfg = VeripiiConfig::from_file(&global_path)
-        .map_err(|e| format!("global config '{}': {e}", global_path.display()))?;
     let merged = merge_configs(global_cfg, project_cfg)?;
     let _ = APPLIED_PATH.set(global_path);
     Ok(merged)

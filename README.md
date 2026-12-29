@@ -913,6 +913,13 @@ Custom `[[rules]]` can attach a built-in `checksum` template (mutually exclusive
 
 Matches of all rule sets are hidden, including overlapping ones. A target config that cannot be read or is invalid stops the command with exit code `2`, even with `--config`, because values that it should hide could otherwise appear in the report.
 
+The scanned project is not trusted, so these cases also stop the command with exit code `2`:
+
+* a target config is not a regular file, or it is a link that leads out of the repository (outside Git: out of the audited folder). Links that stay inside are followed;
+* the Git setting `core.worktree` names another working tree than the folder that holds `.git`. Submodules and linked worktrees are not affected.
+
+Errors in a target config give its level, the kind of error and, for TOML errors, the line number, but never quote the file. This also applies to `./veripii.toml` when the current directory is inside the scanned project. For the full message, run `veripii --config <PATH> config check`. A config passed with `--config` is trusted: it may be anywhere, and its errors quote the affected line.
+
 From outside the project, pass its config so that its rules also apply to the scan:
 
 ```bash

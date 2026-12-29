@@ -14593,7 +14593,9 @@ mod stage6_git_blame_and_audit {
         git_ok(&repo, &["config", "core.worktree", "../.."]);
         let res = audit(&sub);
         let stderr = String::from_utf8_lossy(&res.stderr);
-        assert_eq!(res.status.code(), Some(0), "core.worktree: {stderr}");
+        assert_eq!(res.status.code(), Some(2), "core.worktree: {stderr}");
+        assert!(stderr.contains("core.worktree"), "{stderr}");
+        assert!(!stderr.contains("outside"), "{stderr}");
         git_ok(&repo, &["config", "--unset", "core.worktree"]);
 
         // The same config inside the repository does count.
@@ -15010,5 +15012,467 @@ printf "{pan}\n""#
             assert_eq!(blamed["findings"], serde_json::json!([]), "{off:?}");
             assert_eq!(blamed["summary"]["skipped"], 1, "{off:?}");
         }
+    }
+    /// Runs `audit` and `scan git --blame` on `target` from `cwd` with an
+    /// optional `--config`. Returns the exit codes and all output, reports included.
+    fn audit_and_blame(
+        cwd: &std::path::Path,
+        target: &str,
+        config: Option<&str>,
+    ) -> [(Option<i32>, String); 2] {
+        let out = tempdir().unwrap();
+        let out_dir = out.path().to_str().unwrap();
+        let sarif = format!("sarif={out_dir}/blame.sarif");
+        let audit = ["audit", target, "--attest", "--out-dir", out_dir];
+        let blame = [
+            "--report", &sarif, "--format", "json", "scan", "git", "--repo", target,
+        ];
+        [
+            [&audit[..], &[]].concat(),
+            [&blame[..], &["--all-history", "--blame"]].concat(),
+        ]
+        .map(|args| {
+            let mut cmd = veripii_cmd();
+            cmd.current_dir(cwd);
+            if let Some(config) = config {
+                cmd.args(["--config", config]);
+            }
+            let res = cmd.args(args).output().unwrap();
+            let mut text = String::from_utf8_lossy(&res.stdout).to_string();
+            text.push_str(&String::from_utf8_lossy(&res.stderr));
+            for entry in std::fs::read_dir(out.path()).unwrap() {
+                text.push_str(&std::fs::read_to_string(entry.unwrap().path()).unwrap());
+            }
+            (res.status.code(), text)
+        })
+    }
+
+    #[cfg(unix)]
+    const OUTSIDE_MARKER: &str = "OUTSIDE_DEMO_MARKER";
+
+    /// `outside.toml` next to the repository `proj` with the folder `sub`.
+    #[cfg(unix)]
+    fn project_next_to_a_foreign_file(dir: &std::path::Path, foreign: &str) -> std::path::PathBuf {
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(proj.join("sub")).unwrap();
+        std::fs::write(dir.join("outside.toml"), foreign).unwrap();
+        std::fs::write(proj.join("sub/a.txt"), "hello\n").unwrap();
+        init_repo(&proj);
+        commit_as(&proj, "Ann");
+        proj
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round8_config_links_out_of_the_repository_are_refused() {
+        use std::os::unix::fs::symlink;
+        let valid = custom_rule("CUST").replace("Custom token", OUTSIDE_MARKER);
+        let invalid = format!("{OUTSIDE_MARKER} invalid\n");
+        // Valid TOML with a value that the error of the rule check would quote.
+        let bad_rule = custom_rule("CUST").replace("[0-9]{6}", &format!("({OUTSIDE_MARKER}"));
+        for foreign in [&valid, &invalid, &bad_rule] {
+            let dir = tempdir().unwrap();
+            let proj = project_next_to_a_foreign_file(dir.path(), foreign);
+            let config = proj.join("veripii.toml");
+            let check = |case: &str, cwd: &std::path::Path, target: &str| {
+                for (code, output) in audit_and_blame(cwd, target, None) {
+                    assert_eq!(code, Some(2), "{case} {target}: {output}");
+                    assert!(!output.contains(OUTSIDE_MARKER), "{case}: {output}");
+                    assert!(!output.contains("outside.toml"), "{case}: {output}");
+                    assert!(
+                        output.contains("link to a file outside the repository"),
+                        "{case} {target}: {output}"
+                    );
+                }
+            };
+            let everywhere = |case: &str| {
+                check(case, dir.path(), "proj/sub");
+                check(case, dir.path(), "proj");
+                check(case, &proj, ".");
+                check(case, &proj, "sub");
+            };
+
+            symlink("../outside.toml", &config).unwrap();
+            everywhere("direct link");
+
+            std::fs::remove_file(&config).unwrap();
+            symlink("../outside.toml", proj.join("second")).unwrap();
+            symlink("second", &config).unwrap();
+            everywhere("chain of links");
+
+            std::fs::remove_file(&config).unwrap();
+            symlink("..", proj.join("configs")).unwrap();
+            symlink("configs/outside.toml", &config).unwrap();
+            everywhere("link in the middle of the path");
+
+            // The current folder is in the project, but not above the target.
+            std::fs::remove_file(&config).unwrap();
+            std::fs::create_dir_all(proj.join("work")).unwrap();
+            symlink("../../outside.toml", proj.join("work/veripii.toml")).unwrap();
+            check("current folder", &proj.join("work"), "../sub");
+
+            // The user may name the same file.
+            symlink("../outside.toml", &config).unwrap();
+            for (code, output) in audit_and_blame(dir.path(), "proj/sub", Some("outside.toml")) {
+                let expected = if *foreign == valid { 0 } else { 2 };
+                assert_eq!(code, Some(expected), "{output}");
+                assert_eq!(output.contains(OUTSIDE_MARKER), *foreign != valid);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round8_outside_git_a_config_link_out_of_the_target_is_refused() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("plain");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("a.txt"), "hello\n").unwrap();
+        std::fs::write(
+            dir.path().join("outside.toml"),
+            format!("{OUTSIDE_MARKER} invalid\n"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../outside.toml", target.join("veripii.toml")).unwrap();
+        for (cwd, arg) in [(dir.path(), "plain"), (target.as_path(), ".")] {
+            let [(code, output), _] = audit_and_blame(cwd, arg, None);
+            assert_eq!(code, Some(2), "{output}");
+            assert!(!output.contains(OUTSIDE_MARKER), "{output}");
+        }
+    }
+
+    /// A link that stays inside the repository is allowed: its rules count.
+    #[cfg(unix)]
+    #[test]
+    fn round8_config_link_inside_the_repository_is_used() {
+        let token = concat!("CUST-", "123456");
+        let dir = tempdir().unwrap();
+        let proj = project_next_to_a_foreign_file(dir.path(), "");
+        std::fs::create_dir_all(proj.join("etc")).unwrap();
+        std::fs::write(proj.join("etc/rules.toml"), custom_rule("CUST")).unwrap();
+        std::os::unix::fs::symlink("etc/rules.toml", proj.join("veripii.toml")).unwrap();
+        git_ok(&proj, &["checkout", "-b", &format!("fix/{token}")]);
+        let pan = concat!("45320151", "12830366");
+        std::fs::write(proj.join("sub/b.txt"), format!("card={pan}\n")).unwrap();
+        commit_as(&proj, &format!("Ann {token}"));
+        for (code, output) in audit_and_blame(dir.path(), "proj/sub", None) {
+            assert_eq!(code, Some(1), "{output}");
+            assert!(!output.contains(token), "{output}");
+            assert!(output.contains("/[REDACTED]") || output.contains("Ann [REDACTED]"));
+        }
+
+        // Its errors do not quote it either.
+        std::fs::write(proj.join("etc/rules.toml"), "\nINSIDE_MARKER invalid\n").unwrap();
+        for (code, output) in audit_and_blame(dir.path(), "proj/sub", None) {
+            assert_eq!(code, Some(2), "{output}");
+            assert!(!output.contains("INSIDE_MARKER"), "{output}");
+            assert!(output.contains("invalid TOML at line 2"), "{output}");
+        }
+    }
+
+    #[test]
+    fn round8_config_errors_do_not_quote_the_project_config() {
+        let marker = "INSIDE_MARKER";
+        let rule = custom_rule("CUST");
+        for (config, kind) in [
+            (format!("\n{marker} invalid\n"), "invalid TOML at line 2"),
+            (format!("[scan]\n{marker} = 1\n"), "unknown key at line 2"),
+            (
+                format!("[scan]\nocr = \"{marker}\"\n"),
+                "value of a wrong type at line 2",
+            ),
+            (
+                rule.replace("[0-9]{6}", &format!("({marker}")),
+                "invalid regular expression",
+            ),
+            (rule.replace("contact", marker), "unknown category"),
+            (
+                format!("[scan]\npreset = \"{marker}\"\n"),
+                "a setting has an invalid value",
+            ),
+            (
+                format!("{rule}{rule}").replace("custom.token", marker),
+                "a rule id is used twice",
+            ),
+        ] {
+            let dir = tempdir().unwrap();
+            parent_and_project_configs(dir.path(), "", &config, "x");
+            let project = dir.path().join("project");
+            // From the parent folder and as the config of the current folder.
+            for (cwd, target) in [(dir.path(), "project"), (project.as_path(), ".")] {
+                for (code, output) in audit_and_blame(cwd, target, None) {
+                    assert_eq!(code, Some(2), "{kind} {target}: {output}");
+                    assert!(!output.contains(marker), "{kind} {target}: {output}");
+                    assert!(output.contains(kind), "{kind} {target}: {output}");
+                    assert!(output.contains("'veripii.toml' in the target folder"));
+                }
+            }
+        }
+
+        // A config that the user names or keeps outside the project is quoted.
+        let dir = tempdir().unwrap();
+        let broken = format!("{marker} invalid\n");
+        parent_and_project_configs(dir.path(), &broken, "", "x");
+        for config in [None, Some("veripii.toml")] {
+            for (code, output) in audit_and_blame(dir.path(), "project", config) {
+                assert_eq!(code, Some(2), "{output}");
+                assert!(output.contains(marker), "{output}");
+            }
+        }
+    }
+
+    /// Opening a pipe would wait for a writer forever.
+    #[cfg(unix)]
+    #[test]
+    fn round8_config_that_is_not_a_regular_file_is_refused_without_waiting() {
+        let dir = tempdir().unwrap();
+        let proj = project_next_to_a_foreign_file(dir.path(), "");
+        let made = Command::new("mkfifo")
+            .arg(proj.join("veripii.toml"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        for (cwd, target) in [(dir.path(), "proj/sub"), (proj.as_path(), ".")] {
+            for args in [
+                &["audit", target, "--attest"][..],
+                &["scan", "git", "--repo", target, "--all-history", "--blame"][..],
+            ] {
+                let mut child = veripii_cmd()
+                    .current_dir(cwd)
+                    .args(args)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let started = std::time::Instant::now();
+                while child.try_wait().unwrap().is_none() {
+                    if started.elapsed().as_secs() > 60 {
+                        child.kill().unwrap();
+                        panic!("{args:?} waits for the pipe");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                let out = child.wait_with_output().unwrap();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+                assert!(stderr.contains("not a regular file"), "{stderr}");
+            }
+        }
+    }
+
+    #[test]
+    fn round8_core_worktree_inside_the_repository_is_refused() {
+        let token = concat!("CUST-", "987654");
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let sub = proj.join(token);
+        std::fs::create_dir_all(&sub).unwrap();
+        init_repo(&proj);
+        std::fs::write(proj.join("veripii.toml"), custom_rule("CUST")).unwrap();
+        std::fs::write(sub.join("a.txt"), "hello\n").unwrap();
+        git_ok(&proj, &["checkout", "-b", &format!("fix/{token}")]);
+        commit_as(&proj, "Ann");
+        git_ok(&proj, &["config", "core.worktree", &format!("../{token}")]);
+        for (cwd, target) in [
+            (dir.path(), format!("proj/{token}")),
+            (sub.as_path(), ".".to_string()),
+        ] {
+            for (code, output) in audit_and_blame(cwd, &target, None) {
+                assert_eq!(code, Some(2), "{output}");
+                assert!(!output.contains(token), "{output}");
+                assert!(output.contains("core.worktree"), "{output}");
+            }
+        }
+
+        // Without a working tree the folder that holds `.git` is still the root.
+        git_ok(&proj, &["config", "--unset", "core.worktree"]);
+        git_ok(&proj, &["config", "core.bare", "true"]);
+        let [(code, output), _] = audit_and_blame(dir.path(), &format!("proj/{token}"), None);
+        assert!(!output.contains(token), "{code:?}: {output}");
+    }
+
+    /// A folder with the layout of a bare repository needs no `.git`, so any
+    /// downloaded folder can bring its own `core.worktree`.
+    #[test]
+    fn round8_bare_layout_cannot_move_the_root_up() {
+        let dir = tempdir().unwrap();
+        let layout = dir.path().join("outer/layout");
+        std::fs::create_dir_all(&layout).unwrap();
+        std::fs::write(dir.path().join("outer/veripii.toml"), "[[rules]\n").unwrap();
+        git_ok(&layout, &["init", "--bare", "."]);
+        git_ok(&layout, &["config", "core.bare", "false"]);
+        git_ok(&layout, &["config", "core.worktree", ".."]);
+        std::fs::write(layout.join("a.txt"), "hello\n").unwrap();
+        for (code, output) in audit_and_blame(dir.path(), "outer/layout", None) {
+            assert!(!output.contains("level(s) above"), "{code:?}: {output}");
+        }
+    }
+
+    /// Here `.git` is a file, and a submodule has `core.worktree` set by git.
+    #[test]
+    fn round8_submodules_and_linked_worktrees_use_their_own_root() {
+        let token = concat!("CUST-", "123456");
+        let pan = concat!("45320151", "12830366");
+        let dir = tempdir().unwrap();
+        let library = dir.path().join("library");
+        let main = dir.path().join("main");
+        for repo in [&library, &main] {
+            std::fs::create_dir_all(repo.join("sub")).unwrap();
+            init_repo(repo);
+            std::fs::write(repo.join("sub/a.txt"), format!("card={pan}\n")).unwrap();
+            std::fs::write(repo.join("veripii.toml"), custom_rule("CUST")).unwrap();
+            commit_as(repo, &format!("Ann {token}"));
+        }
+        git_ok(
+            &main,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                library.to_str().unwrap(),
+                "module",
+            ],
+        );
+        git_ok(&main, &["worktree", "add", "-b", "linked", "../linked"]);
+        for target in ["main/module", "linked"] {
+            let root = dir.path().join(target);
+            assert!(root.join(".git").is_file(), "{target}");
+            for path in [target.to_string(), format!("{target}/sub")] {
+                let res = veripii_cmd()
+                    .current_dir(dir.path())
+                    // Git sets this in hooks; it must not move the root.
+                    .env(
+                        "GIT_DIR",
+                        git_ok(&root, &["rev-parse", "--absolute-git-dir"]),
+                    )
+                    .args(["audit", &path, "--attest", "--git-history"])
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&res.stdout);
+                let stderr = String::from_utf8_lossy(&res.stderr);
+                assert_eq!(res.status.code(), Some(1), "{path}: {stderr}");
+                assert!(!stdout.contains(token), "{path}: {stdout}");
+                for (code, output) in audit_and_blame(dir.path(), &path, None) {
+                    assert_eq!(code, Some(1), "{path}: {output}");
+                    assert!(!output.contains(token), "{path}: {output}");
+                }
+                let blamed = scan_blame(&dir.path().join(&path), &["--all-history"]);
+                assert_eq!(blamed[0].5, "Ann [REDACTED] <a@local>", "{path}");
+            }
+            // The config of the root is found from below.
+            std::fs::write(root.join("veripii.toml"), "[[rules]\n").unwrap();
+            for (code, output) in audit_and_blame(dir.path(), &format!("{target}/sub"), None) {
+                assert_eq!(code, Some(2), "{target}: {output}");
+                assert!(output.contains("1 level(s) above"), "{target}: {output}");
+            }
+        }
+    }
+
+    /// `path -> (presence, commit, author)` for findings in containers and images.
+    #[cfg(unix)]
+    fn owners(findings: Vec<Attributed>) -> std::collections::BTreeMap<String, [String; 3]> {
+        findings
+            .into_iter()
+            .map(|(_, path, _, presence, commit, author)| {
+                let file = path.split("!/").next().unwrap().to_string();
+                (file, [presence, commit, author])
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round8_copies_of_images_and_archives_belong_to_who_added_them() {
+        let dir = tempdir().unwrap();
+        let (engine, repo, _) = repo_with_card_image(dir.path());
+        let pan = concat!("45320151", "12830366");
+        let zip = |entry: &str| {
+            zip_bytes(&[
+                (entry, format!("card={pan}\n").as_bytes()),
+                ("filler.txt", "filler\n".repeat(50).as_bytes()),
+            ])
+        };
+        let copy = |from: &str, to: &str| {
+            for ext in ["png", "zip"] {
+                std::fs::copy(
+                    repo.join(format!("{from}.{ext}")),
+                    repo.join(format!("{to}.{ext}")),
+                )
+                .unwrap();
+            }
+        };
+        let rename = |from: &str, to: &str| {
+            for ext in ["png", "zip"] {
+                git_ok(
+                    &repo,
+                    &["mv", &format!("{from}.{ext}"), &format!("{to}.{ext}")],
+                );
+            }
+        };
+
+        std::fs::write(repo.join("scan.zip"), zip("a.txt")).unwrap();
+        let ann = commit_as(&repo, "Ann");
+        // `scan.png` is one commit older.
+        let ann_png = git_ok(&repo, &["rev-parse", "HEAD~1"]);
+        for n in 1..=8 {
+            copy("scan", &format!("copy{n}"));
+        }
+        let bob = commit_as(&repo, "Bob");
+        // A rename while equal files stay in place, then a copy of the new name.
+        rename("scan", "renamed");
+        commit_as(&repo, "Carol");
+        copy("renamed", "after-rename");
+        let dave = commit_as(&repo, "Dave");
+        rename("copy1", "copy1-renamed");
+        commit_as(&repo, "Carol");
+        // One file is gone and two equal ones appear: one rename and one copy.
+        copy("copy2", "twin");
+        rename("copy2", "copy2-moved");
+        let erin = commit_as(&repo, "Erin");
+
+        let check = |mode: &str, found: Vec<Attributed>| {
+            let owners = owners(found);
+            let expect = |file: &str, commit: &str, author: &str| {
+                assert_eq!(
+                    owners.get(file).map(|o| [o[1].as_str(), o[2].as_str()]),
+                    Some([commit, &format!("{author} <a@local>")[..]]),
+                    "{mode}: {file}"
+                );
+            };
+            expect("renamed.png", &ann_png, "Ann");
+            expect("renamed.zip", &ann, "Ann");
+            for ext in ["png", "zip"] {
+                for n in 3..=8 {
+                    expect(&format!("copy{n}.{ext}"), &bob, "Bob");
+                }
+                expect(&format!("copy1-renamed.{ext}"), &bob, "Bob");
+                expect(&format!("after-rename.{ext}"), &dave, "Dave");
+                let mut pair =
+                    ["twin", "copy2-moved"].map(|name| owners[&format!("{name}.{ext}")][1].clone());
+                pair.sort();
+                let mut expected = [bob.clone(), erin.clone()];
+                expected.sort();
+                assert_eq!(pair, expected, "{mode}: {ext}");
+            }
+        };
+        let scan = [
+            "--format",
+            "json",
+            "scan",
+            "git",
+            "--all-history",
+            "--blame",
+        ];
+        let (code, blamed) = json_with_engine(&engine, &repo, &scan);
+        assert_eq!(code, Some(1), "{blamed}");
+        check("blame", attributed(&blamed["findings"], "/location/path"));
+        let audit = ["audit", ".", "--attest", "--git-history"];
+        let (code, audit) = json_with_engine(&engine, &repo, &audit);
+        assert_eq!(code, Some(1), "{audit}");
+        check(
+            "audit",
+            attributed(&audit["statement"]["findings"], "/path"),
+        );
     }
 }

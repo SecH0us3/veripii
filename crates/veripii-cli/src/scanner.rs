@@ -204,19 +204,13 @@ impl Scanner {
     }
 
     /// Builds a fail-closed full-rule `Scanner` using compiled-in default rules
-    /// AND custom `[[rules]]` from `veripii.toml`, while ignoring any `preset` or
-    /// overrides of built-in `categories` in `veripii.toml`, for zero-leak masking of paths,
+    /// AND custom `[[rules]]` from `file_cfg`, while ignoring any `preset` or
+    /// overrides of built-in `categories` in it, for zero-leak masking of paths,
     /// branches, and Git authors. It reads only short texts, never images, and
     /// leaves the OCR switch of the process alone: that belongs to the scan.
     pub(crate) fn new_full_masker(
-        cwd: &Path,
-        explicit_config: Option<&Path>,
+        mut file_cfg: veripii_rules::config::VeripiiConfig,
     ) -> Result<Self, String> {
-        let project_config = cwd.join("veripii.toml");
-        let config_path = explicit_config
-            .map(Path::to_path_buf)
-            .or_else(|| project_config.exists().then_some(project_config));
-        let (mut file_cfg, _, _) = load_effective_rules_exact(config_path.as_deref())?;
         file_cfg.scan.preset = None;
         // Overrides of built-in categories are ignored, but categories that the
         // config defines itself stay: its custom `[[rules]]` may refer to them.
@@ -758,9 +752,10 @@ mod tests {
             std::fs::write(&config, text).unwrap();
             for enabled in [true, false] {
                 veripii_sources::set_ocr_enabled(enabled);
-                Scanner::new_full_masker(dir.path(), None).unwrap();
-                assert_eq!(veripii_sources::ocr_enabled(), enabled, "{text:?}");
-                crate::git_blame::build_full_masker(dir.path(), Some(&config)).unwrap();
+                crate::git_blame::RunConfigs::find(dir.path(), Some(&config))
+                    .unwrap()
+                    .build_masker()
+                    .unwrap();
                 assert_eq!(veripii_sources::ocr_enabled(), enabled, "{text:?}");
             }
         }

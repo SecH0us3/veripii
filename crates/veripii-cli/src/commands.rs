@@ -66,11 +66,22 @@ pub(crate) fn validate_rules(
     ),
     String,
 > {
+    validate_rules_typed(cfg).map_err(|e| e.to_string())
+}
+
+pub(crate) fn validate_rules_typed(
+    cfg: &VeripiiConfig,
+) -> Result<
+    (
+        veripii_core::DefaultCategoryRegistry,
+        Vec<veripii_core::Rule>,
+    ),
+    veripii_rules::config::ConfigError,
+> {
     let (mut cats, mut rules) = veripii_rules::load_default_rules_and_categories();
     let validators = veripii_validators::default_validators();
     let known: std::collections::HashSet<&str> = validators.keys().map(String::as_str).collect();
-    veripii_rules::config::validate_config_and_apply(cfg, &mut cats, &mut rules, Some(&known))
-        .map_err(|e| e.to_string())?;
+    veripii_rules::config::validate_config_and_apply(cfg, &mut cats, &mut rules, Some(&known))?;
     Ok((cats, rules))
 }
 

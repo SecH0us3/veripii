@@ -23,14 +23,12 @@ use veripii_rules::ScanPreset;
 use veripii_sources::{DefaultSourceRegistry, GitHistorySource};
 
 use crate::cli::{CliPreset, GlobalOpts, OutputFormat};
-use crate::commands::{
-    load_effective_rules_exact, resolve_config_relative_path, resolve_effective_config_path,
-};
+use crate::commands::resolve_config_relative_path;
 use crate::fs_atomic::{AtomicWriteError, OverwritePolicy, write_bytes};
 use crate::git_blame::{
     FullMasker, GIT_SAFE_CONFIG_ARGS, GitBlameMode, GitBlameResolver, PATH_MARKER,
-    PathTaggingSource, SharedUnitPaths, build_full_masker, git_bytes_to_os_string,
-    sanitize_git_text, take_unit_path,
+    PathTaggingSource, RunConfigs, SharedUnitPaths, git_bytes_to_os_string, sanitize_git_text,
+    take_unit_path,
 };
 use crate::{build_verifier, global_config, load_baseline, resolve_explicit_ai_model};
 
@@ -322,9 +320,20 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         return 2;
     }
 
-    let resolved_cfg_path = resolve_effective_config_path(global.config.as_deref());
-    let (file_cfg, cats, all_rules) = match load_effective_rules_exact(resolved_cfg_path.as_deref())
-    {
+    let mask_root = if args.path.is_dir() {
+        args.path.as_path()
+    } else {
+        args.path.parent().unwrap_or_else(|| Path::new("."))
+    };
+    let configs = match RunConfigs::find(mask_root, global.config.as_deref()) {
+        Ok(configs) => configs,
+        Err(msg) => {
+            eprintln!("config error: {msg}");
+            return 2;
+        }
+    };
+    let resolved_cfg_path = configs.effective_path();
+    let (file_cfg, cats, all_rules) = match configs.load_effective() {
         Ok(res) => res,
         Err(msg) => {
             eprintln!("config error: {msg}");
@@ -369,14 +378,9 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         return 2;
     }
 
-    let mask_root = if args.path.is_dir() {
-        args.path.as_path()
-    } else {
-        args.path.parent().unwrap_or_else(|| Path::new("."))
-    };
     // Fail closed: path/branch/author masking must use the compiled-in default rules
     // and the custom `[[rules]]` of the config that the scan uses and of the target's own config.
-    let full_masker = match build_full_masker(mask_root, resolved_cfg_path.as_deref()) {
+    let full_masker = match configs.build_masker() {
         Ok(m) => Arc::new(m),
         Err(msg) => {
             eprintln!("error: failed to initialize zero-leak PII masker: {msg}");
@@ -385,10 +389,7 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
     };
 
     let active_rules_sha256 = compute_rules_sha256(&rules, &enabled_binary_rules);
-    let config_sha256 = resolved_cfg_path
-        .as_deref()
-        .and_then(|p| std::fs::read(p).ok())
-        .map(|bytes| sha256_hex(&bytes));
+    let config_sha256 = configs.effective_bytes().map(|bytes| sha256_hex(&bytes));
 
     let output_files = collect_exact_output_files(&args);
     let git_subject =
@@ -413,7 +414,7 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         match resolve_explicit_ai_model(
             global.ai_model.as_deref(),
             file_cfg.scan.ai_model.as_deref(),
-            resolved_cfg_path.as_deref(),
+            resolved_cfg_path,
         ) {
             Ok(p) => p,
             Err(msg) => {
@@ -475,7 +476,7 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
             .scan
             .baseline
             .as_deref()
-            .map(|raw| resolve_config_relative_path(resolved_cfg_path.as_deref(), raw))
+            .map(|raw| resolve_config_relative_path(resolved_cfg_path, raw))
     };
     let baseline_sha256 = effective_baseline_path
         .as_deref()
@@ -644,7 +645,7 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
     let target_root = args.path.canonicalize().ok();
 
     let resolver = if args.git_history {
-        match GitBlameResolver::new(
+        Some(GitBlameResolver::new(
             &args.path,
             GitBlameMode::AllHistory,
             None,
@@ -652,14 +653,8 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
             &engine,
             verifier.as_ref(),
             &scan_cfg,
-            resolved_cfg_path.as_deref(),
-        ) {
-            Ok(resolver) => Some(resolver),
-            Err(msg) => {
-                eprintln!("error: {msg}");
-                return 2;
-            }
-        }
+            Arc::clone(&full_masker),
+        ))
     } else {
         None
     };
