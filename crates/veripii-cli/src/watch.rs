@@ -516,8 +516,15 @@ where
         }
     };
 
-    if !scan.skipped.is_empty() {
-        let reason = sanitize_display_text(&scan.skipped[0].1, Some(120));
+    // Suppress `skipped: binary` when actual file/container content was read
+    // (e.g. a clean archive or database with an inner binary entry). Always report
+    // truly unverified files (.iso, .mp4, corrupt archive, size limit, etc.).
+    if let Some((_, raw_reason)) = scan
+        .skipped
+        .iter()
+        .find(|(_, reason)| !(reason == "binary" && scan.saw_content))
+    {
+        let reason = sanitize_display_text(raw_reason, Some(120));
         emit_skipped(opts, out, err, &safe_path, &reason);
     }
 
@@ -1129,6 +1136,82 @@ mod tests {
         assert!(
             stdout.contains("\"event\":\"skipped\""),
             "expected skipped event in JSONL:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn clean_zip_emits_no_skipped_binary_while_corrupt_zip_and_iso_emit_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Clean ZIP containing readable text + an inner binary blob -> no `skipped: binary`.
+        let clean_zip = dir.path().join("clean.zip");
+        {
+            let file = fs::File::create(&clean_zip).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("readme.txt", opts).unwrap();
+            std::io::Write::write_all(&mut zip, b"hello clean archive\n").unwrap();
+            zip.start_file("icon.bin", opts).unwrap();
+            std::io::Write::write_all(&mut zip, &[0u8, 1, 2, 3, 4, 255]).unwrap();
+            zip.finish().unwrap();
+        }
+
+        // 2. Corrupt ZIP -> must emit `"event":"skipped"`.
+        let corrupt_zip = dir.path().join("broken.zip");
+        fs::write(&corrupt_zip, b"PK\x03\x04not a real zip archive").unwrap();
+
+        // 3. Unreadable `.iso` -> must emit `"event":"skipped"`.
+        let iso = dir.path().join("disk.iso");
+        fs::write(&iso, [0u8, 1, 2, 3, 4]).unwrap();
+
+        let scanner = test_scanner(dir.path());
+        let notifier = MockNotifier::default();
+        let opts = WatchOptions {
+            paths: vec![dir.path().to_path_buf()],
+            interval_secs: 1,
+            scan_existing: true,
+            no_recursive: false,
+            max_depth: None,
+            notify: false,
+            jsonl: true,
+            max_events: Some(3),
+            duration_secs: None,
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let summary = run_with_notifier(&scanner, &opts, &notifier, &mut out, &mut err).unwrap();
+        assert_eq!(summary.events_scanned, 3);
+        assert_eq!(summary.alerts, 0);
+
+        let stdout = String::from_utf8_lossy(&out);
+        let stderr = String::from_utf8_lossy(&err);
+        let lines: Vec<serde_json::Value> = stdout
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+
+        assert!(
+            !lines
+                .iter()
+                .any(|v| v["path"] == "clean.zip" && v["event"] == "skipped"),
+            "clean.zip must not emit skipped: binary:\n{stdout}"
+        );
+        assert!(
+            !stderr.contains("clean.zip"),
+            "clean.zip must not warn:\n{stderr}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|v| v["path"] == "broken.zip" && v["event"] == "skipped"),
+            "broken.zip must emit skipped:\n{stdout}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|v| v["path"] == "disk.iso" && v["event"] == "skipped"),
+            "disk.iso must emit skipped:\n{stdout}"
         );
     }
 }

@@ -140,6 +140,8 @@ pub(crate) struct Scan {
     pub(crate) inline_allowed_count: usize,
     /// Parts that were not read, as (place, reason).
     pub(crate) skipped: Vec<(String, String)>,
+    /// Whether at least one text unit was read from this source.
+    pub(crate) saw_content: bool,
 }
 
 impl Scan {
@@ -277,13 +279,16 @@ impl Scanner {
     /// Scans `content` with a collector that retains every finding regardless of
     /// `verdict` (`Ignored`, `SuppressedByAi`, `baseline`) or `inline_allowed`,
     /// for Zero-Leak masking in interactive previews and diffs.
-    /// Scans a single file on disk using `FsSource` so regular files,
-    /// chunked text/UTF-16 streams, containers (up to 512 MiB), and dangerous
-    /// binaries (`binary.*`) follow the exact same rules and limits as `scan fs`.
+    /// Scans a single file on disk using `FsSource` with the same size limits
+    /// and container extraction as `scan fs` (10 MiB text chunks, 512 MiB
+    /// containers). When container extraction is enabled, archives and
+    /// databases are judged by their contents and only `binary.pg_dump` and
+    /// `binary.database_backup` alert on their own.
     pub(crate) fn scan_file(&self, path: &Path) -> Result<Scan, String> {
         struct RecordingSource {
             inner: veripii_sources::FsSource,
             skipped: std::sync::Arc<Mutex<Vec<(String, String)>>>,
+            saw_content: std::sync::Arc<std::sync::atomic::AtomicBool>,
         }
         impl Source for RecordingSource {
             fn name(&self) -> &'static str {
@@ -295,22 +300,29 @@ impl Scanner {
             ) -> Result<Box<dyn Iterator<Item = Result<ScanUnit, SourceError>> + Send>, SourceError>
             {
                 let skipped = std::sync::Arc::clone(&self.skipped);
-                let iter = self.inner.stream()?.inspect(move |item| {
-                    if let Ok(ScanUnit::Skipped { location, reason }) = item
-                        && let Ok(mut list) = skipped.lock()
-                    {
-                        list.push((location.path.display().to_string(), reason.clone()));
+                let saw_content = std::sync::Arc::clone(&self.saw_content);
+                let iter = self.inner.stream()?.inspect(move |item| match item {
+                    Ok(ScanUnit::Skipped { location, reason }) => {
+                        if let Ok(mut list) = skipped.lock() {
+                            list.push((location.path.display().to_string(), reason.clone()));
+                        }
                     }
+                    Ok(ScanUnit::Text { .. }) => {
+                        saw_content.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    _ => {}
                 });
                 Ok(Box::new(iter))
             }
         }
 
         let skipped = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let saw_content = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let source = RecordingSource {
             inner: veripii_sources::FsSource::new(path, None)
                 .extract_containers(self.extract_containers),
             skipped: std::sync::Arc::clone(&skipped),
+            saw_content: std::sync::Arc::clone(&saw_content),
         };
         let mut collect = Collect::default();
         let summary = self
@@ -338,6 +350,7 @@ impl Scanner {
             hits: collect.hits,
             inline_allowed_count: collect.inline_allowed_count,
             skipped,
+            saw_content: saw_content.load(std::sync::atomic::Ordering::Relaxed),
         })
     }
 
@@ -534,6 +547,7 @@ impl Scanner {
                 _ => None,
             })
             .collect();
+        let saw_content = units.iter().any(|u| matches!(u, ScanUnit::Text { .. }));
         let mut collect = Collect::default();
         let summary = self
             .engine
@@ -559,6 +573,7 @@ impl Scanner {
             hits: collect.hits,
             inline_allowed_count: collect.inline_allowed_count,
             skipped,
+            saw_content,
         })
     }
 }
