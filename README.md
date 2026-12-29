@@ -1013,7 +1013,7 @@ veripii redact-image photo.jpg --in-place --label "TOP SECRET" --fill "#111111"
 veripii redact screenshot.png -o screenshot.redacted.png
 ```
 
-Requires a local offline OCR backend (`tesseract` or macOS Apple Vision); if OCR is unavailable or PII remains after up to two verification passes (the second with +50% padding), the command fails closed with exit code `2` without overwriting the source file.
+Requires a local offline OCR backend (`tesseract` or macOS Apple Vision); if OCR is unavailable, returns an invalid bounding box, or PII remains after up to two verification passes (the second with +50% padding), the command fails closed with exit code `2` without overwriting the source file. Animated images (APNG and animated WebP) are rejected with exit code `2`, RGB channels under fully transparent pixels (`alpha == 0`) are zeroed, and decoded pixel buffers are zeroized on drop. Because OCR can miss stylized, low-contrast, or handwritten text, always visually inspect the output when `veripii redact-image` warns that `0` regions were redacted.
 
 ## CLI Reference (`--help`)
 
@@ -1034,7 +1034,7 @@ Commands:
   models        Inspect AI verifier metadata, external model bundles, or verify/pack external payloads
   hook          Hook for AI coding agents: keep personal data away from the model
   mcp           MCP server over stdio: tools for AI agents to check text, files and diffs
-  redact        Redact PII/PCI in a text file or stdin stream
+  redact        Redact PII/PCI in a text file, stdin stream, or PNG/JPEG/WebP image
   redact-image  Destructively redact PII/PCI in an image (PNG, JPEG, WebP) and strip all metadata
   triage        Interactively review findings: add to baseline, path_ignores, inline veripii:allow, or redact
   completions   Generate shell autocompletion script for fish, zsh, bash, elvish, or powershell
@@ -2182,7 +2182,7 @@ Options:
 <summary><code>veripii redact --help</code></summary>
 
 ```text
-Redact PII/PCI in a text file or stdin stream
+Redact PII/PCI in a text file, stdin stream, or PNG/JPEG/WebP image
 
 Usage: veripii redact [OPTIONS] [PATH]
 

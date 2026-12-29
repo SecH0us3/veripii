@@ -672,6 +672,12 @@ pub(crate) fn run(
             );
             return 2;
         }
+        if mode == RedactMode::Pseudonymize {
+            eprintln!(
+                "error: --mode pseudonymize is not supported for image redaction (images are destructively overwritten with solid boxes)"
+            );
+            return 2;
+        }
         if !in_place && output.is_none() {
             eprintln!(
                 "error: image redaction writes binary output; pass --output <PATH> / --in-place, or use `veripii redact-image <FILE> --out <PATH>`"
@@ -718,6 +724,18 @@ pub(crate) fn run(
                         report.redacted_regions,
                         dest.display()
                     );
+                    if report.inline_allowed_count > 0 {
+                        eprintln!(
+                            "warning: {} finding(s) were suppressed by inline veripii:allow and not redacted",
+                            report.inline_allowed_count
+                        );
+                    }
+                    if report.redacted_regions == 0 {
+                        eprintln!(
+                            "warning: OCR found no PII/PCI regions to redact; visually inspect '{}' to confirm nothing sensitive remains",
+                            dest.display()
+                        );
+                    }
                 }
                 0
             }

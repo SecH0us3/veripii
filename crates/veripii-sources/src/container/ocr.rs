@@ -649,11 +649,10 @@ pub fn ocr_image_boxes(image_bytes: &[u8]) -> OcrBoxesOutcome {
     match outcome {
         OcrOutcome::Text(buf) => {
             let text = Zeroizing::new(String::from_utf8_lossy(&buf).into_owned());
-            let boxes = parse_tesseract_tsv(&text);
-            if boxes.is_empty() {
-                OcrBoxesOutcome::Empty
-            } else {
-                OcrBoxesOutcome::Boxes(boxes)
+            match parse_tesseract_tsv(&text) {
+                Ok(boxes) if boxes.is_empty() => OcrBoxesOutcome::Empty,
+                Ok(boxes) => OcrBoxesOutcome::Boxes(boxes),
+                Err(reason) => OcrBoxesOutcome::Failed(reason),
             }
         }
         OcrOutcome::Empty => OcrBoxesOutcome::Empty,
@@ -724,9 +723,10 @@ fn recognize_image_tsv_with_timeout(
 
 /// Parses Tesseract TSV output (`level`, `page_num`, `block_num`, `par_num`, `line_num`,
 /// `word_num`, `left`, `top`, `width`, `height`, `conf`, `text`) into word boxes.
-/// Only rows with `level == 5`, non-empty `text`, and positive `width`/`height` are kept.
+/// Only rows with `level == 5` and non-empty `text` are kept. Any non-empty `level == 5`
+/// row with negative/invalid coordinates or zero `width`/`height` fails closed with an error.
 /// Assigns monotonic `line_id` values grouped by `(page_num, block_num, par_num, line_num)`.
-pub(crate) fn parse_tesseract_tsv(tsv: &str) -> Vec<OcrWordBox> {
+pub(crate) fn parse_tesseract_tsv(tsv: &str) -> Result<Vec<OcrWordBox>, &'static str> {
     let mut boxes = Vec::new();
     let mut line_ids: HashMap<(u32, u32, u32, u32), u32> = HashMap::new();
     let mut next_line_id: u32 = 0;
@@ -742,7 +742,7 @@ pub(crate) fn parse_tesseract_tsv(tsv: &str) -> Vec<OcrWordBox> {
             continue;
         };
         let Ok(level) = level_str.trim().parse::<u32>() else {
-            // Header row or malformed line.
+            // Header row or non-numeric line.
             continue;
         };
         if level != 5 {
@@ -774,7 +774,7 @@ pub(crate) fn parse_tesseract_tsv(tsv: &str) -> Vec<OcrWordBox> {
             fields.next(),
         )
         else {
-            continue;
+            return Err("invalid_ocr_tsv");
         };
 
         let text_trimmed = text_raw.trim();
@@ -787,19 +787,27 @@ pub(crate) fn parse_tesseract_tsv(tsv: &str) -> Vec<OcrWordBox> {
             par_s.trim().parse::<u32>(),
             line_s.trim().parse::<u32>(),
         ) else {
-            continue;
+            return Err("invalid_ocr_box");
         };
         let (Ok(x), Ok(y), Ok(width), Ok(height)) = (
-            left_s.trim().parse::<u32>(),
-            top_s.trim().parse::<u32>(),
-            width_s.trim().parse::<u32>(),
-            height_s.trim().parse::<u32>(),
+            left_s.trim().parse::<i64>(),
+            top_s.trim().parse::<i64>(),
+            width_s.trim().parse::<i64>(),
+            height_s.trim().parse::<i64>(),
         ) else {
-            continue;
+            return Err("invalid_ocr_box");
         };
-        if width == 0 || height == 0 {
-            continue;
+        if x < 0 || y < 0 || width <= 0 || height <= 0 {
+            return Err("invalid_ocr_box");
         }
+        let (Ok(x), Ok(y), Ok(width), Ok(height)) = (
+            u32::try_from(x),
+            u32::try_from(y),
+            u32::try_from(width),
+            u32::try_from(height),
+        ) else {
+            return Err("invalid_ocr_box");
+        };
 
         let key = (page, block, par, line_num);
         let line_id = *line_ids.entry(key).or_insert_with(|| {
@@ -817,7 +825,7 @@ pub(crate) fn parse_tesseract_tsv(tsv: &str) -> Vec<OcrWordBox> {
         });
     }
 
-    boxes
+    Ok(boxes)
 }
 
 #[cfg(all(test, unix))]
@@ -892,12 +900,11 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
 4\t1\t1\t1\t1\t0\t10\t20\t300\t24\t-1\t\n\
 5\t1\t1\t1\t1\t1\t10\t20\t50\t20\t96.5\tEmail:\n\
 5\t1\t1\t1\t1\t2\t70\t20\t180\t20\t95.1\talice@example.com\n\
-5\t1\t1\t1\t1\t3\t260\t20\t0\t20\t90.0\tzero-w\n\
-5\t1\t1\t1\t1\t4\t260\t20\t10\t20\t90.0\t   \n\
+5\t1\t1\t1\t1\t3\t260\t20\t10\t20\t90.0\t   \n\
 \n\
 5\t1\t1\t1\t2\t1\t10\t60\t80\t22\t94.0\tCard:1234\n\
 5\t2\t1\t1\t1\t1\t15\t15\t90\t20\t91.0\tpage2\tword\n";
-        let boxes = parse_tesseract_tsv(tsv);
+        let boxes = parse_tesseract_tsv(tsv).unwrap();
         assert_eq!(boxes.len(), 4);
 
         assert_eq!(boxes[0].text.as_str(), "Email:");
@@ -919,5 +926,20 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
 
         assert_eq!(boxes[3].text.as_str(), "page2\tword");
         assert_eq!(boxes[3].line_id, 2);
+    }
+
+    #[test]
+    fn parse_tesseract_tsv_fails_closed_on_invalid_boxes() {
+        let zero_w = "5\t1\t1\t1\t1\t1\t10\t20\t0\t20\t90.0\tbad\n";
+        assert_eq!(parse_tesseract_tsv(zero_w).unwrap_err(), "invalid_ocr_box");
+
+        let zero_h = "5\t1\t1\t1\t1\t1\t10\t20\t40\t0\t90.0\tbad\n";
+        assert_eq!(parse_tesseract_tsv(zero_h).unwrap_err(), "invalid_ocr_box");
+
+        let neg_x = "5\t1\t1\t1\t1\t1\t-5\t20\t40\t20\t90.0\tbad\n";
+        assert_eq!(parse_tesseract_tsv(neg_x).unwrap_err(), "invalid_ocr_box");
+
+        let neg_y = "5\t1\t1\t1\t1\t1\t10\t-1\t40\t20\t90.0\tbad\n";
+        assert_eq!(parse_tesseract_tsv(neg_y).unwrap_err(), "invalid_ocr_box");
     }
 }

@@ -92,22 +92,27 @@ impl Hit {
 }
 
 #[derive(Default)]
-struct Collect(Vec<Hit>);
+struct Collect {
+    hits: Vec<Hit>,
+    inline_allowed_count: usize,
+}
 
 impl Reporter for Collect {
     fn write_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
-        if finding.inline_allowed != Some(true)
-            && matches!(
-                finding.verdict,
-                Verdict::Block | Verdict::HardBlock | Verdict::Warn
-            )
-        {
+        if finding.inline_allowed == Some(true) {
+            self.inline_allowed_count = self.inline_allowed_count.saturating_add(1);
+            return Ok(());
+        }
+        if matches!(
+            finding.verdict,
+            Verdict::Block | Verdict::HardBlock | Verdict::Warn
+        ) {
             let place = finding
                 .location
                 .container
                 .is_some()
                 .then(|| finding.location.path.display().to_string());
-            self.0.push(Hit {
+            self.hits.push(Hit {
                 rule_id: finding.rule_id.clone(),
                 category: finding.category.0.to_string(),
                 verdict: finding.verdict,
@@ -131,6 +136,8 @@ pub(crate) struct Scan {
     pub(crate) found: Vec<Found>,
     /// Every finding that is not allowed, warnings included.
     pub(crate) hits: Vec<Hit>,
+    /// Count of findings suppressed via inline `veripii:allow`.
+    pub(crate) inline_allowed_count: usize,
     /// Parts that were not read, as (place, reason).
     pub(crate) skipped: Vec<(String, String)>,
 }
@@ -306,14 +313,15 @@ impl Scanner {
             return Err("scan failed".to_string());
         }
         let found = collect
-            .0
+            .hits
             .iter()
             .filter(|h| h.blocks())
             .map(|h| (h.rule_id.clone(), h.place.clone(), h.line))
             .collect();
         Ok(Scan {
             found,
-            hits: collect.0,
+            hits: collect.hits,
+            inline_allowed_count: collect.inline_allowed_count,
             skipped,
         })
     }

@@ -18,7 +18,7 @@ use image::{
     RgbaImage, imageops,
 };
 use veripii_sources::{OcrBoxesOutcome, OcrWordBox, extract_image_metadata_text, ocr_image_boxes};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::fs_atomic::{OverwritePolicy, write_bytes};
 use crate::scanner::{Hit, Scanner};
@@ -53,11 +53,36 @@ impl Default for ImageRedactOptions {
     }
 }
 
+/// Drop guard that wipes decoded RGBA pixel memory when dropped.
+struct ZeroizedImage(RgbaImage);
+
+impl std::ops::Deref for ZeroizedImage {
+    type Target = RgbaImage;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizedImage {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizedImage {
+    fn drop(&mut self) {
+        let raw: &mut [u8] = self.0.as_mut();
+        raw.zeroize();
+    }
+}
+
 /// Summary of a completed destructive image redaction (zero raw PII values).
 pub(crate) struct ImageRedactReport {
     pub(crate) output_bytes: Zeroizing<Vec<u8>>,
     pub(crate) redacted_regions: usize,
     pub(crate) metadata_stripped: bool,
+    pub(crate) inline_allowed_count: usize,
     #[allow(dead_code)]
     pub(crate) findings_before: usize,
     #[allow(dead_code)]
@@ -92,6 +117,22 @@ pub(crate) fn parse_hex_color(input: &str) -> Result<Rgba<u8>, String> {
     let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| "invalid green channel".to_string())?;
     let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| "invalid blue channel".to_string())?;
     Ok(Rgba([r, g, b, 255]))
+}
+
+/// Resolves the desired output format from `dest` extension when recognized,
+/// otherwise falling back to `input_format`.
+fn resolve_output_format(input_format: ImageFormat, dest: &Path) -> ImageFormat {
+    match dest
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => ImageFormat::Png,
+        Some("jpg" | "jpeg") => ImageFormat::Jpeg,
+        Some("webp") => ImageFormat::WebP,
+        _ => input_format,
+    }
 }
 
 /// Redacts `input_path` and writes the clean re-encoded image atomically to `dest_path`.
@@ -134,7 +175,15 @@ pub(crate) fn redact_image_file(
         std::fs::read(input_path)
             .map_err(|e| format!("cannot read '{}': {e}", input_path.display()))?,
     );
-    let report = redact_image_bytes(scanner, &input_bytes, input_path, opts)?;
+    let target_format = if in_place {
+        None
+    } else {
+        image::guess_format(&input_bytes)
+            .ok()
+            .map(|input_fmt| resolve_output_format(input_fmt, &dest))
+    };
+    let report =
+        redact_image_bytes_with_format(scanner, &input_bytes, input_path, opts, target_format)?;
 
     write_bytes(&dest, &report.output_bytes, OverwritePolicy::Force)
         .map_err(|e| format!("cannot write '{}': {e}", dest.display()))?;
@@ -146,11 +195,22 @@ pub(crate) fn redact_image_file(
 /// Runs up to 2 fail-closed passes: if the post-redaction OCR rescan still detects PII,
 /// a second pass expands padding by +50% on the already-redacted raster. If PII remains
 /// or OCR fails/is unavailable, an error is returned.
+#[allow(dead_code)]
 pub(crate) fn redact_image_bytes(
     scanner: &Scanner,
     input_bytes: &[u8],
     path: &Path,
     opts: &ImageRedactOptions,
+) -> Result<ImageRedactReport, String> {
+    redact_image_bytes_with_format(scanner, input_bytes, path, opts, None)
+}
+
+fn redact_image_bytes_with_format(
+    scanner: &Scanner,
+    input_bytes: &[u8],
+    path: &Path,
+    opts: &ImageRedactOptions,
+    target_format: Option<ImageFormat>,
 ) -> Result<ImageRedactReport, String> {
     if input_bytes.len() > MAX_INPUT_BYTES {
         return Err(format!(
@@ -158,27 +218,37 @@ pub(crate) fn redact_image_bytes(
             MAX_INPUT_BYTES / (1024 * 1024)
         ));
     }
-    let format = image::guess_format(input_bytes).map_err(|_| {
+    let input_format = image::guess_format(input_bytes).map_err(|_| {
         "unsupported or unrecognized image format (expected PNG, JPEG, or WebP)".to_string()
     })?;
     if !matches!(
-        format,
+        input_format,
         ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP
     ) {
         return Err(format!(
-            "unsupported image format {format:?} (expected PNG, JPEG, or WebP)"
+            "unsupported image format {input_format:?} (expected PNG, JPEG, or WebP)"
         ));
+    }
+    let output_format = target_format.unwrap_or(input_format);
+
+    // Refuse animated images (APNG / animated WebP) so extra frames are never silently dropped.
+    if is_animated_image(input_bytes, input_format) {
+        return Err(
+            "animated images (APNG / animated WebP) are not supported; refusing to silently drop frames (fail-closed)"
+                .to_string(),
+        );
     }
 
     // Read EXIF orientation before decoding so pixel coordinates match upright OCR boxes.
-    let orientation = read_exif_orientation(input_bytes, format).unwrap_or(1);
-    let had_metadata = has_metadata_chunks(input_bytes, format);
+    let orientation = read_exif_orientation(input_bytes, input_format).unwrap_or(1);
+    let had_metadata = has_metadata_chunks(input_bytes, input_format);
 
     // Check original image metadata (EXIF/XMP/IPTC/tEXt/COM) for PII findings.
-    let meta_findings = scan_image_metadata_findings(scanner, input_bytes, path, opts.block_only)?;
+    let (meta_findings, mut inline_allowed_count) =
+        scan_image_metadata_findings(scanner, input_bytes, path, opts.block_only)?;
 
-    // Decode with strict decompression-bomb limits.
-    let mut img = decode_upright_rgba(input_bytes, format, orientation)?;
+    // Decode with strict pre-decode dimension & RGBA allocation limits, then zero transparent RGB.
+    let mut img = ZeroizedImage(decode_upright_rgba(input_bytes, input_format, orientation)?);
 
     // Encode normalized upright raster to clean PNG for OCR so boxes match pixel coordinates 1:1.
     let clean_png = encode_image(&img, ImageFormat::Png)?;
@@ -199,7 +269,7 @@ pub(crate) fn redact_image_bytes(
     };
 
     let pseudo_text_path = pseudo_text_name(path);
-    let (initial_rects, initial_ocr_hits) = match_boxes_for_pii(
+    let (initial_rects, initial_ocr_hits, ocr_inline_allowed) = match_boxes_for_pii(
         scanner,
         &initial_boxes,
         &pseudo_text_path,
@@ -208,16 +278,17 @@ pub(crate) fn redact_image_bytes(
         img.height(),
         false,
     )?;
+    inline_allowed_count = inline_allowed_count.saturating_add(ocr_inline_allowed);
     let findings_before = meta_findings + initial_ocr_hits;
 
     // Pass 1: overwrite pixels and draw clipped label, then re-encode cleanly without metadata.
     let mut total_regions = initial_rects.len();
-    apply_redaction_rects(&mut img, &initial_rects, opts.fill, &opts.label);
-    let mut output_bytes = encode_image(&img, format)?;
+    apply_redaction_rects(&mut img, &initial_rects, opts.fill, &opts.label)?;
+    let mut output_bytes = encode_image(&img, output_format)?;
 
     // Fail-closed verification (up to 2 passes).
     for pass in 0..2u8 {
-        let meta_after =
+        let (meta_after, _) =
             scan_image_metadata_findings(scanner, &output_bytes, path, opts.block_only)?;
         let verify_boxes = match ocr_image_boxes(&output_bytes) {
             OcrBoxesOutcome::Boxes(b) => b,
@@ -233,7 +304,7 @@ pub(crate) fn redact_image_bytes(
                 ));
             }
         };
-        let (remaining_rects, remaining_ocr_hits) = match_boxes_for_pii(
+        let (remaining_rects, remaining_ocr_hits, _) = match_boxes_for_pii(
             scanner,
             &verify_boxes,
             &pseudo_text_path,
@@ -248,16 +319,17 @@ pub(crate) fn redact_image_bytes(
                 output_bytes,
                 redacted_regions: total_regions,
                 metadata_stripped: had_metadata || meta_findings > 0,
+                inline_allowed_count,
                 findings_before,
-                output_format: format,
+                output_format,
             });
         }
 
         if pass == 0 && remaining_ocr_hits > 0 && !remaining_rects.is_empty() {
             // Pass 2: redact remaining boxes with +50% padding on the already-redacted raster.
             total_regions += remaining_rects.len();
-            apply_redaction_rects(&mut img, &remaining_rects, opts.fill, &opts.label);
-            output_bytes = encode_image(&img, format)?;
+            apply_redaction_rects(&mut img, &remaining_rects, opts.fill, &opts.label)?;
+            output_bytes = encode_image(&img, output_format)?;
             continue;
         }
 
@@ -275,11 +347,122 @@ fn pseudo_text_name(path: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("{base}.ocr.txt"))
 }
 
+/// Returns `true` for animated PNG (APNG `acTL` chunk) or animated WebP (`ANIM`/`ANMF` chunks).
+pub(crate) fn is_animated_image(bytes: &[u8], format: ImageFormat) -> bool {
+    match format {
+        ImageFormat::Png => {
+            if bytes.len() < 8 {
+                return false;
+            }
+            let mut off = 8usize;
+            while off + 8 <= bytes.len() {
+                let len = u32::from_be_bytes([
+                    bytes[off],
+                    bytes[off + 1],
+                    bytes[off + 2],
+                    bytes[off + 3],
+                ]) as usize;
+                let typ = &bytes[off + 4..off + 8];
+                if typ == b"acTL" {
+                    return true;
+                }
+                if typ == b"IEND" {
+                    break;
+                }
+                off = match off.checked_add(12).and_then(|v| v.checked_add(len)) {
+                    Some(v) => v,
+                    None => break,
+                };
+            }
+            false
+        }
+        ImageFormat::WebP => {
+            if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+                return false;
+            }
+            let mut off = 12usize;
+            while off + 8 <= bytes.len() {
+                let tag = &bytes[off..off + 4];
+                let len = u32::from_le_bytes([
+                    bytes[off + 4],
+                    bytes[off + 5],
+                    bytes[off + 6],
+                    bytes[off + 7],
+                ]) as usize;
+                if matches!(tag, b"ANIM" | b"ANMF") {
+                    return true;
+                }
+                let padded = len.saturating_add(len & 1);
+                off = match off.checked_add(8).and_then(|v| v.checked_add(padded)) {
+                    Some(v) => v,
+                    None => break,
+                };
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Checks header dimensions against width/height limits and computes the exact RGBA
+/// decoded buffer size (doubled when EXIF orientation != 1 requires a rotated copy)
+/// before decoding pixel data.
+fn check_predecode_limits(
+    bytes: &[u8],
+    format: ImageFormat,
+    orientation: u16,
+) -> Result<(), String> {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_WIDTH);
+    limits.max_image_height = Some(MAX_IMAGE_HEIGHT);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+
+    let mut dim_reader = ImageReader::with_format(Cursor::new(bytes), format);
+    dim_reader.limits(limits);
+    let (w, h) = dim_reader
+        .into_dimensions()
+        .map_err(|e| format!("failed to read image dimensions: {e}"))?;
+    if w == 0 || h == 0 || w > MAX_IMAGE_WIDTH || h > MAX_IMAGE_HEIGHT {
+        return Err(format!(
+            "image dimensions {w}x{h} exceed maximum allowed {MAX_IMAGE_WIDTH}x{MAX_IMAGE_HEIGHT}"
+        ));
+    }
+    let rgba_bytes = (w as u64)
+        .checked_mul(h as u64)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "image dimensions overflow memory limit".to_string())?;
+    let required = if orientation != 1 {
+        rgba_bytes
+            .checked_mul(2)
+            .ok_or_else(|| "image rotation buffer overflows memory limit".to_string())?
+    } else {
+        rgba_bytes
+    };
+    if required > MAX_DECODE_ALLOC {
+        return Err(format!(
+            "decoded RGBA image ({w}x{h}, {required} bytes) exceeds memory limit of {MAX_DECODE_ALLOC} bytes"
+        ));
+    }
+    Ok(())
+}
+
+/// Overwrites RGB channels of all fully transparent pixels (`alpha == 0`) with zero
+/// so hidden data beneath transparency cannot survive in PNG or WebP output.
+pub(crate) fn zero_transparent_rgb(img: &mut RgbaImage) {
+    for px in img.pixels_mut() {
+        if px[3] == 0 {
+            *px = Rgba([0, 0, 0, 0]);
+        }
+    }
+}
+
 fn decode_upright_rgba(
     bytes: &[u8],
     format: ImageFormat,
     orientation: u16,
 ) -> Result<RgbaImage, String> {
+    check_predecode_limits(bytes, format, orientation)?;
+
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_WIDTH);
     limits.max_image_height = Some(MAX_IMAGE_HEIGHT);
@@ -290,7 +473,11 @@ fn decode_upright_rgba(
     let decoded = reader
         .decode()
         .map_err(|e| format!("failed to decode image: {e}"))?;
-    Ok(apply_exif_orientation(decoded.into_rgba8(), orientation))
+    let mut raw_rgba = decoded.into_rgba8();
+    zero_transparent_rgb(&mut raw_rgba);
+    let mut upright = apply_exif_orientation(raw_rgba, orientation);
+    zero_transparent_rgb(&mut upright);
+    Ok(upright)
 }
 
 /// Applies EXIF Orientation tags 1..=8 to bring pixels into upright orientation.
@@ -367,9 +554,9 @@ fn scan_image_metadata_findings(
     bytes: &[u8],
     path: &Path,
     block_only: bool,
-) -> Result<usize, String> {
+) -> Result<(usize, usize), String> {
     let Some(meta_text) = extract_image_metadata_text(bytes) else {
-        return Ok(0);
+        return Ok((0, 0));
     };
     let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("image");
     let meta_path = std::path::PathBuf::from(format!("{base}.metadata.txt"));
@@ -379,11 +566,73 @@ fn scan_image_metadata_findings(
         .iter()
         .filter(|h| !block_only || h.blocks())
         .count();
-    Ok(count)
+    Ok((count, scan.inline_allowed_count))
 }
 
-/// Groups OCR word boxes by `line_id`, scans assembled text, and maps hits back to
-/// merged & padded pixel rectangles.
+/// Groups OCR word boxes by original `line_id` AND by vertical overlap (sorted by `x`)
+/// so multi-observation lines (e.g. macOS Apple Vision) and far-apart columns on the same
+/// visual line are both scanned without losing original-line findings.
+fn build_line_groups<'a>(boxes: &'a [OcrWordBox]) -> Vec<Vec<&'a OcrWordBox>> {
+    let mut grouped: BTreeMap<u32, Vec<&'a OcrWordBox>> = BTreeMap::new();
+    for b in boxes {
+        grouped.entry(b.line_id).or_default().push(b);
+    }
+
+    let mut lines: Vec<Vec<&'a OcrWordBox>> = Vec::with_capacity(grouped.len());
+    let mut seen_sets: Vec<Vec<(u32, u32, u32, u32)>> = Vec::with_capacity(grouped.len());
+    for mut words in grouped.into_values() {
+        words.sort_by_key(|w| w.x);
+        seen_sets.push(
+            words
+                .iter()
+                .map(|w| (w.x, w.y, w.width, w.height))
+                .collect(),
+        );
+        lines.push(words);
+    }
+
+    // Build visual lines by vertical overlap sorted left-to-right.
+    let mut by_y: Vec<&'a OcrWordBox> = boxes.iter().collect();
+    by_y.sort_by_key(|w| w.y.saturating_add(w.height / 2));
+
+    let mut visual_groups: Vec<(u32, u32, Vec<&'a OcrWordBox>)> = Vec::new();
+    for w in by_y {
+        let w_top = w.y;
+        let w_bot = w.y.saturating_add(w.height);
+        let mut placed = false;
+        for (g_top, g_bot, g_words) in &mut visual_groups {
+            let overlap = w_bot.min(*g_bot).saturating_sub(w_top.max(*g_top));
+            let min_h = w.height.min(g_bot.saturating_sub(*g_top)).max(1);
+            if overlap.saturating_mul(2) >= min_h {
+                *g_top = (*g_top).min(w_top);
+                *g_bot = (*g_bot).max(w_bot);
+                g_words.push(w);
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            visual_groups.push((w_top, w_bot, vec![w]));
+        }
+    }
+
+    for (_, _, mut words) in visual_groups {
+        words.sort_by_key(|w| w.x);
+        let sig: Vec<(u32, u32, u32, u32)> = words
+            .iter()
+            .map(|w| (w.x, w.y, w.width, w.height))
+            .collect();
+        if !seen_sets.contains(&sig) {
+            seen_sets.push(sig);
+            lines.push(words);
+        }
+    }
+
+    lines
+}
+
+/// Groups OCR word boxes by `line_id` and vertical overlap, scans assembled text, and maps
+/// hits back to merged & padded pixel rectangles.
 fn match_boxes_for_pii(
     scanner: &Scanner,
     boxes: &[OcrWordBox],
@@ -392,20 +641,17 @@ fn match_boxes_for_pii(
     img_w: u32,
     img_h: u32,
     extra_padding: bool,
-) -> Result<(Vec<PixelRect>, usize), String> {
+) -> Result<(Vec<PixelRect>, usize, usize), String> {
     if boxes.is_empty() {
-        return Ok((Vec::new(), 0));
+        return Ok((Vec::new(), 0, 0));
     }
 
-    let mut grouped: BTreeMap<u32, Vec<&OcrWordBox>> = BTreeMap::new();
-    for b in boxes {
-        grouped.entry(b.line_id).or_default().push(b);
-    }
-
+    let line_groups = build_line_groups(boxes);
     let mut assembled = Zeroizing::new(String::new());
-    let mut line_maps: Vec<Vec<(usize, usize, &OcrWordBox)>> = Vec::with_capacity(grouped.len());
+    let mut line_maps: Vec<Vec<(usize, usize, &OcrWordBox)>> =
+        Vec::with_capacity(line_groups.len());
 
-    for (line_idx, words) in grouped.values().enumerate() {
+    for (line_idx, words) in line_groups.iter().enumerate() {
         if line_idx > 0 {
             assembled.push('\n');
         }
@@ -426,13 +672,14 @@ fn match_boxes_for_pii(
     }
 
     let scan = scanner.scan(assembled.as_bytes(), pseudo_path)?;
+    let inline_allowed = scan.inline_allowed_count;
     let hits: Vec<&Hit> = scan
         .hits
         .iter()
         .filter(|h| !block_only || h.blocks())
         .collect();
     if hits.is_empty() {
-        return Ok((Vec::new(), 0));
+        return Ok((Vec::new(), 0, inline_allowed));
     }
 
     let mut matched_by_line: BTreeMap<usize, Vec<&OcrWordBox>> = BTreeMap::new();
@@ -483,7 +730,7 @@ fn match_boxes_for_pii(
         rects.extend(merged);
     }
 
-    Ok((rects, hits.len()))
+    Ok((rects, hits.len(), inline_allowed))
 }
 
 fn merge_line_boxes(mut words: Vec<&OcrWordBox>) -> Vec<PixelRect> {
@@ -548,12 +795,13 @@ fn pad_rect(r: PixelRect, img_w: u32, img_h: u32, extra: bool) -> PixelRect {
 
 /// Irreversibly overwrites pixels inside each rectangle with `fill` and draws
 /// `label` strictly clipped to the rectangle boundaries.
+/// Fails closed if any rectangle is empty after clipping to image bounds.
 pub(crate) fn apply_redaction_rects(
     img: &mut RgbaImage,
     rects: &[PixelRect],
     fill: Rgba<u8>,
     label: &str,
-) {
+) -> Result<(), String> {
     let opaque_fill = Rgba([fill[0], fill[1], fill[2], 255]);
     let fg = contrasting_text_color(opaque_fill);
     let img_w = img.width();
@@ -565,7 +813,10 @@ pub(crate) fn apply_redaction_rects(
         let x1 = rect.x.saturating_add(rect.w).min(img_w);
         let y1 = rect.y.saturating_add(rect.h).min(img_h);
         if x1 <= x0 || y1 <= y0 {
-            continue;
+            return Err(
+                "redaction rectangle is empty after clipping to image bounds (fail-closed)"
+                    .to_string(),
+            );
         }
         for py in y0..y1 {
             for px in x0..x1 {
@@ -582,6 +833,7 @@ pub(crate) fn apply_redaction_rects(
             draw_clipped_label(img, clipped, label, fg);
         }
     }
+    Ok(())
 }
 
 fn contrasting_text_color(bg: Rgba<u8>) -> Rgba<u8> {
@@ -1043,7 +1295,7 @@ mod tests {
         let label = "REDACTED BY VERIPII";
         let fg = contrasting_text_color(fill);
 
-        apply_redaction_rects(&mut img, &[rect], fill, label);
+        apply_redaction_rects(&mut img, &[rect], fill, label).unwrap();
 
         let mut saw_fg = false;
         for y in 0..60 {
@@ -1082,7 +1334,7 @@ mod tests {
             h: 12,
         };
         let fill = Rgba([16, 16, 16, 255]);
-        apply_redaction_rects(&mut img, &[rect], fill, "REDACTED BY VERIPII TOP SECRET");
+        apply_redaction_rects(&mut img, &[rect], fill, "REDACTED BY VERIPII TOP SECRET").unwrap();
 
         for y in 0..40 {
             for x in 0..80 {
@@ -1234,6 +1486,160 @@ mod tests {
                 w: 30,
                 h: 20
             }
+        );
+    }
+
+    #[test]
+    fn transparent_pixels_rgb_are_zeroed_in_png_and_webp() {
+        let mut img = RgbaImage::from_pixel(16, 16, Rgba([123, 222, 45, 0]));
+        img.put_pixel(0, 0, Rgba([200, 100, 50, 255]));
+
+        for format in [ImageFormat::Png, ImageFormat::WebP] {
+            let encoded = encode_image(&img, format).unwrap();
+            let decoded = decode_upright_rgba(&encoded, format, 1).unwrap();
+            let reencoded = encode_image(&decoded, format).unwrap();
+            let check = ImageReader::with_format(Cursor::new(&reencoded), format)
+                .decode()
+                .unwrap()
+                .into_rgba8();
+            for (x, y, px) in check.enumerate_pixels() {
+                if px[3] == 0 {
+                    assert_eq!(
+                        *px,
+                        Rgba([0, 0, 0, 0]),
+                        "transparent pixel ({x},{y}) retained non-zero RGB in {format:?}: {px:?}"
+                    );
+                }
+            }
+            assert_eq!(*check.get_pixel(0, 0), Rgba([200, 100, 50, 255]));
+        }
+    }
+
+    #[test]
+    fn predecode_limit_rejects_gray8_and_1bit_16384_png_without_oom() {
+        // color_type = 0 (grayscale), bit_depth = 8 and bit_depth = 1.
+        for bit_depth in [8u8, 1u8] {
+            let mut png = Vec::new();
+            png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            let mut ihdr = Vec::new();
+            ihdr.extend_from_slice(&16_384u32.to_be_bytes());
+            ihdr.extend_from_slice(&16_384u32.to_be_bytes());
+            ihdr.extend_from_slice(&[bit_depth, 0, 0, 0, 0]);
+            push_png_chunk(&mut png, b"IHDR", &ihdr);
+            push_png_chunk(
+                &mut png,
+                b"IDAT",
+                &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+            );
+            push_png_chunk(&mut png, b"IEND", &[]);
+
+            let err = decode_upright_rgba(&png, ImageFormat::Png, 1).unwrap_err();
+            assert!(
+                err.contains("memory limit"),
+                "expected memory limit error for {bit_depth}-bit 16384x16384 PNG, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn animated_apng_and_webp_are_rejected() {
+        let img = RgbaImage::from_pixel(8, 8, Rgba([100, 100, 100, 255]));
+        let base_png = encode_image(&img, ImageFormat::Png).unwrap();
+        let iend_pos = base_png.len().saturating_sub(12);
+        let mut apng = base_png[..iend_pos].to_vec();
+        // acTL: 2 frames, 0 loops (infinite).
+        push_png_chunk(&mut apng, b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]);
+        apng.extend_from_slice(&base_png[iend_pos..]);
+        assert!(is_animated_image(&apng, ImageFormat::Png));
+        assert!(!is_animated_image(&base_png, ImageFormat::Png));
+
+        let mut anim_webp = Vec::new();
+        anim_webp.extend_from_slice(b"RIFF");
+        anim_webp.extend_from_slice(&20u32.to_le_bytes());
+        anim_webp.extend_from_slice(b"WEBP");
+        anim_webp.extend_from_slice(b"ANIM");
+        anim_webp.extend_from_slice(&6u32.to_le_bytes());
+        anim_webp.extend_from_slice(&[0u8; 6]);
+        assert!(is_animated_image(&anim_webp, ImageFormat::WebP));
+
+        let mut anmf_webp = Vec::new();
+        anmf_webp.extend_from_slice(b"RIFF");
+        anmf_webp.extend_from_slice(&20u32.to_le_bytes());
+        anmf_webp.extend_from_slice(b"WEBP");
+        anmf_webp.extend_from_slice(b"ANMF");
+        anmf_webp.extend_from_slice(&0u32.to_le_bytes());
+        assert!(is_animated_image(&anmf_webp, ImageFormat::WebP));
+
+        let base_webp = encode_image(&img, ImageFormat::WebP).unwrap();
+        assert!(!is_animated_image(&base_webp, ImageFormat::WebP));
+    }
+
+    #[test]
+    fn apply_redaction_rects_fails_closed_on_empty_clipped_rect() {
+        let mut img = RgbaImage::from_pixel(40, 40, Rgba([255, 255, 255, 255]));
+        let outside = PixelRect {
+            x: 100,
+            y: 100,
+            w: 20,
+            h: 10,
+        };
+        let err =
+            apply_redaction_rects(&mut img, &[outside], Rgba([0, 0, 0, 255]), "X").unwrap_err();
+        assert!(err.contains("fail-closed"), "{err}");
+    }
+
+    #[test]
+    fn build_line_groups_merges_far_apart_columns_on_same_visual_line() {
+        let boxes = vec![
+            OcrWordBox {
+                text: Zeroizing::new("SSN".to_string()),
+                x: 10,
+                y: 20,
+                width: 40,
+                height: 20,
+                line_id: 0,
+            },
+            OcrWordBox {
+                text: Zeroizing::new("123-45-6789".to_string()),
+                x: 320,
+                y: 22,
+                width: 110,
+                height: 18,
+                line_id: 1,
+            },
+        ];
+        let groups = build_line_groups(&boxes);
+        assert!(
+            groups.iter().any(|g| {
+                g.len() == 2 && g[0].text.as_str() == "SSN" && g[1].text.as_str() == "123-45-6789"
+            }),
+            "expected vertically overlapping boxes with different line_id to form a visual line"
+        );
+        // Original line groups must also be preserved.
+        assert!(
+            groups
+                .iter()
+                .any(|g| g.len() == 1 && g[0].text.as_str() == "SSN")
+        );
+    }
+
+    #[test]
+    fn resolve_output_format_respects_destination_extension() {
+        assert_eq!(
+            resolve_output_format(ImageFormat::Png, Path::new("out.jpg")),
+            ImageFormat::Jpeg
+        );
+        assert_eq!(
+            resolve_output_format(ImageFormat::Png, Path::new("out.webp")),
+            ImageFormat::WebP
+        );
+        assert_eq!(
+            resolve_output_format(ImageFormat::Jpeg, Path::new("out.png")),
+            ImageFormat::Png
+        );
+        assert_eq!(
+            resolve_output_format(ImageFormat::Png, Path::new("out.bin")),
+            ImageFormat::Png
         );
     }
 

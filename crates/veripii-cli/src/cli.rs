@@ -299,7 +299,7 @@ pub(crate) enum Commands {
         #[arg(long, value_name = "DIR", num_args = 1.., action = clap::ArgAction::Append)]
         root: Vec<PathBuf>,
     },
-    /// Redact PII/PCI in a text file or stdin stream
+    /// Redact PII/PCI in a text file, stdin stream, or PNG/JPEG/WebP image
     Redact {
         /// File to redact (omit or pass '-' to read from stdin)
         #[arg(value_name = "PATH")]

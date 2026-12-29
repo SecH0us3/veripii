@@ -11962,7 +11962,29 @@ printf "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidt
             "stderr={}",
             String::from_utf8_lossy(&out.stderr)
         );
+        let dispatch_err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            dispatch_err.contains("visually inspect"),
+            "expected 0-region warning: {dispatch_err}"
+        );
         assert!(output.exists());
+
+        // --mode pseudonymize is rejected for images.
+        let pseudo_img = veripii_cmd()
+            .env("VERIPII_TESSERACT_BIN", &fake_empty)
+            .args([
+                "redact",
+                input.to_str().unwrap(),
+                "-o",
+                output.to_str().unwrap(),
+                "--mode",
+                "pseudonymize",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(pseudo_img.status.code(), Some(2));
+        let pseudo_err = String::from_utf8_lossy(&pseudo_img.stderr);
+        assert!(pseudo_err.contains("pseudonymize"), "{pseudo_err}");
 
         // Stdin image returns clear hint.
         let mut child = veripii_cmd()

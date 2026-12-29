@@ -55,8 +55,10 @@ flowchart TD
 | The `veripii-net` build connects only for `scan image <reference>`: to that registry, its token service and the hosts it redirects blobs to; the token goes to the registry only | `crates/veripii-net/src/client.rs` |
 | Registry passwords and tokens come from docker `config.json` or CI variables, never from arguments; they are kept in `Zeroizing` buffers and never printed | `crates/veripii-net/src/auth.rs` |
 | A downloaded image sits in a temporary folder only the user can read, removed when the scan ends | `crates/veripii-net/src/pull.rs` |
+| Destructive image redaction (`veripii redact-image`, and `veripii redact` for PNG/JPEG/WebP) enforces pre-decode RGBA memory limits (`width * height * 4 <= 256 MiB`, doubled for EXIF rotation), rejects animated APNG/WebP, zeroes RGB under fully transparent pixels (`alpha == 0`), overwrites detected PII/PCI rectangles with an opaque fill and clipped bitmap label, re-encodes from scratch with all metadata stripped, wipes decoded pixel buffers on drop, and fails closed if OCR is unavailable, returns invalid boxes, produces an empty clipped box, or still detects PII after 2 passes | `crates/veripii-cli/src/redact_image.rs`, `crates/veripii-sources/src/container/ocr.rs` |
 
 ## What is not covered
 
 * Memory the operating system or a library copies on its own (pipe buffers, the PDF library inside the child, decompressor windows) is not wiped by `veripii`. The child process ends right after the file, and its memory goes with it.
 * A blocked prompt can stay in the agent's own history; see the README section "AI Agents".
+* Image redaction relies on offline OCR (`tesseract` or macOS Apple Vision); stylized, low-contrast, handwritten, or rotated text may be missed. When OCR reports `0` regions, `veripii redact-image` prints a warning to visually inspect the output.
