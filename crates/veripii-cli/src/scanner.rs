@@ -274,6 +274,62 @@ impl Scanner {
         })
     }
 
+    /// Scans `content` with a collector that retains every finding regardless of
+    /// `verdict` (`Ignored`, `SuppressedByAi`, `baseline`) or `inline_allowed`,
+    /// for Zero-Leak masking in interactive previews and diffs.
+    pub(crate) fn scan_all_spans_for_masking(
+        &self,
+        content: &[u8],
+        name: &Path,
+    ) -> Result<Vec<Hit>, String> {
+        let units =
+            StdinSource::from_reader_with(content, name.to_path_buf(), self.extract_containers)
+                .map_err(|e| format!("cannot read input: {e}"))?;
+        let has_skipped = units.iter().any(|u| matches!(u, ScanUnit::Skipped { .. }));
+        if has_skipped {
+            return Err("file could not be fully scanned as text".to_string());
+        }
+        struct AllSpans {
+            hits: Vec<Hit>,
+        }
+        impl Reporter for AllSpans {
+            fn write_finding(&mut self, finding: &Finding) -> Result<(), ReportError> {
+                let place = finding
+                    .location
+                    .container
+                    .is_some()
+                    .then(|| finding.location.path.display().to_string());
+                self.hits.push(Hit {
+                    rule_id: finding.rule_id.clone(),
+                    category: finding.category.0.to_string(),
+                    verdict: finding.verdict,
+                    place,
+                    path: finding.location.path.display().to_string(),
+                    line: finding.location.line,
+                    column: finding.location.column,
+                    length: finding.redacted.length,
+                });
+                Ok(())
+            }
+
+            fn finish(&mut self, _summary: &ScanSummary) -> Result<(), ReportError> {
+                Ok(())
+            }
+        }
+        let mut collector = AllSpans { hits: Vec::new() };
+        let source = Units(Mutex::new(Some(units)));
+        self.engine
+            .run(
+                &source,
+                &NoopVerifier,
+                &NoProgress,
+                &mut collector,
+                &self.config,
+            )
+            .map_err(|e| format!("scan failed: {e}"))?;
+        Ok(collector.hits)
+    }
+
     pub(crate) fn scan(&self, content: &[u8], name: &Path) -> Result<Scan, String> {
         let units =
             StdinSource::from_reader_with(content, name.to_path_buf(), self.extract_containers)

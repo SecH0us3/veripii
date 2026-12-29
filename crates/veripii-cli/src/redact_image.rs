@@ -14,8 +14,8 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::{
-    ColorType, DynamicImage, ImageEncoder, ImageFormat, ImageReader, Limits, Rgb, RgbImage, Rgba,
-    RgbaImage, imageops,
+    ColorType, ImageEncoder, ImageFormat, ImageReader, Limits, Rgb, RgbImage, Rgba, RgbaImage,
+    imageops,
 };
 use veripii_sources::{OcrBoxesOutcome, OcrWordBox, extract_image_metadata_text, ocr_image_boxes};
 use zeroize::{Zeroize, Zeroizing};
@@ -77,6 +77,24 @@ impl Drop for ZeroizedImage {
     }
 }
 
+/// Drop guard that wipes temporary RGB pixel memory when dropped.
+struct ZeroizedRgbImage(RgbImage);
+
+impl std::ops::Deref for ZeroizedRgbImage {
+    type Target = RgbImage;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizedRgbImage {
+    fn drop(&mut self) {
+        let raw: &mut [u8] = self.0.as_mut();
+        raw.zeroize();
+    }
+}
+
 /// Summary of a completed destructive image redaction (zero raw PII values).
 pub(crate) struct ImageRedactReport {
     pub(crate) output_bytes: Zeroizing<Vec<u8>>,
@@ -103,6 +121,43 @@ pub(crate) fn is_supported_image_bytes(bytes: &[u8]) -> bool {
         image::guess_format(bytes),
         Ok(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP)
     )
+}
+
+/// Metadata parsed from a supported image header without decoding full pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImageHeaderInfo {
+    #[allow(dead_code)]
+    pub(crate) format: ImageFormat,
+    pub(crate) format_label: &'static str,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) animated: bool,
+}
+
+/// Inspects `bytes` for a supported PNG/JPEG/WebP header, dimensions, and animation flags.
+pub(crate) fn inspect_image_header(bytes: &[u8]) -> Option<ImageHeaderInfo> {
+    let format = image::guess_format(bytes).ok()?;
+    let format_label = match format {
+        ImageFormat::Png => "PNG",
+        ImageFormat::Jpeg => "JPEG",
+        ImageFormat::WebP => "WebP",
+        _ => return None,
+    };
+    let animated = is_animated_image(bytes, format);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_WIDTH);
+    limits.max_image_height = Some(MAX_IMAGE_HEIGHT);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(limits);
+    let (width, height) = reader.into_dimensions().ok()?;
+    Some(ImageHeaderInfo {
+        format,
+        format_label,
+        width,
+        height,
+        animated,
+    })
 }
 
 /// Parses a `#RRGGBB` hex color string into an opaque `Rgba<u8>`.
@@ -314,7 +369,7 @@ fn has_transparency(img: &RgbaImage) -> bool {
 }
 
 fn encode_opaque_png(img: &RgbaImage, bg: [u8; 3]) -> Result<Zeroizing<Vec<u8>>, String> {
-    let rgb = rgba_to_rgb_on_bg(img, bg);
+    let rgb = ZeroizedRgbImage(rgba_to_rgb_on_bg(img, bg));
     let mut out = Zeroizing::new(Vec::new());
     let encoder = PngEncoder::new(&mut *out);
     encoder
@@ -593,10 +648,15 @@ pub(crate) fn encode_image(
                 .map_err(|e| format!("failed to encode PNG: {e}"))?;
         }
         ImageFormat::Jpeg => {
-            let rgb = rgba_to_rgb_on_white(img);
-            let mut encoder = JpegEncoder::new_with_quality(&mut *out, 90);
+            let rgb = ZeroizedRgbImage(rgba_to_rgb_on_white(img));
+            let encoder = JpegEncoder::new_with_quality(&mut *out, 90);
             encoder
-                .encode_image(&DynamicImage::ImageRgb8(rgb))
+                .write_image(
+                    rgb.as_raw(),
+                    rgb.width(),
+                    rgb.height(),
+                    ColorType::Rgb8.into(),
+                )
                 .map_err(|e| format!("failed to encode JPEG: {e}"))?;
         }
         ImageFormat::WebP => {
