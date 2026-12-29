@@ -202,12 +202,22 @@ impl Scanner {
         Self::from_loaded_config(file_cfg, cats, all_rules, overrides)
     }
 
-    /// Builds a fail-closed full-rule `Scanner` using only compiled-in default
-    /// rules and categories, ignoring any `veripii.toml` preset or disabled
-    /// categories, for zero-leak masking of paths, branches, and Git authors.
-    pub(crate) fn new_default_full_masker() -> Self {
-        let (cats, all_rules) = veripii_rules::load_default_rules_and_categories();
-        let file_cfg = veripii_rules::config::VeripiiConfig::default();
+    /// Builds a fail-closed full-rule `Scanner` using compiled-in default rules
+    /// AND custom `[[rules]]` from `veripii.toml`, while ignoring any `preset` or
+    /// disabled `categories` in `veripii.toml`, for zero-leak masking of paths,
+    /// branches, and Git authors.
+    pub(crate) fn new_full_masker(
+        cwd: &Path,
+        explicit_config: Option<&Path>,
+    ) -> Result<Self, String> {
+        let project_config = cwd.join("veripii.toml");
+        let config_path = explicit_config
+            .map(Path::to_path_buf)
+            .or_else(|| project_config.exists().then_some(project_config));
+        let (mut file_cfg, _, _) = load_effective_rules_exact(config_path.as_deref())?;
+        file_cfg.scan.preset = None;
+        file_cfg.categories.clear();
+        let (cats, all_rules) = crate::commands::validate_rules(&file_cfg)?;
         let overrides = ScannerOverrides {
             no_ocr: true,
             no_scan_filenames: false,
@@ -219,10 +229,8 @@ impl Scanner {
             no_path_ignores: true,
             name_email_line: Some(NameEmailLineMode::Block),
         };
-        // Built-in default rules and categories are infallible.
         Self::from_loaded_config(file_cfg, cats, all_rules, overrides)
-            .expect("built-in default rules must build full masker")
-            .without_exclude_paths()
+            .map(|s| s.without_exclude_paths())
     }
 
     fn from_loaded_config(

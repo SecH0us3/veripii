@@ -124,14 +124,14 @@ fn is_git_metadata_path(path: &Path) -> bool {
         .is_some_and(|s| s.starts_with('<') && s.ends_with('>'))
 }
 
-/// Builds a fail-closed full-rule `Scanner` (compiled-in default rules only,
-/// ignoring any `veripii.toml` preset or disabled categories) for masking PII
-/// in Git authors, branch names, and file paths.
+/// Builds a fail-closed full-rule `Scanner` (compiled-in default rules +
+/// custom `[[rules]]` from `veripii.toml`, ignoring any `preset` or disabled
+/// `categories`) for masking PII in Git authors, branch names, and file paths.
 pub(crate) fn build_full_masker(
-    _root: &Path,
-    _config_path: Option<&Path>,
+    root: &Path,
+    config_path: Option<&Path>,
 ) -> Result<Scanner, String> {
-    Ok(Scanner::new_default_full_masker())
+    Scanner::new_full_masker(root, config_path)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +171,8 @@ pub(crate) struct GitBlameResolver<'a> {
     blob_first_commit: HashMap<(PathBuf, String), String>,
     blob_any_first_commit: HashMap<String, String>,
     path_commit_blobs: HashMap<PathBuf, Vec<(String, String)>>,
+    /// Cache of `outer_path` -> chronological `(commit_oid, blob_oid, path_at_commit)` via `git log --follow`.
+    follow_history_cache: HashMap<PathBuf, Vec<(String, String, PathBuf)>>,
     /// Cache of `(outer_path, blob_oid)` -> `(rule_id, fingerprint, line)`.
     blob_scan_cache: HashMap<(PathBuf, String), Vec<BlobScanHit>>,
     /// Cache of `(commit_oid, outer_path)` -> blob_oid.
@@ -220,6 +222,7 @@ impl<'a> GitBlameResolver<'a> {
             blob_first_commit,
             blob_any_first_commit,
             path_commit_blobs,
+            follow_history_cache: HashMap::new(),
             blob_scan_cache: HashMap::new(),
             commit_blob_cache: HashMap::new(),
             blame_file_cache: HashMap::new(),
@@ -447,6 +450,30 @@ impl<'a> GitBlameResolver<'a> {
         rule_id: &str,
         fingerprint: &str,
     ) -> Option<String> {
+        if !self.follow_history_cache.contains_key(outer_path) {
+            let last_commit = self
+                .path_commit_blobs
+                .get(outer_path)
+                .and_then(|v| v.last())
+                .map(|(c, _)| c.as_str());
+            let followed = read_follow_history(&self.repo, outer_path, last_commit);
+            self.follow_history_cache
+                .insert(outer_path.to_path_buf(), followed);
+        }
+        let follow_history = self
+            .follow_history_cache
+            .get(outer_path)
+            .cloned()
+            .unwrap_or_default();
+        for (commit_oid, blob_oid, path_at_commit) in follow_history {
+            let hits = self.scan_blob_cached(&path_at_commit, &blob_oid);
+            if hits
+                .iter()
+                .any(|(r, fp, _)| r == rule_id && fp == fingerprint)
+            {
+                return Some(commit_oid);
+            }
+        }
         let history = self.path_commit_blobs.get(outer_path)?.clone();
         for (commit_oid, blob_oid) in history {
             let hits = self.scan_blob_cached(outer_path, &blob_oid);
@@ -573,6 +600,8 @@ impl<'a> GitBlameResolver<'a> {
                 .arg(&self.repo)
                 .args(GIT_SAFE_CONFIG_ARGS)
                 .args([
+                    "-c",
+                    "blame.ignoreRevsFile=",
                     "blame",
                     "--porcelain",
                     "--no-textconv",
@@ -595,6 +624,99 @@ impl<'a> GitBlameResolver<'a> {
             })
             .cloned()
     }
+}
+
+fn read_follow_history(
+    repo: &Path,
+    outer_path: &Path,
+    last_commit: Option<&str>,
+) -> Vec<(String, String, PathBuf)> {
+    let mut out_vec = Vec::new();
+    let path_str = outer_path.to_string_lossy();
+    let mut args = vec![
+        "log",
+        "--follow",
+        "--raw",
+        "--no-abbrev",
+        "-z",
+        "--format=%x1e%H%x1f",
+    ];
+    if let Some(c) = last_commit
+        && is_valid_git_rev(c)
+    {
+        args.push(c);
+    }
+    args.push("--");
+    args.push(&path_str);
+
+    let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(GIT_SAFE_CONFIG_ARGS)
+        .args(&args)
+        .output()
+    else {
+        return out_vec;
+    };
+    if !out.status.success() {
+        return out_vec;
+    }
+
+    for record in out.stdout.split(|&b| b == 0x1e) {
+        if record.is_empty() {
+            continue;
+        }
+        let mut parts = record.splitn(2, |&b| b == 0x1f);
+        let Some(oid_bytes) = parts.next() else {
+            continue;
+        };
+        let oid = String::from_utf8_lossy(oid_bytes).trim().to_string();
+        if !is_valid_git_rev(&oid) {
+            continue;
+        }
+        let rest = parts.next().unwrap_or(&[]);
+        let mut tokens = rest.split(|&b| b == 0);
+        while let Some(tok) = tokens.next() {
+            let trimmed = trim_leading_newlines(tok);
+            if trimmed.is_empty() || !trimmed.starts_with(b":") {
+                continue;
+            }
+            let Ok(header) = std::str::from_utf8(trimmed) else {
+                continue;
+            };
+            let mut fields = header.split_whitespace();
+            let _old_mode = fields.next();
+            let _new_mode = fields.next();
+            let _old_oid = fields.next();
+            let Some(new_oid) = fields.next() else {
+                continue;
+            };
+            let Some(status_flag) = fields.next() else {
+                continue;
+            };
+            let Some(first_path_bytes) = tokens.next() else {
+                break;
+            };
+            let target_path_bytes = if status_flag.starts_with('R') || status_flag.starts_with('C')
+            {
+                let Some(new_path_bytes) = tokens.next() else {
+                    break;
+                };
+                new_path_bytes
+            } else {
+                first_path_bytes
+            };
+            if status_flag.starts_with('D') || new_oid.bytes().all(|b| b == b'0') {
+                continue;
+            }
+            let path = normalize_git_path(Path::new(
+                String::from_utf8_lossy(target_path_bytes).as_ref(),
+            ));
+            out_vec.push((oid.clone(), new_oid.to_string(), path));
+        }
+    }
+    out_vec.reverse();
+    out_vec
 }
 
 fn parse_blame_porcelain(stdout: &[u8]) -> Vec<String> {

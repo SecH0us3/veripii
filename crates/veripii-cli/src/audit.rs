@@ -138,6 +138,9 @@ impl AttestationStatement {
                     "no_scan_filenames": self.compliance.scope.no_scan_filenames,
                     "extract_containers": self.compliance.scope.extract_containers,
                     "baseline_sha256": self.compliance.scope.baseline_sha256,
+                    "allowlist_values_count": self.compliance.scope.allowlist_values_count,
+                    "allowlist_hashes_count": self.compliance.scope.allowlist_hashes_count,
+                    "git_status_ignore_submodules": self.compliance.scope.git_status_ignore_submodules,
                 },
             },
             "subject": {
@@ -196,6 +199,9 @@ struct AuditScopeInfo {
     no_scan_filenames: bool,
     extract_containers: bool,
     baseline_sha256: Option<String>,
+    allowlist_values_count: usize,
+    allowlist_hashes_count: usize,
+    git_status_ignore_submodules: bool,
 }
 
 struct SubjectInfo {
@@ -565,6 +571,8 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         (Vec::new(), BTreeSet::new())
     };
 
+    let allowlist_values_count = file_cfg.allowlist.synthetic_values.len();
+    let allowlist_hashes_count = file_cfg.allowlist.value_hashes.len();
     let scope_info = AuditScopeInfo {
         only: global.only.clone(),
         exclude: global.exclude.clone(),
@@ -577,6 +585,9 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
         no_scan_filenames: !scan_filenames,
         extract_containers,
         baseline_sha256,
+        allowlist_values_count,
+        allowlist_hashes_count,
+        git_status_ignore_submodules: git_subject.is_some(),
     };
 
     let scan_cfg = ScanConfig {
@@ -929,7 +940,11 @@ fn collect_exact_output_files(args: &AuditArgs) -> Vec<PathBuf> {
     let mut files = Vec::new();
     if let Some(ref dir) = args.out_dir {
         files.push(dir.join("attestation.json"));
+        files.push(dir.join("attestation.json.sig"));
+        files.push(dir.join("attestation.json.cosign.bundle"));
         files.push(dir.join("attestation.md"));
+        files.push(dir.join("attestation.md.sig"));
+        files.push(dir.join("attestation.md.cosign.bundle"));
         files.push(dir.join("attestation.sha256"));
     }
     if let Some(ref p) = args.out_json {
@@ -940,6 +955,9 @@ fn collect_exact_output_files(args: &AuditArgs) -> Vec<PathBuf> {
     }
     if let Some(ref p) = args.out_md {
         files.push(p.clone());
+        let s = p.to_string_lossy();
+        files.push(PathBuf::from(format!("{s}.cosign.bundle")));
+        files.push(PathBuf::from(format!("{s}.sig")));
     }
     files
 }
@@ -967,10 +985,15 @@ fn resolve_lexical_with_canon_ancestor(p: &Path) -> Option<PathBuf> {
 fn escape_glob_literal(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        if matches!(c, '\\' | '*' | '?' | '[' | ']' | '{' | '}') {
-            out.push('\\');
+        match c {
+            '*' => out.push_str("[*]"),
+            '?' => out.push_str("[?]"),
+            '[' => out.push_str("[[]"),
+            ']' => out.push_str("[]]"),
+            '{' => out.push_str("[{]"),
+            '}' => out.push_str("[}]"),
+            _ => out.push(c),
         }
-        out.push(c);
     }
     out
 }
@@ -1182,7 +1205,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn collect_git_filter_disable_args(repo_dir: &Path) -> Vec<String> {
+fn collect_git_filter_env_overrides(repo_dir: &Path) -> Vec<(String, String)> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_dir)
@@ -1212,14 +1235,14 @@ fn collect_git_filter_disable_args(repo_dir: &Path) -> Vec<String> {
             names.insert(name.to_string());
         }
     }
-    let mut args = Vec::new();
+    let mut entries = Vec::new();
     for name in names {
         for key in ["clean", "smudge", "process"] {
-            args.push("-c".to_string());
-            args.push(format!("filter.{name}.{key}="));
+            entries.push((format!("filter.{name}.{key}"), String::new()));
         }
+        entries.push((format!("filter.{name}.required"), "false".to_string()));
     }
-    args
+    entries
 }
 
 fn collect_git_subject(
@@ -1324,18 +1347,41 @@ fn collect_git_subject(
         }
     }
 
-    let filter_overrides = collect_git_filter_disable_args(repo_dir);
-    let dirty = Command::new("git")
+    let filter_env_entries = collect_git_filter_env_overrides(repo_dir);
+    let mut status_cmd = Command::new("git");
+    status_cmd
         .arg("-C")
         .arg(repo_dir)
         .args(GIT_SAFE_CONFIG_ARGS)
-        .args(["--no-optional-locks", "-c", "core.hooksPath=/dev/null"])
-        .args(&filter_overrides)
-        .args(["status", "--porcelain", "-z", "-uall"])
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "status",
+            "--porcelain",
+            "-z",
+            "-uall",
+            "--ignore-submodules=all",
+        ]);
+    if !filter_env_entries.is_empty() {
+        status_cmd.env("GIT_CONFIG_COUNT", filter_env_entries.len().to_string());
+        for (idx, (k, v)) in filter_env_entries.iter().enumerate() {
+            status_cmd.env(format!("GIT_CONFIG_KEY_{idx}"), k);
+            status_cmd.env(format!("GIT_CONFIG_VALUE_{idx}"), v);
+        }
+    }
+    let status_out = status_cmd
         .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .is_some_and(|o| has_non_excluded_git_status(&o.stdout, &excluded_repo_paths));
+        .map_err(|e| format!("failed to run git status: {e}"))?;
+    if !status_out.status.success() {
+        let stderr = String::from_utf8_lossy(&status_out.stderr)
+            .trim()
+            .to_string();
+        return Err(format!(
+            "git status failed while inspecting repository dirty state: {stderr}"
+        ));
+    }
+    let dirty = has_non_excluded_git_status(&status_out.stdout, &excluded_repo_paths);
 
     Ok(Some(GitSubject {
         head_commit,
@@ -1466,6 +1512,14 @@ fn render_markdown_report(bundle: &AttestationBundle) -> String {
             .as_deref()
             .map(escape_md_inline)
             .unwrap_or_else(|| "none".to_string())
+    ));
+    out.push_str(&format!(
+        "| `allowlist_values_count` / `allowlist_hashes_count` | {} / {} |\n",
+        sc.allowlist_values_count, sc.allowlist_hashes_count
+    ));
+    out.push_str(&format!(
+        "| `git_status_ignore_submodules` | {} |\n",
+        sc.git_status_ignore_submodules
     ));
 
     out.push_str("\n## Scan Metrics\n\n");
@@ -1681,7 +1735,7 @@ mod tests {
     fn escape_glob_literal_escapes_metacharacters() {
         assert_eq!(
             escape_glob_literal("a/*/b{c}?[0]"),
-            "a/\\*/b\\{c\\}\\?\\[0\\]"
+            "a/[*]/b[{]c[}][?][[]0[]]"
         );
     }
 }

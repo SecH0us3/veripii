@@ -13706,4 +13706,231 @@ mod stage6_git_blame_and_audit {
             "git post-index-change hook was executed!"
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn round3_audit_blocks_equals_filter_name_submodules_lfs_required_and_signed_outputs() {
+        let dir = tempdir().unwrap();
+        let d = dir.path().join("main_repo");
+        std::fs::create_dir_all(&d).unwrap();
+        init_repo(&d);
+
+        let eq_marker = dir.path().join("eq_filter_ran.txt");
+        let sub_marker = dir.path().join("sub_filter_ran.txt");
+
+        // 1. Filter with '=' in its name
+        std::fs::write(
+            d.join(".gitattributes"),
+            "*.txt filter=a=b\n*.bin filter=lfs\n",
+        )
+        .unwrap();
+        std::fs::write(d.join("a.txt"), "hello\n").unwrap();
+        std::fs::write(d.join("a.bin"), "binary\n").unwrap();
+        git_ok(&d, &["add", ".gitattributes", "a.txt", "a.bin"]);
+        git_ok(&d, &["commit", "-m", "initial"]);
+
+        // 3. Submodule with its own filter.*.clean
+        let sub_src = dir.path().join("sub_src");
+        std::fs::create_dir_all(&sub_src).unwrap();
+        init_repo(&sub_src);
+        std::fs::write(sub_src.join(".gitattributes"), "*.txt filter=subevil\n").unwrap();
+        std::fs::write(sub_src.join("s.txt"), "sub\n").unwrap();
+        git_ok(&sub_src, &["add", ".gitattributes", "s.txt"]);
+        git_ok(&sub_src, &["commit", "-m", "sub initial"]);
+
+        let sub_url = format!("file://{}", sub_src.display());
+        let sub_add = git_cmd(&d)
+            .args([
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                &sub_url,
+                "submod",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            sub_add.status.success(),
+            "submodule add failed: {}",
+            String::from_utf8_lossy(&sub_add.stderr)
+        );
+        git_ok(&d, &["commit", "-m", "add submodule"]);
+
+        git_ok(
+            &d,
+            &[
+                "config",
+                "filter.a=b.clean",
+                &format!("touch {} && cat", eq_marker.display()),
+            ],
+        );
+        // 2. filter.lfs.required = true with failing clean filter
+        git_ok(&d, &["config", "filter.lfs.clean", "false"]);
+        git_ok(&d, &["config", "filter.lfs.required", "true"]);
+
+        git_ok(
+            &d.join("submod"),
+            &[
+                "config",
+                "filter.subevil.clean",
+                &format!("touch {} && cat", sub_marker.display()),
+            ],
+        );
+        // Modify files to trigger clean filters if they were enabled
+        std::fs::write(d.join("a.txt"), "hello\n").unwrap();
+        std::fs::write(d.join("submod/s.txt"), "sub\n").unwrap();
+        // Modify a.bin -> dirty must be true even with filter.lfs.required=true!
+        std::fs::write(d.join("a.bin"), "changed\n").unwrap();
+
+        let res = veripii_cmd()
+            .args(["audit", d.to_str().unwrap(), "--attest"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert!(!eq_marker.exists(), "filter.a=b.clean was executed!");
+        assert!(!sub_marker.exists(), "submodule filter was executed!");
+
+        let j: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(j["statement"]["subject"]["git"]["dirty"], true);
+        assert_eq!(
+            j["statement"]["compliance"]["scope"]["git_status_ignore_submodules"],
+            true
+        );
+
+        // Restore a.bin so repo is clean, then test signed outputs in --out-dir don't flip dirty
+        git_ok(
+            &d,
+            &["-c", "filter.lfs.required=false", "checkout", "--", "a.bin"],
+        );
+        let out_dir = d.join("audit-evidence");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(out_dir.join("attestation.json.sig"), b"sig").unwrap();
+        std::fs::write(out_dir.join("attestation.json.cosign.bundle"), b"bundle").unwrap();
+
+        let clean_res = veripii_cmd()
+            .current_dir(&d)
+            .args(["audit", ".", "--attest", "--out-dir", "./audit-evidence"])
+            .output()
+            .unwrap();
+        assert_eq!(clean_res.status.code(), Some(0));
+        let clean_j: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out_dir.join("attestation.json")).unwrap())
+                .unwrap();
+        assert_eq!(clean_j["statement"]["subject"]["git"]["dirty"], false);
+    }
+
+    #[test]
+    fn round3_custom_rules_masking_allowlist_scope_renamed_zip_and_ignore_revs_file() {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        init_repo(d);
+
+        let custom_token = "CUST-987654";
+        let allow_val = "ALLOW-112233";
+        std::fs::write(
+            d.join("veripii.toml"),
+            format!(
+                "[scan]\npreset = \"pci-dss\"\n\n[allowlist]\nsynthetic_values = [\"{allow_val}\"]\n\n[[rules]]\nid = \"custom.token\"\ncategory = \"contact\"\ndescription = \"Custom token\"\nprefilter_literals = [\"CUST-\"]\npattern = \"CUST-[0-9]{{6}}\"\nbase_verdict = \"hard_block\"\n"
+            ),
+        )
+        .unwrap();
+
+        let branch = format!("feat/{custom_token}");
+        git_ok(d, &["checkout", "-b", &branch]);
+
+        let pan = concat!("45320151", "12830366");
+        // Commit 1 (Ann): adds ren.zip and text.txt
+        std::fs::write(
+            d.join("ren.zip"),
+            zip_bytes_with_method(
+                &[("a.txt", format!("card={pan}\n").as_bytes())],
+                zip::CompressionMethod::Deflated,
+            ),
+        )
+        .unwrap();
+        std::fs::write(d.join("text.txt"), format!("card={pan}\n")).unwrap();
+        git_ok(d, &["add", "."]);
+        let c_ann = {
+            let out = git_cmd(d)
+                .env("GIT_AUTHOR_NAME", format!("Ann {custom_token}"))
+                .env("GIT_AUTHOR_EMAIL", "ann@local")
+                .args(["commit", "-m", "ann initial"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            git_ok(d, &["rev-parse", "HEAD"])
+        };
+
+        // Commit 2 (Bob): renames ren.zip -> new.zip without changing contents
+        git_ok(d, &["mv", "ren.zip", "new.zip"]);
+        let out = git_cmd(d)
+            .env("GIT_AUTHOR_NAME", "Bob")
+            .env("GIT_AUTHOR_EMAIL", "bob@local")
+            .args(["commit", "-m", "bob renames zip"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        // Set global blame.ignoreRevsFile=/nonexistent to ensure git blame ignores it
+        let bad_gitconfig = dir.path().join("bad_gitconfig");
+        std::fs::write(
+            &bad_gitconfig,
+            "[blame]\n\tignoreRevsFile = /nonexistent/revs\n",
+        )
+        .unwrap();
+
+        let out_dir = dir.path().join("out");
+        let audit_res = veripii_cmd()
+            .current_dir(d)
+            .env("GIT_CONFIG_GLOBAL", &bad_gitconfig)
+            .args([
+                "audit",
+                ".",
+                "--attest",
+                "--git-history",
+                "--out-dir",
+                out_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(audit_res.status.code(), Some(1));
+
+        let json_str = std::fs::read_to_string(out_dir.join("attestation.json")).unwrap();
+        let md_str = std::fs::read_to_string(out_dir.join("attestation.md")).unwrap();
+
+        // Custom rule token must be masked in branch & author, and allowlist value must not leak
+        assert!(
+            !json_str.contains(custom_token),
+            "custom rule leaked: {json_str}"
+        );
+        assert!(
+            !json_str.contains(allow_val),
+            "allowlist value leaked: {json_str}"
+        );
+        assert!(md_str.contains("allowlist_values_count"), "{md_str}");
+
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(
+            parsed["statement"]["compliance"]["scope"]["allowlist_values_count"],
+            1
+        );
+
+        let zip_finding = parsed["statement"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| {
+                f["path"]
+                    .as_str()
+                    .is_some_and(|p| p.contains("new.zip!/a.txt"))
+            })
+            .expect("new.zip!/a.txt finding");
+        assert_eq!(zip_finding["git_attribution"]["introducing_commit"], c_ann);
+    }
 }
