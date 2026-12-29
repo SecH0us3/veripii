@@ -11758,7 +11758,7 @@ mod redact_image_e2e {
         out.extend_from_slice(&crc32_ieee(typ, data).to_be_bytes());
     }
 
-    fn build_solid_png_with_text(
+    pub(super) fn build_solid_png_with_text(
         w: u32,
         h: u32,
         rgba: [u8; 4],
@@ -11798,7 +11798,10 @@ mod redact_image_e2e {
         png
     }
 
-    fn write_fake_tesseract(dir: &std::path::Path, script_body: &str) -> std::path::PathBuf {
+    pub(super) fn write_fake_tesseract(
+        dir: &std::path::Path,
+        script_body: &str,
+    ) -> std::path::PathBuf {
         let path = dir.join("fake-tesseract.sh");
         let content = format!("#!/bin/sh\n{script_body}\n");
         std::fs::write(&path, content).unwrap();
@@ -14881,6 +14884,131 @@ mod stage6_git_blame_and_audit {
             assert_eq!(res.status.code(), Some(2), "{stderr}");
             assert!(stderr.contains("is a symlink"), "{stderr}");
             assert!(!stderr.contains(pan), "{stderr}");
+        }
+    }
+
+    /// A repository with an image, and a stand-in OCR engine that reads a card
+    /// number in it. Returns the engine, the repository and the commit.
+    #[cfg(unix)]
+    fn repo_with_card_image(
+        dir: &std::path::Path,
+    ) -> (std::path::PathBuf, std::path::PathBuf, String) {
+        use super::redact_image_e2e::{build_solid_png_with_text, write_fake_tesseract};
+        let pan = concat!("45320151", "12830366");
+        let engine = write_fake_tesseract(
+            dir,
+            &format!(
+                r#"if [ "$1" = "--version" ]; then echo "tesseract 5.3.0"; exit 0; fi
+if [ "$1" = "--list-langs" ]; then printf "List of available languages:\neng\n"; exit 0; fi
+cat >/dev/null
+printf "{pan}\n""#
+            ),
+        );
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let png = build_solid_png_with_text(120, 40, [255, 255, 255, 255], "Comment", "clean");
+        std::fs::write(repo.join("scan.png"), png).unwrap();
+        let commit = commit_as(&repo, "Ann");
+        (engine, repo, commit)
+    }
+
+    #[cfg(unix)]
+    fn json_with_engine(
+        engine: &std::path::Path,
+        repo: &std::path::Path,
+        args: &[&str],
+    ) -> (Option<i32>, serde_json::Value) {
+        let res = veripii_cmd()
+            .current_dir(repo)
+            .env("VERIPII_TESSERACT_BIN", engine)
+            .args(args)
+            .output()
+            .unwrap();
+        let parsed = serde_json::from_slice(&res.stdout)
+            .unwrap_or_else(|e| panic!("{args:?}: {e}: {}", String::from_utf8_lossy(&res.stderr)));
+        (res.status.code(), parsed)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round7_card_in_a_committed_image_is_found_with_attribution() {
+        let dir = tempdir().unwrap();
+        let (engine, repo, ann) = repo_with_card_image(dir.path());
+        let scan = ["--format", "json", "scan", "git"];
+        let expect = |commit: &str, presence: &str, author: &str| {
+            vec![(
+                "pci.pan".to_string(),
+                "scan.png!/ocr".to_string(),
+                Some(1),
+                presence.to_string(),
+                commit.to_string(),
+                author.to_string(),
+            )]
+        };
+
+        // Without attribution: when this fails, the engine did not run at all.
+        let (code, plain) =
+            json_with_engine(&engine, &repo, &[&scan[..], &["--all-history"]].concat());
+        assert_eq!(
+            (code, attributed(&plain["findings"], "/location/path")),
+            (Some(1), expect("none", "none", "none")),
+            "the OCR engine of this test is not available: {plain}"
+        );
+
+        let found = expect(&ann, "in_head", "Ann <a@local>");
+        for mode in [&["--all-history"][..], &["--mode", "commits"][..]] {
+            let args = [&scan[..], mode, &["--blame"]].concat();
+            let (code, blamed) = json_with_engine(&engine, &repo, &args);
+            assert_eq!(code, Some(1), "{mode:?}: {blamed}");
+            assert_eq!(
+                attributed(&blamed["findings"], "/location/path"),
+                found,
+                "{mode:?}"
+            );
+            assert_eq!(blamed["summary"]["skipped"], 0, "{mode:?}");
+        }
+
+        let (code, audit) =
+            json_with_engine(&engine, &repo, &["audit", ".", "--attest", "--git-history"]);
+        let statement = &audit["statement"];
+        assert_eq!(code, Some(1), "{statement}");
+        assert_eq!(statement["result"]["status"], "FAIL");
+        assert_eq!(statement["result"]["skipped"], 0);
+        assert_eq!(statement["compliance"]["scope"]["no_ocr"], false);
+        assert_eq!(attributed(&statement["findings"], "/path"), found);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round7_no_ocr_still_switches_ocr_off_with_attribution() {
+        let dir = tempdir().unwrap();
+        let (engine, repo, _) = repo_with_card_image(dir.path());
+        let config = dir.path().join("no-ocr.toml");
+        std::fs::write(&config, "[scan]\nocr = false\n").unwrap();
+        for off in [
+            &["--no-ocr"][..],
+            &["--config", config.to_str().unwrap()][..],
+        ] {
+            let args = [off, &["audit", ".", "--attest", "--git-history"]].concat();
+            let (code, audit) = json_with_engine(&engine, &repo, &args);
+            let statement = &audit["statement"];
+            assert_eq!(code, Some(0), "{off:?}: {statement}");
+            assert_eq!(statement["compliance"]["scope"]["no_ocr"], true, "{off:?}");
+            assert_eq!(statement["result"]["skipped"], 1, "{off:?}");
+
+            let scan = [
+                "--format",
+                "json",
+                "scan",
+                "git",
+                "--all-history",
+                "--blame",
+            ];
+            let (code, blamed) = json_with_engine(&engine, &repo, &[off, &scan].concat());
+            assert_eq!(code, Some(0), "{off:?}: {blamed}");
+            assert_eq!(blamed["findings"], serde_json::json!([]), "{off:?}");
+            assert_eq!(blamed["summary"]["skipped"], 1, "{off:?}");
         }
     }
 }
