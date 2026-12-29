@@ -1,6 +1,8 @@
 use std::io::Write;
 
-use veripii_core::{Finding, ReportError, Reporter, ScanSummary, Verdict};
+use veripii_core::{Finding, GitPresence, ReportError, Reporter, ScanSummary, Verdict};
+
+use crate::heatmap::clean;
 
 pub struct MarkdownReporter<W: Write> {
     writer: W,
@@ -164,11 +166,20 @@ impl<W: Write> Reporter for MarkdownReporter<W> {
             return Ok(());
         }
 
-        writeln!(
-            self.writer,
-            "| Verdict | Rule | Category | Location | Details |"
-        )?;
-        writeln!(self.writer, "| :--- | :--- | :--- | :--- | :--- |")?;
+        let has_attribution = self.findings.iter().any(|f| f.git_attribution.is_some());
+        if has_attribution {
+            writeln!(
+                self.writer,
+                "| Verdict | Rule | Category | Location | Details | Attribution |"
+            )?;
+            writeln!(self.writer, "| :--- | :--- | :--- | :--- | :--- | :--- |")?;
+        } else {
+            writeln!(
+                self.writer,
+                "| Verdict | Rule | Category | Location | Details |"
+            )?;
+            writeln!(self.writer, "| :--- | :--- | :--- | :--- | :--- |")?;
+        }
         for f in &self.findings {
             let verdict = match f.verdict {
                 Verdict::HardBlock => "`HARD_BLOCK`",
@@ -183,13 +194,48 @@ impl<W: Write> Reporter for MarkdownReporter<W> {
             if let Some(ref preview) = f.redacted.preview {
                 details.push_str(&format!(", {}", md_code_span(preview)));
             }
-            writeln!(
-                self.writer,
-                "| {verdict} | {} | {} | {} | {details} |",
-                md_code_span(&f.rule_id),
-                md_code_span(f.category.as_str()),
-                md_code_span(&loc),
-            )?;
+            if has_attribution {
+                let attr_cell = match &f.git_attribution {
+                    Some(attr) => {
+                        let presence_label = match attr.presence {
+                            GitPresence::InHead => "IN_HEAD",
+                            GitPresence::HistoryOnly => "HISTORY_ONLY",
+                            GitPresence::Staged => "STAGED",
+                        };
+                        let commit_part = attr
+                            .introducing_commit
+                            .as_deref()
+                            .map(|c| format!(" {}", clean(&c[..c.len().min(8)])))
+                            .unwrap_or_default();
+                        let meta_part = match (attr.author.as_deref(), attr.date.as_deref()) {
+                            (Some(a), Some(d)) => format!(" ({}, {})", clean(a), clean(d)),
+                            (Some(a), None) => format!(" ({})", clean(a)),
+                            (None, Some(d)) => format!(" ({})", clean(d)),
+                            (None, None) => String::new(),
+                        };
+                        let rem = clean(&attr.remediation);
+                        escape_md_cell(&format!(
+                            "`{presence_label}`{commit_part}{meta_part} — {rem}"
+                        ))
+                    }
+                    None => "—".to_string(),
+                };
+                writeln!(
+                    self.writer,
+                    "| {verdict} | {} | {} | {} | {details} | {attr_cell} |",
+                    md_code_span(&f.rule_id),
+                    md_code_span(f.category.as_str()),
+                    md_code_span(&loc),
+                )?;
+            } else {
+                writeln!(
+                    self.writer,
+                    "| {verdict} | {} | {} | {} | {details} |",
+                    md_code_span(&f.rule_id),
+                    md_code_span(f.category.as_str()),
+                    md_code_span(&loc),
+                )?;
+            }
         }
         Ok(())
     }

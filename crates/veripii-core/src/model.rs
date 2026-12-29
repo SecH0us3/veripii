@@ -192,6 +192,26 @@ pub struct VerificationDecision {
     pub reason_code: ReasonCode,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitPresence {
+    InHead,
+    HistoryOnly,
+    Staged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitAttribution {
+    pub presence: GitPresence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub introducing_commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    pub remediation: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Finding {
     pub rule_id: String,
@@ -205,6 +225,8 @@ pub struct Finding {
     pub suppression_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inline_allowed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_attribution: Option<GitAttribution>,
     #[serde(skip)]
     pub redacted_line_hash: Option<String>,
     #[serde(skip)]
@@ -391,6 +413,7 @@ mod tests {
             ai_decision: None,
             suppression_reason: None,
             inline_allowed: if inline_allowed { Some(true) } else { None },
+            git_attribution: None,
             redacted_line_hash: None,
             rule_description: None,
             rule_base_verdict: None,

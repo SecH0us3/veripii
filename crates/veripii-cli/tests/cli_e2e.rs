@@ -12535,3 +12535,371 @@ mod clip_and_watch_e2e {
         );
     }
 }
+
+mod stage6_git_blame_and_audit {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn git_ok(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = git_cmd(dir).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn init_repo(dir: &std::path::Path) {
+        git_ok(dir, &["init", "-b", "main"]);
+        git_ok(dir, &["config", "user.name", "Alice"]);
+        git_ok(dir, &["config", "user.email", "alice@example.com"]);
+    }
+
+    fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let buf = std::io::Cursor::new(Vec::new());
+        let mut zw = zip::ZipWriter::new(buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, data) in entries {
+            zw.start_file(*name, opts).unwrap();
+            zw.write_all(data).unwrap();
+        }
+        zw.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn scan_git_blame_all_history_commits_staged_and_container_with_ansi_sanitization() {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        init_repo(d);
+
+        // Split synthetic PANs so self-scan never flags this test file.
+        let pan_a = concat!("45320151", "12830366");
+        let pan_b = concat!("54252334", "30109903");
+
+        // Commit 1: a.txt (remains in HEAD) and b.txt (later cleaned)
+        std::fs::write(d.join("a.txt"), format!("card={pan_a}\n")).unwrap();
+        std::fs::write(d.join("b.txt"), format!("card={pan_b}\n")).unwrap();
+        git_ok(d, &["add", "a.txt", "b.txt"]);
+        let c1 = {
+            let out = git_cmd(d)
+                .env("GIT_AUTHOR_NAME", "\x1b[31mEvil\x1b[0m Author")
+                .env("GIT_COMMITTER_NAME", "Alice")
+                .args(["commit", "-m", "commit 1"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            git_ok(d, &["rev-parse", "HEAD"])
+        };
+
+        // Commit 2: clean b.txt (history_only) and modify a.txt (different blob, still in HEAD!)
+        std::fs::write(d.join("a.txt"), format!("card={pan_a}\nnote=updated\n")).unwrap();
+        std::fs::write(d.join("b.txt"), "clean=true\n").unwrap();
+        git_ok(d, &["add", "a.txt", "b.txt"]);
+        git_ok(d, &["commit", "-m", "commit 2"]);
+
+        // Commit 3: add zip container with PAN_A (in_head) and old.zip with PAN_B
+        let in_head_zip = zip_bytes(&[("data.csv", format!("card\n{pan_a}\n").as_bytes())]);
+        let old_zip = zip_bytes(&[("old.csv", format!("card\n{pan_b}\n").as_bytes())]);
+        std::fs::write(d.join("archive.zip"), &in_head_zip).unwrap();
+        std::fs::write(d.join("old.zip"), &old_zip).unwrap();
+        git_ok(d, &["add", "archive.zip", "old.zip"]);
+        git_ok(d, &["commit", "-m", "commit 3"]);
+
+        // Commit 4: remove old.zip (history_only container)
+        git_ok(d, &["rm", "old.zip"]);
+        git_ok(d, &["commit", "-m", "commit 4"]);
+
+        // Without --blame: git_attribution must be absent in JSON
+        let no_blame = veripii_cmd()
+            .args([
+                "--format",
+                "json",
+                "scan",
+                "git",
+                "--repo",
+                d.to_str().unwrap(),
+                "--all-history",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(no_blame.status.code(), Some(1));
+        let no_blame_str = String::from_utf8_lossy(&no_blame.stdout);
+        assert!(
+            !no_blame_str.contains("git_attribution"),
+            "without --blame, git_attribution must not be emitted: {no_blame_str}"
+        );
+
+        // With --blame --all-history
+        let with_blame = veripii_cmd()
+            .args([
+                "--format",
+                "json",
+                "scan",
+                "git",
+                "--repo",
+                d.to_str().unwrap(),
+                "--all-history",
+                "--blame",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(with_blame.status.code(), Some(1));
+        let stdout = String::from_utf8_lossy(&with_blame.stdout);
+        let stderr = String::from_utf8_lossy(&with_blame.stderr);
+        assert!(!stdout.contains(pan_a) && !stdout.contains(pan_b));
+        assert!(!stderr.contains(pan_a) && !stderr.contains(pan_b));
+        assert!(!stdout.contains("\x1b["), "ANSI escape leaked into JSON!");
+
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let findings = json["findings"].as_array().unwrap();
+        assert!(!findings.is_empty());
+
+        let a_finding = findings
+            .iter()
+            .find(|f| f["location"]["path"] == "a.txt")
+            .expect("a.txt finding");
+        assert_eq!(a_finding["git_attribution"]["presence"], "in_head");
+        assert_eq!(a_finding["git_attribution"]["introducing_commit"], c1);
+        let author = a_finding["git_attribution"]["author"].as_str().unwrap();
+        assert!(author.contains("Evil Author"), "{author}");
+        assert!(!author.contains('\x1b'));
+
+        let b_finding = findings
+            .iter()
+            .find(|f| f["location"]["path"] == "b.txt")
+            .expect("b.txt finding");
+        assert_eq!(b_finding["git_attribution"]["presence"], "history_only");
+        assert_eq!(b_finding["git_attribution"]["introducing_commit"], c1);
+
+        let zip_in_head = findings
+            .iter()
+            .find(|f| f["location"]["container"] == "archive.zip")
+            .expect("archive.zip finding");
+        assert_eq!(zip_in_head["git_attribution"]["presence"], "in_head");
+
+        let zip_hist = findings
+            .iter()
+            .find(|f| f["location"]["container"] == "old.zip")
+            .expect("old.zip finding");
+        assert_eq!(zip_hist["git_attribution"]["presence"], "history_only");
+
+        // Human & Markdown output with --blame must sanitize ANSI and show blame
+        let human = veripii_cmd()
+            .args([
+                "--format",
+                "human",
+                "scan",
+                "git",
+                "--repo",
+                d.to_str().unwrap(),
+                "--all-history",
+                "--blame",
+            ])
+            .output()
+            .unwrap();
+        let human_out = String::from_utf8_lossy(&human.stdout);
+        assert!(human_out.contains("↳ blame: [IN_HEAD]"), "{human_out}");
+        assert!(!human_out.contains("\x1b[31mEvil"), "{human_out}");
+
+        // Staged mode with --blame
+        std::fs::write(d.join("staged.txt"), format!("card={pan_a}\n")).unwrap();
+        git_ok(d, &["add", "staged.txt"]);
+        let staged = veripii_cmd()
+            .args([
+                "--format",
+                "json",
+                "scan",
+                "git",
+                "--repo",
+                d.to_str().unwrap(),
+                "--mode",
+                "staged",
+                "--blame",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(staged.status.code(), Some(1));
+        let staged_json: serde_json::Value = serde_json::from_slice(&staged.stdout).unwrap();
+        let sf = staged_json["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["location"]["path"] == "staged.txt")
+            .expect("staged.txt finding");
+        assert_eq!(sf["git_attribution"]["presence"], "staged");
+    }
+
+    #[test]
+    fn audit_attest_clean_deterministic_and_sha256() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("clean_repo");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("hello.txt"), "hello world\n").unwrap();
+
+        let out1 = dir.path().join("out1");
+        let out2 = dir.path().join("out2");
+
+        for out_dir in [&out1, &out2] {
+            let res = veripii_cmd()
+                .args([
+                    "audit",
+                    target.to_str().unwrap(),
+                    "--attest",
+                    "--preset",
+                    "pci-dss",
+                    "--timestamp",
+                    "2026-01-01T00:00:00Z",
+                    "--out-dir",
+                    out_dir.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(0),
+                "stderr: {}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+        }
+
+        let j1 = std::fs::read(out1.join("attestation.json")).unwrap();
+        let j2 = std::fs::read(out2.join("attestation.json")).unwrap();
+        assert_eq!(
+            j1, j2,
+            "attestation.json must be byte-for-byte deterministic"
+        );
+
+        let m1 = std::fs::read(out1.join("attestation.md")).unwrap();
+        let m2 = std::fs::read(out2.join("attestation.md")).unwrap();
+        assert_eq!(m1, m2, "attestation.md must be byte-for-byte deterministic");
+
+        let sha_line = std::fs::read_to_string(out1.join("attestation.sha256")).unwrap();
+        let expected_file_sha = hex::encode(Sha256::digest(&j1));
+        assert_eq!(sha_line, format!("{expected_file_sha}  attestation.json\n"));
+
+        let parsed: serde_json::Value = serde_json::from_slice(&j1).unwrap();
+        assert_eq!(parsed["schema_version"], "veripii.attestation/v1");
+        assert_eq!(parsed["statement"]["result"]["status"], "PASS");
+        assert_eq!(parsed["statement"]["compliance"]["preset"], "pci-dss");
+        assert!(parsed["integrity"]["statement_sha256"].as_str().is_some());
+    }
+
+    #[test]
+    fn audit_attest_dirty_zero_leak_and_git_history_and_markdown_escape() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        // Branch name with Markdown/HTML special chars
+        git_ok(&repo, &["checkout", "-b", "feat/a|b`<script>"]);
+
+        let pan = concat!("45320151", "12830366");
+        let dirty_name = format!("card {pan}.csv");
+        std::fs::write(repo.join(&dirty_name), format!("pan\n{pan}\n")).unwrap();
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-m", "add dirty file"]);
+
+        let out_dir = dir.path().join("evidence");
+        let res = veripii_cmd()
+            .args([
+                "audit",
+                repo.to_str().unwrap(),
+                "--attest",
+                "--git-history",
+                "--preset",
+                "pci-dss",
+                "--timestamp",
+                "2026-01-01T00:00:00Z",
+                "--out-dir",
+                out_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(res.status.code(), Some(1));
+
+        let json_str = std::fs::read_to_string(out_dir.join("attestation.json")).unwrap();
+        let md_str = std::fs::read_to_string(out_dir.join("attestation.md")).unwrap();
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        for text in [&json_str, &md_str, &stdout.to_string(), &stderr.to_string()] {
+            assert!(!text.contains(pan), "raw PAN leaked: {text}");
+        }
+
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed["statement"]["result"]["status"], "FAIL");
+        assert_eq!(parsed["statement"]["subject"]["mode"], "git_history");
+        assert!(parsed["statement"]["subject"]["git"]["branch"].is_string());
+        let findings = parsed["statement"]["findings"].as_array().unwrap();
+        assert!(!findings.is_empty());
+        assert!(findings[0]["git_attribution"].is_object());
+
+        assert!(
+            !md_str.contains("<script>"),
+            "HTML tag was not escaped: {md_str}"
+        );
+        assert!(md_str.contains("&lt;script&gt;"), "{md_str}");
+    }
+
+    #[test]
+    fn audit_attest_rejects_unsafe_invalid_timestamp_preset_conflict_and_symlink() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("clean");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("a.txt"), "ok\n").unwrap();
+
+        // 1. --unsafe-unredacted
+        let r1 = veripii_cmd()
+            .args(["--unsafe-unredacted", "audit", target.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(r1.status.code(), Some(2));
+
+        // 2. Invalid --timestamp
+        let r2 = veripii_cmd()
+            .args([
+                "audit",
+                target.to_str().unwrap(),
+                "--timestamp",
+                "not-a-timestamp",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(r2.status.code(), Some(2));
+
+        // 3. Conflicting --preset
+        let r3 = veripii_cmd()
+            .args([
+                "--preset",
+                "gdpr",
+                "audit",
+                target.to_str().unwrap(),
+                "--preset",
+                "pci-dss",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(r3.status.code(), Some(2));
+
+        // 4. Symlink destination
+        #[cfg(unix)]
+        {
+            let real_file = dir.path().join("real.json");
+            std::fs::write(&real_file, b"{}").unwrap();
+            let link_file = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&real_file, &link_file).unwrap();
+            let r4 = veripii_cmd()
+                .args([
+                    "audit",
+                    target.to_str().unwrap(),
+                    "--attest",
+                    "--out-json",
+                    link_file.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(r4.status.code(), Some(2));
+        }
+    }
+}

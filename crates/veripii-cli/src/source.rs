@@ -26,6 +26,7 @@ pub(crate) fn resolve_source(
                 all_history,
                 include_stashes,
                 scan_authors,
+                blame: _,
             }) => {
                 if *all_history {
                     return Ok(Box::new(
@@ -139,7 +140,8 @@ pub(crate) fn resolve_source(
             | Commands::Watch { .. }
             | Commands::Triage { .. }
             | Commands::Completions { .. }
-            | Commands::Doctor { .. },
+            | Commands::Doctor { .. }
+            | Commands::Audit { .. },
         ) => {
             unreachable!()
         }

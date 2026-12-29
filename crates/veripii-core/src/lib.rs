@@ -14,9 +14,9 @@ pub use baseline::{
 
 pub use category::{CategoryId, CategoryMeta, CategoryRegistry, DefaultCategoryRegistry};
 pub use model::{
-    BaseImageSummary, BaseVerdict, BinaryKind, Finding, GitDiffMode, Location, OmittedFindings,
-    ReasonCode, Rule, RuleTestCases, ScanSummary, ScanUnit, ValidationContext, ValidationStatus,
-    Verdict, VerificationDecision, VerificationRequest,
+    BaseImageSummary, BaseVerdict, BinaryKind, Finding, GitAttribution, GitDiffMode, GitPresence,
+    Location, OmittedFindings, ReasonCode, Rule, RuleTestCases, ScanSummary, ScanUnit,
+    ValidationContext, ValidationStatus, Verdict, VerificationDecision, VerificationRequest,
 };
 pub use pipeline::{
     DEFAULT_MAX_FINDINGS_PER_FILE, NameEmailLineMode, PathIgnoreRule, ScanConfig, ScanEngine,

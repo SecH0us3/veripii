@@ -121,7 +121,10 @@ struct SarifResult<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SarifProperties {
-    commit_oid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commit_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    git_attribution: Option<veripii_core::GitAttribution>,
 }
 
 #[derive(Serialize)]
@@ -384,9 +387,11 @@ impl<W: Write> Reporter for SarifReporter<W> {
                     "veripii/v1",
                     stable_sarif_fingerprint(&f.rule_id, &norm_path, occ_idx, &line_hash),
                 );
-                let properties = f.location.commit_oid.as_ref().map(|oid| SarifProperties {
-                    commit_oid: oid.clone(),
-                });
+                let properties = (f.location.commit_oid.is_some() || f.git_attribution.is_some())
+                    .then(|| SarifProperties {
+                        commit_oid: f.location.commit_oid.clone(),
+                        git_attribution: f.git_attribution.clone(),
+                    });
                 SarifResult {
                     rule_id: &f.rule_id,
                     level,
@@ -494,6 +499,7 @@ mod tests {
             ai_decision: None,
             suppression_reason: None,
             inline_allowed: None,
+            git_attribution: None,
             redacted_line_hash: Some(hash_redacted_line("card=<REDACTED>")),
             rule_description: Some(
                 "Payment card Primary Account Number (PAN) validated with Luhn".to_string(),
@@ -587,6 +593,7 @@ mod tests {
             ai_decision: None,
             suppression_reason: Some("test_fixture".to_string()),
             inline_allowed: None,
+            git_attribution: None,
             redacted_line_hash: Some(hash_redacted_line("email=<REDACTED>")),
             rule_description: Some("Email address".to_string()),
             rule_base_verdict: Some(BaseVerdict::Uncertain),

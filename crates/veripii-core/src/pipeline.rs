@@ -1064,6 +1064,7 @@ impl ScanEngine {
                         ai_decision: None,
                         suppression_reason: None,
                         inline_allowed: None,
+                        git_attribution: None,
                         redacted_line_hash: Some(hash_redacted_line(&format!("binary:{kind_str}"))),
                         rule_description: Some(format!(
                             "Binary data artifact ({kind_str}) that may contain bulk PII/PCI"
@@ -1206,6 +1207,7 @@ impl ScanEngine {
                     ai_decision: None,
                     suppression_reason: None,
                     inline_allowed: None,
+                    git_attribution: None,
                     redacted_line_hash: Some(hdr_hash),
                     rule_description: Some(
                         "Tabular dataset (CSV/TSV) containing multiple PII columns".to_string(),
@@ -2034,6 +2036,7 @@ impl ScanEngine {
                     ai_decision: None,
                     suppression_reason: None,
                     inline_allowed: None,
+                    git_attribution: None,
                     redacted_line_hash: Some(ensure_line_hash(&mut cached_line_hash)),
                     rule_description: Some(
                         "Multiple PII/contact indicators on the same line".to_string(),
@@ -3335,6 +3338,7 @@ fn make_finding(
         ai_decision: None,
         suppression_reason,
         inline_allowed,
+        git_attribution: None,
         redacted_line_hash,
         rule_description: Some(rule.description.clone()),
         rule_base_verdict: Some(rule.base_verdict),
@@ -4594,6 +4598,7 @@ fn emit_bulk_emails_if_needed(
         ai_decision: None,
         suppression_reason: None,
         inline_allowed: None,
+        git_attribution: None,
         redacted_line_hash: Some(hash_redacted_line("composite.bulk_emails")),
         rule_description: Some(
             "Excessive number of distinct email addresses in metadata file".to_string(),

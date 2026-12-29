@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod agent_hook;
+mod audit;
 mod baseline_key;
 mod cli;
 mod clip;
@@ -8,6 +9,7 @@ mod codex_cursor_hook;
 mod commands;
 mod doctor;
 mod fs_atomic;
+mod git_blame;
 mod global_config;
 mod interactive;
 mod mcp;
@@ -185,6 +187,35 @@ fn run(cli: Cli) -> i32 {
     }
     if let Some(Commands::Doctor { json }) = cli.command {
         let code = doctor::run(cli.global.config.as_deref(), json);
+        if code == 2 {
+            cleanup_reports_on_early_exit2(&cli.global.reports);
+        }
+        return code;
+    }
+    if let Some(Commands::Audit {
+        path,
+        attest,
+        preset,
+        git_history,
+        out_json,
+        out_md,
+        out_dir,
+        timestamp,
+    }) = cli.command
+    {
+        let code = audit::run(
+            audit::AuditArgs {
+                path,
+                attest,
+                preset,
+                git_history,
+                out_json,
+                out_md,
+                out_dir,
+                timestamp,
+            },
+            &cli.global,
+        );
         if code == 2 {
             cleanup_reports_on_early_exit2(&cli.global.reports);
         }
@@ -891,7 +922,21 @@ fn run_scan_with_reports(
         } else {
             reporter
         };
-        let mut reporter = track_hook(reporter, hook_state, &reporter_opts);
+        let reporter = track_hook(reporter, hook_state, &reporter_opts);
+        let mut reporter: Box<dyn Reporter + '_> =
+            if let Some((repo, blame_mode)) = git_blame_target(&cli.command) {
+                let resolver = git_blame::GitBlameResolver::new(
+                    repo,
+                    blame_mode,
+                    extract_containers,
+                    &engine,
+                    verifier.as_ref(),
+                    &scan_cfg,
+                );
+                Box::new(git_blame::BlameEnrichingReporter::new(reporter, resolver))
+            } else {
+                reporter
+            };
         return match engine.run(
             source.as_ref(),
             verifier.as_ref(),
@@ -961,7 +1006,21 @@ fn run_scan_with_reports(
         } else {
             multi
         };
-        let mut multi = track_hook(multi, hook_state, &reporter_opts);
+        let multi = track_hook(multi, hook_state, &reporter_opts);
+        let mut multi: Box<dyn Reporter + '_> =
+            if let Some((repo, blame_mode)) = git_blame_target(&cli.command) {
+                let resolver = git_blame::GitBlameResolver::new(
+                    repo,
+                    blame_mode,
+                    extract_containers,
+                    &engine,
+                    verifier.as_ref(),
+                    &scan_cfg,
+                );
+                Box::new(git_blame::BlameEnrichingReporter::new(multi, resolver))
+            } else {
+                multi
+            };
         Ok(engine.run(
             source.as_ref(),
             verifier.as_ref(),
@@ -1007,6 +1066,26 @@ fn run_scan_with_reports(
             eprintln!("{msg}");
             2
         }
+    }
+}
+
+fn git_blame_target(command: &Option<Commands>) -> Option<(&Path, git_blame::GitBlameMode)> {
+    match command {
+        Some(Commands::Scan {
+            target:
+                Some(ScanTarget::Git {
+                    repo,
+                    mode,
+                    all_history,
+                    blame: true,
+                    ..
+                }),
+            ..
+        }) => Some((
+            repo.as_path(),
+            git_blame::GitBlameMode::from_diff_mode(*all_history, mode.map(Into::into)),
+        )),
+        _ => None,
     }
 }
 
