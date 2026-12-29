@@ -2,11 +2,12 @@
 //!
 //! Runs a deterministic, strictly zero-leak compliance scan (refusing
 //! `--unsafe-unredacted`), masks PII in file paths and Git branch names using
-//! the compiled-in full rule set (fail-closed), and emits a reproducible JSON
-//! attestation bundle (`veripii.attestation/v1`) with SHA-256 digest and
+//! the compiled-in default rules and custom `[[rules]]` (fail-closed), and emits a
+//! reproducible JSON attestation bundle (`veripii.attestation/v1`) with SHA-256 digest and
 //! Cosign 3.x / SSH signing instructions, plus an optional Markdown report.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -393,8 +394,9 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
     } else {
         args.path.parent().unwrap_or_else(|| Path::new("."))
     };
-    // Fail closed: path/branch/author masking must use the compiled-in full rule set.
-    let full_masker = match build_full_masker(mask_root, global.config.as_deref()) {
+    // Fail closed: path/branch/author masking must use the compiled-in default rules
+    // and the custom `[[rules]]` of the same config file that the scan uses.
+    let full_masker = match build_full_masker(mask_root, resolved_cfg_path.as_deref()) {
         Ok(m) => m,
         Err(msg) => {
             eprintln!("error: failed to initialize zero-leak PII masker: {msg}");
@@ -658,7 +660,7 @@ pub(crate) fn run(args: AuditArgs, global: &GlobalOpts) -> i32 {
             &engine,
             verifier.as_ref(),
             &scan_cfg,
-            global.config.as_deref(),
+            resolved_cfg_path.as_deref(),
         ) {
             Ok(r) => r,
             Err(msg) => {
@@ -1205,7 +1207,28 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn collect_git_filter_env_overrides(repo_dir: &Path) -> Vec<(String, String)> {
+/// Turns bytes printed by git into an environment value without changing them.
+#[cfg(unix)]
+fn git_bytes_to_os_string(bytes: Vec<u8>) -> Result<OsString, String> {
+    use std::os::unix::ffi::OsStringExt;
+    Ok(OsString::from_vec(bytes))
+}
+
+/// Outside Unix the environment cannot carry arbitrary bytes, so a name that is
+/// not UTF-8 is an error: the filter could not be switched off.
+#[cfg(not(unix))]
+fn git_bytes_to_os_string(bytes: Vec<u8>) -> Result<OsString, String> {
+    String::from_utf8(bytes)
+        .map(OsString::from)
+        .map_err(|_| "a git filter name in the git config is not valid UTF-8".to_string())
+}
+
+/// Config overrides that switch off every `filter.<name>.*` command, so that
+/// `git status` runs none of them. Fails closed when the names cannot be read.
+///
+/// Uses `--list` and not `--get-regexp '^filter\.'`: in a UTF-8 locale the
+/// regex does not match a key that is not UTF-8, and git leaves it out silently.
+fn collect_git_filter_env_overrides(repo_dir: &Path) -> Result<Vec<(OsString, OsString)>, String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_dir)
@@ -1215,34 +1238,40 @@ fn collect_git_filter_env_overrides(repo_dir: &Path) -> Vec<(String, String)> {
             "-c",
             "core.hooksPath=/dev/null",
             "config",
+            "--list",
             "--name-only",
-            "--get-regexp",
-            "^filter\\.",
+            "-z",
         ])
-        .output();
-    let Ok(out) = out else {
-        return Vec::new();
-    };
+        .output()
+        .map_err(|e| format!("failed to run git config: {e}"))?;
     if !out.status.success() {
-        return Vec::new();
+        return Err(format!(
+            "git config failed while listing git filters: {}",
+            sanitize_git_text(&String::from_utf8_lossy(&out.stderr))
+        ));
     }
     let mut names = BTreeSet::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if let Some(rest) = line.trim().strip_prefix("filter.")
-            && let Some((name, _)) = rest.rsplit_once('.')
-            && !name.is_empty()
+    for key in out.stdout.split(|&b| b == 0) {
+        // The name may be empty (`[filter ""]`, used by a `filter=` attribute).
+        if let Some(rest) = key.strip_prefix(b"filter.")
+            && let Some(dot) = rest.iter().rposition(|&b| b == b'.')
         {
-            names.insert(name.to_string());
+            names.insert(&rest[..dot]);
         }
     }
     let mut entries = Vec::new();
     for name in names {
-        for key in ["clean", "smudge", "process"] {
-            entries.push((format!("filter.{name}.{key}"), String::new()));
+        for (variable, value) in [
+            ("clean", ""),
+            ("smudge", ""),
+            ("process", ""),
+            ("required", "false"),
+        ] {
+            let key = [b"filter.", name, b".", variable.as_bytes()].concat();
+            entries.push((git_bytes_to_os_string(key)?, OsString::from(value)));
         }
-        entries.push((format!("filter.{name}.required"), "false".to_string()));
     }
-    entries
+    Ok(entries)
 }
 
 fn collect_git_subject(
@@ -1347,7 +1376,7 @@ fn collect_git_subject(
         }
     }
 
-    let filter_env_entries = collect_git_filter_env_overrides(repo_dir);
+    let filter_env_entries = collect_git_filter_env_overrides(repo_dir)?;
     let mut status_cmd = Command::new("git");
     status_cmd
         .arg("-C")

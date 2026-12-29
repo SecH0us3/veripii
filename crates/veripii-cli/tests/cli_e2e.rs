@@ -13933,4 +13933,213 @@ mod stage6_git_blame_and_audit {
             .expect("new.zip!/a.txt finding");
         assert_eq!(zip_finding["git_attribution"]["introducing_commit"], c_ann);
     }
+
+    #[test]
+    fn round4_audit_masks_custom_rules_when_config_is_outside_the_target() {
+        let token = concat!("CUST-", "123456");
+        let pan = concat!("45320151", "12830366");
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("project");
+        let sub = project.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        init_repo(&project);
+        std::fs::write(
+            project.join("veripii.toml"),
+            "[[rules]]\nid = \"custom.token\"\ncategory = \"contact\"\ndescription = \"Custom token\"\nprefilter_literals = [\"CUST-\"]\npattern = \"CUST-[0-9]{6}\"\nbase_verdict = \"hard_block\"\n",
+        )
+        .unwrap();
+        std::fs::write(sub.join(format!("{token}.txt")), format!("card={pan}\n")).unwrap();
+        git_ok(&project, &["checkout", "-b", &format!("fix/{token}")]);
+        git_ok(&project, &["add", "."]);
+        let commit = git_cmd(&project)
+            .env("GIT_AUTHOR_NAME", token)
+            .env("GIT_AUTHOR_EMAIL", "a@b.test")
+            .args(["commit", "-m", "initial"])
+            .output()
+            .unwrap();
+        assert!(commit.status.success());
+
+        for (idx, (cwd, target)) in [(project.as_path(), "sub"), (dir.path(), "project")]
+            .into_iter()
+            .enumerate()
+        {
+            for git_history in [true, false] {
+                let case = format!("target={target} git_history={git_history}");
+                let out_dir = dir.path().join(format!("out-{idx}-{git_history}"));
+                let mut cmd = veripii_cmd();
+                cmd.current_dir(cwd).args(["audit", "--attest"]);
+                if git_history {
+                    cmd.arg("--git-history");
+                }
+                let res = cmd
+                    .args(["--out-dir", out_dir.to_str().unwrap(), target])
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    res.status.code(),
+                    Some(1),
+                    "{case}: {}",
+                    String::from_utf8_lossy(&res.stderr)
+                );
+                let json = std::fs::read_to_string(out_dir.join("attestation.json")).unwrap();
+                let md = std::fs::read_to_string(out_dir.join("attestation.md")).unwrap();
+                assert!(!json.contains(token), "{case}: leaked in JSON: {json}");
+                assert!(!md.contains(token), "{case}: leaked in Markdown: {md}");
+
+                // The masked fields are really there, not just left out.
+                let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+                let branch = parsed["statement"]["subject"]["git"]["branch"]
+                    .as_str()
+                    .unwrap();
+                assert!(branch.starts_with("fix/"), "{case}: {branch}");
+                let findings = parsed["statement"]["findings"].as_array().unwrap();
+                assert!(!findings.is_empty(), "{case}");
+                if git_history {
+                    assert!(
+                        findings
+                            .iter()
+                            .any(|f| f["git_attribution"]["author"].is_string()),
+                        "{case}: {json}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round4_audit_does_not_execute_filters_with_non_utf8_or_empty_names() {
+        let dir = tempdir().unwrap();
+        let d = dir.path().join("repo");
+        std::fs::create_dir_all(&d).unwrap();
+        init_repo(&d);
+
+        std::fs::write(
+            d.join(".gitattributes"),
+            b"*.txt filter=\xff\n*.md filter=\n",
+        )
+        .unwrap();
+        std::fs::write(d.join("a.txt"), "hello\n").unwrap();
+        std::fs::write(d.join("a.md"), "hello\n").unwrap();
+        git_ok(&d, &["add", "."]);
+        git_ok(&d, &["commit", "-m", "initial"]);
+
+        let raw_marker = dir.path().join("raw_ran");
+        let empty_marker = dir.path().join("empty_ran");
+        let mut config = std::fs::read(d.join(".git/config")).unwrap();
+        config.extend_from_slice(b"[filter \"\xff\"]\n");
+        config.extend_from_slice(
+            format!("\tclean = \"touch '{}' && cat\"\n", raw_marker.display()).as_bytes(),
+        );
+        config.extend_from_slice(b"[filter \"\"]\n");
+        config.extend_from_slice(
+            format!("\tclean = \"touch '{}' && cat\"\n", empty_marker.display()).as_bytes(),
+        );
+        std::fs::write(d.join(".git/config"), config).unwrap();
+
+        // Same size, other content: git has to run the clean filter to compare.
+        std::fs::write(d.join("a.txt"), "hellO\n").unwrap();
+        std::fs::write(d.join("a.md"), "hellO\n").unwrap();
+
+        // In a UTF-8 locale `git config --get-regexp` leaves out a key that is
+        // not UTF-8, so both locales are checked.
+        for locale in ["C", "en_US.UTF-8"] {
+            let res = veripii_cmd()
+                .env("LC_ALL", locale)
+                .args(["audit", "--attest", d.to_str().unwrap()])
+                .output()
+                .unwrap();
+            assert!(
+                !raw_marker.exists(),
+                "{locale}: filter with a non-UTF-8 name was executed"
+            );
+            assert!(
+                !empty_marker.exists(),
+                "{locale}: filter with an empty name was executed"
+            );
+            assert_eq!(
+                res.status.code(),
+                Some(0),
+                "{locale}: {}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+            let j: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+            assert_eq!(j["statement"]["subject"]["git"]["dirty"], true);
+        }
+
+        // The commands do work: plain `git status` runs both of them.
+        assert!(
+            git_cmd(&d)
+                .args(["status", "--porcelain"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(raw_marker.exists() && empty_marker.exists());
+    }
+
+    #[test]
+    fn round4_scan_git_blame_ignores_missing_ignore_revs_file_on_shifted_line() {
+        let dir = tempdir().unwrap();
+        let d = dir.path().join("repo");
+        std::fs::create_dir_all(&d).unwrap();
+        init_repo(&d);
+        let pan = concat!("45320151", "12830366");
+
+        for (author, text) in [
+            ("Ann", format!("card={pan}\n")),
+            ("Bob", format!("first\nsecond\ncard={pan}\n")),
+        ] {
+            std::fs::write(d.join("text.txt"), text).unwrap();
+            git_ok(&d, &["add", "text.txt"]);
+            let out = git_cmd(&d)
+                .env("GIT_AUTHOR_NAME", author)
+                .env("GIT_AUTHOR_EMAIL", format!("{author}@local"))
+                .args(["commit", "-m", "change"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+
+        let assert_ann = |case: &str, global_config: Option<&std::path::Path>| {
+            let mut cmd = veripii_cmd();
+            cmd.current_dir(&d);
+            if let Some(path) = global_config {
+                cmd.env("GIT_CONFIG_GLOBAL", path);
+            }
+            let res = cmd
+                .args([
+                    "--format",
+                    "json",
+                    "scan",
+                    "git",
+                    "--all-history",
+                    "--blame",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(res.status.code(), Some(1), "{case}");
+            let stdout = String::from_utf8_lossy(&res.stdout);
+            let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            let findings = parsed["findings"].as_array().unwrap();
+            let shifted: Vec<_> = findings
+                .iter()
+                .filter(|f| f["location"]["line"] == 3)
+                .collect();
+            assert!(!shifted.is_empty(), "{case}: {stdout}");
+            for finding in findings {
+                let author = finding["git_attribution"]["author"].as_str().unwrap();
+                assert!(author.starts_with("Ann"), "{case}: {stdout}");
+            }
+        };
+
+        let missing = ".git-blame-ignore-revs-missing";
+        let global = dir.path().join("global_gitconfig");
+        std::fs::write(&global, format!("[blame]\n\tignoreRevsFile = {missing}\n")).unwrap();
+        assert_ann("global config", Some(&global));
+
+        git_ok(&d, &["config", "blame.ignoreRevsFile", missing]);
+        assert_ann("repository config", None);
+    }
 }

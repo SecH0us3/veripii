@@ -586,8 +586,8 @@ impl<'a> GitBlameResolver<'a> {
         blob
     }
 
-    /// Runs `git blame --porcelain --no-textconv <rev> -- <outer_path>` at most once per
-    /// `(rev, outer_path)` and caches the commit OID for every 1-based line.
+    /// Runs `git blame --porcelain --no-textconv --no-ignore-revs-file <rev> -- <outer_path>`
+    /// at most once per `(rev, outer_path)` and caches the commit OID for every 1-based line.
     fn git_blame_line(&mut self, rev: &str, outer_path: &Path, line: u32) -> Option<String> {
         if line == 0 || !is_valid_git_rev(rev) {
             return None;
@@ -600,11 +600,12 @@ impl<'a> GitBlameResolver<'a> {
                 .arg(&self.repo)
                 .args(GIT_SAFE_CONFIG_ARGS)
                 .args([
-                    "-c",
-                    "blame.ignoreRevsFile=",
                     "blame",
                     "--porcelain",
                     "--no-textconv",
+                    // Not `-c blame.ignoreRevsFile=`: git still opens the
+                    // configured files and fails when one is missing.
+                    "--no-ignore-revs-file",
                     rev,
                     "--",
                     &path_str,
