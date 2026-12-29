@@ -919,16 +919,25 @@ mod tests {
         let body1 = format_notification_body(hostile_applescript, "BLOCK", 1, &["pci.pan".into()]);
         let body2 = format_notification_body(hostile_flag, "BLOCK", 1, &["pci.pan".into()]);
 
-        let (_, args1) = build_notify_command("veripii watch", &body1).unwrap();
-        let (_, args2) = build_notify_command("veripii watch", &body2).unwrap();
+        #[cfg(unix)]
+        {
+            let (_, args1) = build_notify_command("veripii watch", &body1).unwrap();
+            let (_, args2) = build_notify_command("veripii watch", &body2).unwrap();
 
-        // Both platforms must include `--` before untrusted title/body arguments.
-        let sep1 = args1.iter().position(|a| a == "--").unwrap();
-        let sep2 = args2.iter().position(|a| a == "--").unwrap();
-        assert_eq!(args1[sep1 + 1], "veripii watch");
-        assert!(args1[sep1 + 2].contains("evil"));
-        assert_eq!(args2[sep2 + 1], "veripii watch");
-        assert!(args2[sep2 + 2].contains("critical.txt"));
+            // Both Unix platforms must include `--` before untrusted title/body arguments.
+            let sep1 = args1.iter().position(|a| a == "--").unwrap();
+            let sep2 = args2.iter().position(|a| a == "--").unwrap();
+            assert_eq!(args1[sep1 + 1], "veripii watch");
+            assert!(args1[sep1 + 2].contains("evil"));
+            assert_eq!(args2[sep2 + 1], "veripii watch");
+            assert!(args2[sep2 + 2].contains("critical.txt"));
+        }
+        #[cfg(not(unix))]
+        {
+            // Non-Unix platforms fall back to stderr with no shell/script invocation.
+            assert!(build_notify_command("veripii watch", &body1).is_none());
+            assert!(build_notify_command("veripii watch", &body2).is_none());
+        }
 
         // Control chars and Unicode bidi overrides/isolates are stripped.
         let ctrl_name = Path::new("bad\n\r\t\x1b\u{202E}\u{2066}name.txt");
