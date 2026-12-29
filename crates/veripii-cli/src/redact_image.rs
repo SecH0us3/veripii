@@ -250,32 +250,13 @@ fn redact_image_bytes_with_format(
     // Decode with strict pre-decode dimension & RGBA allocation limits, then zero transparent RGB.
     let mut img = ZeroizedImage(decode_upright_rgba(input_bytes, input_format, orientation)?);
 
-    // Encode normalized upright raster to clean PNG for OCR so boxes match pixel coordinates 1:1.
-    let clean_png = encode_image(&img, ImageFormat::Png)?;
-    let initial_boxes = match ocr_image_boxes(&clean_png) {
-        OcrBoxesOutcome::Boxes(b) => b,
-        OcrBoxesOutcome::Empty => Vec::new(),
-        OcrBoxesOutcome::Unavailable => {
-            return Err(
-                "offline OCR is unavailable; refusing to claim image is redacted (fail-closed)"
-                    .to_string(),
-            );
-        }
-        OcrBoxesOutcome::Failed(reason) => {
-            return Err(format!(
-                "offline OCR failed ({reason}); refusing to claim image is redacted (fail-closed)"
-            ));
-        }
-    };
-
     let pseudo_text_path = pseudo_text_name(path);
-    let (initial_rects, initial_ocr_hits, ocr_inline_allowed) = match_boxes_for_pii(
+    let (initial_rects, initial_ocr_hits, ocr_inline_allowed) = ocr_and_match(
         scanner,
-        &initial_boxes,
+        &img,
         &pseudo_text_path,
         opts.block_only,
-        img.width(),
-        img.height(),
+        false,
         false,
     )?;
     inline_allowed_count = inline_allowed_count.saturating_add(ocr_inline_allowed);
@@ -290,27 +271,13 @@ fn redact_image_bytes_with_format(
     for pass in 0..2u8 {
         let (meta_after, _) =
             scan_image_metadata_findings(scanner, &output_bytes, path, opts.block_only)?;
-        let verify_boxes = match ocr_image_boxes(&output_bytes) {
-            OcrBoxesOutcome::Boxes(b) => b,
-            OcrBoxesOutcome::Empty => Vec::new(),
-            OcrBoxesOutcome::Unavailable => {
-                return Err(
-                    "post-redaction OCR verification is unavailable (fail-closed)".to_string(),
-                );
-            }
-            OcrBoxesOutcome::Failed(reason) => {
-                return Err(format!(
-                    "post-redaction OCR verification failed ({reason}) (fail-closed)"
-                ));
-            }
-        };
-        let (remaining_rects, remaining_ocr_hits, _) = match_boxes_for_pii(
+        let verify_img = ZeroizedImage(decode_upright_rgba(&output_bytes, output_format, 1)?);
+        let (remaining_rects, remaining_ocr_hits, _) = ocr_and_match(
             scanner,
-            &verify_boxes,
+            &verify_img,
             &pseudo_text_path,
             opts.block_only,
-            img.width(),
-            img.height(),
+            true,
             true,
         )?;
 
@@ -340,6 +307,119 @@ fn redact_image_bytes_with_format(
     }
 
     Err("fail-closed verification did not complete".to_string())
+}
+
+fn has_transparency(img: &RgbaImage) -> bool {
+    img.pixels().any(|px| px[3] < 255)
+}
+
+fn encode_opaque_png(img: &RgbaImage, bg: [u8; 3]) -> Result<Zeroizing<Vec<u8>>, String> {
+    let rgb = rgba_to_rgb_on_bg(img, bg);
+    let mut out = Zeroizing::new(Vec::new());
+    let encoder = PngEncoder::new(&mut *out);
+    encoder
+        .write_image(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            ColorType::Rgb8.into(),
+        )
+        .map_err(|e| format!("failed to encode opaque OCR PNG: {e}"))?;
+    Ok(out)
+}
+
+/// Runs OCR on opaque PNG representation(s) of `img`.
+///
+/// When `img` contains any pixel with `alpha < 255`, two opaque composites are scanned
+/// (white background for dark text, black background for light text) and their matched
+/// rectangles are unioned and deduplicated. Fully opaque images run a single OCR pass.
+fn ocr_and_match(
+    scanner: &Scanner,
+    img: &RgbaImage,
+    pseudo_text_path: &Path,
+    block_only: bool,
+    extra_padding: bool,
+    verify_stage: bool,
+) -> Result<(Vec<PixelRect>, usize, usize), String> {
+    let backgrounds: &[[u8; 3]] = if has_transparency(img) {
+        &[[255, 255, 255], [0, 0, 0]]
+    } else {
+        &[[255, 255, 255]]
+    };
+
+    let mut all_rects = Vec::new();
+    let mut total_hits = 0usize;
+    let mut max_inline_allowed = 0usize;
+
+    for &bg in backgrounds {
+        let ocr_png = encode_opaque_png(img, bg)?;
+        let boxes = match ocr_image_boxes(&ocr_png) {
+            OcrBoxesOutcome::Boxes(b) => b,
+            OcrBoxesOutcome::Empty => Vec::new(),
+            OcrBoxesOutcome::Unavailable => {
+                let msg = if verify_stage {
+                    "post-redaction OCR verification is unavailable (fail-closed)"
+                } else {
+                    "offline OCR is unavailable; refusing to claim image is redacted (fail-closed)"
+                };
+                return Err(msg.to_string());
+            }
+            OcrBoxesOutcome::Failed(reason) => {
+                let msg = if verify_stage {
+                    format!("post-redaction OCR verification failed ({reason}) (fail-closed)")
+                } else {
+                    format!(
+                        "offline OCR failed ({reason}); refusing to claim image is redacted (fail-closed)"
+                    )
+                };
+                return Err(msg);
+            }
+        };
+
+        let (rects, hits, inline_allowed) = match_boxes_for_pii(
+            scanner,
+            &boxes,
+            pseudo_text_path,
+            block_only,
+            img.width(),
+            img.height(),
+            extra_padding,
+        )?;
+        all_rects.extend(rects);
+        total_hits = total_hits.saturating_add(hits);
+        max_inline_allowed = max_inline_allowed.max(inline_allowed);
+    }
+
+    Ok((dedup_rects(all_rects), total_hits, max_inline_allowed))
+}
+
+/// Removes exact duplicate rectangles and rectangles fully contained within another rectangle.
+fn dedup_rects(rects: Vec<PixelRect>) -> Vec<PixelRect> {
+    let mut sorted = rects;
+    // Sort largest area first so enclosing boxes are kept before any smaller contained box.
+    sorted.sort_by(|a, b| {
+        let area_a = (a.w as u64).saturating_mul(a.h as u64);
+        let area_b = (b.w as u64).saturating_mul(b.h as u64);
+        area_b
+            .cmp(&area_a)
+            .then_with(|| a.y.cmp(&b.y))
+            .then_with(|| a.x.cmp(&b.x))
+    });
+    let mut kept: Vec<PixelRect> = Vec::with_capacity(sorted.len());
+    for r in sorted {
+        let r_right = r.x.saturating_add(r.w);
+        let r_bot = r.y.saturating_add(r.h);
+        let contained = kept.iter().any(|k| {
+            k.x <= r.x
+                && k.y <= r.y
+                && k.x.saturating_add(k.w) >= r_right
+                && k.y.saturating_add(k.h) >= r_bot
+        });
+        if !contained {
+            kept.push(r);
+        }
+    }
+    kept
 }
 
 fn pseudo_text_name(path: &Path) -> std::path::PathBuf {
@@ -536,14 +616,18 @@ pub(crate) fn encode_image(
 }
 
 fn rgba_to_rgb_on_white(img: &RgbaImage) -> RgbImage {
+    rgba_to_rgb_on_bg(img, [255, 255, 255])
+}
+
+fn rgba_to_rgb_on_bg(img: &RgbaImage, bg: [u8; 3]) -> RgbImage {
     let (w, h) = img.dimensions();
     let mut rgb = RgbImage::new(w, h);
     for (x, y, px) in img.enumerate_pixels() {
         let a = px[3] as u16;
         let inv = 255 - a;
-        let r = ((px[0] as u16 * a + 255 * inv) / 255) as u8;
-        let g = ((px[1] as u16 * a + 255 * inv) / 255) as u8;
-        let b = ((px[2] as u16 * a + 255 * inv) / 255) as u8;
+        let r = ((px[0] as u16 * a + bg[0] as u16 * inv) / 255) as u8;
+        let g = ((px[1] as u16 * a + bg[1] as u16 * inv) / 255) as u8;
+        let b = ((px[2] as u16 * a + bg[2] as u16 * inv) / 255) as u8;
         rgb.put_pixel(x, y, Rgb([r, g, b]));
     }
     rgb
@@ -569,10 +653,10 @@ fn scan_image_metadata_findings(
     Ok((count, scan.inline_allowed_count))
 }
 
-/// Groups OCR word boxes by original `line_id` AND by vertical overlap (sorted by `x`)
-/// so multi-observation lines (e.g. macOS Apple Vision) and far-apart columns on the same
-/// visual line are both scanned without losing original-line findings.
-fn build_line_groups<'a>(boxes: &'a [OcrWordBox]) -> Vec<Vec<&'a OcrWordBox>> {
+/// Groups OCR word boxes by original `line_id` (preserving exact OCR word order for
+/// rotated/upside-down/vertical text) AND adds extra visual-line groups built by vertical
+/// overlap (sorted by `x`) so multi-observation lines and far-apart columns are also scanned.
+fn build_line_groups<'a>(boxes: &'a [OcrWordBox]) -> (Vec<Vec<&'a OcrWordBox>>, usize) {
     let mut grouped: BTreeMap<u32, Vec<&'a OcrWordBox>> = BTreeMap::new();
     for b in boxes {
         grouped.entry(b.line_id).or_default().push(b);
@@ -580,8 +664,8 @@ fn build_line_groups<'a>(boxes: &'a [OcrWordBox]) -> Vec<Vec<&'a OcrWordBox>> {
 
     let mut lines: Vec<Vec<&'a OcrWordBox>> = Vec::with_capacity(grouped.len());
     let mut seen_sets: Vec<Vec<(u32, u32, u32, u32)>> = Vec::with_capacity(grouped.len());
-    for mut words in grouped.into_values() {
-        words.sort_by_key(|w| w.x);
+    for words in grouped.into_values() {
+        // Preserve exact OCR word order and order-sensitive signature.
         seen_sets.push(
             words
                 .iter()
@@ -590,8 +674,9 @@ fn build_line_groups<'a>(boxes: &'a [OcrWordBox]) -> Vec<Vec<&'a OcrWordBox>> {
         );
         lines.push(words);
     }
+    let orig_line_count = lines.len();
 
-    // Build visual lines by vertical overlap sorted left-to-right.
+    // Build additional visual lines by vertical overlap sorted left-to-right.
     let mut by_y: Vec<&'a OcrWordBox> = boxes.iter().collect();
     by_y.sort_by_key(|w| w.y.saturating_add(w.height / 2));
 
@@ -628,28 +713,16 @@ fn build_line_groups<'a>(boxes: &'a [OcrWordBox]) -> Vec<Vec<&'a OcrWordBox>> {
         }
     }
 
-    lines
+    (lines, orig_line_count)
 }
 
-/// Groups OCR word boxes by `line_id` and vertical overlap, scans assembled text, and maps
-/// hits back to merged & padded pixel rectangles.
-fn match_boxes_for_pii(
-    scanner: &Scanner,
-    boxes: &[OcrWordBox],
-    pseudo_path: &Path,
-    block_only: bool,
-    img_w: u32,
-    img_h: u32,
-    extra_padding: bool,
-) -> Result<(Vec<PixelRect>, usize, usize), String> {
-    if boxes.is_empty() {
-        return Ok((Vec::new(), 0, 0));
-    }
+type LineMap<'a> = Vec<(usize, usize, &'a OcrWordBox)>;
 
-    let line_groups = build_line_groups(boxes);
+fn assemble_line_maps<'a>(
+    line_groups: &[Vec<&'a OcrWordBox>],
+) -> (Zeroizing<String>, Vec<LineMap<'a>>) {
     let mut assembled = Zeroizing::new(String::new());
-    let mut line_maps: Vec<Vec<(usize, usize, &OcrWordBox)>> =
-        Vec::with_capacity(line_groups.len());
+    let mut line_maps: Vec<LineMap<'a>> = Vec::with_capacity(line_groups.len());
 
     for (line_idx, words) in line_groups.iter().enumerate() {
         if line_idx > 0 {
@@ -671,19 +744,18 @@ fn match_boxes_for_pii(
         line_maps.push(map);
     }
 
-    let scan = scanner.scan(assembled.as_bytes(), pseudo_path)?;
-    let inline_allowed = scan.inline_allowed_count;
-    let hits: Vec<&Hit> = scan
-        .hits
-        .iter()
-        .filter(|h| !block_only || h.blocks())
-        .collect();
-    if hits.is_empty() {
-        return Ok((Vec::new(), 0, inline_allowed));
-    }
+    (assembled, line_maps)
+}
 
-    let mut matched_by_line: BTreeMap<usize, Vec<&OcrWordBox>> = BTreeMap::new();
-    for hit in &hits {
+fn collect_rects_from_hits<'a>(
+    hits: &[&Hit],
+    line_maps: &[Vec<(usize, usize, &'a OcrWordBox)>],
+    img_w: u32,
+    img_h: u32,
+    extra_padding: bool,
+) -> Vec<PixelRect> {
+    let mut matched_by_line: BTreeMap<usize, Vec<&'a OcrWordBox>> = BTreeMap::new();
+    for hit in hits {
         if let Some(line_1) = hit.line {
             if let Some(line_idx) = (line_1 as usize).checked_sub(1)
                 && let Some(words) = line_maps.get(line_idx)
@@ -712,7 +784,6 @@ fn match_boxes_for_pii(
                 }
             }
         } else {
-            // No line number (multi-line hit): redact all recognized word boxes.
             for (line_idx, words) in line_maps.iter().enumerate() {
                 for &(_, _, b) in words {
                     matched_by_line.entry(line_idx).or_default().push(b);
@@ -729,8 +800,59 @@ fn match_boxes_for_pii(
         }
         rects.extend(merged);
     }
+    rects
+}
 
-    Ok((rects, hits.len(), inline_allowed))
+/// Groups OCR word boxes by `line_id` (original order) and vertical overlap (sorted by `x`),
+/// scans assembled text, and maps hits back to deduplicated, merged & padded pixel rectangles.
+fn match_boxes_for_pii(
+    scanner: &Scanner,
+    boxes: &[OcrWordBox],
+    pseudo_path: &Path,
+    block_only: bool,
+    img_w: u32,
+    img_h: u32,
+    extra_padding: bool,
+) -> Result<(Vec<PixelRect>, usize, usize), String> {
+    if boxes.is_empty() {
+        return Ok((Vec::new(), 0, 0));
+    }
+
+    let (line_groups, orig_count) = build_line_groups(boxes);
+    let (orig_groups, extra_groups) = line_groups.split_at(orig_count);
+
+    // Scan original OCR lines first so inline_allowed_count is never doubled by visual lines.
+    let (orig_text, orig_maps) = assemble_line_maps(orig_groups);
+    let orig_scan = scanner.scan(orig_text.as_bytes(), pseudo_path)?;
+    let orig_hits: Vec<&Hit> = orig_scan
+        .hits
+        .iter()
+        .filter(|h| !block_only || h.blocks())
+        .collect();
+    let mut rects = collect_rects_from_hits(&orig_hits, &orig_maps, img_w, img_h, extra_padding);
+    let mut total_hits = orig_hits.len();
+    let mut inline_allowed = orig_scan.inline_allowed_count;
+
+    if !extra_groups.is_empty() {
+        let (extra_text, extra_maps) = assemble_line_maps(extra_groups);
+        let extra_scan = scanner.scan(extra_text.as_bytes(), pseudo_path)?;
+        let extra_hits: Vec<&Hit> = extra_scan
+            .hits
+            .iter()
+            .filter(|h| !block_only || h.blocks())
+            .collect();
+        rects.extend(collect_rects_from_hits(
+            &extra_hits,
+            &extra_maps,
+            img_w,
+            img_h,
+            extra_padding,
+        ));
+        total_hits = total_hits.saturating_add(extra_hits.len());
+        inline_allowed = inline_allowed.max(extra_scan.inline_allowed_count);
+    }
+
+    Ok((dedup_rects(rects), total_hits, inline_allowed))
 }
 
 fn merge_line_boxes(mut words: Vec<&OcrWordBox>) -> Vec<PixelRect> {
@@ -1608,7 +1730,8 @@ mod tests {
                 line_id: 1,
             },
         ];
-        let groups = build_line_groups(&boxes);
+        let (groups, orig_count) = build_line_groups(&boxes);
+        assert_eq!(orig_count, 2);
         assert!(
             groups.iter().any(|g| {
                 g.len() == 2 && g[0].text.as_str() == "SSN" && g[1].text.as_str() == "123-45-6789"
@@ -1621,6 +1744,160 @@ mod tests {
                 .iter()
                 .any(|g| g.len() == 1 && g[0].text.as_str() == "SSN")
         );
+    }
+
+    #[test]
+    fn rotated_and_vertical_card_groups_preserve_ocr_word_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = Scanner::new(dir.path(), None).unwrap();
+        let pseudo = Path::new("rotated.png.ocr.txt");
+
+        // 1) Upside-down text: single line_id with descending x coordinates.
+        let g1 = concat!("4532", "");
+        let g2 = concat!("0151", "");
+        let g3 = concat!("1283", "");
+        let g4 = concat!("0366", "");
+        let upside_down = vec![
+            OcrWordBox {
+                text: Zeroizing::new(g1.to_string()),
+                x: 300,
+                y: 20,
+                width: 40,
+                height: 20,
+                line_id: 0,
+            },
+            OcrWordBox {
+                text: Zeroizing::new(g2.to_string()),
+                x: 240,
+                y: 20,
+                width: 40,
+                height: 20,
+                line_id: 0,
+            },
+            OcrWordBox {
+                text: Zeroizing::new(g3.to_string()),
+                x: 180,
+                y: 20,
+                width: 40,
+                height: 20,
+                line_id: 0,
+            },
+            OcrWordBox {
+                text: Zeroizing::new(g4.to_string()),
+                x: 120,
+                y: 20,
+                width: 40,
+                height: 20,
+                line_id: 0,
+            },
+        ];
+        let (rects_ud, hits_ud, _) =
+            match_boxes_for_pii(&scanner, &upside_down, pseudo, false, 400, 100, false).unwrap();
+        assert!(
+            hits_ud >= 1,
+            "expected upside-down card number to be detected"
+        );
+        assert!(
+            !rects_ud.is_empty(),
+            "expected redaction rect for upside-down card"
+        );
+
+        // 2) Vertical text: single line_id with nearly equal x coordinates and descending y.
+        let vertical = vec![
+            OcrWordBox {
+                text: Zeroizing::new(g1.to_string()),
+                x: 20,
+                y: 10,
+                width: 20,
+                height: 40,
+                line_id: 0,
+            },
+            OcrWordBox {
+                text: Zeroizing::new(g2.to_string()),
+                x: 21,
+                y: 60,
+                width: 20,
+                height: 40,
+                line_id: 0,
+            },
+            OcrWordBox {
+                text: Zeroizing::new(g3.to_string()),
+                x: 19,
+                y: 110,
+                width: 20,
+                height: 40,
+                line_id: 0,
+            },
+            OcrWordBox {
+                text: Zeroizing::new(g4.to_string()),
+                x: 20,
+                y: 160,
+                width: 20,
+                height: 40,
+                line_id: 0,
+            },
+        ];
+        let (rects_v, hits_v, _) =
+            match_boxes_for_pii(&scanner, &vertical, pseudo, false, 100, 220, false).unwrap();
+        assert!(hits_v >= 1, "expected vertical card number to be detected");
+        assert!(
+            !rects_v.is_empty(),
+            "expected redaction rect for vertical card"
+        );
+    }
+
+    #[test]
+    fn transparent_ocr_composites_are_opaque_and_preserve_black_and_white_text() {
+        let mut img = RgbaImage::from_pixel(20, 20, Rgba([0, 0, 0, 0]));
+        // Black text pixel (opaque) and white text pixel (opaque) on transparent background.
+        img.put_pixel(2, 2, Rgba([0, 0, 0, 255]));
+        img.put_pixel(8, 8, Rgba([255, 255, 255, 255]));
+        assert!(has_transparency(&img));
+
+        let on_white_png = encode_opaque_png(&img, [255, 255, 255]).unwrap();
+        let on_white = ImageReader::with_format(Cursor::new(&on_white_png), ImageFormat::Png)
+            .decode()
+            .unwrap();
+        assert_eq!(on_white.color(), ColorType::Rgb8);
+        let on_white_rgb = on_white.into_rgb8();
+        assert_eq!(*on_white_rgb.get_pixel(0, 0), Rgb([255, 255, 255]));
+        assert_eq!(*on_white_rgb.get_pixel(2, 2), Rgb([0, 0, 0])); // black text visible!
+
+        let on_black_png = encode_opaque_png(&img, [0, 0, 0]).unwrap();
+        let on_black = ImageReader::with_format(Cursor::new(&on_black_png), ImageFormat::Png)
+            .decode()
+            .unwrap();
+        assert_eq!(on_black.color(), ColorType::Rgb8);
+        let on_black_rgb = on_black.into_rgb8();
+        assert_eq!(*on_black_rgb.get_pixel(0, 0), Rgb([0, 0, 0]));
+        assert_eq!(*on_black_rgb.get_pixel(8, 8), Rgb([255, 255, 255])); // white text visible!
+    }
+
+    #[test]
+    fn dedup_rects_removes_duplicates_and_nested_rectangles() {
+        let outer = PixelRect {
+            x: 10,
+            y: 10,
+            w: 100,
+            h: 40,
+        };
+        let nested = PixelRect {
+            x: 20,
+            y: 15,
+            w: 30,
+            h: 20,
+        };
+        let dup = outer;
+        let disjoint = PixelRect {
+            x: 200,
+            y: 10,
+            w: 40,
+            h: 20,
+        };
+        let deduped = dedup_rects(vec![nested, outer, dup, disjoint]);
+        assert_eq!(deduped.len(), 2);
+        assert!(deduped.contains(&outer));
+        assert!(deduped.contains(&disjoint));
     }
 
     #[test]
