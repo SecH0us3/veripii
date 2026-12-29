@@ -3,6 +3,7 @@
 mod agent_hook;
 mod baseline_key;
 mod cli;
+mod clip;
 mod codex_cursor_hook;
 mod commands;
 mod doctor;
@@ -18,6 +19,7 @@ mod reports;
 mod scanner;
 mod source;
 mod triage;
+mod watch;
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -312,6 +314,63 @@ fn run(cli: Cli) -> i32 {
                 2
             }
         };
+    }
+
+    if let Some(Commands::Clip {
+        redact,
+        pseudonymize,
+        clear,
+        dry_run,
+        block_only,
+        name,
+        json,
+    }) = &cli.command
+    {
+        let action = if *redact {
+            clip::ClipAction::Redact
+        } else if *pseudonymize {
+            clip::ClipAction::Pseudonymize
+        } else if *clear {
+            clip::ClipAction::Clear
+        } else if *dry_run {
+            clip::ClipAction::DryRun
+        } else {
+            clip::ClipAction::Prompt
+        };
+        let opts = clip::ClipOptions {
+            action,
+            block_only: *block_only,
+            name: name.clone(),
+            json: *json,
+            quiet: cli.global.quiet,
+        };
+        return clip::run(opts, cli.global.config.as_deref(), overrides);
+    }
+
+    if let Some(Commands::Watch {
+        paths,
+        interval,
+        scan_existing,
+        no_recursive,
+        max_depth,
+        notify,
+        jsonl,
+        max_events,
+        duration,
+    }) = &cli.command
+    {
+        let opts = watch::WatchOptions {
+            paths: paths.clone(),
+            interval_secs: *interval,
+            scan_existing: *scan_existing,
+            no_recursive: *no_recursive,
+            max_depth: *max_depth,
+            notify: *notify,
+            jsonl: *jsonl,
+            max_events: *max_events,
+            duration_secs: *duration,
+        };
+        return watch::run(opts, cli.global.config.as_deref(), overrides);
     }
 
     if let Some(Commands::Triage {

@@ -371,6 +371,74 @@ pub(crate) enum Commands {
         #[arg(long, value_name = "PATH")]
         config_out: Option<PathBuf>,
     },
+    /// Inspect and optionally redact or clear PII/PCI in the system clipboard (RAM-only undo)
+    Clip {
+        /// Replace PII/PCI in the clipboard with [veripii:<rule_id>] markers
+        #[arg(long, conflicts_with_all = ["pseudonymize", "clear", "dry_run"])]
+        redact: bool,
+
+        /// Replace PII/PCI in the clipboard with consistent, format-safe pseudonyms
+        #[arg(long, conflicts_with_all = ["redact", "clear", "dry_run"])]
+        pseudonymize: bool,
+
+        /// Clear the clipboard if PII/PCI findings are detected (leaves clean clipboards untouched)
+        #[arg(long, conflicts_with_all = ["redact", "pseudonymize", "dry_run"])]
+        clear: bool,
+
+        /// Show findings summary and zero-leak masked diff without modifying the clipboard
+        #[arg(long, conflicts_with_all = ["redact", "pseudonymize", "clear"])]
+        dry_run: bool,
+
+        /// Only consider and redact BLOCK and HARD_BLOCK findings
+        #[arg(long)]
+        block_only: bool,
+
+        /// Virtual filename/extension hint for table and format rules (e.g. export.csv, payload.json)
+        #[arg(long, value_name = "FILENAME", default_value = "clipboard.txt")]
+        name: String,
+
+        /// Output machine-readable JSON summary (verdict, action, findings_count, rules; never raw values)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Watch directories (read-only) for new or modified files containing PII/PCI
+    Watch {
+        /// Directories or files to watch (default: current directory)
+        #[arg(value_name = "PATH", default_value = ".")]
+        paths: Vec<PathBuf>,
+
+        /// Polling interval in seconds (1..=3600)
+        #[arg(long, value_name = "SECS", default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        interval: u64,
+
+        /// Also scan already existing files at startup (default: alert only on new or modified files)
+        #[arg(long)]
+        scan_existing: bool,
+
+        /// Watch only the top level of each directory
+        #[arg(long)]
+        no_recursive: bool,
+
+        /// Maximum directory traversal depth
+        #[arg(long, value_name = "N")]
+        max_depth: Option<usize>,
+
+        /// Send zero-leak desktop notifications on findings (disabled by default)
+        #[arg(long)]
+        notify: bool,
+
+        /// Emit one JSON event per file with findings (never raw PII values)
+        #[arg(long)]
+        jsonl: bool,
+
+        /// Stop automatically after N processed scan events
+        #[arg(long, value_name = "N")]
+        max_events: Option<usize>,
+
+        /// Stop automatically after SECS seconds
+        #[arg(long, value_name = "SECS")]
+        duration: Option<u64>,
+    },
     /// Generate shell autocompletion script for fish, zsh, bash, elvish, or powershell
     Completions {
         #[arg(value_enum)]

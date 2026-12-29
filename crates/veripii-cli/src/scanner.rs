@@ -140,6 +140,8 @@ pub(crate) struct Scan {
     pub(crate) inline_allowed_count: usize,
     /// Parts that were not read, as (place, reason).
     pub(crate) skipped: Vec<(String, String)>,
+    /// Whether at least one text unit was read from this source.
+    pub(crate) saw_content: bool,
 }
 
 impl Scan {
@@ -277,10 +279,94 @@ impl Scanner {
     /// Scans `content` with a collector that retains every finding regardless of
     /// `verdict` (`Ignored`, `SuppressedByAi`, `baseline`) or `inline_allowed`,
     /// for Zero-Leak masking in interactive previews and diffs.
+    /// Scans a single file on disk using `FsSource` with the same size limits
+    /// and container extraction as `scan fs` (10 MiB text chunks, 512 MiB
+    /// containers). When container extraction is enabled, archives and
+    /// databases are judged by their contents and only `binary.pg_dump` and
+    /// `binary.database_backup` alert on their own.
+    pub(crate) fn scan_file(&self, path: &Path) -> Result<Scan, String> {
+        struct RecordingSource {
+            inner: veripii_sources::FsSource,
+            skipped: std::sync::Arc<Mutex<Vec<(String, String)>>>,
+            saw_content: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Source for RecordingSource {
+            fn name(&self) -> &'static str {
+                "watch"
+            }
+
+            fn stream(
+                &self,
+            ) -> Result<Box<dyn Iterator<Item = Result<ScanUnit, SourceError>> + Send>, SourceError>
+            {
+                let skipped = std::sync::Arc::clone(&self.skipped);
+                let saw_content = std::sync::Arc::clone(&self.saw_content);
+                let iter = self.inner.stream()?.inspect(move |item| match item {
+                    Ok(ScanUnit::Skipped { location, reason }) => {
+                        if let Ok(mut list) = skipped.lock() {
+                            list.push((location.path.display().to_string(), reason.clone()));
+                        }
+                    }
+                    Ok(ScanUnit::Text { .. }) => {
+                        saw_content.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    _ => {}
+                });
+                Ok(Box::new(iter))
+            }
+        }
+
+        let skipped = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let saw_content = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let source = RecordingSource {
+            inner: veripii_sources::FsSource::new(path, None)
+                .extract_containers(self.extract_containers),
+            skipped: std::sync::Arc::clone(&skipped),
+            saw_content: std::sync::Arc::clone(&saw_content),
+        };
+        let mut collect = Collect::default();
+        let summary = self
+            .engine
+            .run(
+                &source,
+                &NoopVerifier,
+                &NoProgress,
+                &mut collect,
+                &self.config,
+            )
+            .map_err(|_| "scan failed".to_string())?;
+        if summary.scan_errors > 0 {
+            return Err("scan failed".to_string());
+        }
+        let found = collect
+            .hits
+            .iter()
+            .filter(|h| h.blocks())
+            .map(|h| (h.rule_id.clone(), h.place.clone(), h.line))
+            .collect();
+        let skipped = skipped.lock().map(|l| l.clone()).unwrap_or_default();
+        Ok(Scan {
+            found,
+            hits: collect.hits,
+            inline_allowed_count: collect.inline_allowed_count,
+            skipped,
+            saw_content: saw_content.load(std::sync::atomic::Ordering::Relaxed),
+        })
+    }
+
     pub(crate) fn scan_all_spans_for_masking(
         &self,
         content: &[u8],
         name: &Path,
+    ) -> Result<Vec<Hit>, String> {
+        self.scan_all_spans_with_config(content, name, &self.config)
+    }
+
+    fn scan_all_spans_with_config(
+        &self,
+        content: &[u8],
+        name: &Path,
+        config: &ScanConfig,
     ) -> Result<Vec<Hit>, String> {
         let units =
             StdinSource::from_reader_with(content, name.to_path_buf(), self.extract_containers)
@@ -319,13 +405,7 @@ impl Scanner {
         let mut collector = AllSpans { hits: Vec::new() };
         let source = Units(Mutex::new(Some(units)));
         self.engine
-            .run(
-                &source,
-                &NoopVerifier,
-                &NoProgress,
-                &mut collector,
-                &self.config,
-            )
+            .run(&source, &NoopVerifier, &NoProgress, &mut collector, config)
             .map_err(|e| format!("scan failed: {e}"))?;
         Ok(collector.hits)
     }
@@ -335,6 +415,119 @@ impl Scanner {
             StdinSource::from_reader_with(content, name.to_path_buf(), self.extract_containers)
                 .map_err(|e| format!("cannot read input: {e}"))?;
         self.scan_units(units)
+    }
+
+    /// Clears `exclude_paths` so non-filesystem sources (such as clipboard text
+    /// scanned under a virtual name like `clipboard.txt`) are never skipped.
+    pub(crate) fn without_exclude_paths(mut self) -> Self {
+        self.config.exclude_paths.clear();
+        self
+    }
+
+    /// Masks any PII/PCI inside directory names or filenames across all
+    /// components of `path` by replacing matched spans with `[REDACTED]`.
+    pub(crate) fn mask_path(&self, path: &Path) -> String {
+        let mut out = String::new();
+        let mut need_sep = false;
+        for comp in path.components() {
+            match comp {
+                std::path::Component::Prefix(p) => {
+                    out.push_str(&p.as_os_str().to_string_lossy());
+                    need_sep = false;
+                }
+                std::path::Component::RootDir => {
+                    out.push(std::path::MAIN_SEPARATOR);
+                    need_sep = false;
+                }
+                std::path::Component::CurDir => {
+                    if need_sep {
+                        out.push(std::path::MAIN_SEPARATOR);
+                    }
+                    out.push('.');
+                    need_sep = true;
+                }
+                std::path::Component::ParentDir => {
+                    if need_sep {
+                        out.push(std::path::MAIN_SEPARATOR);
+                    }
+                    out.push_str("..");
+                    need_sep = true;
+                }
+                std::path::Component::Normal(os_str) => {
+                    if need_sep {
+                        out.push(std::path::MAIN_SEPARATOR);
+                    }
+                    let raw = os_str.to_string_lossy();
+                    out.push_str(&self.mask_path_component(&raw));
+                    need_sep = true;
+                }
+            }
+        }
+        out
+    }
+
+    fn mask_path_component(&self, component: &str) -> String {
+        let normalized = veripii_core::normalize_component_for_scan(component);
+        let mut masking_cfg = self.config.clone();
+        masking_cfg.exclude_paths.clear();
+        masking_cfg.path_ignores.clear();
+        masking_cfg.builtin_path_ignores = false;
+        masking_cfg.no_path_ignores = true;
+        let Ok(hits) =
+            self.scan_all_spans_with_config(&normalized, Path::new("filename.txt"), &masking_cfg)
+        else {
+            return "[REDACTED]".to_string();
+        };
+        if hits.is_empty() {
+            return component.to_string();
+        }
+        if normalized.len() != component.len() {
+            return "[REDACTED]".to_string();
+        }
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for hit in &hits {
+            if hit.rule_id.starts_with("composite.") {
+                return "[REDACTED]".to_string();
+            }
+            if let Some(col) = hit.column
+                && hit.length > 0
+                && let Some(start) = (col as usize).checked_sub(1)
+            {
+                let end = start.saturating_add(hit.length).min(component.len());
+                if start < end {
+                    ranges.push((start, end));
+                }
+            }
+        }
+        if ranges.is_empty() {
+            return "[REDACTED]".to_string();
+        }
+        ranges.sort_by_key(|(s, e)| (*s, *e));
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in ranges {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        let mut masked = String::with_capacity(component.len());
+        let mut cursor = 0usize;
+        for (start, end) in merged {
+            if !component.is_char_boundary(start)
+                || !component.is_char_boundary(end)
+                || start < cursor
+            {
+                return "[REDACTED]".to_string();
+            }
+            masked.push_str(&component[cursor..start]);
+            masked.push_str("[REDACTED]");
+            cursor = end;
+        }
+        masked.push_str(&component[cursor..]);
+        masked
     }
 
     /// Checks whether `path` is excluded by `exclude_paths` in the loaded config.
@@ -354,6 +547,7 @@ impl Scanner {
                 _ => None,
             })
             .collect();
+        let saw_content = units.iter().any(|u| matches!(u, ScanUnit::Text { .. }));
         let mut collect = Collect::default();
         let summary = self
             .engine
@@ -379,6 +573,7 @@ impl Scanner {
             hits: collect.hits,
             inline_allowed_count: collect.inline_allowed_count,
             skipped,
+            saw_content,
         })
     }
 }

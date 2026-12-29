@@ -407,7 +407,8 @@ fn read_path_units(
         && (size <= MAX_CONTAINER_BYTES || !reads_as_text(path, head_slice))
     {
         if size <= MAX_CONTAINER_BYTES {
-            let mut bytes = zeroize::Zeroizing::new(head_slice.to_vec());
+            let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(size as usize));
+            bytes.extend_from_slice(head_slice);
             (&mut file)
                 .take(MAX_CONTAINER_BYTES)
                 .read_to_end(&mut bytes)?;

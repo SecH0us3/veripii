@@ -1015,9 +1015,39 @@ veripii redact screenshot.png -o screenshot.redacted.png
 
 Requires a local offline OCR backend (`tesseract` or macOS Apple Vision); if OCR is unavailable, returns an invalid bounding box, or PII remains after up to two verification passes (the second with +50% padding), the command fails closed with exit code `2` without overwriting the source file. Animated images (APNG and animated WebP) are rejected with exit code `2`, RGB channels under fully transparent pixels (`alpha == 0`) are zeroed, and decoded pixel buffers are zeroized on drop. Because OCR can miss stylized, low-contrast, or handwritten text, always visually inspect the output when `veripii redact-image` warns that `0` regions were redacted.
 
+### Clipboard Guard (`veripii clip`)
+
+`veripii clip` inspects the system clipboard offline and never leaves raw PII/PCI in stdout, stderr, JSON output, or on disk. It uses OS utilities (`pbpaste`/`pbcopy` on macOS, `wl-paste`/`wl-copy` with `xclip`/`xsel` fallback on Linux, PowerShell stdin pipe on Windows) with a 5 s timeout and a 10 MiB payload limit. There is **no hidden background daemon** — bind it to your own hotkey or run it manually:
+
+```bash
+veripii clip                  # interactive TTY prompt: [r] redact, [p] pseudonymize, [c] clear, [k] keep (RAM-only [u] undo)
+veripii clip --dry-run        # show summary and zero-leak masked diff without changing the clipboard
+veripii clip --redact         # immediately replace PII/PCI with [veripii:<rule_id>] markers
+veripii clip --pseudonymize   # replace PII/PCI with consistent format-safe pseudonyms
+veripii clip --clear          # clear the clipboard only if PII/PCI is detected
+veripii clip --block-only     # consider and redact only BLOCK / HARD_BLOCK findings
+veripii clip --name data.csv  # extension hint for table/format rules
+veripii clip --json           # machine-readable JSON (verdict, action, findings_count, rules; never raw values)
+```
+
+Original clipboard contents are kept strictly in `Zeroizing<String>` RAM during the interactive `[u]` undo prompt and wiped on exit. In interactive mode, `veripii clip` re-reads the clipboard before applying changes or undo; if it changed externally, the write is cancelled with exit code `1` so newer clipboard content is never overwritten. In non-TTY mode without an explicit action flag, the clipboard is never modified (exit `0` clean, `1` findings or concurrent change, `2` error/oversized).
+
+### Folder Watch (`veripii watch`)
+
+`veripii watch` is a **strictly read-only** polling watcher that alerts on new or modified files containing PII/PCI after a two-tick stabilization delay (so in-flight downloads are not scanned prematurely):
+
+```bash
+veripii watch ~/Downloads ~/Desktop
+veripii watch ./drop --interval 5 --jsonl
+veripii watch ./drop --scan-existing --notify
+veripii watch ./drop --no-recursive --max-events 10 --duration 60
+```
+
+By default, existing files at startup are snapshotted without alerting (pass `--scan-existing` to scan them immediately). File reading reuses `FsSource` with the same size limits as `veripii scan fs`: regular text/UTF-16 files are streamed in 10 MiB chunks and containers (ZIP, Office, SQLite, PDF, etc.) are opened up to 512 MiB. Archives and databases are judged by their contents and stay silent when nothing sensitive is inside; only `binary.pg_dump` and `binary.database_backup` alert on their own. All displayed paths (stdout, `--jsonl`, warnings, and `--notify`) mask PII inside filenames and parent directories as `[REDACTED]` (even when `exclude_paths` or `path_ignores` match). In `--jsonl` mode, `veripii watch` emits one JSON event per file with findings (`"event":"finding"`) or unverified/skipped file (`"event":"skipped"`). Temporary download/editor files (`.crdownload`, `.part`, `.download`, `.tmp`, `.partial`, `.swp`, `.swx`, `*~`), `.git/`, symlinks, special files, and `exclude_paths` from `veripii.toml` are skipped. Optional desktop notifications (`--notify`, off by default) contain only the sanitized, masked filename (control and Unicode bidi chars stripped, max 80 chars), verdict, findings count, and up to 3 rule IDs, passed strictly via `argv` after `--` (`osascript` `on run argv` on macOS, `notify-send --` with Pango escaping on Linux) with a 3 s timeout.
+
 ## CLI Reference (`--help`)
 
-> Keep this section synchronized with the output of `veripii --help`, `veripii triage --help`, `veripii redact --help`, `veripii redact-image --help`, `veripii scan --help`, `veripii scan git --help`, `veripii scan image --help`, `veripii scan pre-push --help`, `veripii scan pre-receive --help`, `veripii config --help`, `veripii config init --help`, `veripii doctor --help`, `veripii hook --help`, `veripii hook install --help`, `veripii mcp --help`, `veripii mcp install --help`, `veripii models --help`, and `veripii rules list`, plus `veripii scan image --help` of the `veripii-net` build (`--features net`) (see [AGENTS.md](AGENTS.md)).
+> Keep this section synchronized with the output of `veripii --help`, `veripii triage --help`, `veripii clip --help`, `veripii watch --help`, `veripii redact --help`, `veripii redact-image --help`, `veripii scan --help`, `veripii scan git --help`, `veripii scan image --help`, `veripii scan pre-push --help`, `veripii scan pre-receive --help`, `veripii config --help`, `veripii config init --help`, `veripii doctor --help`, `veripii hook --help`, `veripii hook install --help`, `veripii mcp --help`, `veripii mcp install --help`, `veripii models --help`, and `veripii rules list`, plus `veripii scan image --help` of the `veripii-net` build (`--features net`) (see [AGENTS.md](AGENTS.md)).
 
 <details>
 <summary><code>veripii --help</code></summary>
@@ -1037,6 +1067,8 @@ Commands:
   redact        Redact PII/PCI in a text file, stdin stream, or PNG/JPEG/WebP image
   redact-image  Destructively redact PII/PCI in an image (PNG, JPEG, WebP) and strip all metadata
   triage        Interactively review findings: add to baseline, path_ignores, inline veripii:allow, or redact
+  clip          Inspect and optionally redact or clear PII/PCI in the system clipboard (RAM-only undo)
+  watch         Watch directories (read-only) for new or modified files containing PII/PCI
   completions   Generate shell autocompletion script for fish, zsh, bash, elvish, or powershell
   doctor        Check local environment, configuration, Git, OCR, and AI agent integrations
   help          Print this message or the help of the given subcommand(s)
@@ -1157,6 +1189,197 @@ Options:
           Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
       --no-ai
           Force-disable AI verification even if enabled in veripii.toml or via --ai-model
+      --warn-exit-code
+          Exit with code 3 instead of 0 when WARN findings remain
+      --fail-on-inline-allow
+          Exit with code 1 if any inline `veripii:allow` suppression is used
+      --unsafe-unredacted
+          LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF, github, and gitlab-codequality always stay redacted
+      --report <FORMAT=PATH>
+          Write an additional report to a file (FORMAT=PATH; repeatable, does not affect stdout --format)
+      --decode-base64
+          Decode Base64 tokens (recursion depth = 1) and scan decoded text
+      --config <PATH>
+          Path to TOML config file (auto-loads ./veripii.toml if present)
+      --max-ai-calls <N>
+          Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>
+          Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --preset <PRESET>
+          Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
+      --only <LIST>
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+      --exclude <LIST>
+          Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
+      --show-ai-unconfirmed
+          Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
+      --fail-on-skipped
+          Exit with code 2 if any files were skipped (e.g. non-text binary files)
+      --scan-commit-trailers
+          Scan names and emails in Git commit/tag trailers (Signed-off-by, Co-authored-by, etc.)
+      --no-path-ignores
+          Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
+      --name-email-line <NAME_EMAIL_LINE>
+          Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+      --max-findings-per-file <N>
+          Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
+      --no-ocr
+          Disable offline OCR on images and scanned PDF pages
+      --no-scan-filenames
+          Disable PII/PCI scanning of file and directory names
+      --baseline <PATH>
+          Path to a baseline JSON file to suppress known findings (overrides scan.baseline in veripii.toml)
+      --write-baseline <PATH>
+          Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
+      --no-baseline
+          Ignore scan.baseline configured in veripii.toml for this run
+      --interactive
+          Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+      --no-interactive
+          Disable the interactive post-scan explorer on TTY
+      --no-global-config
+          Disable reading the user's global config file (~/.config/veripii/config.toml)
+  -h, --help
+          Print help
+```
+
+</details>
+
+<details>
+<summary><code>veripii clip --help</code></summary>
+
+```text
+Inspect and optionally redact or clear PII/PCI in the system clipboard (RAM-only undo)
+
+Usage: veripii clip [OPTIONS]
+
+Options:
+      --format <FORMAT>
+          Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
+      --redact
+          Replace PII/PCI in the clipboard with [veripii:<rule_id>] markers
+      --color <COLOR>
+          Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --pseudonymize
+          Replace PII/PCI in the clipboard with consistent, format-safe pseudonyms
+      --chart <CHART>
+          Heatmap of findings by category and file at the end of the human report ('auto' shows it when stdout is a terminal) [default: auto] [possible values: auto, always, never]
+      --clear
+          Clear the clipboard if PII/PCI findings are detected (leaves clean clipboards untouched)
+      --dry-run
+          Show findings summary and zero-leak masked diff without modifying the clipboard
+      --quiet
+          Suppress live progress output on stderr
+      --ai
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
+      --block-only
+          Only consider and redact BLOCK and HARD_BLOCK findings
+      --ai-model <PATH>
+          Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
+      --name <FILENAME>
+          Virtual filename/extension hint for table and format rules (e.g. export.csv, payload.json) [default: clipboard.txt]
+      --json
+          Output machine-readable JSON summary (verdict, action, findings_count, rules; never raw values)
+      --no-ai
+          Force-disable AI verification even if enabled in veripii.toml or via --ai-model
+      --warn-exit-code
+          Exit with code 3 instead of 0 when WARN findings remain
+      --fail-on-inline-allow
+          Exit with code 1 if any inline `veripii:allow` suppression is used
+      --unsafe-unredacted
+          LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF, github, and gitlab-codequality always stay redacted
+      --report <FORMAT=PATH>
+          Write an additional report to a file (FORMAT=PATH; repeatable, does not affect stdout --format)
+      --decode-base64
+          Decode Base64 tokens (recursion depth = 1) and scan decoded text
+      --config <PATH>
+          Path to TOML config file (auto-loads ./veripii.toml if present)
+      --max-ai-calls <N>
+          Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>
+          Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
+      --preset <PRESET>
+          Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
+      --only <LIST>
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+      --exclude <LIST>
+          Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
+      --show-ai-unconfirmed
+          Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
+      --fail-on-skipped
+          Exit with code 2 if any files were skipped (e.g. non-text binary files)
+      --scan-commit-trailers
+          Scan names and emails in Git commit/tag trailers (Signed-off-by, Co-authored-by, etc.)
+      --no-path-ignores
+          Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
+      --name-email-line <NAME_EMAIL_LINE>
+          Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+      --max-findings-per-file <N>
+          Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
+      --no-ocr
+          Disable offline OCR on images and scanned PDF pages
+      --no-scan-filenames
+          Disable PII/PCI scanning of file and directory names
+      --baseline <PATH>
+          Path to a baseline JSON file to suppress known findings (overrides scan.baseline in veripii.toml)
+      --write-baseline <PATH>
+          Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
+      --no-baseline
+          Ignore scan.baseline configured in veripii.toml for this run
+      --interactive
+          Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+      --no-interactive
+          Disable the interactive post-scan explorer on TTY
+      --no-global-config
+          Disable reading the user's global config file (~/.config/veripii/config.toml)
+  -h, --help
+          Print help
+```
+
+</details>
+
+<details>
+<summary><code>veripii watch --help</code></summary>
+
+```text
+Watch directories (read-only) for new or modified files containing PII/PCI
+
+Usage: veripii watch [OPTIONS] [PATH]...
+
+Arguments:
+  [PATH]...  Directories or files to watch (default: current directory) [default: .]
+
+Options:
+      --format <FORMAT>
+          Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
+      --interval <SECS>
+          Polling interval in seconds (1..=3600) [default: 2]
+      --color <COLOR>
+          Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --scan-existing
+          Also scan already existing files at startup (default: alert only on new or modified files)
+      --chart <CHART>
+          Heatmap of findings by category and file at the end of the human report ('auto' shows it when stdout is a terminal) [default: auto] [possible values: auto, always, never]
+      --no-recursive
+          Watch only the top level of each directory
+      --max-depth <N>
+          Maximum directory traversal depth
+      --quiet
+          Suppress live progress output on stderr
+      --ai
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
+      --notify
+          Send zero-leak desktop notifications on findings (disabled by default)
+      --ai-model <PATH>
+          Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
+      --jsonl
+          Emit one JSON event per file with findings (never raw PII values)
+      --max-events <N>
+          Stop automatically after N processed scan events
+      --no-ai
+          Force-disable AI verification even if enabled in veripii.toml or via --ai-model
+      --duration <SECS>
+          Stop automatically after SECS seconds
       --warn-exit-code
           Exit with code 3 instead of 0 when WARN findings remain
       --fail-on-inline-allow
