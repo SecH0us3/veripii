@@ -83,9 +83,11 @@ impl ClipboardBackend for SystemClipboard {
         for (prog, args) in candidates {
             match run_read_cmd(prog, args) {
                 Ok(bytes) => {
-                    let s = String::from_utf8(bytes.to_vec())
-                        .map_err(|_| "clipboard contents are not valid UTF-8 text".to_string())?;
-                    return Ok(Zeroizing::new(s));
+                    let s = std::str::from_utf8(&bytes).map_err(|_| {
+                        "clipboard contains non-text or invalid UTF-8 data (no text in clipboard)"
+                            .to_string()
+                    })?;
+                    return Ok(Zeroizing::new(s.to_owned()));
                 }
                 Err(ReadAttemptErr::NotFound) => {
                     last_err = Some(format!("clipboard utility '{prog}' not found in PATH"));
@@ -146,7 +148,7 @@ fn read_candidates() -> Vec<(&'static str, &'static [&'static str])> {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "Get-Clipboard -Raw",
+                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
             ],
         )]
     }
@@ -181,7 +183,7 @@ fn write_candidates() -> Vec<(&'static str, &'static [&'static str])> {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "[Console]::In.ReadToEnd() | Set-Clipboard",
+                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::In.ReadToEnd() | Set-Clipboard",
             ],
         )]
     }
@@ -228,20 +230,34 @@ fn wait_with_timeout(
     }
 }
 
+fn apply_utf8_locale_env(cmd: &mut Command) {
+    #[cfg(target_os = "macos")]
+    {
+        cmd.env("LC_CTYPE", "UTF-8");
+        if std::env::var_os("LANG").is_none_or(|v| v.is_empty()) {
+            cmd.env("LANG", "en_US.UTF-8");
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cmd;
+    }
+}
+
 fn run_read_cmd(prog: &str, args: &[&str]) -> Result<Zeroizing<Vec<u8>>, ReadAttemptErr> {
-    let mut child = Command::new(prog)
-        .args(args)
+    let mut cmd = Command::new(prog);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                ReadAttemptErr::NotFound
-            } else {
-                ReadAttemptErr::Failed(format!("failed to start '{prog}': {e}"))
-            }
-        })?;
+        .stderr(Stdio::null());
+    apply_utf8_locale_env(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ReadAttemptErr::NotFound
+        } else {
+            ReadAttemptErr::Failed(format!("failed to start '{prog}': {e}"))
+        }
+    })?;
 
     let mut stdout = child
         .stdout
@@ -249,7 +265,7 @@ fn run_read_cmd(prog: &str, args: &[&str]) -> Result<Zeroizing<Vec<u8>>, ReadAtt
         .ok_or_else(|| ReadAttemptErr::Failed(format!("failed to capture stdout from '{prog}'")))?;
 
     let reader = thread::spawn(move || {
-        let mut buf = Zeroizing::new(Vec::new());
+        let mut buf = Zeroizing::new(Vec::with_capacity(64 * 1024));
         let res = (&mut stdout)
             .take((MAX_CLIP_BYTES + 1) as u64)
             .read_to_end(&mut buf);
@@ -285,19 +301,19 @@ fn run_read_cmd(prog: &str, args: &[&str]) -> Result<Zeroizing<Vec<u8>>, ReadAtt
 }
 
 fn run_write_cmd(prog: &str, args: &[&str], payload: &[u8]) -> Result<(), WriteAttemptErr> {
-    let mut child = Command::new(prog)
-        .args(args)
+    let mut cmd = Command::new(prog);
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                WriteAttemptErr::NotFound
-            } else {
-                WriteAttemptErr::Failed(format!("failed to start '{prog}': {e}"))
-            }
-        })?;
+        .stderr(Stdio::null());
+    apply_utf8_locale_env(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            WriteAttemptErr::NotFound
+        } else {
+            WriteAttemptErr::Failed(format!("failed to start '{prog}': {e}"))
+        }
+    })?;
 
     let stdin = child
         .stdin
@@ -350,7 +366,7 @@ pub(crate) fn run(
     overrides.no_extract_containers = true;
     overrides.no_scan_filenames = true;
     let scanner = match Scanner::new_with_overrides(&cwd, explicit_config, overrides) {
-        Ok(s) => s,
+        Ok(s) => s.without_exclude_paths(),
         Err(msg) => {
             eprintln!("error: {msg}");
             return 2;
@@ -478,11 +494,18 @@ where
             if opts.json {
                 emit_json(out, verdict_str, "redact", findings_count, &rules);
             } else if !opts.quiet {
-                let _ = writeln!(
-                    out,
-                    "Clipboard redacted ({findings_count} finding(s): {}).",
-                    rules.join(", ")
-                );
+                if !scan.skipped.is_empty() || original.as_bytes().contains(&0) {
+                    let _ = writeln!(
+                        out,
+                        "Clipboard replaced (binary/NUL content could not be fully checked)."
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "Clipboard redacted ({findings_count} finding(s): {}).",
+                        rules.join(", ")
+                    );
+                }
             }
             0
         }
@@ -604,17 +627,46 @@ where
                         InteractiveChoice::Keep => unreachable!(),
                     };
 
+                    // Guard against concurrent clipboard changes before writing.
+                    let current = match backend.read() {
+                        Ok(cur) => cur,
+                        Err(msg) => {
+                            let _ = writeln!(err, "error: failed to re-read clipboard: {msg}");
+                            return 2;
+                        }
+                    };
+                    if current.as_str() != original.as_str() {
+                        let _ = writeln!(
+                            err,
+                            "Clipboard changed while waiting for confirmation; leaving it untouched."
+                        );
+                        return 1;
+                    }
+
                     if let Err(msg) = backend.write(replacement.as_str()) {
                         let _ = writeln!(err, "error: {msg}");
                         return 2;
                     }
-                    drop(replacement);
 
                     let _ = writeln!(
                         err,
                         "Clipboard updated ({findings_count} finding(s) handled). Press [u] to undo (restore original) or [Enter]/[q] to finish and wipe original from memory."
                     );
                     if choose_undo() {
+                        let after = match backend.read() {
+                            Ok(cur) => cur,
+                            Err(msg) => {
+                                let _ = writeln!(err, "error: failed to re-read clipboard: {msg}");
+                                return 2;
+                            }
+                        };
+                        if after.as_str() != replacement.as_str() {
+                            let _ = writeln!(
+                                err,
+                                "Clipboard changed after update; undo cancelled to avoid overwriting new content."
+                            );
+                            return 1;
+                        }
                         if let Err(msg) = backend.write(original.as_str()) {
                             let _ = writeln!(err, "error: failed to restore clipboard: {msg}");
                             return 2;
@@ -622,6 +674,7 @@ where
                         let _ = writeln!(out, "Original clipboard restored.");
                         return 1;
                     }
+                    drop(replacement);
                     drop(original);
                     0
                 }
@@ -740,11 +793,10 @@ fn write_masked_preview<W: Write>(
     );
     let redacted_text = Zeroizing::new(redacted.text);
 
-    // Mask every detected span (including ignored/composite) in the "before" preview so raw PII
-    // is never printed to stdout/stderr.
-    let all_spans = scanner
-        .scan_all_spans_for_masking(original.as_bytes(), virtual_name)
-        .unwrap_or_default();
+    // Mask every detected span (including ignored/baseline/veripii:allow/composite) in BOTH
+    // the "before" and "after" preview lines so raw PII is never printed (e.g. under --block-only).
+    let orig_spans = scanner.scan_all_spans_for_masking(original.as_bytes(), virtual_name);
+    let after_spans = scanner.scan_all_spans_for_masking(redacted_text.as_bytes(), virtual_name);
     let masked_lines: BTreeSet<usize> = scan
         .hits
         .iter()
@@ -768,17 +820,34 @@ fn write_masked_preview<W: Write>(
         }
         let line_no = idx + 1;
         let orig_line = orig_lines.get(idx).copied().unwrap_or("");
-        let masked_before = mask_line_zero_leak(orig_line, line_no as u32, &all_spans);
+        let masked_before = match &orig_spans {
+            Ok(spans) => mask_line_zero_leak(orig_line, line_no as u32, spans),
+            Err(_) => "<redacted line>".to_string(),
+        };
         let after_line = new_lines
             .get(idx)
             .copied()
             .unwrap_or("[veripii: line hidden]");
+        let masked_after = match &after_spans {
+            Ok(spans) => mask_line_zero_leak_preserve_clean(after_line, line_no as u32, spans),
+            Err(_) => "<redacted line>".to_string(),
+        };
         let before_clean = truncate_chars(&sanitize_terminal(&masked_before), MAX_PREVIEW_WIDTH);
-        let after_clean = truncate_chars(&sanitize_terminal(after_line), MAX_PREVIEW_WIDTH);
+        let after_clean = truncate_chars(&sanitize_terminal(&masked_after), MAX_PREVIEW_WIDTH);
         let _ = writeln!(out, "  line {line_no}:");
         let _ = writeln!(out, "    - {before_clean}");
         let _ = writeln!(out, "    + {after_clean}");
     }
+}
+
+/// Masks all detected spans on `after_line`, while leaving clean lines (with no
+/// remaining hits, e.g. `[veripii:pci.pan]` markers) intact.
+fn mask_line_zero_leak_preserve_clean(line: &str, line_no: u32, spans: &[Hit]) -> String {
+    let has_line_hit = spans.iter().any(|h| h.line == Some(line_no));
+    if !has_line_hit {
+        return line.to_string();
+    }
+    mask_line_zero_leak(line, line_no, spans)
 }
 
 fn mask_line_zero_leak(line: &str, line_no: u32, spans: &[Hit]) -> String {
@@ -851,7 +920,8 @@ mod tests {
     const TEST_EMAIL: &str = concat!("alice", "@example-corp", ".org");
 
     struct MockClipboard {
-        read_res: Result<Zeroizing<String>, String>,
+        read_res: RefCell<Result<Zeroizing<String>, String>>,
+        reads_override: RefCell<std::collections::VecDeque<Zeroizing<String>>>,
         writes: RefCell<Vec<Zeroizing<String>>>,
         fail_write: bool,
     }
@@ -859,7 +929,8 @@ mod tests {
     impl MockClipboard {
         fn with_text(text: &str) -> Self {
             Self {
-                read_res: Ok(Zeroizing::new(text.to_string())),
+                read_res: RefCell::new(Ok(Zeroizing::new(text.to_string()))),
+                reads_override: RefCell::new(std::collections::VecDeque::new()),
                 writes: RefCell::new(Vec::new()),
                 fail_write: false,
             }
@@ -868,7 +939,10 @@ mod tests {
 
     impl ClipboardBackend for MockClipboard {
         fn read(&self) -> Result<Zeroizing<String>, String> {
-            match &self.read_res {
+            if let Some(next) = self.reads_override.borrow_mut().pop_front() {
+                return Ok(next);
+            }
+            match &*self.read_res.borrow() {
                 Ok(s) => Ok(Zeroizing::new(s.to_string())),
                 Err(e) => Err(e.clone()),
             }
@@ -878,9 +952,9 @@ mod tests {
             if self.fail_write {
                 return Err("mock write error".to_string());
             }
-            self.writes
-                .borrow_mut()
-                .push(Zeroizing::new(text.to_string()));
+            let owned = Zeroizing::new(text.to_string());
+            *self.read_res.borrow_mut() = Ok(Zeroizing::new(owned.to_string()));
+            self.writes.borrow_mut().push(owned);
             Ok(())
         }
     }
@@ -1217,5 +1291,214 @@ mod tests {
         let stdout = String::from_utf8_lossy(&out);
         assert!(!stdout.contains(TEST_PAN));
         assert!(stdout.contains("Dry run"));
+    }
+
+    #[test]
+    fn dry_run_block_only_masks_warn_email_in_plus_line() {
+        let payload = format!("card={TEST_PAN} email={TEST_EMAIL}\n");
+        let backend = MockClipboard::with_text(&payload);
+        let scanner = test_scanner();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut opts = base_opts(ClipAction::DryRun);
+        opts.block_only = true;
+        let code = run_with_backend(
+            &backend,
+            &scanner,
+            &opts,
+            false,
+            &mut out,
+            &mut err,
+            || InteractiveChoice::Keep,
+            || false,
+        );
+        assert_eq!(code, 1);
+        let stdout = String::from_utf8_lossy(&out);
+        assert!(!stdout.contains(TEST_PAN), "raw PAN leaked:\n{stdout}");
+        assert!(
+            !stdout.contains(TEST_EMAIL),
+            "raw email leaked in '+' line:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn dry_run_masks_inline_allow_and_overlapping_spans() {
+        let payload =
+            format!("card={TEST_PAN} contact={TEST_EMAIL} # veripii:allow contact.email\n");
+        let backend = MockClipboard::with_text(&payload);
+        let scanner = test_scanner();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let opts = base_opts(ClipAction::DryRun);
+        let code = run_with_backend(
+            &backend,
+            &scanner,
+            &opts,
+            false,
+            &mut out,
+            &mut err,
+            || InteractiveChoice::Keep,
+            || false,
+        );
+        assert_eq!(code, 1);
+        let stdout = String::from_utf8_lossy(&out);
+        assert!(!stdout.contains(TEST_PAN), "raw PAN leaked:\n{stdout}");
+        assert!(
+            !stdout.contains(TEST_EMAIL),
+            "raw inline-allowed email leaked:\n{stdout}"
+        );
+
+        // Overlapping spans must merge cleanly without leaking tail bytes.
+        let line = format!("x {TEST_PAN} y");
+        let hits = vec![
+            Hit {
+                rule_id: "rule.a".to_string(),
+                category: "pci".to_string(),
+                verdict: Verdict::Block,
+                place: None,
+                path: "clipboard.txt".to_string(),
+                line: Some(1),
+                column: Some(3),
+                length: 10,
+            },
+            Hit {
+                rule_id: "rule.b".to_string(),
+                category: "pci".to_string(),
+                verdict: Verdict::Block,
+                place: None,
+                path: "clipboard.txt".to_string(),
+                line: Some(1),
+                column: Some(8),
+                length: 11,
+            },
+        ];
+        let masked = mask_line_zero_leak(&line, 1, &hits);
+        assert!(!masked.contains(TEST_PAN));
+        assert!(!masked.contains("0366"));
+    }
+
+    #[test]
+    fn without_exclude_paths_still_scans_clipboard_txt() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("veripii.toml"),
+            "[scan]\nexclude_paths = [\"**/*.txt\"]\n",
+        )
+        .unwrap();
+        let scanner = Scanner::new_with_overrides(
+            dir.path(),
+            None,
+            ScannerOverrides {
+                no_extract_containers: true,
+                no_scan_filenames: true,
+                ..ScannerOverrides::default()
+            },
+        )
+        .unwrap()
+        .without_exclude_paths();
+        let payload = format!("card={TEST_PAN}\n");
+        let backend = MockClipboard::with_text(&payload);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_backend(
+            &backend,
+            &scanner,
+            &base_opts(ClipAction::DryRun),
+            false,
+            &mut out,
+            &mut err,
+            || InteractiveChoice::Keep,
+            || false,
+        );
+        assert_eq!(code, 1);
+        assert!(!String::from_utf8_lossy(&out).contains(TEST_PAN));
+    }
+
+    #[test]
+    fn interactive_aborts_write_if_clipboard_changed_before_apply() {
+        let payload = format!("card={TEST_PAN}\n");
+        let backend = MockClipboard::with_text(&payload);
+        backend
+            .reads_override
+            .borrow_mut()
+            .push_back(Zeroizing::new(payload.clone()));
+        backend
+            .reads_override
+            .borrow_mut()
+            .push_back(Zeroizing::new("user copied something new".to_string()));
+        let scanner = test_scanner();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_backend(
+            &backend,
+            &scanner,
+            &base_opts(ClipAction::Prompt),
+            true,
+            &mut out,
+            &mut err,
+            || InteractiveChoice::Redact,
+            || false,
+        );
+        assert_eq!(code, 1);
+        assert!(backend.writes.borrow().is_empty());
+        assert!(String::from_utf8_lossy(&err).contains("Clipboard changed"));
+    }
+
+    #[test]
+    fn interactive_aborts_undo_if_clipboard_changed_after_update() {
+        let payload = format!("card={TEST_PAN}\n");
+        let backend = MockClipboard::with_text(&payload);
+        backend
+            .reads_override
+            .borrow_mut()
+            .push_back(Zeroizing::new(payload.clone()));
+        backend
+            .reads_override
+            .borrow_mut()
+            .push_back(Zeroizing::new(payload.clone()));
+        backend
+            .reads_override
+            .borrow_mut()
+            .push_back(Zeroizing::new("other copy".to_string()));
+        let scanner = test_scanner();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_backend(
+            &backend,
+            &scanner,
+            &base_opts(ClipAction::Prompt),
+            true,
+            &mut out,
+            &mut err,
+            || InteractiveChoice::Redact,
+            || true,
+        );
+        assert_eq!(code, 1);
+        assert_eq!(backend.writes.borrow().len(), 1);
+        assert!(String::from_utf8_lossy(&err).contains("undo cancelled"));
+    }
+
+    #[test]
+    fn nul_byte_clipboard_reports_binary_replacement_message() {
+        let backend = MockClipboard::with_text("prefix\0suffix");
+        let scanner = test_scanner();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_backend(
+            &backend,
+            &scanner,
+            &base_opts(ClipAction::Redact),
+            false,
+            &mut out,
+            &mut err,
+            || InteractiveChoice::Keep,
+            || false,
+        );
+        assert_eq!(code, 0);
+        let stdout = String::from_utf8_lossy(&out);
+        assert!(
+            stdout.contains("binary/NUL content"),
+            "unexpected message: {stdout}"
+        );
     }
 }

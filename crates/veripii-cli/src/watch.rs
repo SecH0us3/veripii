@@ -2,8 +2,8 @@
 //! and injection-safe, zero-leak desktop notifications.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -14,6 +14,7 @@ use veripii_core::Verdict;
 use zeroize::Zeroizing;
 
 use crate::scanner::{Scanner, ScannerOverrides};
+use crate::triage::sanitize_terminal;
 
 /// Maximum number of tracked files kept in memory at once.
 pub(crate) const MAX_TRACKED_FILES: usize = 100_000;
@@ -117,7 +118,11 @@ pub(crate) fn build_notify_command(title: &str, body: &str) -> Option<(&'static 
     {
         Some((
             "notify-send",
-            vec!["--".to_string(), title.to_string(), body.to_string()],
+            vec![
+                "--".to_string(),
+                title.to_string(),
+                escape_pango_markup(body),
+            ],
         ))
     }
     #[cfg(not(unix))]
@@ -154,7 +159,23 @@ fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Result<(), String>
     }
 }
 
-/// Removes all control characters (`< 0x20` and `0x7f`) and truncates to `max_chars`.
+/// Escapes Pango/HTML markup characters for `notify-send` bodies.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+pub(crate) fn escape_pango_markup(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Removes all control characters (`< 0x20` and `0x7f`), Unicode bidi
+/// overrides/isolates (`U+202A..=U+202E`, `U+2066..=U+2069`), and truncates to `max_chars`.
 pub(crate) fn sanitize_filename_for_notify(path: &Path, max_chars: usize) -> String {
     let raw = path
         .file_name()
@@ -164,7 +185,10 @@ pub(crate) fn sanitize_filename_for_notify(path: &Path, max_chars: usize) -> Str
         .chars()
         .filter(|&c| {
             let code = c as u32;
-            code >= 0x20 && code != 0x7f && !c.is_control()
+            code >= 0x20
+                && code != 0x7f
+                && !c.is_control()
+                && !matches!(code, 0x202A..=0x202E | 0x2066..=0x2069)
         })
         .take(max_chars)
         .collect();
@@ -173,6 +197,36 @@ pub(crate) fn sanitize_filename_for_notify(path: &Path, max_chars: usize) -> Str
     } else {
         cleaned
     }
+}
+
+/// Strips control characters and Unicode bidi overrides/isolates and truncates
+/// a pre-masked display path for safe terminal/JSONL/notification output.
+fn sanitize_display_text(text: &str, max_chars: Option<usize>) -> String {
+    let cleaned: String = sanitize_terminal(text)
+        .chars()
+        .filter(|&c| !matches!(c as u32, 0x202A..=0x202E | 0x2066..=0x2069))
+        .collect();
+    match max_chars {
+        Some(limit) => cleaned.chars().take(limit).collect(),
+        None => cleaned,
+    }
+}
+
+/// Formats a masked, sanitized relative path against the matching watch root.
+fn safe_display_path(scanner: &Scanner, path: &Path, roots: &[PathBuf]) -> String {
+    let display = roots
+        .iter()
+        .find_map(|root| {
+            if root.is_dir() {
+                path.strip_prefix(root)
+                    .ok()
+                    .filter(|r| !r.as_os_str().is_empty())
+            } else {
+                None
+            }
+        })
+        .unwrap_or(path);
+    sanitize_display_text(&scanner.mask_path(display), None)
 }
 
 /// Builds a strictly zero-leak notification body containing only the sanitized
@@ -268,7 +322,10 @@ pub(crate) fn run(
     }
     for p in &opts.paths {
         if !p.exists() {
-            eprintln!("error: watch path does not exist: {}", p.display());
+            eprintln!(
+                "error: watch path does not exist: {}",
+                sanitize_terminal(&p.to_string_lossy())
+            );
             return 2;
         }
     }
@@ -320,17 +377,43 @@ where
     let interval = Duration::from_secs(opts.interval_secs.clamp(1, 3600));
     let deadline = opts
         .duration_secs
-        .map(|s| Instant::now() + Duration::from_secs(s));
+        .and_then(|s| Instant::now().checked_add(Duration::from_secs(s)));
+    // Canonicalize watch roots so symlinked roots (e.g. /tmp -> /private/tmp on macOS) work
+    // while symlinks inside watched directories remain strictly ignored.
+    let roots: Vec<PathBuf> = opts
+        .paths
+        .iter()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
     let mut state = WatchState::new();
     let mut summary = WatchSummary::default();
+    let mut warned_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut warned_max_tracked = false;
 
-    let initial = collect_files(&opts.paths, scanner, opts.no_recursive, opts.max_depth);
+    let initial = collect_files(
+        &roots,
+        scanner,
+        opts.no_recursive,
+        opts.max_depth,
+        &mut warned_dirs,
+        &mut warned_max_tracked,
+        err,
+    );
     if opts.scan_existing {
         let mut initial_paths: Vec<PathBuf> = initial.keys().cloned().collect();
         initial_paths.sort();
         state.snapshot(initial);
         for path in initial_paths {
-            if process_file(scanner, &path, opts, notifier, out, err, &mut summary) {
+            if process_file(
+                scanner,
+                &path,
+                &roots,
+                opts,
+                notifier,
+                out,
+                err,
+                &mut summary,
+            ) {
                 return Ok(summary);
             }
         }
@@ -362,10 +445,27 @@ where
         };
         thread::sleep(sleep_dur);
 
-        let observed = collect_files(&opts.paths, scanner, opts.no_recursive, opts.max_depth);
+        let observed = collect_files(
+            &roots,
+            scanner,
+            opts.no_recursive,
+            opts.max_depth,
+            &mut warned_dirs,
+            &mut warned_max_tracked,
+            err,
+        );
         let ready = state.tick(&observed);
         for path in ready {
-            if process_file(scanner, &path, opts, notifier, out, err, &mut summary) {
+            if process_file(
+                scanner,
+                &path,
+                &roots,
+                opts,
+                notifier,
+                out,
+                err,
+                &mut summary,
+            ) {
                 return Ok(summary);
             }
         }
@@ -376,9 +476,11 @@ where
 
 /// Scans a single stabilized file in read-only mode. Returns `true` when
 /// `--max-events` has been reached and the watcher should stop.
+#[allow(clippy::too_many_arguments)]
 fn process_file<N, WOut, WErr>(
     scanner: &Scanner,
     path: &Path,
+    roots: &[PathBuf],
     opts: &WatchOptions,
     notifier: &N,
     out: &mut WOut,
@@ -390,6 +492,8 @@ where
     WOut: Write,
     WErr: Write,
 {
+    let safe_path = safe_display_path(scanner, path, roots);
+
     // Re-check metadata immediately before reading to guard against symlink swaps.
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -399,25 +503,51 @@ where
         return false;
     }
 
-    let bytes = match fs::read(path) {
-        Ok(b) => Zeroizing::new(b),
+    let max_bytes = scanner.max_file_size_bytes();
+    if meta.len() > max_bytes {
+        summary.events_scanned = summary.events_scanned.saturating_add(1);
+        emit_skipped(opts, out, err, &safe_path, "exceeds max file size limit");
+        return opts
+            .max_events
+            .is_some_and(|limit| summary.events_scanned >= limit);
+    }
+
+    let file = match File::open(path) {
+        Ok(f) => f,
         Err(e) => {
-            let _ = writeln!(err, "warning: could not read {}: {e}", path.display());
+            let _ = writeln!(err, "warning: could not read {safe_path}: {e}");
             return false;
         }
     };
+    let mut bytes = Zeroizing::new(Vec::new());
+    if let Err(e) = file.take(max_bytes + 1).read_to_end(&mut bytes) {
+        let _ = writeln!(err, "warning: could not read {safe_path}: {e}");
+        return false;
+    }
+    if bytes.len() as u64 > max_bytes {
+        summary.events_scanned = summary.events_scanned.saturating_add(1);
+        emit_skipped(opts, out, err, &safe_path, "exceeds max file size limit");
+        return opts
+            .max_events
+            .is_some_and(|limit| summary.events_scanned >= limit);
+    }
 
     summary.events_scanned = summary.events_scanned.saturating_add(1);
 
     let scan = match scanner.scan(&bytes, path) {
         Ok(s) => s,
         Err(msg) => {
-            let _ = writeln!(err, "warning: scan failed for {}: {msg}", path.display());
+            let _ = writeln!(err, "warning: scan failed for {safe_path}: {msg}");
             return opts
                 .max_events
                 .is_some_and(|limit| summary.events_scanned >= limit);
         }
     };
+
+    if !scan.skipped.is_empty() {
+        let reason = sanitize_display_text(&scan.skipped[0].1, Some(120));
+        emit_skipped(opts, out, err, &safe_path, &reason);
+    }
 
     if !scan.hits.is_empty() {
         summary.alerts = summary.alerts.saturating_add(1);
@@ -436,12 +566,11 @@ where
             .into_iter()
             .collect();
         let count = scan.hits.len();
-        let safe_name = sanitize_filename_for_notify(path, MAX_NOTIFY_NAME_CHARS);
 
         if opts.jsonl {
             let event = json!({
                 "event": "finding",
-                "path": path.display().to_string(),
+                "path": safe_path,
                 "verdict": verdict,
                 "findings_count": count,
                 "rules": rules,
@@ -450,14 +579,18 @@ where
         } else {
             let _ = writeln!(
                 out,
-                "[veripii watch] {verdict} {safe_name} ({count} finding(s): {})",
+                "[veripii watch] {verdict} {safe_path} ({count} finding(s): {})",
                 rules.join(", ")
             );
         }
         let _ = out.flush();
 
         if opts.notify {
-            let body = format_notification_body(path, verdict, count, &rules);
+            let masked_name = sanitize_display_text(
+                &scanner.mask_path(Path::new(path.file_name().unwrap_or(path.as_os_str()))),
+                Some(MAX_NOTIFY_NAME_CHARS),
+            );
+            let body = format_notification_body(Path::new(&masked_name), verdict, count, &rules);
             if let Err(e) = notifier.send("veripii watch", &body) {
                 let _ = writeln!(err, "warning: notification failed: {e}");
             }
@@ -468,19 +601,50 @@ where
         .is_some_and(|limit| summary.events_scanned >= limit)
 }
 
+fn emit_skipped<WOut: Write, WErr: Write>(
+    opts: &WatchOptions,
+    out: &mut WOut,
+    err: &mut WErr,
+    safe_path: &str,
+    reason: &str,
+) {
+    let safe_reason = sanitize_display_text(reason, Some(120));
+    if opts.jsonl {
+        let event = json!({
+            "event": "skipped",
+            "path": safe_path,
+            "reason": safe_reason,
+        });
+        let _ = writeln!(out, "{event}");
+        let _ = out.flush();
+    } else {
+        let _ = writeln!(err, "warning: skipped {safe_path}: {safe_reason}");
+    }
+}
+
 /// Walks the watched roots without following symlinks, skipping `.git/`,
 /// special files, temporary download files, and `exclude_paths`.
-fn collect_files(
+fn collect_files<WErr: Write>(
     roots: &[PathBuf],
     scanner: &Scanner,
     no_recursive: bool,
     max_depth: Option<usize>,
+    warned_dirs: &mut HashSet<PathBuf>,
+    warned_max_tracked: &mut bool,
+    err: &mut WErr,
 ) -> HashMap<PathBuf, FileStamp> {
     let mut found = HashMap::new();
     let effective_max_depth = if no_recursive { Some(1) } else { max_depth };
 
     for root in roots {
         if found.len() >= MAX_TRACKED_FILES {
+            if !*warned_max_tracked {
+                *warned_max_tracked = true;
+                let _ = writeln!(
+                    err,
+                    "warning: reached MAX_TRACKED_FILES ({MAX_TRACKED_FILES}); additional files are not tracked"
+                );
+            }
             break;
         }
         let Ok(meta) = fs::symlink_metadata(root) else {
@@ -509,16 +673,37 @@ fn collect_files(
         let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
         while let Some((dir, depth)) = stack.pop() {
             if found.len() >= MAX_TRACKED_FILES {
+                if !*warned_max_tracked {
+                    *warned_max_tracked = true;
+                    let _ = writeln!(
+                        err,
+                        "warning: reached MAX_TRACKED_FILES ({MAX_TRACKED_FILES}); additional files are not tracked"
+                    );
+                }
                 break;
             }
             if !visited_dirs.insert(dir.clone()) {
                 continue;
             }
-            let Ok(entries) = fs::read_dir(&dir) else {
-                continue;
+            let entries = match fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(e) => {
+                    if warned_dirs.insert(dir.clone()) {
+                        let safe_dir = safe_display_path(scanner, &dir, roots);
+                        let _ = writeln!(err, "warning: could not read directory {safe_dir}: {e}");
+                    }
+                    continue;
+                }
             };
             for entry in entries.flatten() {
                 if found.len() >= MAX_TRACKED_FILES {
+                    if !*warned_max_tracked {
+                        *warned_max_tracked = true;
+                        let _ = writeln!(
+                            err,
+                            "warning: reached MAX_TRACKED_FILES ({MAX_TRACKED_FILES}); additional files are not tracked"
+                        );
+                    }
                     break;
                 }
                 let path = entry.path();
@@ -708,7 +893,18 @@ mod tests {
         std::os::unix::fs::symlink(&real, dir.path().join("link.txt")).unwrap();
 
         let scanner = test_scanner(dir.path());
-        let found = collect_files(&[dir.path().to_path_buf()], &scanner, false, None);
+        let mut warned_dirs = HashSet::new();
+        let mut warned_max = false;
+        let mut err = Vec::new();
+        let found = collect_files(
+            &[dir.path().to_path_buf()],
+            &scanner,
+            false,
+            None,
+            &mut warned_dirs,
+            &mut warned_max,
+            &mut err,
+        );
         assert!(found.contains_key(&real));
         assert!(!found.contains_key(&ignored_dir.join("secret.txt")));
         #[cfg(unix)]
@@ -730,13 +926,144 @@ mod tests {
         let sep1 = args1.iter().position(|a| a == "--").unwrap();
         let sep2 = args2.iter().position(|a| a == "--").unwrap();
         assert_eq!(args1[sep1 + 1], "veripii watch");
-        assert_eq!(args1[sep1 + 2], body1);
+        assert!(args1[sep1 + 2].contains("evil"));
         assert_eq!(args2[sep2 + 1], "veripii watch");
-        assert_eq!(args2[sep2 + 2], body2);
+        assert!(args2[sep2 + 2].contains("critical.txt"));
 
-        // Control chars are stripped and long names are truncated.
-        let ctrl_name = Path::new("bad\n\r\t\x1bname.txt");
+        // Control chars and Unicode bidi overrides/isolates are stripped.
+        let ctrl_name = Path::new("bad\n\r\t\x1b\u{202E}\u{2066}name.txt");
         let cleaned = sanitize_filename_for_notify(ctrl_name, MAX_NOTIFY_NAME_CHARS);
         assert!(!cleaned.chars().any(char::is_control));
+        assert!(!cleaned.contains('\u{202E}'));
+        assert!(!cleaned.contains('\u{2066}'));
+
+        // Pango/HTML escaping for notify-send bodies.
+        assert_eq!(
+            escape_pango_markup("a & <b> > c"),
+            "a &amp; &lt;b&gt; &gt; c"
+        );
+    }
+
+    #[test]
+    fn pii_in_filename_and_parent_dir_is_masked_everywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let email = concat!("alice", "@example-corp", ".org");
+        let parent = dir.path().join(format!("dir_{email}"));
+        fs::create_dir_all(&parent).unwrap();
+        let file = parent.join(format!("client_{TEST_PAN}.txt"));
+        fs::write(&file, format!("card={TEST_PAN}\n")).unwrap();
+
+        let scanner = test_scanner(dir.path());
+        let notifier = MockNotifier::default();
+        let opts = WatchOptions {
+            paths: vec![dir.path().to_path_buf()],
+            interval_secs: 1,
+            scan_existing: true,
+            no_recursive: false,
+            max_depth: None,
+            notify: true,
+            jsonl: true,
+            max_events: Some(1),
+            duration_secs: Some(u64::MAX),
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let summary = run_with_notifier(&scanner, &opts, &notifier, &mut out, &mut err).unwrap();
+        assert_eq!(summary.events_scanned, 1);
+        assert_eq!(summary.alerts, 1);
+
+        let stdout = String::from_utf8_lossy(&out);
+        let stderr = String::from_utf8_lossy(&err);
+        assert!(
+            !stdout.contains(TEST_PAN),
+            "raw PAN leaked in JSONL:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains(email),
+            "raw email leaked in JSONL:\n{stdout}"
+        );
+        assert!(
+            !stderr.contains(TEST_PAN),
+            "raw PAN leaked in stderr:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains(email),
+            "raw email leaked in stderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("[REDACTED]"),
+            "expected masked path:\n{stdout}"
+        );
+
+        let msgs = notifier.messages.borrow();
+        assert_eq!(msgs.len(), 1);
+        assert!(!msgs[0].1.contains(TEST_PAN), "raw PAN leaked to notify");
+        assert!(!msgs[0].1.contains(email), "raw email leaked to notify");
+    }
+
+    #[test]
+    fn oversized_file_is_skipped_without_reading_full_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("huge.bin");
+        let f = File::create(&big).unwrap();
+        // Sparse file > 10 MiB (uses almost no disk space).
+        f.set_len(11 * 1024 * 1024).unwrap();
+
+        let scanner = test_scanner(dir.path());
+        let notifier = MockNotifier::default();
+        let opts = WatchOptions {
+            paths: vec![dir.path().to_path_buf()],
+            interval_secs: 1,
+            scan_existing: true,
+            no_recursive: false,
+            max_depth: None,
+            notify: false,
+            jsonl: true,
+            max_events: Some(1),
+            duration_secs: None,
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let summary = run_with_notifier(&scanner, &opts, &notifier, &mut out, &mut err).unwrap();
+        assert_eq!(summary.events_scanned, 1);
+        assert_eq!(summary.alerts, 0);
+        let stdout = String::from_utf8_lossy(&out);
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert_eq!(parsed["event"], "skipped");
+        assert!(
+            parsed["reason"]
+                .as_str()
+                .unwrap()
+                .contains("max file size limit")
+        );
+    }
+
+    #[test]
+    fn nul_byte_file_emits_skipped_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("blob.dat");
+        fs::write(&bin, [0u8, 1, 2, 3, 4]).unwrap();
+
+        let scanner = test_scanner(dir.path());
+        let notifier = MockNotifier::default();
+        let opts = WatchOptions {
+            paths: vec![dir.path().to_path_buf()],
+            interval_secs: 1,
+            scan_existing: true,
+            no_recursive: false,
+            max_depth: None,
+            notify: false,
+            jsonl: true,
+            max_events: Some(1),
+            duration_secs: None,
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let _ = run_with_notifier(&scanner, &opts, &notifier, &mut out, &mut err).unwrap();
+        let stdout = String::from_utf8_lossy(&out);
+        assert!(
+            stdout.contains("\"event\":\"skipped\""),
+            "expected skipped event in JSONL:\n{stdout}"
+        );
     }
 }

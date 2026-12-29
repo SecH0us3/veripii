@@ -337,6 +337,118 @@ impl Scanner {
         self.scan_units(units)
     }
 
+    /// Clears `exclude_paths` so non-filesystem sources (such as clipboard text
+    /// scanned under a virtual name like `clipboard.txt`) are never skipped.
+    pub(crate) fn without_exclude_paths(mut self) -> Self {
+        self.config.exclude_paths.clear();
+        self
+    }
+
+    /// Maximum single-file size in bytes used by filesystem scanning (`FsSource`).
+    pub(crate) fn max_file_size_bytes(&self) -> u64 {
+        10 * 1024 * 1024
+    }
+
+    /// Masks any PII/PCI inside directory names or filenames across all
+    /// components of `path` by replacing matched spans with `[REDACTED]`.
+    pub(crate) fn mask_path(&self, path: &Path) -> String {
+        let mut out = String::new();
+        let mut need_sep = false;
+        for comp in path.components() {
+            match comp {
+                std::path::Component::Prefix(p) => {
+                    out.push_str(&p.as_os_str().to_string_lossy());
+                    need_sep = false;
+                }
+                std::path::Component::RootDir => {
+                    out.push(std::path::MAIN_SEPARATOR);
+                    need_sep = false;
+                }
+                std::path::Component::CurDir => {
+                    if need_sep {
+                        out.push(std::path::MAIN_SEPARATOR);
+                    }
+                    out.push('.');
+                    need_sep = true;
+                }
+                std::path::Component::ParentDir => {
+                    if need_sep {
+                        out.push(std::path::MAIN_SEPARATOR);
+                    }
+                    out.push_str("..");
+                    need_sep = true;
+                }
+                std::path::Component::Normal(os_str) => {
+                    if need_sep {
+                        out.push(std::path::MAIN_SEPARATOR);
+                    }
+                    let raw = os_str.to_string_lossy();
+                    out.push_str(&self.mask_path_component(&raw));
+                    need_sep = true;
+                }
+            }
+        }
+        out
+    }
+
+    fn mask_path_component(&self, component: &str) -> String {
+        let normalized = veripii_core::normalize_component_for_scan(component);
+        let Ok(hits) = self.scan_all_spans_for_masking(&normalized, Path::new("filename.txt"))
+        else {
+            return "[REDACTED]".to_string();
+        };
+        if hits.is_empty() {
+            return component.to_string();
+        }
+        if normalized.len() != component.len() {
+            return "[REDACTED]".to_string();
+        }
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for hit in &hits {
+            if hit.rule_id.starts_with("composite.") {
+                return "[REDACTED]".to_string();
+            }
+            if let Some(col) = hit.column
+                && hit.length > 0
+                && let Some(start) = (col as usize).checked_sub(1)
+            {
+                let end = start.saturating_add(hit.length).min(component.len());
+                if start < end {
+                    ranges.push((start, end));
+                }
+            }
+        }
+        if ranges.is_empty() {
+            return "[REDACTED]".to_string();
+        }
+        ranges.sort_by_key(|(s, e)| (*s, *e));
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in ranges {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        let mut masked = String::with_capacity(component.len());
+        let mut cursor = 0usize;
+        for (start, end) in merged {
+            if !component.is_char_boundary(start)
+                || !component.is_char_boundary(end)
+                || start < cursor
+            {
+                return "[REDACTED]".to_string();
+            }
+            masked.push_str(&component[cursor..start]);
+            masked.push_str("[REDACTED]");
+            cursor = end;
+        }
+        masked.push_str(&component[cursor..]);
+        masked
+    }
+
     /// Checks whether `path` is excluded by `exclude_paths` in the loaded config.
     /// Fails closed (returns `true`) if glob compilation or matching fails.
     pub(crate) fn is_excluded(&self, path: &Path) -> bool {
