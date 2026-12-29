@@ -286,9 +286,19 @@ cat payload.txt | veripii --decode-base64 --format jsonl
 # 2. Local directory / file scan
 veripii scan fs ./crates
 
-# 3. Git PR/MR per-commit scan (default) or full history
-veripii scan git --base origin/main --head HEAD
-veripii scan git --all-history
+# 3. Git PR/MR per-commit scan (default) or full history with leak attribution (--blame)
+veripii scan git --base origin/main --head HEAD --blame
+veripii scan git --all-history --blame
+
+# 3b. Compliance audit & deterministic zero-leak attestation bundle (PCI-DSS, GDPR, HIPAA, Strict)
+#     Set VERIPII_FINGERPRINT_KEY to include deterministic finding fingerprints in statement;
+#     integrity.statement_sha256 is computed over the compact JSON of `statement` in original key order.
+#     Refuses --unsafe-unredacted, shallow clones (--git-history), and 0 active compliance text rules;
+#     excludes only exact generated output files inside the target and records all scope/exclusions in JSON & Markdown.
+veripii audit --attest --preset pci-dss --out-dir ./audit-evidence
+# Sign the attestation with Cosign (3.x bundle) or SSH:
+cosign sign-blob --bundle audit-evidence/attestation.json.cosign.bundle audit-evidence/attestation.json
+ssh-keygen -Y sign -f ~/.ssh/id_ed25519 -n veripii-attestation audit-evidence/attestation.json
 
 # 3a. Container image saved to a file: every layer and the image settings
 docker save -o app.tar ghcr.io/org/app:1.2
@@ -1054,7 +1064,7 @@ By default, existing files at startup are snapshotted without alerting (pass `--
 
 ## CLI Reference (`--help`)
 
-> Keep this section synchronized with the output of `veripii --help`, `veripii triage --help`, `veripii clip --help`, `veripii watch --help`, `veripii redact --help`, `veripii redact-image --help`, `veripii scan --help`, `veripii scan git --help`, `veripii scan image --help`, `veripii scan pre-push --help`, `veripii scan pre-receive --help`, `veripii config --help`, `veripii config init --help`, `veripii doctor --help`, `veripii hook --help`, `veripii hook install --help`, `veripii mcp --help`, `veripii mcp install --help`, `veripii models --help`, and `veripii rules list`, plus `veripii scan image --help` of the `veripii-net` build (`--features net`) (see [AGENTS.md](AGENTS.md)).
+> Keep this section synchronized with the output of `veripii --help`, `veripii audit --help`, `veripii triage --help`, `veripii clip --help`, `veripii watch --help`, `veripii redact --help`, `veripii redact-image --help`, `veripii scan --help`, `veripii scan git --help`, `veripii scan image --help`, `veripii scan pre-push --help`, `veripii scan pre-receive --help`, `veripii config --help`, `veripii config init --help`, `veripii doctor --help`, `veripii hook --help`, `veripii hook install --help`, `veripii mcp --help`, `veripii mcp install --help`, `veripii models --help`, and `veripii rules list`, plus `veripii scan image --help` of the `veripii-net` build (`--features net`) (see [AGENTS.md](AGENTS.md)).
 
 <details>
 <summary><code>veripii --help</code></summary>
@@ -1078,6 +1088,7 @@ Commands:
   watch         Watch directories (read-only) for new or modified files containing PII/PCI
   completions   Generate shell autocompletion script for fish, zsh, bash, elvish, or powershell
   doctor        Check local environment, configuration, Git, OCR, and AI agent integrations
+  audit         Run a compliance scan and generate deterministic, zero-leak audit attestation evidence
   help          Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1572,6 +1583,8 @@ Options:
           Force-disable AI verification even if enabled in veripii.toml or via --ai-model
       --scan-authors
           Also scan commit author/committer names and emails (requires --all-history)
+      --blame
+          Attribute each finding to its introducing commit/author/date, HEAD presence, and safe remediation guidance
       --warn-exit-code
           Exit with code 3 instead of 0 when WARN findings remain
       --fail-on-inline-allow
@@ -2804,6 +2817,100 @@ Options:
           Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
       --preset <PRESET>
           Named compliance/strictness scan preset (pci-dss, gdpr, hipaa, or strict). Cannot be combined with --only; use --exclude to refine a preset [possible values: pci-dss, gdpr, hipaa, strict]
+      --only <LIST>
+          Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
+      --exclude <LIST>
+          Comma-separated list of analyzers to exclude: categories, rule IDs (e.g. composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases
+      --show-ai-unconfirmed
+          Show unconfirmed findings (grey-zone WARN and SUPPRESSED_BY_AI) in human, markdown, and html reports when --ai is enabled (json, jsonl, and sarif always emit all findings)
+      --fail-on-skipped
+          Exit with code 2 if any files were skipped (e.g. non-text binary files)
+      --scan-commit-trailers
+          Scan names and emails in Git commit/tag trailers (Signed-off-by, Co-authored-by, etc.)
+      --no-path-ignores
+          Disable all path-based name/email ignores (both built-in metadata files and [[scan.path_ignores]])
+      --name-email-line <NAME_EMAIL_LINE>
+          Verdict for name + email on the same line when no other PII is present (block, warn, or off) [possible values: block, warn, off]
+      --max-findings-per-file <N>
+          Findings of one rule and verdict listed per file; the rest are counted in the summary and the exit code (default: 100, 0: list all)
+      --no-ocr
+          Disable offline OCR on images and scanned PDF pages
+      --no-scan-filenames
+          Disable PII/PCI scanning of file and directory names
+      --baseline <PATH>
+          Path to a baseline JSON file to suppress known findings (overrides scan.baseline in veripii.toml)
+      --write-baseline <PATH>
+          Write active findings (zero-leak fingerprints only) to a baseline JSON file and exit 0 on success
+      --no-baseline
+          Ignore scan.baseline configured in veripii.toml for this run
+      --interactive
+          Force-enable the interactive post-scan explorer (even in non-TTY/scripted mode)
+      --no-interactive
+          Disable the interactive post-scan explorer on TTY
+      --no-global-config
+          Disable reading the user's global config file (~/.config/veripii/config.toml)
+  -h, --help
+          Print help
+```
+
+</details>
+
+<details>
+<summary><code>veripii audit --help</code></summary>
+
+```text
+Run a compliance scan and generate deterministic, zero-leak audit attestation evidence
+
+Usage: veripii audit [OPTIONS] [PATH]
+
+Arguments:
+  [PATH]  Target directory, file, or Git repository to audit (default: current directory) [default: .]
+
+Options:
+      --attest
+          Emit deterministic compliance attestation bundle (JSON + optional Markdown + SHA-256 digest & signing instructions)
+      --format <FORMAT>
+          Output report format written to stdout (progress always goes to stderr) [default: human] [possible values: human, jsonl, json, sarif, markdown, html, github, gitlab-codequality]
+      --color <COLOR>
+          Color mode ('auto' disables colors in CI, non-TTY, or when NO_COLOR is set) [default: auto] [possible values: auto, always, never]
+      --preset <PRESET>
+          Compliance preset to evaluate (pci-dss, gdpr, hipaa, or strict; defaults to global --preset if set) [possible values: pci-dss, gdpr, hipaa, strict]
+      --chart <CHART>
+          Heatmap of findings by category and file at the end of the human report ('auto' shows it when stdout is a terminal) [default: auto] [possible values: auto, always, never]
+      --git-history
+          Audit full Git history (--all-history) with attribution instead of filesystem only
+      --out-json <PATH>
+          Write deterministic JSON attestation to PATH (default: stdout when --attest is set and no output flags given)
+      --quiet
+          Suppress live progress output on stderr
+      --ai
+          Enable Pass 2 offline AI verification of UNCERTAIN findings (uses --ai-model or built-in heuristic verifier)
+      --out-md <PATH>
+          Write human-readable Markdown compliance report to PATH
+      --ai-model <PATH>
+          Path to local ONNX NER model bundle (directory or .tar/.tar.gz archive; implies --ai)
+      --out-dir <DIR>
+          Write attestation.json, attestation.md, and attestation.sha256 into DIR
+      --no-ai
+          Force-disable AI verification even if enabled in veripii.toml or via --ai-model
+      --timestamp <ISO8601>
+          Fixed UTC ISO-8601 timestamp (YYYY-MM-DDTHH:MM:SSZ) for reproducible attestation digests
+      --warn-exit-code
+          Exit with code 3 instead of 0 when WARN findings remain
+      --fail-on-inline-allow
+          Exit with code 1 if any inline `veripii:allow` suppression is used
+      --unsafe-unredacted
+          LOCAL DEBUG ONLY: include raw matched PII/PCI in 'preview' (human, jsonl, json, markdown, html). NEVER enable in CI/CD logs; SARIF, github, and gitlab-codequality always stay redacted
+      --report <FORMAT=PATH>
+          Write an additional report to a file (FORMAT=PATH; repeatable, does not affect stdout --format)
+      --decode-base64
+          Decode Base64 tokens (recursion depth = 1) and scan decoded text
+      --config <PATH>
+          Path to TOML config file (auto-loads ./veripii.toml if present)
+      --max-ai-calls <N>
+          Max unique uncertain findings scored by heuristic verifier (0 = unlimited; protects CI runners from timeouts) [default: 500]
+      --ai-threshold <FLOAT>
+          Minimum heuristic score (0.0..=1.0) to confirm an UNCERTAIN finding as BLOCK (below this stays WARN / hidden in human/markdown/html unless --show-ai-unconfirmed) [default: 0.85]
       --only <LIST>
           Comma-separated list of analyzers to run: categories (pci,national_id,contact,binary_dump,crypto), rule IDs (contact.email, composite.multi_pii_line), region groups (us,eu,uk,br,cis), or short aliases (email,phone,card,iban,ssn,composite,binary). Omit to run all analyzers
       --exclude <LIST>

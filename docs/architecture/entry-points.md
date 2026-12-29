@@ -17,6 +17,7 @@ flowchart LR
     ACTION["CI: GitHub Action<br/>scan ci, or scan image<br/>with the image input,<br/>PR comment"]
     GITLAB["CI: GitLab templates<br/>scan ci, or scan image<br/>on a saved image artifact,<br/>SARIF artifact"]
     GITCMD["CI: any<br/>scan git --base --head<br/>or --all-history"]
+    AUDIT["Compliance: veripii audit<br/>--attest --preset"]
 
     CLI --> FS["FsSource<br/>StdinSource"]
     IMAGE --> IMG["ImageSource<br/>every layer and the settings"]
@@ -30,6 +31,8 @@ flowchart LR
     CIAUTO --> GIT
     GITCMD --> GIT
     GITCMD --> HIST["GitHistorySource"]
+    AUDIT --> FS
+    AUDIT --> HIST
     PREPUSH --> PUSH["GitPushSource<br/>refs from the hook input"]
     PRERECEIVE --> PUSH
     AGENT --> MEM["Units built in memory<br/>from the agent's event"]
@@ -44,7 +47,7 @@ flowchart LR
 
     classDef input stroke:#1f6feb,stroke-width:2px
     classDef hub stroke:#1f6feb,stroke-width:3px
-    class CLI,IMAGE,PULL,PRECOMMIT,PREPUSH,AGENT,MCP,PRERECEIVE,ACTION,GITLAB,GITCMD input
+    class CLI,IMAGE,PULL,PRECOMMIT,PREPUSH,AGENT,MCP,PRERECEIVE,ACTION,GITLAB,GITCMD,AUDIT input
     class ENGINE hub
 ```
 
@@ -61,8 +64,9 @@ flowchart LR
 | `veripii triage [PATH]` | `FsSource` | Interactive review of findings (`[b]aseline`, `[i]gnore`, `veripii:allow`, or `[r]edact`) |
 | `veripii scan image --input <file or folder>` | `ImageSource`: a container image saved by `docker save`, `podman save` or `skopeo copy`, every layer and the image settings; see [Containers](containers.md#container-images) | Local checks, GitHub Action (`image` input), `templates/gitlab/veripii-image.gitlab-ci.yml` |
 | `veripii-net scan image <reference>` | `NetImageSource` (`veripii-net` build only): downloads one platform of the image into a temporary OCI layout, then `ImageSource`; `--base-image` may be a reference too; see [Containers](containers.md#images-from-a-registry) | CI after the image is pushed, without Docker |
-| `veripii scan git --base A --head B` | `GitDiffSource`: every commit in `A..B` (`--mode commits`), the net diff (`--mode net-diff`) or the index (`--mode staged`) | CI, pre-commit |
-| `veripii scan git --all-history` | `GitHistorySource`: every reachable blob once, commit and tag messages; `--include-stashes` adds what older stash entries hold, `--scan-authors` adds author and committer names | Audits |
+| `veripii scan git --base A --head B` | `GitDiffSource`: every commit in `A..B` (`--mode commits`), the net diff (`--mode net-diff`) or the index (`--mode staged`); optional `--blame` adds introducing commit, sanitized author/date, `HEAD` presence, and remediation guidance | CI, pre-commit |
+| `veripii scan git --all-history` | `GitHistorySource`: every reachable blob once, commit and tag messages; `--include-stashes` adds what older stash entries hold, `--scan-authors` adds author and committer names, `--blame` attributes each finding | Audits |
+| `veripii audit [PATH]` | `FsSource` or `GitHistorySource` (`--git-history` with `--blame`) | Deterministic compliance audit (`--preset`, `--attest`, `--out-dir` / `--out-json` / `--out-md`, SHA-256 digest & Cosign/SSH signing instructions) |
 | `veripii scan ci` | `CiAutoSource`: reads the PR or MR range from GitHub Actions or GitLab CI, stops with exit code `2` on a shallow clone | GitHub Action, GitLab template |
 | `veripii scan pre-push` | `GitPushSource` with the refs Git passes on stdin | `templates/hooks/pre-push`, pre-commit framework |
 | `veripii scan pre-receive` | `GitPushSource` for incoming refs on the server | `templates/hooks/pre-receive` |

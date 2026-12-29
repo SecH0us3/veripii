@@ -450,6 +450,40 @@ pub(crate) enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Run a compliance scan and generate deterministic, zero-leak audit attestation evidence
+    Audit {
+        /// Target directory, file, or Git repository to audit (default: current directory)
+        #[arg(value_name = "PATH", default_value = ".")]
+        path: PathBuf,
+
+        /// Emit deterministic compliance attestation bundle (JSON + optional Markdown + SHA-256 digest & signing instructions)
+        #[arg(long)]
+        attest: bool,
+
+        /// Compliance preset to evaluate (pci-dss, gdpr, hipaa, or strict; defaults to global --preset if set)
+        #[arg(long, value_enum)]
+        preset: Option<CliPreset>,
+
+        /// Audit full Git history (--all-history) with attribution instead of filesystem only
+        #[arg(long)]
+        git_history: bool,
+
+        /// Write deterministic JSON attestation to PATH (default: stdout when --attest is set and no output flags given)
+        #[arg(long, value_name = "PATH")]
+        out_json: Option<PathBuf>,
+
+        /// Write human-readable Markdown compliance report to PATH
+        #[arg(long, value_name = "PATH")]
+        out_md: Option<PathBuf>,
+
+        /// Write attestation.json, attestation.md, and attestation.sha256 into DIR
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["out_json", "out_md"])]
+        out_dir: Option<PathBuf>,
+
+        /// Fixed UTC ISO-8601 timestamp (YYYY-MM-DDTHH:MM:SSZ) for reproducible attestation digests
+        #[arg(long, value_name = "ISO8601")]
+        timestamp: Option<String>,
+    },
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
@@ -580,6 +614,9 @@ pub(crate) enum ScanTarget {
         /// Also scan commit author/committer names and emails (requires --all-history)
         #[arg(long, requires = "all_history")]
         scan_authors: bool,
+        /// Attribute each finding to its introducing commit/author/date, HEAD presence, and safe remediation guidance
+        #[arg(long)]
+        blame: bool,
     },
     /// Scan a container image: every layer, files deleted or replaced by later layers, and the image settings
     Image {

@@ -199,6 +199,46 @@ impl Scanner {
             .map(Path::to_path_buf)
             .or_else(|| project_config.exists().then_some(project_config));
         let (file_cfg, cats, all_rules) = load_effective_rules_exact(config_path.as_deref())?;
+        Self::from_loaded_config(file_cfg, cats, all_rules, overrides)
+    }
+
+    /// Builds a fail-closed full-rule `Scanner` using compiled-in default rules
+    /// AND custom `[[rules]]` from `veripii.toml`, while ignoring any `preset` or
+    /// disabled `categories` in `veripii.toml`, for zero-leak masking of paths,
+    /// branches, and Git authors.
+    pub(crate) fn new_full_masker(
+        cwd: &Path,
+        explicit_config: Option<&Path>,
+    ) -> Result<Self, String> {
+        let project_config = cwd.join("veripii.toml");
+        let config_path = explicit_config
+            .map(Path::to_path_buf)
+            .or_else(|| project_config.exists().then_some(project_config));
+        let (mut file_cfg, _, _) = load_effective_rules_exact(config_path.as_deref())?;
+        file_cfg.scan.preset = None;
+        file_cfg.categories.clear();
+        let (cats, all_rules) = crate::commands::validate_rules(&file_cfg)?;
+        let overrides = ScannerOverrides {
+            no_ocr: true,
+            no_scan_filenames: false,
+            no_extract_containers: true,
+            decode_base64: false,
+            preset: None,
+            only: Vec::new(),
+            exclude: Vec::new(),
+            no_path_ignores: true,
+            name_email_line: Some(NameEmailLineMode::Block),
+        };
+        Self::from_loaded_config(file_cfg, cats, all_rules, overrides)
+            .map(|s| s.without_exclude_paths())
+    }
+
+    fn from_loaded_config(
+        file_cfg: veripii_rules::config::VeripiiConfig,
+        cats: veripii_core::DefaultCategoryRegistry,
+        all_rules: Vec<veripii_core::Rule>,
+        overrides: ScannerOverrides,
+    ) -> Result<Self, String> {
         let parsed_cfg_preset = file_cfg
             .scan
             .preset
@@ -507,22 +547,34 @@ impl Scanner {
         out
     }
 
+    /// Masks any PII/PCI inside an arbitrary text string (such as a Git author,
+    /// branch name, or subject label) by stripping control/bidi characters first
+    /// and then replacing matched spans with `[REDACTED]`.
+    pub(crate) fn mask_text(&self, text: &str) -> String {
+        let clean = crate::git_blame::sanitize_git_text(text);
+        self.mask_span_text(clean.as_bytes(), &clean, Path::new("text.txt"))
+    }
+
     fn mask_path_component(&self, component: &str) -> String {
-        let normalized = veripii_core::normalize_component_for_scan(component);
+        let clean = crate::git_blame::sanitize_git_text(component);
+        let normalized = veripii_core::normalize_component_for_scan(&clean);
+        self.mask_span_text(&normalized, &clean, Path::new("filename.txt"))
+    }
+
+    fn mask_span_text(&self, scan_bytes: &[u8], original: &str, virtual_path: &Path) -> String {
         let mut masking_cfg = self.config.clone();
         masking_cfg.exclude_paths.clear();
         masking_cfg.path_ignores.clear();
         masking_cfg.builtin_path_ignores = false;
         masking_cfg.no_path_ignores = true;
-        let Ok(hits) =
-            self.scan_all_spans_with_config(&normalized, Path::new("filename.txt"), &masking_cfg)
+        let Ok(hits) = self.scan_all_spans_with_config(scan_bytes, virtual_path, &masking_cfg)
         else {
             return "[REDACTED]".to_string();
         };
         if hits.is_empty() {
-            return component.to_string();
+            return original.to_string();
         }
-        if normalized.len() != component.len() {
+        if scan_bytes.len() != original.len() {
             return "[REDACTED]".to_string();
         }
         let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -534,7 +586,7 @@ impl Scanner {
                 && hit.length > 0
                 && let Some(start) = (col as usize).checked_sub(1)
             {
-                let end = start.saturating_add(hit.length).min(component.len());
+                let end = start.saturating_add(hit.length).min(original.len());
                 if start < end {
                     ranges.push((start, end));
                 }
@@ -554,20 +606,20 @@ impl Scanner {
                 merged.push((start, end));
             }
         }
-        let mut masked = String::with_capacity(component.len());
+        let mut masked = String::with_capacity(original.len());
         let mut cursor = 0usize;
         for (start, end) in merged {
-            if !component.is_char_boundary(start)
-                || !component.is_char_boundary(end)
+            if !original.is_char_boundary(start)
+                || !original.is_char_boundary(end)
                 || start < cursor
             {
                 return "[REDACTED]".to_string();
             }
-            masked.push_str(&component[cursor..start]);
+            masked.push_str(&original[cursor..start]);
             masked.push_str("[REDACTED]");
             cursor = end;
         }
-        masked.push_str(&component[cursor..]);
+        masked.push_str(&original[cursor..]);
         masked
     }
 

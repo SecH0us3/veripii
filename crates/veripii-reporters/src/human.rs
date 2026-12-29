@@ -149,6 +149,31 @@ impl<W: Write> HumanReporter<W> {
                 preview = preview_part,
             )?;
         }
+        if let Some(ref attr) = finding.git_attribution {
+            let presence_label = match attr.presence {
+                veripii_core::GitPresence::InHead => "IN_HEAD",
+                veripii_core::GitPresence::HistoryOnly => "HISTORY_ONLY",
+                veripii_core::GitPresence::Staged => "STAGED",
+            };
+            let commit_part = attr
+                .introducing_commit
+                .as_deref()
+                .map(|c| format!(" {}", clean(&c[..c.len().min(8)])))
+                .unwrap_or_default();
+            let meta_part = match (attr.author.as_deref(), attr.date.as_deref()) {
+                (Some(a), Some(d)) => format!(" ({}, {})", clean(a), clean(d)),
+                (Some(a), None) => format!(" ({})", clean(a)),
+                (None, Some(d)) => format!(" ({})", clean(d)),
+                (None, None) => String::new(),
+            };
+            let rem = clean(&attr.remediation);
+            let line = format!("  ↳ blame: [{presence_label}]{commit_part}{meta_part} — {rem}");
+            if self.use_color {
+                writeln!(self.writer, "{}", line.dimmed())?;
+            } else {
+                writeln!(self.writer, "{line}")?;
+            }
+        }
         Ok(())
     }
 }
@@ -395,6 +420,7 @@ mod tests {
             ai_decision: None,
             suppression_reason: None,
             inline_allowed: None,
+            git_attribution: None,
             redacted_line_hash: None,
             rule_description: None,
             rule_base_verdict: None,

@@ -1504,3 +1504,62 @@ fn feather_v1_bool_truncated_and_category_bomb() {
     let sk = skipped(&units("bomb_cat.feather", &cbody));
     assert!(sk.iter().any(|(_, r)| r == "limit_size"), "{sk:?}");
 }
+
+#[test]
+fn real_pyarrow_and_fastavro_fixtures() {
+    let fixtures = [
+        "fastavro_bzip2.avro",
+        "fastavro_deflate.avro",
+        "fastavro_null.avro",
+        "fastavro_xz.avro",
+        "pyarrow_dict.orc",
+        "pyarrow_lz4.arrow",
+        "pyarrow_lz4.orc",
+        "pyarrow_plain.arrow",
+        "pyarrow_snappy.orc",
+        "pyarrow_stream.arrows",
+        "pyarrow_uncompressed.orc",
+        "pyarrow_v1.feather",
+        "pyarrow_zlib.orc",
+        "pyarrow_zstd.arrow",
+        "pyarrow_zstd.orc",
+    ];
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/datalake");
+
+    for name in fixtures {
+        let bytes = std::fs::read(dir.join(name))
+            .unwrap_or_else(|e| panic!("failed to read fixture {name}: {e}"));
+        let found = units(name, &bytes);
+        let sk = skipped(&found);
+        assert!(sk.is_empty(), "{name}: unexpected skipped units: {sk:?}");
+
+        let mut full_text = String::new();
+        for u in &found {
+            if let ScanUnit::Text { content, .. } = u {
+                full_text.push_str(&String::from_utf8_lossy(content));
+            }
+        }
+        let rows: Vec<&str> = full_text.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(
+            rows.len(),
+            40,
+            "{name}: expected 40 data rows, got {}",
+            rows.len()
+        );
+        assert_eq!(
+            full_text.matches(PAN).count(),
+            40,
+            "{name}: expected 40 PAN matches"
+        );
+        assert_eq!(
+            full_text.matches(EMAIL).count(),
+            40,
+            "{name}: expected 40 EMAIL matches"
+        );
+        assert_eq!(
+            full_text.matches("closed").count(),
+            13,
+            "{name}: expected 13 'closed' occurrences"
+        );
+    }
+}

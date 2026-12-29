@@ -172,6 +172,7 @@ mod tests {
             ai_decision: None,
             suppression_reason: None,
             inline_allowed: None,
+            git_attribution: None,
             redacted_line_hash: None,
             rule_description: None,
             rule_base_verdict: None,

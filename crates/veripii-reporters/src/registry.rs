@@ -257,6 +257,7 @@ mod tests {
             ai_decision: None,
             suppression_reason: None,
             inline_allowed: None,
+            git_attribution: None,
             redacted_line_hash: Some(veripii_core::hash_redacted_line("card=<REDACTED>")),
             rule_description: Some(
                 "Payment card Primary Account Number (PAN) validated with Luhn".to_string(),
