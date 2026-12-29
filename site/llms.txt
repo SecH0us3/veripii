@@ -1,6 +1,19 @@
 # veripii
 
-> veripii is an offline scanner written in Rust that finds personal and payment data in files, Git history, CI and container images before it leaks. The command line redacts found values by default; the desktop app shows them.
+> veripii is an offline scanner written in Rust that finds personal and payment data in files, Git history, CI and container images before it leaks. The command line redacts found values by default; the desktop app shows them. It also cleans what it finds: pseudonyms in text, irreversible redaction in images, a clipboard guard, a folder watcher and compliance attestations.
+
+## Key features
+
+- Sources: files, stdin, Git diffs and full history, CI ranges and saved container images
+- Containers opened in memory: archives, Office, PDF with OCR, SQLite, Parquet, Avro, ORC, Arrow and Feather, e-mail
+- `veripii redact --mode pseudonymize`: replaces values with consistent, format-safe pseudonyms (the default mode writes `[veripii:<rule_id>]` markers)
+- `veripii redact-image`: overwrites the pixels of found values in PNG, JPEG and WebP images and strips all metadata
+- MCP tool `read_redacted_file`: an AI agent reads a text file with personal and payment data already replaced
+- Interactive terminal explorer: masked Context Preview, and a live dry-run diff before a file is redacted (`r`) or pseudonymized (`p`)
+- `veripii clip`: checks the system clipboard, then redacts, pseudonymizes or clears it, with an undo kept only in memory
+- `veripii watch`: read-only watcher that alerts on new or modified files with personal or payment data
+- `veripii scan git --blame`: the commit, date and author (e-mail masked) of each leak, and whether it is still in HEAD
+- `veripii audit --attest`: deterministic compliance evidence without raw values (`pci-dss`, `gdpr`, `hipaa`, `strict`), ready to sign with Cosign or SSH
 
 ## Documentation
 
