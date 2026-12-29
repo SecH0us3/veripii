@@ -269,6 +269,15 @@ pub(crate) fn is_container(path: &Path, head: &[u8]) -> bool {
     format_of(path, head).is_some()
 }
 
+/// Whether `head` (at least 512 bytes when available) is recognized as an
+/// opened data-lake container (`Avro`, `Orc`, or `Arrow`).
+pub fn is_datalake_container(path: &Path, head: &[u8]) -> bool {
+    matches!(
+        format_of(path, head),
+        Some(Format::Avro | Format::Orc | Format::Arrow)
+    )
+}
+
 /// Whether a container is also plain text, so that it is still scanned as such
 /// when it is not opened (containers off, or over the size limit).
 pub(crate) fn reads_as_text(path: &Path, head: &[u8]) -> bool {

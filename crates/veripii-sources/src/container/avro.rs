@@ -1,8 +1,8 @@
 //! Apache Avro Object Container File (`.avro`) extractor, pure-Rust and in-memory.
 //!
 //! Nothing is written to disk. Metadata, schema nesting, codec decompression,
-//! decimal scales, element budgets and output row chunks are all bounded before
-//! allocation, and decoded buffers are kept in `Zeroizing` memory.
+//! decimal scales, element budgets and every byte written to output row chunks
+//! are charged against `RowBudget` before allocation/appending.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -13,8 +13,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::datalake::{
-    AttachmentCollector, MAX_DECIMAL_SCALE, VALUE_COST, format_date, format_i128_decimal,
-    format_time_millis, format_timestamp_millis, push_sanitized, sanitize_cell,
+    AttachmentCollector, MAX_DECIMAL_SCALE, RowBudget, VALUE_COST, sanitize_cell,
 };
 use super::{CHUNK_BYTES, MAX_RATIO, RATIO_FLOOR_BYTES, Reason, Walker, XZ_MEMORY_KB, join};
 
@@ -473,11 +472,6 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
         }
     };
 
-    // Ratio budget across the whole Avro file to catch huge counts of zero-byte elements.
-    let mut ratio_left = (bytes.len() as u64)
-        .saturating_mul(MAX_RATIO)
-        .max(RATIO_FLOOR_BYTES);
-
     while at < bytes.len() {
         let mut block_cur = Cursor::new(&bytes[at..]);
         let object_count = match block_cur.read_non_neg_len() {
@@ -536,16 +530,18 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
                 address: &address,
                 line,
                 col: 0,
-                bytes_left: &mut walker.bytes_left,
-                ratio_left: &mut ratio_left,
+                budget: RowBudget::new(&mut walker.bytes_left),
                 attachments: &mut attachments,
             };
             let decoded = match schema.as_ref() {
                 Schema::Record { fields } => {
                     let mut ok = Ok(());
                     for (idx, (_, fschema)) in fields.iter().enumerate() {
-                        if idx > 0 {
-                            chunk.push('\t');
+                        if idx > 0
+                            && let Err(r) = ctx.budget.push_char(&mut chunk, '\t')
+                        {
+                            ok = Err(r);
+                            break;
                         }
                         ctx.col = idx + 1;
                         if let Err(r) = decode_value(&mut val_cur, fschema, &mut chunk, &mut ctx, 0)
@@ -561,15 +557,18 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
                     decode_value(&mut val_cur, other, &mut chunk, &mut ctx, 0)
                 }
             };
-            chunk.push('\n');
+            let decoded = decoded.and_then(|()| ctx.budget.push_char(&mut chunk, '\n'));
             if let Err(r) = decoded {
                 chunk.truncate(row_start);
                 flush(walker, &mut chunk, &mut first_line, line);
                 walker.skip(&address, r);
                 return;
             }
-            let cost = (chunk.len() - row_start).max(ROW_COST);
-            if let Err(r) = walker.charge(cost) {
+            // Enforce minimum ROW_COST for empty/short rows.
+            let written = chunk.len() - row_start;
+            if written < ROW_COST
+                && let Err(r) = walker.charge(ROW_COST - written)
+            {
                 flush(walker, &mut chunk, &mut first_line, line);
                 walker.skip(&address, r);
                 return;
@@ -593,25 +592,11 @@ struct DecodeCtx<'a> {
     address: &'a Path,
     line: u32,
     col: usize,
-    bytes_left: &'a mut u64,
-    ratio_left: &'a mut u64,
+    budget: RowBudget<'a>,
     attachments: &'a mut AttachmentCollector,
 }
 
 impl DecodeCtx<'_> {
-    fn charge(&mut self, amount: usize) -> Result<(), Reason> {
-        let amt = amount as u64;
-        if amt > *self.bytes_left {
-            return Err("limit_size");
-        }
-        if amt > *self.ratio_left {
-            return Err("limit_ratio");
-        }
-        *self.bytes_left -= amt;
-        *self.ratio_left -= amt;
-        Ok(())
-    }
-
     fn handle_bytes(
         &mut self,
         raw: &[u8],
@@ -619,11 +604,16 @@ impl DecodeCtx<'_> {
         out: &mut String,
     ) -> Result<(), Reason> {
         if let Some(LogicalType::Decimal { scale }) = logical {
-            return format_decimal(raw, scale, out);
+            return format_decimal(&mut self.budget, raw, scale, out);
         }
-        self.attachments
-            .handle_blob(self.address, self.line, self.col, raw, out);
-        Ok(())
+        self.attachments.handle_blob(
+            &mut self.budget,
+            self.address,
+            self.line,
+            self.col,
+            raw,
+            out,
+        )
     }
 }
 
@@ -642,47 +632,40 @@ fn decode_value(
         Schema::Boolean => {
             let b = cur.read_byte()?;
             match b {
-                0 => out.push_str("false"),
-                1 => out.push_str("true"),
-                _ => return Err("corrupt"),
+                0 => ctx.budget.push_str(out, "false"),
+                1 => ctx.budget.push_str(out, "true"),
+                _ => Err("corrupt"),
             }
-            Ok(())
         }
         Schema::Int(logical) => {
             let v = cur.read_zigzag_i64()?;
             let v = i32::try_from(v).map_err(|_| "corrupt")?;
             match logical {
-                Some(LogicalType::Date) => format_date(i64::from(v), out),
-                Some(LogicalType::TimeMillis) => format_time_millis(i64::from(v), out),
-                _ => {
-                    let _ = write!(out, "{v}");
-                }
+                Some(LogicalType::Date) => ctx.budget.format_date(i64::from(v), out),
+                Some(LogicalType::TimeMillis) => ctx.budget.format_time_millis(i64::from(v), out),
+                _ => ctx.budget.write_display(out, v),
             }
-            Ok(())
         }
         Schema::Long(logical) => {
             let v = cur.read_zigzag_i64()?;
             match logical {
-                Some(LogicalType::TimeMicros) => format_time_micros(v, out),
-                Some(LogicalType::TimestampMillis) => format_timestamp_millis(v, out),
-                Some(LogicalType::TimestampMicros) => format_timestamp_micros(v, out),
-                _ => {
-                    let _ = write!(out, "{v}");
+                Some(LogicalType::TimeMicros) => format_time_micros(&mut ctx.budget, v, out),
+                Some(LogicalType::TimestampMillis) => ctx.budget.format_timestamp_millis(v, out),
+                Some(LogicalType::TimestampMicros) => {
+                    format_timestamp_micros(&mut ctx.budget, v, out)
                 }
+                _ => ctx.budget.write_display(out, v),
             }
-            Ok(())
         }
         Schema::Float => {
             let b = cur.read_bytes(4)?;
             let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            let _ = write!(out, "{v}");
-            Ok(())
+            ctx.budget.write_display(out, v)
         }
         Schema::Double => {
             let b = cur.read_bytes(8)?;
             let v = f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-            let _ = write!(out, "{v}");
-            Ok(())
+            ctx.budget.write_display(out, v)
         }
         Schema::Bytes(logical) => {
             let raw = cur.read_avro_bytes()?;
@@ -694,17 +677,15 @@ fn decode_value(
         }
         Schema::String => {
             let s = cur.read_avro_string()?;
-            push_sanitized(out, s);
-            Ok(())
+            ctx.budget.push_sanitized(out, s)
         }
         Schema::Enum { symbols } => {
             let idx = cur.read_non_neg_len()?;
             let sym = symbols.get(idx).ok_or("corrupt")?;
-            push_sanitized(out, sym);
-            Ok(())
+            ctx.budget.push_sanitized(out, sym)
         }
         Schema::Array(item_schema) => {
-            out.push('[');
+            ctx.budget.push_char(out, '[')?;
             let mut first = true;
             loop {
                 let count = cur.read_zigzag_i64()?;
@@ -719,21 +700,19 @@ fn decode_value(
                     usize::try_from(count).map_err(|_| "corrupt")?
                 };
                 // Pre-charge declared count to reject 2^40 arrays of null/empty records immediately.
-                let pre_cost = abs_count.saturating_mul(VALUE_COST);
-                ctx.charge(pre_cost)?;
+                ctx.budget.charge_elements(abs_count, VALUE_COST)?;
                 for _ in 0..abs_count {
                     if !first {
-                        out.push_str(", ");
+                        ctx.budget.push_str(out, ", ")?;
                     }
                     first = false;
                     decode_value(cur, item_schema, out, ctx, depth + 1)?;
                 }
             }
-            out.push(']');
-            Ok(())
+            ctx.budget.push_char(out, ']')
         }
         Schema::Map(val_schema) => {
-            out.push('{');
+            ctx.budget.push_char(out, '{')?;
             let mut first = true;
             loop {
                 let count = cur.read_zigzag_i64()?;
@@ -747,21 +726,19 @@ fn decode_value(
                 } else {
                     usize::try_from(count).map_err(|_| "corrupt")?
                 };
-                let pre_cost = abs_count.saturating_mul(VALUE_COST);
-                ctx.charge(pre_cost)?;
+                ctx.budget.charge_elements(abs_count, VALUE_COST)?;
                 for _ in 0..abs_count {
                     if !first {
-                        out.push_str(", ");
+                        ctx.budget.push_str(out, ", ")?;
                     }
                     first = false;
                     let key = cur.read_avro_string()?;
-                    push_sanitized(out, key);
-                    out.push_str(": ");
+                    ctx.budget.push_sanitized(out, key)?;
+                    ctx.budget.push_str(out, ": ")?;
                     decode_value(cur, val_schema, out, ctx, depth + 1)?;
                 }
             }
-            out.push('}');
-            Ok(())
+            ctx.budget.push_char(out, '}')
         }
         Schema::Union(variants) => {
             let idx = cur.read_non_neg_len()?;
@@ -769,49 +746,59 @@ fn decode_value(
             decode_value(cur, schema, out, ctx, depth + 1)
         }
         Schema::Record { fields } => {
-            ctx.charge(VALUE_COST)?;
-            out.push('{');
+            ctx.budget.charge(VALUE_COST)?;
+            ctx.budget.push_char(out, '{')?;
             for (idx, (fname, fschema)) in fields.iter().enumerate() {
                 if idx > 0 {
-                    out.push_str(", ");
+                    ctx.budget.push_str(out, ", ")?;
                 }
-                push_sanitized(out, fname);
-                out.push_str(": ");
+                ctx.budget.push_sanitized(out, fname)?;
+                ctx.budget.push_str(out, ": ")?;
                 decode_value(cur, fschema, out, ctx, depth + 1)?;
             }
-            out.push('}');
-            Ok(())
+            ctx.budget.push_char(out, '}')
         }
     }
 }
 
-fn format_time_micros(us: i64, out: &mut String) {
+fn format_time_micros(budget: &mut RowBudget<'_>, us: i64, out: &mut String) -> Result<(), Reason> {
+    budget.charge(15)?;
     let total = us.max(0);
     let h = total / 3_600_000_000;
     let m = (total / 60_000_000) % 60;
     let s = (total / 1_000_000) % 60;
     let rem = total % 1_000_000;
     let _ = write!(out, "{h:02}:{m:02}:{s:02}.{rem:06}");
+    Ok(())
 }
 
-fn format_timestamp_micros(us: i64, out: &mut String) {
+fn format_timestamp_micros(
+    budget: &mut RowBudget<'_>,
+    us: i64,
+    out: &mut String,
+) -> Result<(), Reason> {
     let days = us.div_euclid(86_400_000_000);
     let rem = us.rem_euclid(86_400_000_000);
-    format_date(days, out);
-    out.push('T');
-    format_time_micros(rem, out);
-    out.push('Z');
+    budget.format_date(days, out)?;
+    budget.push_char(out, 'T')?;
+    format_time_micros(budget, rem, out)?;
+    budget.push_char(out, 'Z')
 }
 
-fn format_decimal(raw: &[u8], scale: usize, out: &mut String) -> Result<(), Reason> {
+fn format_decimal(
+    budget: &mut RowBudget<'_>,
+    raw: &[u8],
+    scale: usize,
+    out: &mut String,
+) -> Result<(), Reason> {
     if raw.is_empty() {
-        out.push('0');
-        return Ok(());
+        return budget.push_char(out, '0');
     }
     if scale > MAX_DECIMAL_SCALE {
         return Err("unsupported");
     }
     if raw.len() > 16 {
+        budget.charge(2 + raw.len().saturating_mul(2))?;
         let _ = write!(out, "0x");
         for b in raw {
             let _ = write!(out, "{b:02x}");
@@ -823,5 +810,5 @@ fn format_decimal(raw: &[u8], scale: usize, out: &mut String) -> Result<(), Reas
     let start = 16 - raw.len();
     buf[start..].copy_from_slice(raw);
     let val = i128::from_be_bytes(buf);
-    format_i128_decimal(val, scale, out)
+    budget.format_i128_decimal(val, scale, out)
 }

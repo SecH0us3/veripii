@@ -14,24 +14,24 @@ use veripii_sources::StdinSource;
 
 use crate::commands::load_effective_rules_exact;
 
-/// Opened data-lake container extensions judged by their extracted contents
-/// in hook, MCP, and watch modes rather than blindly blocked by `binary.database_backup`.
-const OPENED_DATALAKE_EXTENSIONS: &[&str] = &["avro", "orc", "arrow", "arrows", "feather"];
-
-fn is_opened_datalake_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            OPENED_DATALAKE_EXTENSIONS
-                .iter()
-                .any(|d| ext.eq_ignore_ascii_case(d))
-        })
-}
-
 /// Containers with these documents, archives and tables are opened and judged
 /// by what is inside, so the `binary.*` rule for the file type itself is off.
-/// Database dumps and backups keep theirs: they cannot be opened.
+/// Unopened database dumps and backups keep theirs; opened data-lake
+/// containers (`Avro`, `ORC`, `Arrow`/`Feather`) are checked by content
+/// rather than blindly blocked by `binary.database_backup`.
 const BINARY_RULES_KEPT: &[&str] = &["binary.pg_dump", "binary.database_backup"];
+
+fn read_head_is_datalake(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 512];
+    let Ok(n) = file.take(512).read(&mut head) else {
+        return false;
+    };
+    veripii_sources::is_datalake_container(path, &head[..n])
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct ScannerOverrides {
@@ -303,7 +303,7 @@ impl Scanner {
             inner: veripii_sources::FsSource,
             skipped: std::sync::Arc<Mutex<Vec<(String, String)>>>,
             saw_content: std::sync::Arc<std::sync::atomic::AtomicBool>,
-            extract_containers: bool,
+            opened_datalake_path: Option<std::path::PathBuf>,
         }
         impl Source for RecordingSource {
             fn name(&self) -> &'static str {
@@ -316,13 +316,13 @@ impl Scanner {
             {
                 let skipped = std::sync::Arc::clone(&self.skipped);
                 let saw_content = std::sync::Arc::clone(&self.saw_content);
-                let extract_containers = self.extract_containers;
+                let opened_datalake_path = self.opened_datalake_path.clone();
                 let iter = self.inner.stream()?.filter_map(move |item| match item {
                     Ok(ScanUnit::BinaryArtifact {
                         detected_kind: veripii_core::BinaryKind::DatabaseBackup,
                         ref location,
                         ..
-                    }) if extract_containers && is_opened_datalake_path(&location.path) => None,
+                    }) if opened_datalake_path.as_deref() == Some(location.path.as_path()) => None,
                     Ok(ScanUnit::Skipped {
                         ref location,
                         ref reason,
@@ -344,13 +344,14 @@ impl Scanner {
 
         let skipped = std::sync::Arc::new(Mutex::new(Vec::new()));
         let saw_content = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let extract_containers = self.extract_containers;
+        let opened_datalake_path =
+            (self.extract_containers && read_head_is_datalake(path)).then(|| path.to_path_buf());
         let source = RecordingSource {
             inner: veripii_sources::FsSource::new(path, None)
                 .extract_containers(self.extract_containers),
             skipped: std::sync::Arc::clone(&skipped),
             saw_content: std::sync::Arc::clone(&saw_content),
-            extract_containers,
+            opened_datalake_path,
         };
         let mut collect = Collect::default();
         let summary = self
@@ -442,16 +443,7 @@ impl Scanner {
         let mut units =
             StdinSource::from_reader_with(content, name.to_path_buf(), self.extract_containers)
                 .map_err(|e| format!("cannot read input: {e}"))?;
-        if self.extract_containers {
-            let opened: HashSet<_> = units
-                .iter()
-                .filter_map(|u| match u {
-                    ScanUnit::Text { location, .. } | ScanUnit::Skipped { location, .. } => {
-                        location.container.clone()
-                    }
-                    _ => None,
-                })
-                .collect();
+        if self.extract_containers && veripii_sources::is_datalake_container(name, content) {
             units.retain(|u| {
                 !matches!(
                     u,
@@ -459,7 +451,7 @@ impl Scanner {
                         detected_kind: veripii_core::BinaryKind::DatabaseBackup,
                         location,
                         ..
-                    } if is_opened_datalake_path(&location.path) || opened.contains(&location.path)
+                    } if location.path == name
                 )
             });
         }

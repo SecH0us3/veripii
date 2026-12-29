@@ -12506,5 +12506,32 @@ mod clip_and_watch_e2e {
             dirty_stdout.contains("deny") && !dirty_stdout.contains(pan),
             "dirty .avro must be denied without leaking PAN: {dirty_stdout}"
         );
+
+        // Fake extensions (HDF5 renamed to .arrow, pickle renamed to .avro) and
+        // clean Redis .rdb MUST still be denied by binary.database_backup!
+        let fake_arrow = dir.path().join("fake.arrow");
+        std::fs::write(&fake_arrow, b"\x89HDF\r\n\x1a\nrest").unwrap();
+        let fake_arrow_out = hook_default(&fake_arrow);
+        assert!(
+            String::from_utf8_lossy(&fake_arrow_out.stdout).contains("deny"),
+            "HDF5 disguised as .arrow must be denied: {}",
+            String::from_utf8_lossy(&fake_arrow_out.stdout)
+        );
+        let fake_avro = dir.path().join("fake.avro");
+        std::fs::write(&fake_avro, b"\x80\x04\x95\x05\x00").unwrap();
+        let fake_avro_out = hook_default(&fake_avro);
+        assert!(
+            String::from_utf8_lossy(&fake_avro_out.stdout).contains("deny"),
+            "pickle disguised as .avro must be denied: {}",
+            String::from_utf8_lossy(&fake_avro_out.stdout)
+        );
+        let rdb_path = dir.path().join("dump.rdb");
+        std::fs::write(&rdb_path, b"REDIS0011\xff\x00\x00\x00\x00\x00\x00\x00\x00").unwrap();
+        let rdb_out = hook_default(&rdb_path);
+        assert!(
+            String::from_utf8_lossy(&rdb_out.stdout).contains("deny"),
+            "Redis .rdb must still be denied by binary.database_backup: {}",
+            String::from_utf8_lossy(&rdb_out.stdout)
+        );
     }
 }

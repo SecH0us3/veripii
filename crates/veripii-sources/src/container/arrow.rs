@@ -1,10 +1,10 @@
 //! Apache Arrow IPC (File / Stream) and Feather v1/v2 extractor, pure-Rust and in-memory.
 //!
 //! Includes a minimal bounds-checked FlatBuffers reader, `LZ4_FRAME` and `ZSTD`
-//! body decompression, dictionary (`isDelta`) support without cloning strings,
-//! `Utf8View` / `BinaryView`, `Duration` / `HalfFloat` / `Decimal32/64/128`,
-//! nested types, and Feather v1 `CTable` decoding. All decompressed buffers and
-//! row chunks stay in `Zeroizing` memory.
+//! body decompression, dictionary (`isDelta`) support preserving raw binary
+//! blobs, `Utf8View` / `BinaryView`, `Duration` / `HalfFloat` / `Decimal32/64/128`,
+//! nested types with attachment extraction, and Feather v1 `CTable` decoding
+//! (including `CategoryMetadata` on integer columns).
 
 use std::collections::HashMap;
 use std::io::Read as _;
@@ -12,10 +12,7 @@ use std::path::Path;
 
 use zeroize::Zeroizing;
 
-use super::datalake::{
-    AttachmentCollector, MAX_DECIMAL_SCALE, VALUE_COST, format_date, format_i128_decimal,
-    format_time_millis, format_timestamp_millis, push_sanitized,
-};
+use super::datalake::{AttachmentCollector, MAX_DECIMAL_SCALE, RowBudget, VALUE_COST};
 use super::{CHUNK_BYTES, MAX_RATIO, RATIO_FLOOR_BYTES, Reason, Walker, join};
 
 const ARROW_MAGIC: &[u8] = b"ARROW1";
@@ -51,35 +48,6 @@ pub(crate) fn is_arrow(path: &Path, head: &[u8]) -> bool {
     false
 }
 
-struct Budget<'a> {
-    bytes_left: &'a mut u64,
-    ratio_left: &'a mut u64,
-}
-
-impl Budget<'_> {
-    fn charge(&mut self, amount: usize) -> Result<(), Reason> {
-        let amt = amount as u64;
-        if amt > *self.bytes_left {
-            return Err("limit_size");
-        }
-        if amt > *self.ratio_left {
-            return Err("limit_ratio");
-        }
-        *self.bytes_left -= amt;
-        *self.ratio_left -= amt;
-        Ok(())
-    }
-
-    fn charge_elements(&mut self, count: usize, elem_size: usize) -> Result<(), Reason> {
-        let cost = count.checked_mul(elem_size).ok_or("limit_size")?;
-        self.charge(cost)
-    }
-
-    fn allowed_decompress(&self) -> u64 {
-        (*self.bytes_left).min(*self.ratio_left)
-    }
-}
-
 /// Pure-Rust IEEE 754 binary16 (half-precision float) to `f32`.
 fn f16_to_f32(bits: u16) -> f32 {
     let sign = ((bits >> 15) as u32) << 31;
@@ -89,7 +57,6 @@ fn f16_to_f32(bits: u16) -> f32 {
         if frac == 0 {
             sign
         } else {
-            // Subnormal
             let mut f = frac;
             let mut e = -1i32;
             while (f & 0x0400) == 0 {
@@ -443,13 +410,10 @@ fn parse_field(t: Table<'_>, depth: usize, count: &mut usize) -> Result<ArrowFie
             let unit = type_tbl.map(|tt| tt.i16(0, 0)).unwrap_or(0);
             ArrowType::Timestamp { unit }
         }
-        11 => {
-            // Interval: validity + fixed data buffer (2 buffers, 0 children).
-            ArrowType::Unsupported {
-                own_buffers: 2,
-                children: Vec::new(),
-            }
-        }
+        11 => ArrowType::Unsupported {
+            own_buffers: 2,
+            children: Vec::new(),
+        },
         12 => {
             let mut children = parse_children()?;
             let child = children.pop().ok_or("corrupt")?;
@@ -514,9 +478,9 @@ fn parse_field(t: Table<'_>, depth: usize, count: &mut usize) -> Result<ArrowFie
             }
         }
         22 => {
-            // RunEndEncoded: 1 buffer (validity) + 2 children (run_ends, values).
+            // RunEndEncoded has NO buffers of its own (only 2 child arrays: run_ends, values).
             ArrowType::Unsupported {
-                own_buffers: 1,
+                own_buffers: 0,
                 children: parse_children()?,
             }
         }
@@ -628,7 +592,7 @@ impl<'a> Batch<'a> {
 
     fn read_buffer(
         &self,
-        budget: &mut Budget<'_>,
+        budget: &mut RowBudget<'_>,
         idx: usize,
     ) -> Result<Zeroizing<Vec<u8>>, Reason> {
         let range = *self.buffers.get(idx).ok_or("corrupt")?;
@@ -655,11 +619,12 @@ impl<'a> Batch<'a> {
         if uncomp_len < 0 {
             return Err("corrupt");
         }
+        // Ratio limit (100:1, floor 10 MiB) applies strictly to compressed stream decompression.
         let packed = payload.len() as u64;
         let by_ratio = packed.saturating_mul(MAX_RATIO).max(RATIO_FLOOR_BYTES);
-        let allowed = by_ratio.min(budget.allowed_decompress());
+        let allowed = by_ratio.min(budget.bytes_left());
         if (uncomp_len as u64) > allowed {
-            return Err(if allowed == *budget.bytes_left {
+            return Err(if allowed == budget.bytes_left() {
                 "limit_size"
             } else {
                 "limit_ratio"
@@ -678,7 +643,7 @@ impl<'a> Batch<'a> {
             _ => return Err("unsupported"),
         }
         if (out.len() as u64) > allowed {
-            return Err(if allowed == *budget.bytes_left {
+            return Err(if allowed == budget.bytes_left() {
                 "limit_size"
             } else {
                 "limit_ratio"
@@ -689,10 +654,33 @@ impl<'a> Batch<'a> {
     }
 }
 
+enum DictValues {
+    Strings(Vec<Zeroizing<String>>),
+    Blobs(Vec<Zeroizing<Vec<u8>>>),
+}
+
+impl DictValues {
+    fn extend(&mut self, other: DictValues) {
+        match (self, other) {
+            (DictValues::Strings(a), DictValues::Strings(b)) => a.extend(b),
+            (DictValues::Blobs(a), DictValues::Blobs(b)) => a.extend(b),
+            (DictValues::Strings(a), DictValues::Blobs(b)) => {
+                a.extend(
+                    b.into_iter()
+                        .map(|raw| Zeroizing::new(String::from_utf8_lossy(&raw).into_owned())),
+                );
+            }
+            (DictValues::Blobs(a), DictValues::Strings(b)) => {
+                a.extend(b.into_iter().map(|s| Zeroizing::new(s.as_bytes().to_vec())));
+            }
+        }
+    }
+}
+
 enum ColKind {
     Strings(Vec<Zeroizing<String>>),
     Blobs(Vec<Zeroizing<Vec<u8>>>),
-    /// Dictionary reference: indices stay small without cloning large strings.
+    /// Dictionary reference: indices stay small without cloning large strings/blobs.
     Dict {
         dict_id: i64,
         indices: Vec<Option<usize>>,
@@ -721,13 +709,17 @@ impl DecodedCol {
             .is_none_or(|v| v.get(row).copied().unwrap_or(false))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn format_row(
         &self,
         row: usize,
-        dicts: &HashMap<i64, Vec<Zeroizing<String>>>,
-        budget: &mut Budget<'_>,
+        dicts: &HashMap<i64, DictValues>,
+        budget: &mut RowBudget<'_>,
+        attachments: &mut AttachmentCollector,
+        address: &Path,
+        line: u32,
+        col_num: usize,
         out: &mut String,
-        blob: &mut impl FnMut(&[u8], &mut String),
     ) -> Result<(), Reason> {
         if !self.is_valid(row) {
             return Ok(());
@@ -735,22 +727,31 @@ impl DecodedCol {
         match &self.kind {
             ColKind::Strings(v) => {
                 if let Some(s) = v.get(row) {
-                    budget.charge(s.len())?;
-                    push_sanitized(out, s);
+                    budget.push_sanitized(out, s)?;
                 }
             }
             ColKind::Blobs(v) => {
                 if let Some(raw) = v.get(row) {
-                    budget.charge(raw.len())?;
-                    blob(raw, out);
+                    attachments.handle_blob(budget, address, line, col_num, raw, out)?;
                 }
             }
             ColKind::Dict { dict_id, indices } => {
                 if let Some(Some(idx)) = indices.get(row)
-                    && let Some(s) = dicts.get(dict_id).and_then(|d| d.get(*idx))
+                    && let Some(dv) = dicts.get(dict_id)
                 {
-                    budget.charge(s.len())?;
-                    push_sanitized(out, s);
+                    match dv {
+                        DictValues::Strings(v) => {
+                            if let Some(s) = v.get(*idx) {
+                                budget.push_sanitized(out, s)?;
+                            }
+                        }
+                        DictValues::Blobs(v) => {
+                            if let Some(raw) = v.get(*idx) {
+                                attachments
+                                    .handle_blob(budget, address, line, col_num, raw, out)?;
+                            }
+                        }
+                    }
                 }
             }
             ColKind::Empty(_) => {}
@@ -762,7 +763,7 @@ impl DecodedCol {
 fn decode_validity(
     buf: &[u8],
     len: usize,
-    budget: &mut Budget<'_>,
+    budget: &mut RowBudget<'_>,
 ) -> Result<Option<Vec<bool>>, Reason> {
     if buf.is_empty() {
         return Ok(None);
@@ -881,12 +882,16 @@ struct DecodeState<'a> {
     node_idx: usize,
     buf_idx: usize,
     var_idx: usize,
-    dicts: &'a HashMap<i64, Vec<Zeroizing<String>>>,
+    dicts: &'a HashMap<i64, DictValues>,
+    attachments: &'a mut AttachmentCollector,
+    address: &'a Path,
+    line_base: u32,
+    col_num: usize,
     unsupported_skipped: bool,
 }
 
 fn decode_field(
-    budget: &mut Budget<'_>,
+    budget: &mut RowBudget<'_>,
     field: &ArrowField,
     batch: &Batch<'_>,
     st: &mut DecodeState<'_>,
@@ -899,8 +904,12 @@ fn decode_field(
     st.node_idx += 1;
     let len = node.length;
 
-    // Pre-charge declared node length to block 1e9 Null / FixedSizeList bombs.
-    budget.charge_elements(len, VALUE_COST)?;
+    // Pre-charge declared node length (1 byte for Null/Bool so 25M bools fit in 512 MiB).
+    let elem_cost = match &field.ty {
+        ArrowType::Null | ArrowType::Bool => 1,
+        _ => VALUE_COST,
+    };
+    budget.charge_elements(len, elem_cost)?;
 
     if let Some(dict_id) = field.dict_id {
         let vbuf = batch.read_buffer(budget, st.buf_idx)?;
@@ -1054,7 +1063,7 @@ fn decode_field(
                     _ => i128::from_le_bytes(raw.try_into().map_err(|_| "corrupt")?),
                 };
                 let mut s = Zeroizing::new(String::new());
-                format_i128_decimal(v, *scale as usize, &mut s)?;
+                budget.format_i128_decimal(v, *scale as usize, &mut s)?;
                 values.push(s);
             }
             Ok(DecodedCol {
@@ -1077,10 +1086,10 @@ fn decode_field(
                 let mut s = Zeroizing::new(String::new());
                 if *unit == 0 {
                     let days = read_int_at(&dbuf, i, 32, true)? as i64;
-                    format_date(days, &mut s);
+                    budget.format_date(days, &mut s)?;
                 } else {
                     let ms = read_int_at(&dbuf, i, 64, true)? as i64;
-                    format_date(ms.div_euclid(86_400_000), &mut s);
+                    budget.format_date(ms.div_euclid(86_400_000), &mut s)?;
                 }
                 values.push(s);
             }
@@ -1109,7 +1118,7 @@ fn decode_field(
                     _ => v / 1_000_000,
                 };
                 let mut s = Zeroizing::new(String::new());
-                format_time_millis(ms, &mut s);
+                budget.format_time_millis(ms, &mut s)?;
                 values.push(s);
             }
             Ok(DecodedCol {
@@ -1137,7 +1146,7 @@ fn decode_field(
                     _ => v / 1_000_000,
                 };
                 let mut s = Zeroizing::new(String::new());
-                format_timestamp_millis(ms, &mut s);
+                budget.format_timestamp_millis(ms, &mut s)?;
                 values.push(s);
             }
             Ok(DecodedCol {
@@ -1235,7 +1244,6 @@ fn decode_field(
                     let end = off.checked_add(slen).ok_or("corrupt")?;
                     vb.get(off..end).ok_or("corrupt")?
                 };
-                // Charge copied bytes before allocating (blocks 20k views over one 1 MB buffer).
                 budget.charge(raw.len())?;
                 if let Some(b) = blobs.as_mut() {
                     b.push(Zeroizing::new(raw.to_vec()));
@@ -1284,22 +1292,27 @@ fn decode_field(
             }
             let mut values = Vec::with_capacity(len.min(4096));
             for i in 0..len {
-                let mut s = Zeroizing::new(String::from("{"));
+                let row_line = st.line_base.saturating_add(i as u32 + 1);
+                let mut s = Zeroizing::new(String::new());
+                budget.push_char(&mut s, '{')?;
                 for (ci, (child, dc)) in children.iter().zip(&decoded_children).enumerate() {
                     if ci > 0 {
-                        s.push_str(", ");
+                        budget.push_str(&mut s, ", ")?;
                     }
-                    push_sanitized(&mut s, &child.name);
-                    s.push_str(": ");
-                    dc.format_row(i, st.dicts, budget, &mut s, &mut |raw, out| {
-                        if !raw.contains(&0)
-                            && let Ok(t) = std::str::from_utf8(raw)
-                        {
-                            push_sanitized(out, t);
-                        }
-                    })?;
+                    budget.push_sanitized(&mut s, &child.name)?;
+                    budget.push_str(&mut s, ": ")?;
+                    dc.format_row(
+                        i,
+                        st.dicts,
+                        budget,
+                        st.attachments,
+                        st.address,
+                        row_line,
+                        st.col_num,
+                        &mut s,
+                    )?;
                 }
-                s.push('}');
+                budget.push_char(&mut s, '}')?;
                 values.push(s);
             }
             Ok(DecodedCol {
@@ -1314,7 +1327,7 @@ fn decode_field(
             st.buf_idx += 1;
             let validity = decode_validity(&vbuf, len, budget)?;
             let dc = decode_field(budget, child, batch, st, depth + 1)?;
-            decode_list_col(budget, st.dicts, validity, obuf, &dc, len, false)
+            decode_list_col(budget, st, validity, obuf, &dc, len, false)
         }
         ArrowType::LargeList { child } => {
             let vbuf = batch.read_buffer(budget, st.buf_idx)?;
@@ -1323,7 +1336,7 @@ fn decode_field(
             st.buf_idx += 1;
             let validity = decode_validity(&vbuf, len, budget)?;
             let dc = decode_field(budget, child, batch, st, depth + 1)?;
-            decode_list_col(budget, st.dicts, validity, obuf, &dc, len, true)
+            decode_list_col(budget, st, validity, obuf, &dc, len, true)
         }
         ArrowType::FixedSizeList { child, list_size } => {
             let total = len.checked_mul(*list_size).ok_or("limit_size")?;
@@ -1334,21 +1347,26 @@ fn decode_field(
             let dc = decode_field(budget, child, batch, st, depth + 1)?;
             let mut values = Vec::with_capacity(len.min(4096));
             for i in 0..len {
-                let mut s = Zeroizing::new(String::from("["));
+                let row_line = st.line_base.saturating_add(i as u32 + 1);
+                let mut s = Zeroizing::new(String::new());
+                budget.push_char(&mut s, '[')?;
                 let base = i.checked_mul(*list_size).ok_or("corrupt")?;
                 for j in 0..*list_size {
                     if j > 0 {
-                        s.push_str(", ");
+                        budget.push_str(&mut s, ", ")?;
                     }
-                    dc.format_row(base + j, st.dicts, budget, &mut s, &mut |raw, out| {
-                        if !raw.contains(&0)
-                            && let Ok(t) = std::str::from_utf8(raw)
-                        {
-                            push_sanitized(out, t);
-                        }
-                    })?;
+                    dc.format_row(
+                        base + j,
+                        st.dicts,
+                        budget,
+                        st.attachments,
+                        st.address,
+                        row_line,
+                        st.col_num,
+                        &mut s,
+                    )?;
                 }
-                s.push(']');
+                budget.push_char(&mut s, ']')?;
                 values.push(s);
             }
             Ok(DecodedCol {
@@ -1363,7 +1381,7 @@ fn decode_field(
             st.buf_idx += 1;
             let validity = decode_validity(&vbuf, len, budget)?;
             let dc = decode_field(budget, entries, batch, st, depth + 1)?;
-            decode_list_col(budget, st.dicts, validity, obuf, &dc, len, false)
+            decode_list_col(budget, st, validity, obuf, &dc, len, false)
         }
         ArrowType::Union {
             mode,
@@ -1385,6 +1403,7 @@ fn decode_field(
             }
             let mut values = Vec::with_capacity(len.min(4096));
             for i in 0..len {
+                let row_line = st.line_base.saturating_add(i as u32 + 1);
                 let tid = i32::from(*type_buf.get(i).ok_or("corrupt")? as i8);
                 let child_idx = type_ids.iter().position(|&id| id == tid).unwrap_or(0);
                 let elem_idx = match &off_buf {
@@ -1395,13 +1414,16 @@ fn decode_field(
                 };
                 let mut s = Zeroizing::new(String::new());
                 if let Some(dc) = decoded_children.get(child_idx) {
-                    dc.format_row(elem_idx, st.dicts, budget, &mut s, &mut |raw, out| {
-                        if !raw.contains(&0)
-                            && let Ok(t) = std::str::from_utf8(raw)
-                        {
-                            push_sanitized(out, t);
-                        }
-                    })?;
+                    dc.format_row(
+                        elem_idx,
+                        st.dicts,
+                        budget,
+                        st.attachments,
+                        st.address,
+                        row_line,
+                        st.col_num,
+                        &mut s,
+                    )?;
                 }
                 values.push(s);
             }
@@ -1411,7 +1433,6 @@ fn decode_field(
             })
         }
         ArrowType::Unsupported { .. } => {
-            // Rewind node_idx and skip accurately so subsequent columns stay aligned.
             st.node_idx -= 1;
             st.unsupported_skipped = true;
             skip_unsupported_field(
@@ -1431,7 +1452,7 @@ fn decode_field(
 }
 
 fn decode_offset_var(
-    budget: &mut Budget<'_>,
+    budget: &mut RowBudget<'_>,
     vbuf: Zeroizing<Vec<u8>>,
     obuf: Zeroizing<Vec<u8>>,
     dbuf: Zeroizing<Vec<u8>>,
@@ -1480,8 +1501,8 @@ fn decode_offset_var(
 }
 
 fn decode_list_col(
-    budget: &mut Budget<'_>,
-    dicts: &HashMap<i64, Vec<Zeroizing<String>>>,
+    budget: &mut RowBudget<'_>,
+    st: &mut DecodeState<'_>,
     validity: Option<Vec<bool>>,
     obuf: Zeroizing<Vec<u8>>,
     child: &DecodedCol,
@@ -1496,25 +1517,30 @@ fn decode_list_col(
         0
     };
     for i in 0..len {
+        let row_line = st.line_base.saturating_add(i as u32 + 1);
         let next =
             usize::try_from(read_int_at(&obuf, i + 1, bits, true)?).map_err(|_| "corrupt")?;
         if next < prev {
             return Err("corrupt");
         }
-        let mut s = Zeroizing::new(String::from("["));
+        let mut s = Zeroizing::new(String::new());
+        budget.push_char(&mut s, '[')?;
         for j in prev..next {
             if j > prev {
-                s.push_str(", ");
+                budget.push_str(&mut s, ", ")?;
             }
-            child.format_row(j, dicts, budget, &mut s, &mut |raw, out| {
-                if !raw.contains(&0)
-                    && let Ok(t) = std::str::from_utf8(raw)
-                {
-                    push_sanitized(out, t);
-                }
-            })?;
+            child.format_row(
+                j,
+                st.dicts,
+                budget,
+                st.attachments,
+                st.address,
+                row_line,
+                st.col_num,
+                &mut s,
+            )?;
         }
-        s.push(']');
+        budget.push_char(&mut s, ']')?;
         values.push(s);
         prev = next;
     }
@@ -1588,30 +1614,32 @@ impl EmitCtx<'_> {
 
 fn emit_batch(
     walker: &mut Walker,
-    ratio_left: &mut u64,
     emit: &mut EmitCtx<'_>,
     fields: &[ArrowField],
     batch: &Batch<'_>,
-    dicts: &HashMap<i64, Vec<Zeroizing<String>>>,
+    dicts: &HashMap<i64, DictValues>,
 ) -> Result<(), Reason> {
-    let mut st = DecodeState {
-        node_idx: 0,
-        buf_idx: 0,
-        var_idx: 0,
-        dicts,
-        unsupported_skipped: false,
-    };
     let mut decoded = Vec::with_capacity(fields.len());
-    {
-        let mut budget = Budget {
-            bytes_left: &mut walker.bytes_left,
-            ratio_left,
+    let unsupported_skipped = {
+        let mut st = DecodeState {
+            node_idx: 0,
+            buf_idx: 0,
+            var_idx: 0,
+            dicts,
+            attachments: &mut emit.attachments,
+            address: emit.address,
+            line_base: emit.line,
+            col_num: 0,
+            unsupported_skipped: false,
         };
-        for field in fields {
+        let mut budget = RowBudget::new(&mut walker.bytes_left);
+        for (ci, field) in fields.iter().enumerate() {
+            st.col_num = ci + 1;
             decoded.push(decode_field(&mut budget, field, batch, &mut st, 0)?);
         }
-    }
-    if st.unsupported_skipped {
+        st.unsupported_skipped
+    };
+    if unsupported_skipped {
         emit.unsupported_skipped = true;
     }
     let row_count = decoded.first().map_or(0, DecodedCol::len);
@@ -1619,24 +1647,27 @@ fn emit_batch(
         let row_start = emit.chunk.len();
         emit.line = emit.line.saturating_add(1);
         let cur_line = emit.line;
+        let mut budget = RowBudget::new(&mut walker.bytes_left);
         for (ci, col) in decoded.iter().enumerate() {
             if ci > 0 {
-                emit.chunk.push('\t');
+                budget.push_char(&mut emit.chunk, '\t')?;
             }
-            let col_num = ci + 1;
-            let mut blob = |raw: &[u8], text: &mut String| {
-                emit.attachments
-                    .handle_blob(emit.address, cur_line, col_num, raw, text);
-            };
-            let mut budget = Budget {
-                bytes_left: &mut walker.bytes_left,
-                ratio_left,
-            };
-            col.format_row(r, dicts, &mut budget, &mut emit.chunk, &mut blob)?;
+            col.format_row(
+                r,
+                dicts,
+                &mut budget,
+                &mut emit.attachments,
+                emit.address,
+                cur_line,
+                ci + 1,
+                &mut emit.chunk,
+            )?;
         }
-        emit.chunk.push('\n');
-        let cost = (emit.chunk.len() - row_start).max(ROW_COST);
-        walker.charge(cost)?;
+        budget.push_char(&mut emit.chunk, '\n')?;
+        let written = emit.chunk.len() - row_start;
+        if written < ROW_COST {
+            walker.charge(ROW_COST - written)?;
+        }
         if emit.chunk.len() >= CHUNK_BYTES {
             emit.flush_rows(walker);
         }
@@ -1669,11 +1700,12 @@ fn read_ipc_message<'a>(bytes: &'a [u8], offset: usize) -> Result<(Table<'a>, us
 
 fn apply_dict_batch(
     walker: &mut Walker,
-    ratio_left: &mut u64,
+    attachments: &mut AttachmentCollector,
+    address: &Path,
     fields: &[ArrowField],
     dict_tbl: Table<'_>,
     body: &[u8],
-    dicts: &mut HashMap<i64, Vec<Zeroizing<String>>>,
+    dicts: &mut HashMap<i64, DictValues>,
 ) -> Result<(), Reason> {
     let id = dict_tbl.i64(0, 0);
     let data_tbl = dict_tbl.table(1)?.ok_or("corrupt")?;
@@ -1692,30 +1724,34 @@ fn apply_dict_batch(
             dict_index_signed: true,
         },
     };
-    let mut st = DecodeState {
-        node_idx: 0,
-        buf_idx: 0,
-        var_idx: 0,
-        dicts,
-        unsupported_skipped: false,
-    };
     let col = {
-        let mut budget = Budget {
-            bytes_left: &mut walker.bytes_left,
-            ratio_left,
+        let mut st = DecodeState {
+            node_idx: 0,
+            buf_idx: 0,
+            var_idx: 0,
+            dicts,
+            attachments,
+            address,
+            line_base: 0,
+            col_num: 1,
+            unsupported_skipped: false,
         };
+        let mut budget = RowBudget::new(&mut walker.bytes_left);
         decode_field(&mut budget, &value_field, &batch, &mut st, 0)?
     };
-    let vals: Vec<Zeroizing<String>> = match col.kind {
-        ColKind::Strings(v) => v,
-        ColKind::Blobs(b) => b
-            .into_iter()
-            .map(|raw| Zeroizing::new(String::from_utf8_lossy(&raw).into_owned()))
-            .collect(),
-        _ => Vec::new(),
+    let vals = match col.kind {
+        ColKind::Strings(v) => DictValues::Strings(v),
+        ColKind::Blobs(b) => DictValues::Blobs(b),
+        _ => DictValues::Strings(Vec::new()),
     };
     if is_delta {
-        dicts.entry(id).or_default().extend(vals);
+        dicts
+            .entry(id)
+            .and_modify(|existing| existing.extend(DictValues::Strings(Vec::new())))
+            .or_insert(DictValues::Strings(Vec::new()));
+        if let Some(existing) = dicts.get_mut(&id) {
+            existing.extend(vals);
+        }
     } else {
         dicts.insert(id, vals);
     }
@@ -1726,7 +1762,7 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
     if bytes.starts_with(ARROW_FILE_MAGIC) {
         read_arrow_file(walker, path, bytes, depth);
     } else if bytes.starts_with(FEATHER_V1_MAGIC) {
-        read_feather_v1(walker, path, bytes);
+        read_feather_v1(walker, path, bytes, depth);
     } else {
         read_arrow_stream(walker, path, bytes, depth);
     }
@@ -1784,10 +1820,7 @@ fn read_arrow_file(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
         .map(|f| f.name.replace(['\t', '\n', '\r', '\0'], " "))
         .collect::<Vec<_>>()
         .join("\t");
-    let mut dicts: HashMap<i64, Vec<Zeroizing<String>>> = HashMap::new();
-    let mut ratio_left = (bytes.len() as u64)
-        .saturating_mul(MAX_RATIO)
-        .max(RATIO_FLOOR_BYTES);
+    let mut dicts: HashMap<i64, DictValues> = HashMap::new();
     let mut emit = EmitCtx {
         address: &address,
         header,
@@ -1852,8 +1885,15 @@ fn read_arrow_file(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
                     return;
                 }
             };
-            if let Err(r) = apply_dict_batch(walker, &mut ratio_left, &fields, dt, body, &mut dicts)
-            {
+            if let Err(r) = apply_dict_batch(
+                walker,
+                &mut emit.attachments,
+                &address,
+                &fields,
+                dt,
+                body,
+                &mut dicts,
+            ) {
                 walker.skip(&address, r);
                 return;
             }
@@ -1930,8 +1970,7 @@ fn read_arrow_file(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
                     return;
                 }
             };
-            if let Err(r) = emit_batch(walker, &mut ratio_left, &mut emit, &fields, &batch, &dicts)
-            {
+            if let Err(r) = emit_batch(walker, &mut emit, &fields, &batch, &dicts) {
                 emit.flush_rows(walker);
                 walker.skip(&address, r);
                 return;
@@ -1950,10 +1989,7 @@ fn read_arrow_stream(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usiz
     let address = join(path, "rows");
     let mut at = 0usize;
     let mut fields: Vec<ArrowField> = Vec::new();
-    let mut dicts: HashMap<i64, Vec<Zeroizing<String>>> = HashMap::new();
-    let mut ratio_left = (bytes.len() as u64)
-        .saturating_mul(MAX_RATIO)
-        .max(RATIO_FLOOR_BYTES);
+    let mut dicts: HashMap<i64, DictValues> = HashMap::new();
     let mut emit = EmitCtx {
         address: &address,
         header: String::new(),
@@ -1963,17 +1999,22 @@ fn read_arrow_stream(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usiz
         unsupported_skipped: false,
         attachments: AttachmentCollector::new(walker),
     };
+    let mut saw_eos = false;
 
     while at + 4 <= bytes.len() {
         let first = Fb::new(bytes).u32_at(at).unwrap_or(0);
         if first == CONTINUATION {
             if at + 8 > bytes.len() {
-                break;
+                emit.flush_rows(walker);
+                walker.skip(&address, "corrupt");
+                return;
             }
             if Fb::new(bytes).u32_at(at + 4).unwrap_or(0) == 0 {
+                saw_eos = true;
                 break;
             }
         } else if first == 0 {
+            saw_eos = true;
             break;
         }
         let (msg, body_start) = match read_ipc_message(bytes, at) {
@@ -2040,9 +2081,15 @@ fn read_arrow_stream(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usiz
                         return;
                     }
                 };
-                if let Err(r) =
-                    apply_dict_batch(walker, &mut ratio_left, &fields, dt, body, &mut dicts)
-                {
+                if let Err(r) = apply_dict_batch(
+                    walker,
+                    &mut emit.attachments,
+                    &address,
+                    &fields,
+                    dt,
+                    body,
+                    &mut dicts,
+                ) {
                     emit.flush_rows(walker);
                     walker.skip(&address, r);
                     return;
@@ -2065,9 +2112,7 @@ fn read_arrow_stream(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usiz
                         return;
                     }
                 };
-                if let Err(r) =
-                    emit_batch(walker, &mut ratio_left, &mut emit, &fields, &batch, &dicts)
-                {
+                if let Err(r) = emit_batch(walker, &mut emit, &fields, &batch, &dicts) {
                     emit.flush_rows(walker);
                     walker.skip(&address, r);
                     return;
@@ -2078,6 +2123,11 @@ fn read_arrow_stream(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usiz
     }
 
     emit.flush_rows(walker);
+    // Flag trailing non-zero bytes after the last message (1..7 byte truncation).
+    if !saw_eos && at < bytes.len() && bytes[at..].iter().any(|&b| b != 0) {
+        walker.skip(&address, "corrupt");
+        return;
+    }
     if emit.unsupported_skipped {
         walker.note_skipped(&address, "unsupported");
     }
@@ -2086,7 +2136,52 @@ fn read_arrow_stream(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usiz
 
 // --- Feather v1 (CTable) ---
 
-fn read_feather_v1(walker: &mut Walker, path: &Path, bytes: &[u8]) {
+fn read_feather_v1_category_levels(
+    col_tbl: Table<'_>,
+    bytes: &[u8],
+    budget: &mut RowBudget<'_>,
+) -> Result<Option<Vec<Zeroizing<String>>>, Reason> {
+    if col_tbl.u8(2, 0) != 1 {
+        return Ok(None);
+    }
+    let Some(meta) = col_tbl.table(3)? else {
+        return Err("corrupt");
+    };
+    let Some(larr) = meta.table(0)? else {
+        return Err("corrupt");
+    };
+    let (Ok(loff), Ok(llen), Ok(ltot)) = (
+        usize::try_from(larr.i64(2, 0)),
+        usize::try_from(larr.i64(3, 0)),
+        usize::try_from(larr.i64(5, 0)),
+    ) else {
+        return Err("corrupt");
+    };
+    let Some(lend) = loff.checked_add(ltot) else {
+        return Err("corrupt");
+    };
+    let Some(lslice) = bytes.get(loff..lend) else {
+        return Err("corrupt");
+    };
+    let off_bytes = (llen + 1).saturating_mul(4).next_multiple_of(8);
+    let lobuf = lslice.get(..off_bytes).ok_or("corrupt")?;
+    let ldbuf = lslice.get(off_bytes..).unwrap_or(&[]);
+    let mut prev = usize::try_from(read_int_at(lobuf, 0, 32, true)?).map_err(|_| "corrupt")?;
+    let mut levels = Vec::with_capacity(llen.min(4096));
+    for i in 0..llen {
+        let next = usize::try_from(read_int_at(lobuf, i + 1, 32, true)?).map_err(|_| "corrupt")?;
+        if next < prev {
+            return Err("corrupt");
+        }
+        let raw = ldbuf.get(prev..next).ok_or("corrupt")?;
+        budget.charge(raw.len())?;
+        levels.push(Zeroizing::new(String::from_utf8_lossy(raw).into_owned()));
+        prev = next;
+    }
+    Ok(Some(levels))
+}
+
+fn read_feather_v1(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize) {
     if bytes.len() < 12 || !bytes.ends_with(FEATHER_V1_MAGIC) {
         walker.skip(path, "corrupt");
         return;
@@ -2124,9 +2219,8 @@ fn read_feather_v1(walker: &mut Walker, path: &Path, bytes: &[u8]) {
         return;
     }
 
-    let mut ratio_left = (bytes.len() as u64)
-        .saturating_mul(MAX_RATIO)
-        .max(RATIO_FLOOR_BYTES);
+    let address = join(path, "rows");
+    let mut attachments = AttachmentCollector::new(walker);
     let mut names = Vec::with_capacity(num_cols);
     let mut cols: Vec<Vec<Zeroizing<String>>> = Vec::with_capacity(num_cols);
     let mut unsupported_skipped = false;
@@ -2167,11 +2261,8 @@ fn read_feather_v1(walker: &mut Walker, path: &Path, bytes: &[u8]) {
             walker.skip(path, "corrupt");
             return;
         };
-        let mut budget = Budget {
-            bytes_left: &mut walker.bytes_left,
-            ratio_left: &mut ratio_left,
-        };
-        if let Err(r) = budget.charge_elements(length, VALUE_COST) {
+        let mut budget = RowBudget::new(&mut walker.bytes_left);
+        if let Err(r) = budget.charge_elements(length, if vtype == 0 { 1 } else { VALUE_COST }) {
             walker.skip(path, r);
             return;
         }
@@ -2208,11 +2299,19 @@ fn read_feather_v1(walker: &mut Walker, path: &Path, bytes: &[u8]) {
                     }
                 }
             }
-            1..=8 => {
+            1..=8 | 13 => {
+                // `pyarrow` writes pandas Categorical columns as INT* with CategoryMetadata.
+                let levels = match read_feather_v1_category_levels(col_tbl, bytes, &mut budget) {
+                    Ok(lv) => lv,
+                    Err(r) => {
+                        walker.skip(path, r);
+                        return;
+                    }
+                };
                 let (bw, signed) = match vtype {
                     1 => (8, true),
                     2 => (16, true),
-                    3 => (32, true),
+                    3 | 13 => (32, true),
                     4 => (64, true),
                     5 => (8, false),
                     6 => (16, false),
@@ -2223,12 +2322,22 @@ fn read_feather_v1(walker: &mut Walker, path: &Path, bytes: &[u8]) {
                     if validity.as_ref().is_some_and(|v| !v[i]) {
                         col_vals.push(Zeroizing::new(String::new()));
                     } else {
-                        match read_int_at(data, i, bw, signed) {
-                            Ok(v) => col_vals.push(Zeroizing::new(v.to_string())),
+                        let v = match read_int_at(data, i, bw, signed) {
+                            Ok(v) => v,
                             Err(r) => {
                                 walker.skip(path, r);
                                 return;
                             }
+                        };
+                        if let Some(ref lv) = levels {
+                            let val = usize::try_from(v)
+                                .ok()
+                                .and_then(|u| lv.get(u))
+                                .cloned()
+                                .unwrap_or_default();
+                            col_vals.push(val);
+                        } else {
+                            col_vals.push(Zeroizing::new(v.to_string()));
                         }
                     }
                 }
@@ -2265,6 +2374,7 @@ fn read_feather_v1(walker: &mut Walker, path: &Path, bytes: &[u8]) {
             }
             11 | 12 | 17 | 18 => {
                 let large = matches!(vtype, 17 | 18);
+                let is_bin = matches!(vtype, 12 | 18);
                 let off_w = if large { 8 } else { 4 };
                 let off_bytes = (length + 1).saturating_mul(off_w).next_multiple_of(8);
                 let Some(obuf) = data.get(..off_bytes) else {
@@ -2295,71 +2405,33 @@ fn read_feather_v1(walker: &mut Walker, path: &Path, bytes: &[u8]) {
                     if validity.as_ref().is_some_and(|v| !v[i]) {
                         col_vals.push(Zeroizing::new(String::new()));
                     } else if let Some(raw) = dbuf.get(prev..next) {
-                        if let Err(r) = budget.charge(raw.len()) {
-                            walker.skip(path, r);
-                            return;
+                        if is_bin {
+                            let mut s = Zeroizing::new(String::new());
+                            if let Err(r) = attachments.handle_blob(
+                                &mut budget,
+                                &address,
+                                i as u32 + 1,
+                                ci + 1,
+                                raw,
+                                &mut s,
+                            ) {
+                                walker.skip(path, r);
+                                return;
+                            }
+                            col_vals.push(s);
+                        } else {
+                            if let Err(r) = budget.charge(raw.len()) {
+                                walker.skip(path, r);
+                                return;
+                            }
+                            col_vals
+                                .push(Zeroizing::new(String::from_utf8_lossy(raw).into_owned()));
                         }
-                        col_vals.push(Zeroizing::new(String::from_utf8_lossy(raw).into_owned()));
                     } else {
                         walker.skip(path, "corrupt");
                         return;
                     }
                     prev = next;
-                }
-            }
-            13 => {
-                let mut levels: Vec<Zeroizing<String>> = Vec::new();
-                if col_tbl.u8(2, 0) == 1
-                    && let Ok(Some(meta)) = col_tbl.table(3)
-                    && let Ok(Some(larr)) = meta.table(0)
-                    && let (Ok(loff), Ok(llen), Ok(ltot)) = (
-                        usize::try_from(larr.i64(2, 0)),
-                        usize::try_from(larr.i64(3, 0)),
-                        usize::try_from(larr.i64(5, 0)),
-                    )
-                    && let Some(lend) = loff.checked_add(ltot)
-                    && let Some(lslice) = bytes.get(loff..lend)
-                {
-                    let off_bytes = (llen + 1).saturating_mul(4).next_multiple_of(8);
-                    let lobuf = lslice.get(..off_bytes).unwrap_or(&[]);
-                    let ldbuf = lslice.get(off_bytes..).unwrap_or(&[]);
-                    let mut prev = read_int_at(lobuf, 0, 32, true).unwrap_or(0) as usize;
-                    for i in 0..llen {
-                        let next =
-                            read_int_at(lobuf, i + 1, 32, true).unwrap_or(prev as i128) as usize;
-                        if next >= prev
-                            && let Some(raw) = ldbuf.get(prev..next)
-                        {
-                            if let Err(r) = budget.charge(raw.len()) {
-                                walker.skip(path, r);
-                                return;
-                            }
-                            levels.push(Zeroizing::new(String::from_utf8_lossy(raw).into_owned()));
-                        } else {
-                            walker.skip(path, "corrupt");
-                            return;
-                        }
-                        prev = next;
-                    }
-                }
-                for i in 0..length {
-                    if validity.as_ref().is_some_and(|v| !v[i]) {
-                        col_vals.push(Zeroizing::new(String::new()));
-                    } else {
-                        let idx = match read_int_at(data, i, 32, true) {
-                            Ok(v) => v,
-                            Err(r) => {
-                                walker.skip(path, r);
-                                return;
-                            }
-                        };
-                        let val = usize::try_from(idx)
-                            .ok()
-                            .and_then(|u| levels.get(u))
-                            .cloned()
-                            .unwrap_or_default();
-                        col_vals.push(val);
-                    }
                 }
             }
             _ => {
@@ -2372,7 +2444,6 @@ fn read_feather_v1(walker: &mut Walker, path: &Path, bytes: &[u8]) {
         cols.push(col_vals);
     }
 
-    let address = join(path, "rows");
     let header = names
         .iter()
         .map(|n| n.replace(['\t', '\n', '\r', '\0'], " "))
@@ -2384,17 +2455,40 @@ fn read_feather_v1(walker: &mut Walker, path: &Path, bytes: &[u8]) {
     for r in 0..num_rows {
         let row_start = chunk.len();
         line = line.saturating_add(1);
+        let mut budget = RowBudget::new(&mut walker.bytes_left);
+        let mut row_res = Ok(());
         for (ci, col) in cols.iter().enumerate() {
-            if ci > 0 {
-                chunk.push('\t');
+            if ci > 0
+                && let Err(e) = budget.push_char(&mut chunk, '\t')
+            {
+                row_res = Err(e);
+                break;
             }
-            if let Some(s) = col.get(r) {
-                push_sanitized(&mut chunk, s);
+            if let Some(s) = col.get(r)
+                && let Err(e) = budget.push_sanitized(&mut chunk, s)
+            {
+                row_res = Err(e);
+                break;
             }
         }
-        chunk.push('\n');
-        let cost = (chunk.len() - row_start).max(ROW_COST);
-        if let Err(reason) = walker.charge(cost) {
+        if let Ok(()) = row_res
+            && let Err(e) = budget.push_char(&mut chunk, '\n')
+        {
+            row_res = Err(e);
+        }
+        if let Err(reason) = row_res {
+            chunk.truncate(row_start);
+            if !chunk.is_empty() {
+                let text = std::mem::take(&mut *chunk);
+                walker.rows(address.clone(), text, Some(&header), first_line);
+            }
+            walker.skip(&address, reason);
+            return;
+        }
+        let written = chunk.len() - row_start;
+        if written < ROW_COST
+            && let Err(reason) = walker.charge(ROW_COST - written)
+        {
             if !chunk.is_empty() {
                 let text = std::mem::take(&mut *chunk);
                 walker.rows(address.clone(), text, Some(&header), first_line);
@@ -2415,4 +2509,5 @@ fn read_feather_v1(walker: &mut Walker, path: &Path, bytes: &[u8]) {
     if unsupported_skipped {
         walker.note_skipped(&address, "unsupported");
     }
+    attachments.flush(walker, path, &address, depth);
 }

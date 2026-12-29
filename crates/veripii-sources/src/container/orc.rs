@@ -5,16 +5,12 @@
 //! RLEv1/RLEv2 column decoders. All decompressed streams, numeric vectors, and
 //! row buffers live in `Zeroizing` memory.
 
-use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::Path;
 
 use zeroize::Zeroizing;
 
-use super::datalake::{
-    AttachmentCollector, MAX_DECIMAL_SCALE, VALUE_COST, format_date, format_i128_decimal,
-    format_timestamp_millis, push_sanitized,
-};
+use super::datalake::{AttachmentCollector, MAX_DECIMAL_SCALE, RowBudget, VALUE_COST};
 use super::{CHUNK_BYTES, MAX_RATIO, RATIO_FLOOR_BYTES, Reason, Walker, join};
 
 pub(super) const MAGIC: &[u8] = b"ORC";
@@ -209,27 +205,16 @@ struct StripeFooter {
 }
 
 struct Budget<'a> {
-    bytes_left: &'a mut u64,
-    ratio_left: &'a mut u64,
+    row: RowBudget<'a>,
 }
 
 impl Budget<'_> {
     fn charge(&mut self, amount: usize) -> Result<(), Reason> {
-        let amt = amount as u64;
-        if amt > *self.bytes_left {
-            return Err("limit_size");
-        }
-        if amt > *self.ratio_left {
-            return Err("limit_ratio");
-        }
-        *self.bytes_left -= amt;
-        *self.ratio_left -= amt;
-        Ok(())
+        self.row.charge(amount)
     }
 
     fn charge_elements(&mut self, count: usize, elem_size: usize) -> Result<(), Reason> {
-        let cost = count.checked_mul(elem_size).ok_or("limit_size")?;
-        self.charge(cost)
+        self.row.charge_elements(count, elem_size)
     }
 }
 
@@ -1483,8 +1468,9 @@ fn format_cell(
     col: usize,
     cursors: &mut [usize],
     non_null_cursors: &mut [usize],
+    budget: &mut RowBudget<'_>,
     out: &mut String,
-    blob: &mut impl FnMut(&[u8], &mut String),
+    blob: &mut impl FnMut(&mut RowBudget<'_>, &[u8], &mut String) -> Result<(), Reason>,
     depth: usize,
 ) -> Result<(), Reason> {
     if depth > MAX_SCHEMA_DEPTH {
@@ -1522,33 +1508,33 @@ fn format_cell(
     match data {
         ColumnData::Bool { values, .. } => {
             if let Some(&v) = values.get(val_idx) {
-                out.push_str(if v { "true" } else { "false" });
+                budget.push_str(out, if v { "true" } else { "false" })?;
             }
         }
         ColumnData::Int { values, .. } => {
             if let Some(&v) = values.get(val_idx) {
-                let _ = write!(out, "{v}");
+                budget.write_display(out, v)?;
             }
         }
         ColumnData::Float { values, .. } => {
             if let Some(&v) = values.get(val_idx) {
-                let _ = write!(out, "{v}");
+                budget.write_display(out, v)?;
             }
         }
         ColumnData::Double { values, .. } => {
             if let Some(&v) = values.get(val_idx) {
-                let _ = write!(out, "{v}");
+                budget.write_display(out, v)?;
             }
         }
         ColumnData::Decimal { values, scales, .. } => {
             if let Some(&v) = values.get(val_idx) {
                 let scale = scales.get(val_idx).copied().unwrap_or(0).max(0) as usize;
-                format_i128_decimal(v, scale, out)?;
+                budget.format_i128_decimal(v, scale, out)?;
             }
         }
         ColumnData::Date { values, .. } => {
             if let Some(&d) = values.get(val_idx) {
-                format_date(d, out);
+                budget.format_date(d, out)?;
             }
         }
         ColumnData::Timestamp { secs, nanos, .. } => {
@@ -1566,66 +1552,68 @@ fn format_cell(
                 let ms = unix_secs
                     .saturating_mul(1000)
                     .saturating_add((ns / 1_000_000) as i64);
-                format_timestamp_millis(ms, out);
+                budget.format_timestamp_millis(ms, out)?;
             }
         }
         ColumnData::String { values, .. } => {
             if let Some(s) = values.get(val_idx) {
-                push_sanitized(out, s);
+                budget.push_sanitized(out, s)?;
             }
         }
         ColumnData::DictString { dict, indices, .. } => {
             if let Some(&idx) = indices.get(val_idx)
                 && let Some(s) = usize::try_from(idx).ok().and_then(|u| dict.get(u))
             {
-                push_sanitized(out, s);
+                budget.push_sanitized(out, s)?;
             }
         }
         ColumnData::Binary { values, .. } => {
             if let Some(b) = values.get(val_idx) {
-                blob(b, out);
+                blob(budget, b, out)?;
             }
         }
         ColumnData::Struct { fields, .. } => {
-            out.push('{');
+            budget.push_char(out, '{')?;
             for (i, (name, child)) in fields.iter().enumerate() {
                 if i > 0 {
-                    out.push_str(", ");
+                    budget.push_str(out, ", ")?;
                 }
-                push_sanitized(out, name);
-                out.push_str(": ");
+                budget.push_sanitized(out, name)?;
+                budget.push_str(out, ": ")?;
                 format_cell(
                     cols,
                     *child,
                     cursors,
                     non_null_cursors,
+                    budget,
                     out,
                     blob,
                     depth + 1,
                 )?;
             }
-            out.push('}');
+            budget.push_char(out, '}')?;
         }
         ColumnData::List {
             lengths, elem_col, ..
         } => {
             let len = lengths.get(val_idx).copied().unwrap_or(0);
-            out.push('[');
+            budget.push_char(out, '[')?;
             for i in 0..len {
                 if i > 0 {
-                    out.push_str(", ");
+                    budget.push_str(out, ", ")?;
                 }
                 format_cell(
                     cols,
                     *elem_col,
                     cursors,
                     non_null_cursors,
+                    budget,
                     out,
                     blob,
                     depth + 1,
                 )?;
             }
-            out.push(']');
+            budget.push_char(out, ']')?;
         }
         ColumnData::Map {
             lengths,
@@ -1634,38 +1622,49 @@ fn format_cell(
             ..
         } => {
             let len = lengths.get(val_idx).copied().unwrap_or(0);
-            out.push('{');
+            budget.push_char(out, '{')?;
             for i in 0..len {
                 if i > 0 {
-                    out.push_str(", ");
+                    budget.push_str(out, ", ")?;
                 }
                 format_cell(
                     cols,
                     *key_col,
                     cursors,
                     non_null_cursors,
+                    budget,
                     out,
                     blob,
                     depth + 1,
                 )?;
-                out.push_str(": ");
+                budget.push_str(out, ": ")?;
                 format_cell(
                     cols,
                     *val_col,
                     cursors,
                     non_null_cursors,
+                    budget,
                     out,
                     blob,
                     depth + 1,
                 )?;
             }
-            out.push('}');
+            budget.push_char(out, '}')?;
         }
         ColumnData::Union { tags, variants, .. } => {
             if let Some(&tag) = tags.get(val_idx)
                 && let Some(&child) = variants.get(tag as usize)
             {
-                format_cell(cols, child, cursors, non_null_cursors, out, blob, depth + 1)?;
+                format_cell(
+                    cols,
+                    child,
+                    cursors,
+                    non_null_cursors,
+                    budget,
+                    out,
+                    blob,
+                    depth + 1,
+                )?;
             }
         }
         ColumnData::Empty => {}
@@ -1747,10 +1746,6 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
             *first_line = cur_line.saturating_add(1);
         }
     };
-
-    let mut ratio_left = (bytes.len() as u64)
-        .saturating_mul(MAX_RATIO)
-        .max(RATIO_FLOOR_BYTES);
 
     for stripe in &footer.stripes {
         // Start from `stripe.offset` (NOT offset + index_len): StripeFooter lists
@@ -1846,8 +1841,7 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
         let mut cols: Vec<Option<ColumnData>> = (0..footer.types.len()).map(|_| None).collect();
         let decode_res = {
             let mut budget = Budget {
-                bytes_left: &mut walker.bytes_left,
-                ratio_left: &mut ratio_left,
+                row: RowBudget::new(&mut walker.bytes_left),
             };
             if root.kind == TypeKind::Struct {
                 let mut ok = Ok(());
@@ -1895,31 +1889,48 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
         for _ in 0..nrows {
             let row_start = chunk.len();
             line = line.saturating_add(1);
+            let mut row_budget = RowBudget::new(&mut walker.bytes_left);
+            let mut row_res = Ok(());
             for (i, &c) in top_cols.iter().enumerate() {
-                if i > 0 {
-                    chunk.push('\t');
+                if i > 0
+                    && let Err(r) = row_budget.push_char(&mut chunk, '\t')
+                {
+                    row_res = Err(r);
+                    break;
                 }
                 let col_num = i + 1;
-                let mut blob = |raw: &[u8], text: &mut String| {
-                    attachments.handle_blob(&address, line, col_num, raw, text);
+                let mut blob = |b: &mut RowBudget<'_>, raw: &[u8], text: &mut String| {
+                    attachments.handle_blob(b, &address, line, col_num, raw, text)
                 };
                 if let Err(r) = format_cell(
                     &cols,
                     c,
                     &mut cursors,
                     &mut non_null_cursors,
+                    &mut row_budget,
                     &mut chunk,
                     &mut blob,
                     0,
                 ) {
-                    flush(walker, &mut chunk, &mut first_line, line);
-                    walker.skip(&address, r);
-                    return;
+                    row_res = Err(r);
+                    break;
                 }
             }
-            chunk.push('\n');
-            let cost = (chunk.len() - row_start).max(ROW_COST);
-            if let Err(r) = walker.charge(cost) {
+            if let Ok(()) = row_res
+                && let Err(r) = row_budget.push_char(&mut chunk, '\n')
+            {
+                row_res = Err(r);
+            }
+            if let Err(r) = row_res {
+                chunk.truncate(row_start);
+                flush(walker, &mut chunk, &mut first_line, line);
+                walker.skip(&address, r);
+                return;
+            }
+            let written = chunk.len() - row_start;
+            if written < ROW_COST
+                && let Err(r) = walker.charge(ROW_COST - written)
+            {
                 flush(walker, &mut chunk, &mut first_line, line);
                 walker.skip(&address, r);
                 return;

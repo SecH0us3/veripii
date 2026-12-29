@@ -12,6 +12,7 @@ pub mod stdin;
 
 pub use ci::CiAutoSource;
 pub use container::image_meta::extract_image_metadata_text;
+pub use container::is_datalake_container;
 pub use container::ocr::{
     OcrBackendStatus, OcrBoxesOutcome, OcrWordBox, ocr_backend_status, ocr_enabled,
     ocr_image_boxes, prewarm_ocr_backend, set_ocr_allow_jit_compile, set_ocr_enabled,

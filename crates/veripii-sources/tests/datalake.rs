@@ -955,3 +955,408 @@ fn arrow_unsupported_column_keeps_alignment_and_null_bomb_stops() {
     let sk = skipped(&found);
     assert!(sk.iter().any(|(_, r)| r == "unsupported"), "{sk:?}");
 }
+
+// --- Round 2 Review Bot regression tests ---
+
+#[test]
+fn avro_row_budget_stops_field_name_enum_and_decimal_scale_bombs() {
+    let one_mb = "x".repeat(1024 * 1024);
+
+    // 1. array of record with 1 MB field name (600 elements > 512 MiB)
+    let rec_schema = format!(
+        r#"{{"type":"record","name":"R","fields":[{{"name":"a","type":{{"type":"array","items":{{"type":"record","name":"I","fields":[{{"name":"{one_mb}","type":"null"}}]}}}}}}]}}"#
+    );
+    let mut payload = Vec::new();
+    avro_zigzag(600, &mut payload);
+    avro_zigzag(0, &mut payload);
+    let avro = build_avro(&rec_schema, "null", &payload, 1);
+    let sk = skipped(&units("bomb_fname.avro", &avro));
+    assert!(sk.iter().any(|(_, r)| r == "limit_size"), "{sk:?}");
+
+    // 2. array of enum with 1 MB symbol (600 elements > 512 MiB)
+    let enum_schema = format!(
+        r#"{{"type":"record","name":"R","fields":[{{"name":"e","type":{{"type":"array","items":{{"type":"enum","name":"E","symbols":["{one_mb}"]}}}}}}]}}"#
+    );
+    let mut epayload = Vec::new();
+    avro_zigzag(600, &mut epayload);
+    for _ in 0..600 {
+        avro_zigzag(0, &mut epayload);
+    }
+    avro_zigzag(0, &mut epayload);
+    let eavro = build_avro(&enum_schema, "null", &epayload, 1);
+    let sk = skipped(&units("bomb_enum.avro", &eavro));
+    assert!(sk.iter().any(|(_, r)| r == "limit_size"), "{sk:?}");
+
+    // 3. decimal with scale = 1000 must be rejected (MAX_DECIMAL_SCALE = 76)
+    let dec_schema = r#"{"type":"record","name":"R","fields":[{"name":"d","type":{"type":"bytes","logicalType":"decimal","precision":100,"scale":1000}}]}"#;
+    let davro = build_avro(dec_schema, "null", &[], 0);
+    let sk = skipped(&units("bomb_scale.avro", &davro));
+    assert!(sk.iter().any(|(_, r)| r == "unsupported"), "{sk:?}");
+}
+
+#[test]
+fn orc_row_budget_stops_list_dict_and_list_struct_bombs() {
+    let one_mb = "z".repeat(1024 * 1024);
+
+    // 1. LIST<STRING> with 1 MB dict string, 600 elements -> limit_size
+    let list_len = vec![0x40u8, 0x00]; // wait: RLEv1 lit 1: [600]
+    let _ = list_len;
+    let mut s_list_len = vec![0xFFu8]; // RLEv1 literal count 1
+    pb_varint(600, &mut s_list_len);
+    let mut s_dict_len = vec![0xFFu8]; // 1 dict entry of 1 MiB
+    pb_varint(one_mb.len() as u64, &mut s_dict_len);
+    // Short repeat or RLEv1 run of 600 zeros (600 = 5 * 120)
+    let mut s_idx = Vec::new();
+    for _ in 0..5 {
+        s_idx.push(117u8); // run = 117 + 3 = 120
+        s_idx.push(0u8); // delta = 0
+        s_idx.push(0u8); // base = 0
+    }
+
+    let mut sf = Vec::new();
+    for (kind, col, len) in [
+        (2u64, 1u64, s_list_len.len()),
+        (3u64, 2u64, one_mb.len()),
+        (2u64, 2u64, s_dict_len.len()),
+        (1u64, 2u64, s_idx.len()),
+    ] {
+        let mut st = Vec::new();
+        pb_u64(1, kind, &mut st);
+        pb_u64(2, col, &mut st);
+        pb_u64(3, len as u64, &mut st);
+        pb_bytes(1, &st, &mut sf);
+    }
+    let mut ce_dir = Vec::new();
+    pb_u64(1, 0, &mut ce_dir); // DIRECT
+    pb_bytes(2, &ce_dir, &mut sf);
+    pb_bytes(2, &ce_dir, &mut sf);
+    let mut ce_dict = Vec::new();
+    pb_u64(1, 1, &mut ce_dict); // DICTIONARY (RLEv1)
+    pb_u64(2, 1, &mut ce_dict);
+    pb_bytes(2, &ce_dict, &mut sf);
+
+    let mut file = b"ORC\0".to_vec();
+    let stripe_offset = file.len() as u64;
+    file.extend_from_slice(&s_list_len);
+    file.extend_from_slice(one_mb.as_bytes());
+    file.extend_from_slice(&s_dict_len);
+    file.extend_from_slice(&s_idx);
+    let data_len = (s_list_len.len() + one_mb.len() + s_dict_len.len() + s_idx.len()) as u64;
+    file.extend_from_slice(&sf);
+
+    let mut stripe = Vec::new();
+    pb_u64(1, stripe_offset, &mut stripe);
+    pb_u64(2, 0, &mut stripe);
+    pb_u64(3, data_len, &mut stripe);
+    pb_u64(4, sf.len() as u64, &mut stripe);
+    pb_u64(5, 1, &mut stripe);
+
+    let mut t0 = Vec::new();
+    pb_u64(1, 12, &mut t0);
+    pb_u64(2, 1, &mut t0);
+    pb_bytes(3, b"items", &mut t0);
+    let mut t1 = Vec::new();
+    pb_u64(1, 10, &mut t1); // LIST
+    pb_u64(2, 2, &mut t1);
+    let mut t2 = Vec::new();
+    pb_u64(1, 7, &mut t2); // STRING
+
+    let mut footer = Vec::new();
+    pb_u64(2, 1, &mut footer);
+    pb_bytes(3, &stripe, &mut footer);
+    pb_bytes(4, &t0, &mut footer);
+    pb_bytes(4, &t1, &mut footer);
+    pb_bytes(4, &t2, &mut footer);
+    file.extend_from_slice(&footer);
+    let mut ps = Vec::new();
+    pb_u64(1, footer.len() as u64, &mut ps);
+    pb_u64(2, 0, &mut ps);
+    pb_u64(3, 64 * 1024, &mut ps);
+    pb_bytes(8000, b"ORC", &mut ps);
+    file.extend_from_slice(&ps);
+    file.push(ps.len() as u8);
+
+    let sk = skipped(&units("bomb_dict_list.orc", &file));
+    assert!(sk.iter().any(|(_, r)| r == "limit_size"), "{sk:?}");
+}
+
+#[test]
+fn arrow_nested_binary_zip_struct_and_dict_are_opened() {
+    let mut zip_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut zip_buf);
+        zw.start_file("inner.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(format!("card={PAN}\n").as_bytes()).unwrap();
+        zw.finish().unwrap();
+    }
+    let zip_bytes = zip_buf.into_inner();
+
+    // Schema: struct<b: binary>
+    let mut fb = FbBuild::new();
+    let (msg_tbl, msg_f) = fb.reserve_table(&[
+        (2, &4i16.to_le_bytes()),
+        (1, &[1]),
+        (4, &[]),
+        (8, &0i64.to_le_bytes()),
+    ]);
+    let (schema_tbl, schema_f) = fb.reserve_table(&[(2, &0i16.to_le_bytes()), (4, &[])]);
+    fb.patch_u32_rel(msg_f[2], schema_tbl);
+    let (fields_vec, field_slots) = fb.add_vec_offsets_reserved(1);
+    fb.patch_u32_rel(schema_f[1], fields_vec);
+    let (s_field, s_fp) = fb.reserve_table(&[
+        (4, &[]),
+        (1, &[1]),
+        (1, &[13]), // Struct
+        (4, &[]),
+        (0, &[]), // dictionary
+        (4, &[]), // children
+    ]);
+    fb.patch_u32_rel(field_slots[0], s_field);
+    let s_name = fb.add_string_at_end("s");
+    fb.patch_u32_rel(s_fp[0], s_name);
+    let (s_ty, _) = fb.reserve_table(&[]);
+    fb.patch_u32_rel(s_fp[3], s_ty);
+    let (children_vec, child_slots) = fb.add_vec_offsets_reserved(1);
+    fb.patch_u32_rel(s_fp[5], children_vec);
+    let (b_field, b_fp) = fb.reserve_table(&[(4, &[]), (1, &[1]), (1, &[4]), (4, &[])]); // Binary
+    fb.patch_u32_rel(child_slots[0], b_field);
+    let b_name = fb.add_string_at_end("b");
+    fb.patch_u32_rel(b_fp[0], b_name);
+    let (b_ty, _) = fb.reserve_table(&[]);
+    fb.patch_u32_rel(b_fp[3], b_ty);
+    let schema_meta = fb.finish(msg_tbl);
+
+    let mut offsets = Vec::new();
+    offsets.extend_from_slice(&0i32.to_le_bytes());
+    offsets.extend_from_slice(&(zip_bytes.len() as i32).to_le_bytes());
+    let mut body = Vec::new();
+    let off_start = body.len() as i64;
+    body.extend_from_slice(&offsets);
+    let data_start = body.len() as i64;
+    body.extend_from_slice(&zip_bytes);
+
+    let mut fb = FbBuild::new();
+    let (msg_tbl, msg_f) = fb.reserve_table(&[
+        (2, &4i16.to_le_bytes()),
+        (1, &[3]),
+        (4, &[]),
+        (8, &(body.len() as i64).to_le_bytes()),
+    ]);
+    let (rb_tbl, rb_f) = fb.reserve_table(&[(8, &1i64.to_le_bytes()), (4, &[]), (4, &[])]);
+    fb.patch_u32_rel(msg_f[2], rb_tbl);
+    let mut nodes = Vec::new();
+    for _ in 0..2 {
+        nodes.extend_from_slice(&1i64.to_le_bytes());
+        nodes.extend_from_slice(&0i64.to_le_bytes());
+    }
+    let nodes_vec = fb.add_vec_bytes_at_end(&nodes, 2);
+    fb.patch_u32_rel(rb_f[1], nodes_vec);
+    let mut bufs = Vec::new();
+    bufs.extend_from_slice(&[0u8; 16]); // struct validity
+    bufs.extend_from_slice(&[0u8; 16]); // binary validity
+    bufs.extend_from_slice(&off_start.to_le_bytes());
+    bufs.extend_from_slice(&(offsets.len() as i64).to_le_bytes());
+    bufs.extend_from_slice(&data_start.to_le_bytes());
+    bufs.extend_from_slice(&(zip_bytes.len() as i64).to_le_bytes());
+    let bufs_vec = fb.add_vec_bytes_at_end(&bufs, 4);
+    fb.patch_u32_rel(rb_f[2], bufs_vec);
+    let rb_meta = fb.finish(msg_tbl);
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&(schema_meta.len() as u32).to_le_bytes());
+    out.extend_from_slice(&schema_meta);
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&(rb_meta.len() as u32).to_le_bytes());
+    out.extend_from_slice(&rb_meta);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    let found = units("nested_bin.arrows", &out);
+    assert!(
+        found.iter().any(|u| match u {
+            ScanUnit::Text {
+                location, content, ..
+            } => {
+                location.path.display().to_string().contains("inner.txt")
+                    && String::from_utf8_lossy(content).contains(PAN)
+            }
+            _ => false,
+        }),
+        "nested zip inside Arrow struct<binary> was not opened"
+    );
+}
+
+#[test]
+fn arrow_run_end_encoded_zero_own_buffers_and_truncated_stream() {
+    // RunEndEncoded (tag 22, 0 own buffers, 2 children) followed by Utf8 with PAN.
+    let mut fb = FbBuild::new();
+    let (msg_tbl, msg_f) = fb.reserve_table(&[
+        (2, &4i16.to_le_bytes()),
+        (1, &[1]),
+        (4, &[]),
+        (8, &0i64.to_le_bytes()),
+    ]);
+    let (schema_tbl, schema_f) = fb.reserve_table(&[(2, &0i16.to_le_bytes()), (4, &[])]);
+    fb.patch_u32_rel(msg_f[2], schema_tbl);
+    let (fields_vec, field_slots) = fb.add_vec_offsets_reserved(2);
+    fb.patch_u32_rel(schema_f[1], fields_vec);
+    let (ree_f, ree_p) = fb.reserve_table(&[
+        (4, &[]),
+        (1, &[1]),
+        (1, &[22]), // RunEndEncoded
+        (4, &[]),
+        (0, &[]),
+        (4, &[]), // children
+    ]);
+    fb.patch_u32_rel(field_slots[0], ree_f);
+    let n_ree = fb.add_string_at_end("ree");
+    fb.patch_u32_rel(ree_p[0], n_ree);
+    let (t_ree, _) = fb.reserve_table(&[]);
+    fb.patch_u32_rel(ree_p[3], t_ree);
+    let (ch_vec, ch_slots) = fb.add_vec_offsets_reserved(2);
+    fb.patch_u32_rel(ree_p[5], ch_vec);
+    for slot in ch_slots {
+        let (cf, cfp) = fb.reserve_table(&[(4, &[]), (1, &[1]), (1, &[2]), (4, &[])]); // Int
+        fb.patch_u32_rel(slot, cf);
+        let cn = fb.add_string_at_end("c");
+        fb.patch_u32_rel(cfp[0], cn);
+        let (ct, _) = fb.reserve_table(&[(4, &32i32.to_le_bytes()), (1, &[1])]);
+        fb.patch_u32_rel(cfp[3], ct);
+    }
+    let (utf_f, utf_p) = fb.reserve_table(&[(4, &[]), (1, &[1]), (1, &[5]), (4, &[])]); // Utf8
+    fb.patch_u32_rel(field_slots[1], utf_f);
+    let n_card = fb.add_string_at_end("card");
+    fb.patch_u32_rel(utf_p[0], n_card);
+    let (t_utf, _) = fb.reserve_table(&[]);
+    fb.patch_u32_rel(utf_p[3], t_utf);
+    let schema_meta = fb.finish(msg_tbl);
+
+    let mut offsets = Vec::new();
+    offsets.extend_from_slice(&0i32.to_le_bytes());
+    offsets.extend_from_slice(&(PAN.len() as i32).to_le_bytes());
+    let mut body = Vec::new();
+    let off_start = body.len() as i64;
+    body.extend_from_slice(&offsets);
+    let data_start = body.len() as i64;
+    body.extend_from_slice(PAN.as_bytes());
+
+    let mut fb = FbBuild::new();
+    let (msg_tbl, msg_f) = fb.reserve_table(&[
+        (2, &4i16.to_le_bytes()),
+        (1, &[3]),
+        (4, &[]),
+        (8, &(body.len() as i64).to_le_bytes()),
+    ]);
+    let (rb_tbl, rb_f) = fb.reserve_table(&[(8, &1i64.to_le_bytes()), (4, &[]), (4, &[])]);
+    fb.patch_u32_rel(msg_f[2], rb_tbl);
+    // 4 nodes: ree, run_ends, values, card
+    let mut nodes = Vec::new();
+    for _ in 0..4 {
+        nodes.extend_from_slice(&1i64.to_le_bytes());
+        nodes.extend_from_slice(&0i64.to_le_bytes());
+    }
+    let nodes_vec = fb.add_vec_bytes_at_end(&nodes, 4);
+    fb.patch_u32_rel(rb_f[1], nodes_vec);
+    // 0 own buffers for REE + 2 for run_ends + 2 for values + 3 for card = 7 buffers.
+    let mut bufs = Vec::new();
+    bufs.extend_from_slice(&[0u8; 4 * 16]); // run_ends (2) + values (2)
+    bufs.extend_from_slice(&[0u8; 16]); // card validity
+    bufs.extend_from_slice(&off_start.to_le_bytes());
+    bufs.extend_from_slice(&(offsets.len() as i64).to_le_bytes());
+    bufs.extend_from_slice(&data_start.to_le_bytes());
+    bufs.extend_from_slice(&(PAN.len() as i64).to_le_bytes());
+    let bufs_vec = fb.add_vec_bytes_at_end(&bufs, 7);
+    fb.patch_u32_rel(rb_f[2], bufs_vec);
+    let rb_meta = fb.finish(msg_tbl);
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&(schema_meta.len() as u32).to_le_bytes());
+    out.extend_from_slice(&schema_meta);
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&(rb_meta.len() as u32).to_le_bytes());
+    out.extend_from_slice(&rb_meta);
+    out.extend_from_slice(&body);
+    // 3 trailing non-zero bytes -> truncated stream must emit corrupt!
+    out.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+
+    let found = units("ree_trunc.arrows", &out);
+    let (rows, header) = text_at(&found, "ree_trunc.arrows!/rows");
+    assert_eq!(header.as_deref(), Some("ree\tcard"));
+    assert!(rows.contains(PAN), "PAN lost after RunEndEncoded: {rows}");
+    let sk = skipped(&found);
+    assert!(sk.iter().any(|(_, r)| r == "corrupt"), "{sk:?}");
+}
+
+#[test]
+fn feather_v1_int32_category_metadata_decodes_strings() {
+    // pyarrow writes pandas Categorical columns as vtype=INT32 (3) with metadata_type=CategoryMetadata (1).
+    let mut body = b"FEA1\0\0\0\0".to_vec();
+    let idx_off = body.len() as i64;
+    body.extend_from_slice(&0i32.to_le_bytes());
+    body.extend_from_slice(&1i32.to_le_bytes());
+    let idx_total = 8i64;
+
+    let lv_off = body.len() as i64;
+    // offsets: [0, 16, 16 + email.len()], padded to 8 bytes
+    let mut lv_buf = Vec::new();
+    lv_buf.extend_from_slice(&0i32.to_le_bytes());
+    lv_buf.extend_from_slice(&(PAN.len() as i32).to_le_bytes());
+    lv_buf.extend_from_slice(&((PAN.len() + EMAIL.len()) as i32).to_le_bytes());
+    while !lv_buf.len().is_multiple_of(8) {
+        lv_buf.push(0);
+    }
+    lv_buf.extend_from_slice(PAN.as_bytes());
+    lv_buf.extend_from_slice(EMAIL.as_bytes());
+    let lv_total = lv_buf.len() as i64;
+    body.extend_from_slice(&lv_buf);
+
+    let mut fb = FbBuild::new();
+    let (ctable, ct_f) = fb.reserve_table(&[
+        (0, &[]),
+        (8, &2i64.to_le_bytes()), // num_rows = 2
+        (4, &[]),                 // columns
+    ]);
+    let (cols_vec, col_slots) = fb.add_vec_offsets_reserved(1);
+    fb.patch_u32_rel(ct_f[2], cols_vec);
+    let (col_tbl, col_f) = fb.reserve_table(&[
+        (4, &[]),  // name
+        (4, &[]),  // values (PrimitiveArray)
+        (1, &[1]), // metadata_type = CategoryMetadata (1)
+        (4, &[]),  // metadata
+    ]);
+    fb.patch_u32_rel(col_slots[0], col_tbl);
+    let cname = fb.add_string_at_end("cat");
+    fb.patch_u32_rel(col_f[0], cname);
+    let (arr, _) = fb.reserve_table(&[
+        (1, &[3]), // INT32!
+        (1, &[0]), // PLAIN
+        (8, &idx_off.to_le_bytes()),
+        (8, &2i64.to_le_bytes()),
+        (8, &0i64.to_le_bytes()),
+        (8, &idx_total.to_le_bytes()),
+    ]);
+    fb.patch_u32_rel(col_f[1], arr);
+    let (cat_meta, cm_f) = fb.reserve_table(&[(4, &[])]);
+    fb.patch_u32_rel(col_f[3], cat_meta);
+    let (larr, _) = fb.reserve_table(&[
+        (1, &[11]), // UTF8
+        (1, &[0]),
+        (8, &lv_off.to_le_bytes()),
+        (8, &2i64.to_le_bytes()),
+        (8, &0i64.to_le_bytes()),
+        (8, &lv_total.to_le_bytes()),
+    ]);
+    fb.patch_u32_rel(cm_f[0], larr);
+    let meta = fb.finish(ctable);
+    body.extend_from_slice(&meta);
+    body.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+    body.extend_from_slice(b"FEA1");
+
+    let (rows, header) = text_at(&units("cat.feather", &body), "cat.feather!/rows");
+    assert_eq!(header.as_deref(), Some("cat"));
+    assert!(rows.contains(PAN) && rows.contains(EMAIL), "{rows}");
+}
