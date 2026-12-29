@@ -343,7 +343,7 @@ fn build_orc_with_strings(col_name: &str, values: &[&str], compression: u64) -> 
     let sf_enc = encode_stream(&sf);
 
     let mut file = Vec::new();
-    file.extend_from_slice(b"ORC");
+    file.extend_from_slice(b"ORC\0");
     let stripe_offset = file.len() as u64;
     file.extend_from_slice(&s_data);
     file.extend_from_slice(&s_len);
@@ -651,4 +651,307 @@ fn arrow_file_and_feather_v1_reject_corrupt_and_plain_text() {
     let corrupt_feather = b"FEA1\0\0\x05\x00\x00\x00FEA1";
     let sk = skipped(&units("bad.feather", corrupt_feather));
     assert!(sk.iter().any(|(_, r)| r == "corrupt"), "{sk:?}");
+}
+
+// --- Round 1 Review Bot regression tests ---
+
+#[test]
+fn avro_dos_huge_array_map_decimal_scale_and_diamond_schema() {
+    // 1. Huge array of null (count = 2^40) must fail fast with limit_size/limit_ratio.
+    let arr_schema = r#"{"type":"record","name":"R","fields":[{"name":"a","type":{"type":"array","items":"null"}}]}"#;
+    let mut payload = Vec::new();
+    avro_zigzag(1i64 << 40, &mut payload);
+    let avro = build_avro(arr_schema, "null", &payload, 1);
+    let sk = skipped(&units("bomb_arr.avro", &avro));
+    assert!(
+        sk.iter()
+            .any(|(_, r)| r == "limit_size" || r == "limit_ratio"),
+        "expected limit error for 2^40 array: {sk:?}"
+    );
+
+    // 2. Huge map count (2^40) must fail fast.
+    let map_schema = r#"{"type":"record","name":"R","fields":[{"name":"m","type":{"type":"map","values":"null"}}]}"#;
+    let mut mpayload = Vec::new();
+    avro_zigzag(1i64 << 40, &mut mpayload);
+    let mavro = build_avro(map_schema, "null", &mpayload, 1);
+    let sk = skipped(&units("bomb_map.avro", &mavro));
+    assert!(
+        sk.iter()
+            .any(|(_, r)| r == "limit_size" || r == "limit_ratio"),
+        "expected limit error for 2^40 map: {sk:?}"
+    );
+
+    // 3. Excessive decimal scale must fail with unsupported.
+    let dec_schema = r#"{"type":"record","name":"R","fields":[{"name":"d","type":{"type":"bytes","logicalType":"decimal","precision":10,"scale":1099511627776}}]}"#;
+    let davro = build_avro(dec_schema, "null", &[], 0);
+    let sk = skipped(&units("bomb_dec.avro", &davro));
+    assert!(sk.iter().any(|(_, r)| r == "unsupported"), "{sk:?}");
+
+    // 4. Diamond named record references (no exponential clone via Rc).
+    let diamond = r#"{
+        "type": "record", "name": "L0",
+        "fields": [
+            {"name": "x", "type": {"type":"record","name":"L1","fields":[{"name":"v","type":"string"}]}},
+            {"name": "y", "type": "L1"}
+        ]
+    }"#;
+    let mut dpayload = Vec::new();
+    avro_str(PAN, &mut dpayload);
+    avro_str(EMAIL, &mut dpayload);
+    let davro = build_avro(diamond, "null", &dpayload, 1);
+    let (rows, _) = text_at(&units("diamond.avro", &davro), "diamond.avro!/rows");
+    assert!(rows.contains(PAN) && rows.contains(EMAIL));
+}
+
+#[test]
+fn orc_row_index_bloom_filter_dict_delta_and_dos_guards() {
+    // Build an ORC stripe starting at stripe.offset with ROW_INDEX + BLOOM_FILTER
+    // streams before a DICTIONARY_V2 string column whose lengths are Delta-encoded
+    // (3 equal-length 16-char strings), just like pyarrow writes cards/phones.
+    let vals = [PAN, "1111222233334444", "5555666677778888"];
+    let row_index_bytes = b"IDX_SKIP_ME";
+    let bloom_bytes = b"BLM_SKIP_ME";
+    let mut dict_data = Vec::new();
+    for v in vals {
+        dict_data.extend_from_slice(v.as_bytes());
+    }
+    // Delta RLEv2 for [16, 16, 16]: b0 = 0b11_00000_0 (Delta, width=0), b1 = 2 (run=3),
+    // first = 16, delta_base = 0.
+    let dict_lens = vec![0xC0u8, 0x02, 16, 0];
+    // Direct RLEv2 for indices [0, 1, 2] with width=2 (fb=1): b0 = 0b01_00001_0, b1 = 2 (run=3).
+    // Bits: 00 01 10 00 = 0x18.
+    let idx_data = vec![0x42u8, 0x02, 0x18];
+
+    let mut sf = Vec::new();
+    for (kind, col, len) in [
+        (6u64, 1u64, row_index_bytes.len()),
+        (7u64, 1u64, bloom_bytes.len()),
+        (3u64, 1u64, dict_data.len()),
+        (2u64, 1u64, dict_lens.len()),
+        (1u64, 1u64, idx_data.len()),
+    ] {
+        let mut st = Vec::new();
+        pb_u64(1, kind, &mut st);
+        pb_u64(2, col, &mut st);
+        pb_u64(3, len as u64, &mut st);
+        pb_bytes(1, &st, &mut sf);
+    }
+    let mut ce0 = Vec::new();
+    pb_u64(1, 2, &mut ce0); // DIRECT_V2
+    pb_bytes(2, &ce0, &mut sf);
+    let mut ce1 = Vec::new();
+    pb_u64(1, 3, &mut ce1); // DICTIONARY_V2
+    pb_u64(2, vals.len() as u64, &mut ce1); // dictionarySize = 3
+    pb_bytes(2, &ce1, &mut sf);
+
+    let mut file = b"ORC\0".to_vec();
+    let stripe_offset = file.len() as u64;
+    file.extend_from_slice(row_index_bytes);
+    file.extend_from_slice(bloom_bytes);
+    let index_len = (row_index_bytes.len() + bloom_bytes.len()) as u64;
+    file.extend_from_slice(&dict_data);
+    file.extend_from_slice(&dict_lens);
+    file.extend_from_slice(&idx_data);
+    let data_len = (dict_data.len() + dict_lens.len() + idx_data.len()) as u64;
+    file.extend_from_slice(&sf);
+
+    let mut stripe = Vec::new();
+    pb_u64(1, stripe_offset, &mut stripe);
+    pb_u64(2, index_len, &mut stripe);
+    pb_u64(3, data_len, &mut stripe);
+    pb_u64(4, sf.len() as u64, &mut stripe);
+    pb_u64(5, vals.len() as u64, &mut stripe);
+
+    let mut t0 = Vec::new();
+    pb_u64(1, 12, &mut t0);
+    pb_u64(2, 1, &mut t0);
+    pb_bytes(3, b"card", &mut t0);
+    let mut t1 = Vec::new();
+    pb_u64(1, 7, &mut t1);
+
+    let mut footer = Vec::new();
+    pb_u64(2, vals.len() as u64, &mut footer);
+    pb_bytes(3, &stripe, &mut footer);
+    pb_bytes(4, &t0, &mut footer);
+    pb_bytes(4, &t1, &mut footer);
+    file.extend_from_slice(&footer);
+
+    let mut ps = Vec::new();
+    pb_u64(1, footer.len() as u64, &mut ps);
+    pb_u64(2, 0, &mut ps);
+    pb_u64(3, 64 * 1024, &mut ps);
+    pb_bytes(8000, b"ORC", &mut ps);
+    file.extend_from_slice(&ps);
+    file.push(ps.len() as u8);
+
+    let (rows, header) = text_at(
+        &units("pyarrow_style.orc", &file),
+        "pyarrow_style.orc!/rows",
+    );
+    assert_eq!(header.as_deref(), Some("card"));
+    assert!(rows.contains(PAN), "{rows}");
+    assert!(rows.contains("5555666677778888"), "{rows}");
+
+    // DAG type graph (same child referenced twice) must be rejected as unsupported.
+    let mut t0_dag = Vec::new();
+    pb_u64(1, 12, &mut t0_dag);
+    pb_u64(2, 1, &mut t0_dag);
+    pb_u64(2, 1, &mut t0_dag);
+    pb_bytes(3, b"a", &mut t0_dag);
+    pb_bytes(3, b"b", &mut t0_dag);
+    let mut t1_dag = Vec::new();
+    pb_u64(1, 7, &mut t1_dag);
+    let mut f_dag = Vec::new();
+    pb_bytes(4, &t0_dag, &mut f_dag);
+    pb_bytes(4, &t1_dag, &mut f_dag);
+    let mut ps_dag = Vec::new();
+    pb_u64(1, f_dag.len() as u64, &mut ps_dag);
+    pb_u64(2, 0, &mut ps_dag);
+    pb_bytes(8000, b"ORC", &mut ps_dag);
+    let mut dag_file = b"ORC\0".to_vec();
+    dag_file.extend_from_slice(&f_dag);
+    dag_file.extend_from_slice(&ps_dag);
+    dag_file.push(ps_dag.len() as u8);
+    let sk = skipped(&units("dag.orc", &dag_file));
+    assert!(sk.iter().any(|(_, r)| r == "unsupported"), "{sk:?}");
+}
+
+#[test]
+fn arrow_unsupported_column_keeps_alignment_and_null_bomb_stops() {
+    // 1. Null column with 1e9 rows must fail with limit_size/limit_ratio.
+    let mut fb = FbBuild::new();
+    let (msg_tbl, msg_f) = fb.reserve_table(&[
+        (2, &4i16.to_le_bytes()),
+        (1, &[1]),
+        (4, &[]),
+        (8, &0i64.to_le_bytes()),
+    ]);
+    let (schema_tbl, schema_f) = fb.reserve_table(&[(2, &0i16.to_le_bytes()), (4, &[])]);
+    fb.patch_u32_rel(msg_f[2], schema_tbl);
+    let (fields_vec, field_slots) = fb.add_vec_offsets_reserved(1);
+    fb.patch_u32_rel(schema_f[1], fields_vec);
+    let (field_tbl, field_f) = fb.reserve_table(&[(4, &[]), (1, &[1]), (1, &[1]), (4, &[])]); // Null (1)
+    fb.patch_u32_rel(field_slots[0], field_tbl);
+    let name_pos = fb.add_string_at_end("n");
+    fb.patch_u32_rel(field_f[0], name_pos);
+    let (null_tbl, _) = fb.reserve_table(&[]);
+    fb.patch_u32_rel(field_f[3], null_tbl);
+    let schema_meta = fb.finish(msg_tbl);
+
+    let mut fb = FbBuild::new();
+    let (msg_tbl, msg_f) = fb.reserve_table(&[
+        (2, &4i16.to_le_bytes()),
+        (1, &[3]),
+        (4, &[]),
+        (8, &0i64.to_le_bytes()),
+    ]);
+    let (rb_tbl, rb_f) =
+        fb.reserve_table(&[(8, &1_000_000_000i64.to_le_bytes()), (4, &[]), (4, &[])]);
+    fb.patch_u32_rel(msg_f[2], rb_tbl);
+    let mut nodes_bytes = Vec::new();
+    nodes_bytes.extend_from_slice(&1_000_000_000i64.to_le_bytes());
+    nodes_bytes.extend_from_slice(&1_000_000_000i64.to_le_bytes());
+    let nodes_vec = fb.add_vec_bytes_at_end(&nodes_bytes, 1);
+    fb.patch_u32_rel(rb_f[1], nodes_vec);
+    let bufs_vec = fb.add_vec_bytes_at_end(&[], 0);
+    fb.patch_u32_rel(rb_f[2], bufs_vec);
+    let rb_meta = fb.finish(msg_tbl);
+
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    stream.extend_from_slice(&(schema_meta.len() as u32).to_le_bytes());
+    stream.extend_from_slice(&schema_meta);
+    stream.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    stream.extend_from_slice(&(rb_meta.len() as u32).to_le_bytes());
+    stream.extend_from_slice(&rb_meta);
+    stream.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    stream.extend_from_slice(&0u32.to_le_bytes());
+    let sk = skipped(&units("bomb_null.arrows", &stream));
+    assert!(
+        sk.iter()
+            .any(|(_, r)| r == "limit_size" || r == "limit_ratio"),
+        "expected limit error for 1e9 Null: {sk:?}"
+    );
+
+    // 2. Interval (unsupported, 2 buffers) followed by Utf8 column with PAN.
+    let mut fb = FbBuild::new();
+    let (msg_tbl, msg_f) = fb.reserve_table(&[
+        (2, &4i16.to_le_bytes()),
+        (1, &[1]),
+        (4, &[]),
+        (8, &0i64.to_le_bytes()),
+    ]);
+    let (schema_tbl, schema_f) = fb.reserve_table(&[(2, &0i16.to_le_bytes()), (4, &[])]);
+    fb.patch_u32_rel(msg_f[2], schema_tbl);
+    let (fields_vec, field_slots) = fb.add_vec_offsets_reserved(2);
+    fb.patch_u32_rel(schema_f[1], fields_vec);
+    let (f0, f0p) = fb.reserve_table(&[(4, &[]), (1, &[1]), (1, &[11]), (4, &[])]); // Interval
+    fb.patch_u32_rel(field_slots[0], f0);
+    let n0 = fb.add_string_at_end("iv");
+    fb.patch_u32_rel(f0p[0], n0);
+    let (t0, _) = fb.reserve_table(&[]);
+    fb.patch_u32_rel(f0p[3], t0);
+    let (f1, f1p) = fb.reserve_table(&[(4, &[]), (1, &[1]), (1, &[5]), (4, &[])]); // Utf8
+    fb.patch_u32_rel(field_slots[1], f1);
+    let n1 = fb.add_string_at_end("card");
+    fb.patch_u32_rel(f1p[0], n1);
+    let (t1, _) = fb.reserve_table(&[]);
+    fb.patch_u32_rel(f1p[3], t1);
+    let schema_meta = fb.finish(msg_tbl);
+
+    let mut offsets = Vec::new();
+    offsets.extend_from_slice(&0i32.to_le_bytes());
+    offsets.extend_from_slice(&(PAN.len() as i32).to_le_bytes());
+    let mut body = Vec::new();
+    let off_start = body.len() as i64;
+    body.extend_from_slice(&offsets);
+    let data_start = body.len() as i64;
+    body.extend_from_slice(PAN.as_bytes());
+
+    let mut fb = FbBuild::new();
+    let (msg_tbl, msg_f) = fb.reserve_table(&[
+        (2, &4i16.to_le_bytes()),
+        (1, &[3]),
+        (4, &[]),
+        (8, &(body.len() as i64).to_le_bytes()),
+    ]);
+    let (rb_tbl, rb_f) = fb.reserve_table(&[(8, &1i64.to_le_bytes()), (4, &[]), (4, &[])]);
+    fb.patch_u32_rel(msg_f[2], rb_tbl);
+    let mut nodes_bytes = Vec::new();
+    for _ in 0..2 {
+        nodes_bytes.extend_from_slice(&1i64.to_le_bytes());
+        nodes_bytes.extend_from_slice(&0i64.to_le_bytes());
+    }
+    let nodes_vec = fb.add_vec_bytes_at_end(&nodes_bytes, 2);
+    fb.patch_u32_rel(rb_f[1], nodes_vec);
+    let mut bufs_bytes = Vec::new();
+    // Interval: validity + data (empty)
+    bufs_bytes.extend_from_slice(&[0u8; 32]);
+    // Utf8: validity (empty), offsets, data
+    bufs_bytes.extend_from_slice(&[0u8; 16]);
+    bufs_bytes.extend_from_slice(&off_start.to_le_bytes());
+    bufs_bytes.extend_from_slice(&(offsets.len() as i64).to_le_bytes());
+    bufs_bytes.extend_from_slice(&data_start.to_le_bytes());
+    bufs_bytes.extend_from_slice(&(PAN.len() as i64).to_le_bytes());
+    let bufs_vec = fb.add_vec_bytes_at_end(&bufs_bytes, 5);
+    fb.patch_u32_rel(rb_f[2], bufs_vec);
+    let rb_meta = fb.finish(msg_tbl);
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&(schema_meta.len() as u32).to_le_bytes());
+    out.extend_from_slice(&schema_meta);
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&(rb_meta.len() as u32).to_le_bytes());
+    out.extend_from_slice(&rb_meta);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    let found = units("mixed.arrows", &out);
+    let (rows, header) = text_at(&found, "mixed.arrows!/rows");
+    assert_eq!(header.as_deref(), Some("iv\tcard"));
+    assert!(rows.contains(PAN), "PAN lost after unsupported col: {rows}");
+    let sk = skipped(&found);
+    assert!(sk.iter().any(|(_, r)| r == "unsupported"), "{sk:?}");
 }

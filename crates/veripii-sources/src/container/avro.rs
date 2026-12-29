@@ -1,19 +1,22 @@
 //! Apache Avro Object Container File (`.avro`) extractor, pure-Rust and in-memory.
 //!
-//! Nothing is written to disk. Metadata, schema nesting, codec decompression and
-//! output row chunks are all bounded before allocation, and decoded buffers are
-//! kept in `Zeroizing` memory.
+//! Nothing is written to disk. Metadata, schema nesting, codec decompression,
+//! decimal scales, element budgets and output row chunks are all bounded before
+//! allocation, and decoded buffers are kept in `Zeroizing` memory.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::rc::Rc;
 
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use super::{
-    CHUNK_BYTES, MAX_RATIO, RATIO_FLOOR_BYTES, Reason, Walker, XZ_MEMORY_KB, is_container, join,
+use super::datalake::{
+    AttachmentCollector, MAX_DECIMAL_SCALE, VALUE_COST, format_date, format_i128_decimal,
+    format_time_millis, format_timestamp_millis, push_sanitized, sanitize_cell,
 };
+use super::{CHUNK_BYTES, MAX_RATIO, RATIO_FLOOR_BYTES, Reason, Walker, XZ_MEMORY_KB, join};
 
 pub(super) const MAGIC: &[u8] = b"Obj\x01";
 
@@ -41,7 +44,7 @@ enum LogicalType {
     Decimal { scale: usize },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum Schema {
     Null,
     Boolean,
@@ -58,11 +61,11 @@ enum Schema {
     Enum {
         symbols: Vec<String>,
     },
-    Array(Box<Schema>),
-    Map(Box<Schema>),
-    Union(Vec<Schema>),
+    Array(Rc<Schema>),
+    Map(Rc<Schema>),
+    Union(Vec<Rc<Schema>>),
     Record {
-        fields: Vec<(String, Schema)>,
+        fields: Vec<(String, Rc<Schema>)>,
     },
 }
 
@@ -125,7 +128,9 @@ impl<'a> Cursor<'a> {
 }
 
 struct SchemaCompiler {
-    named: HashMap<String, Schema>,
+    /// Stored behind `Rc` so named type references share the compiled node
+    /// instead of deep-cloning it (avoiding exponential `2^n` growth).
+    named: HashMap<String, Rc<Schema>>,
     visiting: HashSet<String>,
     total_fields: usize,
 }
@@ -150,9 +155,11 @@ impl SchemaCompiler {
         }
     }
 
-    fn parse_logical(obj: &serde_json::Map<String, Value>) -> Option<LogicalType> {
-        let kind = obj.get("logicalType")?.as_str()?;
-        match kind {
+    fn parse_logical(obj: &serde_json::Map<String, Value>) -> Result<Option<LogicalType>, Reason> {
+        let Some(kind) = obj.get("logicalType").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        Ok(match kind {
             "uuid" => Some(LogicalType::Uuid),
             "date" => Some(LogicalType::Date),
             "time-millis" => Some(LogicalType::TimeMillis),
@@ -160,15 +167,15 @@ impl SchemaCompiler {
             "timestamp-millis" | "local-timestamp-millis" => Some(LogicalType::TimestampMillis),
             "timestamp-micros" | "local-timestamp-micros" => Some(LogicalType::TimestampMicros),
             "decimal" => {
-                let scale = obj
-                    .get("scale")
-                    .and_then(Value::as_u64)
-                    .and_then(|s| usize::try_from(s).ok())
-                    .unwrap_or(0);
+                let raw_scale = obj.get("scale").and_then(Value::as_u64).unwrap_or(0);
+                let scale = usize::try_from(raw_scale).map_err(|_| "unsupported")?;
+                if scale > MAX_DECIMAL_SCALE {
+                    return Err("unsupported");
+                }
                 Some(LogicalType::Decimal { scale })
             }
             _ => None,
-        }
+        })
     }
 
     fn compile(
@@ -176,7 +183,7 @@ impl SchemaCompiler {
         value: &Value,
         enclosing_ns: Option<&str>,
         depth: usize,
-    ) -> Result<Schema, Reason> {
+    ) -> Result<Rc<Schema>, Reason> {
         if depth > MAX_SCHEMA_DEPTH {
             return Err("unsupported");
         }
@@ -187,21 +194,21 @@ impl SchemaCompiler {
                 for item in items {
                     variants.push(self.compile(item, enclosing_ns, depth + 1)?);
                 }
-                Ok(Schema::Union(variants))
+                Ok(Rc::new(Schema::Union(variants)))
             }
             Value::Object(obj) => {
                 let kind = obj.get("type").ok_or("corrupt")?;
-                let logical = Self::parse_logical(obj);
+                let logical = Self::parse_logical(obj)?;
                 match kind {
                     Value::String(t) => match t.as_str() {
-                        "null" => Ok(Schema::Null),
-                        "boolean" => Ok(Schema::Boolean),
-                        "int" => Ok(Schema::Int(logical)),
-                        "long" => Ok(Schema::Long(logical)),
-                        "float" => Ok(Schema::Float),
-                        "double" => Ok(Schema::Double),
-                        "bytes" => Ok(Schema::Bytes(logical)),
-                        "string" => Ok(Schema::String),
+                        "null" => Ok(Rc::new(Schema::Null)),
+                        "boolean" => Ok(Rc::new(Schema::Boolean)),
+                        "int" => Ok(Rc::new(Schema::Int(logical))),
+                        "long" => Ok(Rc::new(Schema::Long(logical))),
+                        "float" => Ok(Rc::new(Schema::Float)),
+                        "double" => Ok(Rc::new(Schema::Double)),
+                        "bytes" => Ok(Rc::new(Schema::Bytes(logical))),
+                        "string" => Ok(Rc::new(Schema::String)),
                         "record" => {
                             let raw_name =
                                 obj.get("name").and_then(Value::as_str).ok_or("corrupt")?;
@@ -231,8 +238,8 @@ impl SchemaCompiler {
                                 fields.push((fname.to_string(), schema));
                             }
                             self.visiting.remove(&full_name);
-                            let schema = Schema::Record { fields };
-                            self.named.insert(full_name, schema.clone());
+                            let schema = Rc::new(Schema::Record { fields });
+                            self.named.insert(full_name, Rc::clone(&schema));
                             Ok(schema)
                         }
                         "enum" => {
@@ -248,8 +255,8 @@ impl SchemaCompiler {
                             for s in syms {
                                 symbols.push(s.as_str().ok_or("corrupt")?.to_string());
                             }
-                            let schema = Schema::Enum { symbols };
-                            self.named.insert(full_name, schema.clone());
+                            let schema = Rc::new(Schema::Enum { symbols });
+                            self.named.insert(full_name, Rc::clone(&schema));
                             Ok(schema)
                         }
                         "fixed" => {
@@ -263,19 +270,19 @@ impl SchemaCompiler {
                                 .and_then(|s| usize::try_from(s).ok())
                                 .filter(|&s| s <= MAX_FIXED_BYTES)
                                 .ok_or("corrupt")?;
-                            let schema = Schema::Fixed { size, logical };
-                            self.named.insert(full_name, schema.clone());
+                            let schema = Rc::new(Schema::Fixed { size, logical });
+                            self.named.insert(full_name, Rc::clone(&schema));
                             Ok(schema)
                         }
                         "array" => {
                             let items = obj.get("items").ok_or("corrupt")?;
                             let inner = self.compile(items, enclosing_ns, depth + 1)?;
-                            Ok(Schema::Array(Box::new(inner)))
+                            Ok(Rc::new(Schema::Array(inner)))
                         }
                         "map" => {
                             let values = obj.get("values").ok_or("corrupt")?;
                             let inner = self.compile(values, enclosing_ns, depth + 1)?;
-                            Ok(Schema::Map(Box::new(inner)))
+                            Ok(Rc::new(Schema::Map(inner)))
                         }
                         other => self.compile_name(other, enclosing_ns),
                     },
@@ -286,16 +293,16 @@ impl SchemaCompiler {
         }
     }
 
-    fn compile_name(&self, name: &str, enclosing_ns: Option<&str>) -> Result<Schema, Reason> {
+    fn compile_name(&self, name: &str, enclosing_ns: Option<&str>) -> Result<Rc<Schema>, Reason> {
         match name {
-            "null" => Ok(Schema::Null),
-            "boolean" => Ok(Schema::Boolean),
-            "int" => Ok(Schema::Int(None)),
-            "long" => Ok(Schema::Long(None)),
-            "float" => Ok(Schema::Float),
-            "double" => Ok(Schema::Double),
-            "bytes" => Ok(Schema::Bytes(None)),
-            "string" => Ok(Schema::String),
+            "null" => Ok(Rc::new(Schema::Null)),
+            "boolean" => Ok(Rc::new(Schema::Boolean)),
+            "int" => Ok(Rc::new(Schema::Int(None))),
+            "long" => Ok(Rc::new(Schema::Long(None))),
+            "float" => Ok(Rc::new(Schema::Float)),
+            "double" => Ok(Rc::new(Schema::Double)),
+            "bytes" => Ok(Rc::new(Schema::Bytes(None))),
+            "string" => Ok(Rc::new(Schema::String)),
             _ => {
                 let full = Self::qualify(name, None, enclosing_ns);
                 if self.visiting.contains(&full) {
@@ -304,14 +311,14 @@ impl SchemaCompiler {
                 self.named
                     .get(&full)
                     .or_else(|| self.named.get(name))
-                    .cloned()
+                    .map(Rc::clone)
                     .ok_or("corrupt")
             }
         }
     }
 }
 
-fn read_header(bytes: &[u8]) -> Result<(Schema, String, [u8; SYNC_MARKER_LEN], usize), Reason> {
+fn read_header(bytes: &[u8]) -> Result<(Rc<Schema>, String, [u8; SYNC_MARKER_LEN], usize), Reason> {
     let mut cur = Cursor::new(bytes);
     let magic = cur.read_bytes(MAGIC.len())?;
     if magic != MAGIC {
@@ -441,7 +448,7 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
     }
 
     let address = join(path, "rows");
-    let header = match &schema {
+    let header = match schema.as_ref() {
         Schema::Record { fields } => fields
             .iter()
             .map(|(n, _)| sanitize_cell(n))
@@ -453,11 +460,7 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
     let mut chunk = Zeroizing::new(String::new());
     let mut first_line = 1u32;
     let mut line = 0u32;
-    let mut binary_skipped = false;
-    let mut attachments: Vec<(PathBuf, Zeroizing<Vec<u8>>)> = Vec::new();
-    let mut attachment_bytes_left = walker.bytes_left;
-    let max_attachments = walker.attachment_entries_left;
-    let mut attachments_capped: Option<Reason> = None;
+    let mut attachments = AttachmentCollector::new(walker);
 
     let flush = |walker: &mut Walker,
                  chunk: &mut Zeroizing<String>,
@@ -469,6 +472,11 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
             *first_line = cur_line.saturating_add(1);
         }
     };
+
+    // Ratio budget across the whole Avro file to catch huge counts of zero-byte elements.
+    let mut ratio_left = (bytes.len() as u64)
+        .saturating_mul(MAX_RATIO)
+        .max(RATIO_FLOOR_BYTES);
 
     while at < bytes.len() {
         let mut block_cur = Cursor::new(&bytes[at..]);
@@ -524,26 +532,23 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
         for _ in 0..object_count {
             let row_start = chunk.len();
             line = line.saturating_add(1);
-            let mut blob_ctx = BlobCtx {
+            let mut ctx = DecodeCtx {
                 address: &address,
                 line,
                 col: 0,
-                binary_skipped: &mut binary_skipped,
+                bytes_left: &mut walker.bytes_left,
+                ratio_left: &mut ratio_left,
                 attachments: &mut attachments,
-                attachment_bytes_left: &mut attachment_bytes_left,
-                max_attachments,
-                attachments_capped: &mut attachments_capped,
             };
-            let decoded = match &schema {
+            let decoded = match schema.as_ref() {
                 Schema::Record { fields } => {
                     let mut ok = Ok(());
                     for (idx, (_, fschema)) in fields.iter().enumerate() {
                         if idx > 0 {
                             chunk.push('\t');
                         }
-                        blob_ctx.col = idx + 1;
-                        if let Err(r) =
-                            decode_value(&mut val_cur, fschema, &mut chunk, &mut blob_ctx, 0)
+                        ctx.col = idx + 1;
+                        if let Err(r) = decode_value(&mut val_cur, fschema, &mut chunk, &mut ctx, 0)
                         {
                             ok = Err(r);
                             break;
@@ -552,8 +557,8 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
                     ok
                 }
                 other => {
-                    blob_ctx.col = 1;
-                    decode_value(&mut val_cur, other, &mut chunk, &mut blob_ctx, 0)
+                    ctx.col = 1;
+                    decode_value(&mut val_cur, other, &mut chunk, &mut ctx, 0)
                 }
             };
             chunk.push('\n');
@@ -581,66 +586,44 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
     }
 
     flush(walker, &mut chunk, &mut first_line, line);
-    if binary_skipped {
-        walker.skip(&address, "binary");
-    }
-    for (att_path, data) in attachments {
-        if !walker.open_attachment(path, att_path, data, depth) {
-            break;
-        }
-    }
-    if let Some(reason) = attachments_capped
-        && !walker.attachment_exhausted
-    {
-        if matches!(reason, "limit_size" | "limit_entries") {
-            walker.attachment_exhausted = true;
-        }
-        walker.note_skipped(path, reason);
-    }
+    attachments.flush(walker, path, &address, depth);
 }
 
-struct BlobCtx<'a> {
+struct DecodeCtx<'a> {
     address: &'a Path,
     line: u32,
     col: usize,
-    binary_skipped: &'a mut bool,
-    attachments: &'a mut Vec<(PathBuf, Zeroizing<Vec<u8>>)>,
-    attachment_bytes_left: &'a mut u64,
-    max_attachments: usize,
-    attachments_capped: &'a mut Option<Reason>,
+    bytes_left: &'a mut u64,
+    ratio_left: &'a mut u64,
+    attachments: &'a mut AttachmentCollector,
 }
 
-impl BlobCtx<'_> {
-    fn handle_bytes(&mut self, raw: &[u8], logical: Option<LogicalType>, out: &mut String) {
+impl DecodeCtx<'_> {
+    fn charge(&mut self, amount: usize) -> Result<(), Reason> {
+        let amt = amount as u64;
+        if amt > *self.bytes_left {
+            return Err("limit_size");
+        }
+        if amt > *self.ratio_left {
+            return Err("limit_ratio");
+        }
+        *self.bytes_left -= amt;
+        *self.ratio_left -= amt;
+        Ok(())
+    }
+
+    fn handle_bytes(
+        &mut self,
+        raw: &[u8],
+        logical: Option<LogicalType>,
+        out: &mut String,
+    ) -> Result<(), Reason> {
         if let Some(LogicalType::Decimal { scale }) = logical {
-            format_decimal(raw, scale, out);
-            return;
+            return format_decimal(raw, scale, out);
         }
-        if is_container(Path::new("blob"), raw) {
-            if self.attachments_capped.is_some() {
-                return;
-            }
-            if self.attachments.len() >= self.max_attachments {
-                *self.attachments_capped = Some("limit_entries");
-                return;
-            }
-            let Some(rem) = self.attachment_bytes_left.checked_sub(raw.len() as u64) else {
-                *self.attachments_capped = Some("limit_size");
-                return;
-            };
-            *self.attachment_bytes_left = rem;
-            let name = format!("row-{}-column-{}", self.line, self.col);
-            self.attachments
-                .push((join(self.address, &name), Zeroizing::new(raw.to_vec())));
-            return;
-        }
-        if !raw.contains(&0)
-            && let Ok(text) = std::str::from_utf8(raw)
-        {
-            push_sanitized(out, text);
-        } else if !raw.is_empty() {
-            *self.binary_skipped = true;
-        }
+        self.attachments
+            .handle_blob(self.address, self.line, self.col, raw, out);
+        Ok(())
     }
 }
 
@@ -648,7 +631,7 @@ fn decode_value(
     cur: &mut Cursor<'_>,
     schema: &Schema,
     out: &mut String,
-    blob: &mut BlobCtx<'_>,
+    ctx: &mut DecodeCtx<'_>,
     depth: usize,
 ) -> Result<(), Reason> {
     if depth > MAX_VALUE_DEPTH {
@@ -703,13 +686,11 @@ fn decode_value(
         }
         Schema::Bytes(logical) => {
             let raw = cur.read_avro_bytes()?;
-            blob.handle_bytes(raw, *logical, out);
-            Ok(())
+            ctx.handle_bytes(raw, *logical, out)
         }
         Schema::Fixed { size, logical } => {
             let raw = cur.read_bytes(*size)?;
-            blob.handle_bytes(raw, *logical, out);
-            Ok(())
+            ctx.handle_bytes(raw, *logical, out)
         }
         Schema::String => {
             let s = cur.read_avro_string()?;
@@ -737,12 +718,15 @@ fn decode_value(
                 } else {
                     usize::try_from(count).map_err(|_| "corrupt")?
                 };
+                // Pre-charge declared count to reject 2^40 arrays of null/empty records immediately.
+                let pre_cost = abs_count.saturating_mul(VALUE_COST);
+                ctx.charge(pre_cost)?;
                 for _ in 0..abs_count {
                     if !first {
                         out.push_str(", ");
                     }
                     first = false;
-                    decode_value(cur, item_schema, out, blob, depth + 1)?;
+                    decode_value(cur, item_schema, out, ctx, depth + 1)?;
                 }
             }
             out.push(']');
@@ -763,6 +747,8 @@ fn decode_value(
                 } else {
                     usize::try_from(count).map_err(|_| "corrupt")?
                 };
+                let pre_cost = abs_count.saturating_mul(VALUE_COST);
+                ctx.charge(pre_cost)?;
                 for _ in 0..abs_count {
                     if !first {
                         out.push_str(", ");
@@ -771,7 +757,7 @@ fn decode_value(
                     let key = cur.read_avro_string()?;
                     push_sanitized(out, key);
                     out.push_str(": ");
-                    decode_value(cur, val_schema, out, blob, depth + 1)?;
+                    decode_value(cur, val_schema, out, ctx, depth + 1)?;
                 }
             }
             out.push('}');
@@ -780,9 +766,10 @@ fn decode_value(
         Schema::Union(variants) => {
             let idx = cur.read_non_neg_len()?;
             let schema = variants.get(idx).ok_or("corrupt")?;
-            decode_value(cur, schema, out, blob, depth + 1)
+            decode_value(cur, schema, out, ctx, depth + 1)
         }
         Schema::Record { fields } => {
+            ctx.charge(VALUE_COST)?;
             out.push('{');
             for (idx, (fname, fschema)) in fields.iter().enumerate() {
                 if idx > 0 {
@@ -790,48 +777,12 @@ fn decode_value(
                 }
                 push_sanitized(out, fname);
                 out.push_str(": ");
-                decode_value(cur, fschema, out, blob, depth + 1)?;
+                decode_value(cur, fschema, out, ctx, depth + 1)?;
             }
             out.push('}');
             Ok(())
         }
     }
-}
-
-fn push_sanitized(out: &mut String, s: &str) {
-    out.extend(s.chars().map(|c| match c {
-        '\t' | '\n' | '\r' | '\0' => ' ',
-        other => other,
-    }));
-}
-
-fn sanitize_cell(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    push_sanitized(&mut out, s);
-    out
-}
-
-pub(super) fn format_date(days: i64, out: &mut String) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    let _ = write!(out, "{y:04}-{m:02}-{d:02}");
-}
-
-fn format_time_millis(ms: i64, out: &mut String) {
-    let total = ms.max(0);
-    let h = total / 3_600_000;
-    let m = (total / 60_000) % 60;
-    let s = (total / 1_000) % 60;
-    let rem = total % 1_000;
-    let _ = write!(out, "{h:02}:{m:02}:{s:02}.{rem:03}");
 }
 
 fn format_time_micros(us: i64, out: &mut String) {
@@ -843,15 +794,6 @@ fn format_time_micros(us: i64, out: &mut String) {
     let _ = write!(out, "{h:02}:{m:02}:{s:02}.{rem:06}");
 }
 
-pub(super) fn format_timestamp_millis(ms: i64, out: &mut String) {
-    let days = ms.div_euclid(86_400_000);
-    let rem = ms.rem_euclid(86_400_000);
-    format_date(days, out);
-    out.push('T');
-    format_time_millis(rem, out);
-    out.push('Z');
-}
-
 fn format_timestamp_micros(us: i64, out: &mut String) {
     let days = us.div_euclid(86_400_000_000);
     let rem = us.rem_euclid(86_400_000_000);
@@ -861,40 +803,25 @@ fn format_timestamp_micros(us: i64, out: &mut String) {
     out.push('Z');
 }
 
-fn format_decimal(raw: &[u8], scale: usize, out: &mut String) {
+fn format_decimal(raw: &[u8], scale: usize, out: &mut String) -> Result<(), Reason> {
     if raw.is_empty() {
         out.push('0');
-        return;
+        return Ok(());
+    }
+    if scale > MAX_DECIMAL_SCALE {
+        return Err("unsupported");
     }
     if raw.len() > 16 {
         let _ = write!(out, "0x");
         for b in raw {
             let _ = write!(out, "{b:02x}");
         }
-        return;
+        return Ok(());
     }
     let sign_byte = if raw[0] & 0x80 != 0 { 0xFF } else { 0x00 };
     let mut buf = [sign_byte; 16];
     let start = 16 - raw.len();
     buf[start..].copy_from_slice(raw);
     let val = i128::from_be_bytes(buf);
-    let neg = val < 0;
-    let abs = val.unsigned_abs().to_string();
-    if neg {
-        out.push('-');
-    }
-    if scale == 0 {
-        out.push_str(&abs);
-    } else if abs.len() <= scale {
-        out.push_str("0.");
-        for _ in 0..(scale - abs.len()) {
-            out.push('0');
-        }
-        out.push_str(&abs);
-    } else {
-        let split = abs.len() - scale;
-        out.push_str(&abs[..split]);
-        out.push('.');
-        out.push_str(&abs[split..]);
-    }
+    format_i128_decimal(val, scale, out)
 }

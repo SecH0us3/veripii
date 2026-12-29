@@ -2,17 +2,20 @@
 //!
 //! Includes a minimal bounded protobuf wire reader, ORC chunked stream
 //! decompression (`NONE`, `ZLIB`, `SNAPPY`, `LZ4`, `ZSTD`), and Byte/Integer
-//! RLEv1/RLEv2 column decoders. All decompressed streams and row buffers live
-//! in `Zeroizing` memory.
+//! RLEv1/RLEv2 column decoders. All decompressed streams, numeric vectors, and
+//! row buffers live in `Zeroizing` memory.
 
 use std::fmt::Write as _;
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use zeroize::Zeroizing;
 
-use super::avro::{format_date, format_timestamp_millis};
-use super::{CHUNK_BYTES, MAX_RATIO, RATIO_FLOOR_BYTES, Reason, Walker, is_container, join};
+use super::datalake::{
+    AttachmentCollector, MAX_DECIMAL_SCALE, VALUE_COST, format_date, format_i128_decimal,
+    format_timestamp_millis, push_sanitized,
+};
+use super::{CHUNK_BYTES, MAX_RATIO, RATIO_FLOOR_BYTES, Reason, Walker, join};
 
 pub(super) const MAGIC: &[u8] = b"ORC";
 const MAGIC_STR: &str = "ORC";
@@ -26,19 +29,11 @@ const MAX_PROTO_DEPTH: usize = 32;
 /// ORC timestamp epoch: 2015-01-01T00:00:00Z in Unix seconds.
 const ORC_EPOCH_OFFSET_SECS: i64 = 1_420_070_400;
 
-pub(crate) fn is_orc(path: &Path, head: &[u8]) -> bool {
-    if !head.starts_with(MAGIC) || head.len() < 4 {
-        return false;
-    }
-    let ext_is_orc = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("orc"));
-    let fourth_alpha = head[3].is_ascii_alphabetic();
-    if ext_is_orc {
-        !fourth_alpha || head.contains(&0)
-    } else {
-        !fourth_alpha && head.contains(&0)
-    }
+pub(crate) fn is_orc(_path: &Path, head: &[u8]) -> bool {
+    head.starts_with(MAGIC)
+        && head.len() >= 4
+        && !head[3].is_ascii_alphabetic()
+        && head.contains(&0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +121,8 @@ enum StreamKind {
     DictionaryCount,
     Secondary,
     RowIndex,
+    BloomFilter,
+    BloomFilterUtf8,
     Other(u64),
 }
 
@@ -139,6 +136,8 @@ impl From<u64> for StreamKind {
             4 => Self::DictionaryCount,
             5 => Self::Secondary,
             6 => Self::RowIndex,
+            7 => Self::BloomFilter,
+            8 => Self::BloomFilterUtf8,
             other => Self::Other(other),
         }
     }
@@ -169,7 +168,6 @@ struct PostScript {
     footer_len: usize,
     compression: CompressionKind,
     block_size: usize,
-    magic: String,
 }
 
 #[derive(Default)]
@@ -202,11 +200,37 @@ struct StreamInfo {
 #[derive(Clone, Copy)]
 struct ColumnEncoding {
     kind: ColumnEncodingKind,
+    dictionary_size: usize,
 }
 
 struct StripeFooter {
     streams: Vec<StreamInfo>,
     columns: Vec<ColumnEncoding>,
+}
+
+struct Budget<'a> {
+    bytes_left: &'a mut u64,
+    ratio_left: &'a mut u64,
+}
+
+impl Budget<'_> {
+    fn charge(&mut self, amount: usize) -> Result<(), Reason> {
+        let amt = amount as u64;
+        if amt > *self.bytes_left {
+            return Err("limit_size");
+        }
+        if amt > *self.ratio_left {
+            return Err("limit_ratio");
+        }
+        *self.bytes_left -= amt;
+        *self.ratio_left -= amt;
+        Ok(())
+    }
+
+    fn charge_elements(&mut self, count: usize, elem_size: usize) -> Result<(), Reason> {
+        let cost = count.checked_mul(elem_size).ok_or("limit_size")?;
+        self.charge(cost)
+    }
 }
 
 // --- Minimal bounded protobuf wire reader ---
@@ -333,7 +357,6 @@ fn parse_postscript(bytes: &[u8]) -> Result<PostScript, Reason> {
         footer_len,
         compression,
         block_size,
-        magic,
     })
 }
 
@@ -403,8 +426,13 @@ fn parse_footer(bytes: &[u8]) -> Result<Footer, Reason> {
                     field_names.push(name.to_string());
                     Ok(true)
                 }
-                (5, 0) => {
-                    scale = u32::try_from(tp.varint()?).unwrap_or(0);
+                // Protobuf Type field 5 is `maximumLength`/`precision`; field 6 is `scale`.
+                (6, 0) => {
+                    let raw = tp.varint()?;
+                    if raw > MAX_DECIMAL_SCALE as u64 {
+                        return Err("unsupported");
+                    }
+                    scale = raw as u32;
                     Ok(true)
                 }
                 _ => Ok(false),
@@ -436,28 +464,32 @@ fn parse_footer(bytes: &[u8]) -> Result<Footer, Reason> {
     Ok(Footer { stripes, types })
 }
 
+/// Validates that `types` rooted at `0` forms a strict tree (no cycles AND no
+/// shared DAG nodes), preventing `2^n` exponential traversal blowups.
 fn validate_types(types: &[OrcType]) -> Result<(), Reason> {
-    let mut state = vec![0u8; types.len()]; // 0=unvisited, 1=visiting, 2=done
-    fn dfs(types: &[OrcType], idx: usize, depth: usize, state: &mut [u8]) -> Result<(), Reason> {
+    let mut visited = vec![false; types.len()];
+    fn dfs(
+        types: &[OrcType],
+        idx: usize,
+        depth: usize,
+        visited: &mut [bool],
+    ) -> Result<(), Reason> {
         if depth > MAX_SCHEMA_DEPTH {
             return Err("unsupported");
         }
         let Some(node) = types.get(idx) else {
             return Err("corrupt");
         };
-        match state[idx] {
-            1 => return Err("unsupported"),
-            2 => return Ok(()),
-            _ => {}
+        if visited[idx] {
+            return Err("unsupported");
         }
-        state[idx] = 1;
+        visited[idx] = true;
         for &child in &node.subtypes {
-            dfs(types, child, depth + 1, state)?;
+            dfs(types, child, depth + 1, visited)?;
         }
-        state[idx] = 2;
         Ok(())
     }
-    dfs(types, 0, 0, &mut state)
+    dfs(types, 0, 0, &mut visited)
 }
 
 fn parse_stripe_footer(bytes: &[u8]) -> Result<StripeFooter, Reason> {
@@ -495,14 +527,22 @@ fn parse_stripe_footer(bytes: &[u8]) -> Result<StripeFooter, Reason> {
         (2, 2) => {
             let sub = p.len_delimited()?;
             let mut kind = ColumnEncodingKind::Unknown(u64::MAX);
+            let mut dictionary_size = 0usize;
             Proto::new(sub).for_each(1, |cp, cf, cw| match (cf, cw) {
                 (1, 0) => {
                     kind = ColumnEncodingKind::from(cp.varint()?);
                     Ok(true)
                 }
+                (2, 0) => {
+                    dictionary_size = usize::try_from(cp.varint()?).map_err(|_| "corrupt")?;
+                    Ok(true)
+                }
                 _ => Ok(false),
             })?;
-            columns.push(ColumnEncoding { kind });
+            columns.push(ColumnEncoding {
+                kind,
+                dictionary_size,
+            });
             Ok(true)
         }
         _ => Ok(false),
@@ -645,7 +685,12 @@ fn zigzag_decode(v: u64) -> i64 {
     ((v >> 1) as i64) ^ -((v & 1) as i64)
 }
 
-fn decode_byte_rle(bytes: &[u8], count: usize) -> Result<Zeroizing<Vec<u8>>, Reason> {
+fn decode_byte_rle(
+    bytes: &[u8],
+    count: usize,
+    budget: &mut Budget<'_>,
+) -> Result<Zeroizing<Vec<u8>>, Reason> {
+    budget.charge_elements(count, 1)?;
     let mut out = Zeroizing::new(Vec::with_capacity(count.min(4096)));
     let mut at = 0usize;
     while out.len() < count {
@@ -669,9 +714,14 @@ fn decode_byte_rle(bytes: &[u8], count: usize) -> Result<Zeroizing<Vec<u8>>, Rea
     Ok(out)
 }
 
-fn decode_bool_rle(bytes: &[u8], count: usize) -> Result<Vec<bool>, Reason> {
+fn decode_bool_rle(
+    bytes: &[u8],
+    count: usize,
+    budget: &mut Budget<'_>,
+) -> Result<Vec<bool>, Reason> {
     let nbytes = count.div_ceil(8);
-    let raw = decode_byte_rle(bytes, nbytes)?;
+    budget.charge_elements(count, 1)?;
+    let raw = decode_byte_rle(bytes, nbytes, budget)?;
     let mut out = Vec::with_capacity(count.min(4096));
     for i in 0..count {
         let byte = raw[i / 8];
@@ -694,6 +744,22 @@ fn fb_decode_width(enc: u8) -> u8 {
         30 => 56,
         31 => 64,
         _ => 1,
+    }
+}
+
+/// ORC `closestFixedBits`: rounds a bit width up to the nearest valid fixed bit width.
+fn closest_fixed_bits(n: u8) -> u8 {
+    match n {
+        0..=1 => 1,
+        2..=24 => n,
+        25..=26 => 26,
+        27..=28 => 28,
+        29..=30 => 30,
+        31..=32 => 32,
+        33..=40 => 40,
+        41..=48 => 48,
+        49..=56 => 56,
+        _ => 64,
     }
 }
 
@@ -733,8 +799,14 @@ fn read_bitpacked(
     Ok(out)
 }
 
-fn decode_int_rle_v1(bytes: &[u8], count: usize, signed: bool) -> Result<Vec<i64>, Reason> {
-    let mut out = Vec::with_capacity(count.min(4096));
+fn decode_int_rle_v1(
+    bytes: &[u8],
+    count: usize,
+    signed: bool,
+    budget: &mut Budget<'_>,
+) -> Result<Zeroizing<Vec<i64>>, Reason> {
+    budget.charge_elements(count, 8)?;
+    let mut out = Zeroizing::new(Vec::with_capacity(count.min(4096)));
     let mut at = 0usize;
     while out.len() < count {
         let hdr = *bytes.get(at).ok_or("corrupt")? as i8;
@@ -771,8 +843,14 @@ fn decode_int_rle_v1(bytes: &[u8], count: usize, signed: bool) -> Result<Vec<i64
     Ok(out)
 }
 
-fn decode_int_rle_v2(bytes: &[u8], count: usize, signed: bool) -> Result<Vec<i64>, Reason> {
-    let mut out = Vec::with_capacity(count.min(4096));
+fn decode_int_rle_v2(
+    bytes: &[u8],
+    count: usize,
+    signed: bool,
+    budget: &mut Budget<'_>,
+) -> Result<Zeroizing<Vec<i64>>, Reason> {
+    budget.charge_elements(count, 8)?;
+    let mut out = Zeroizing::new(Vec::with_capacity(count.min(4096)));
     let mut at = 0usize;
     while out.len() < count {
         let b0 = *bytes.get(at).ok_or("corrupt")?;
@@ -843,7 +921,8 @@ fn decode_int_rle_v2(bytes: &[u8], count: usize, signed: bool) -> Result<Vec<i64
                     base_raw as i64
                 };
                 let mut vals = read_bitpacked(bytes, &mut at, width, run)?;
-                let patch_bits = pgw as u8 + pw;
+                // ORC rounds patch entry width UP to the nearest fixed bit width.
+                let patch_bits = closest_fixed_bits((pgw as u8).saturating_add(pw));
                 let patches = read_bitpacked(bytes, &mut at, patch_bits, pll)?;
                 let patch_mask = if pw >= 64 { u64::MAX } else { (1u64 << pw) - 1 };
                 let mut idx = 0usize;
@@ -915,13 +994,14 @@ fn decode_ints(
     count: usize,
     signed: bool,
     enc: ColumnEncodingKind,
-) -> Result<Vec<i64>, Reason> {
+    budget: &mut Budget<'_>,
+) -> Result<Zeroizing<Vec<i64>>, Reason> {
     match enc {
         ColumnEncodingKind::Direct | ColumnEncodingKind::Dictionary => {
-            decode_int_rle_v1(bytes, count, signed)
+            decode_int_rle_v1(bytes, count, signed, budget)
         }
         ColumnEncodingKind::DirectV2 | ColumnEncodingKind::DictionaryV2 => {
-            decode_int_rle_v2(bytes, count, signed)
+            decode_int_rle_v2(bytes, count, signed, budget)
         }
         ColumnEncodingKind::Unknown(_) => Err("unsupported"),
     }
@@ -936,33 +1016,38 @@ enum ColumnData {
     },
     Int {
         present: Option<Vec<bool>>,
-        values: Vec<i64>,
+        values: Zeroizing<Vec<i64>>,
     },
     Float {
         present: Option<Vec<bool>>,
-        values: Vec<f32>,
+        values: Zeroizing<Vec<f32>>,
     },
     Double {
         present: Option<Vec<bool>>,
-        values: Vec<f64>,
+        values: Zeroizing<Vec<f64>>,
     },
     Decimal {
         present: Option<Vec<bool>>,
-        values: Vec<i128>,
-        scales: Vec<i64>,
+        values: Zeroizing<Vec<i128>>,
+        scales: Zeroizing<Vec<i64>>,
     },
     Date {
         present: Option<Vec<bool>>,
-        values: Vec<i64>,
+        values: Zeroizing<Vec<i64>>,
     },
     Timestamp {
         present: Option<Vec<bool>>,
-        secs: Vec<i64>,
-        nanos: Vec<i64>,
+        secs: Zeroizing<Vec<i64>>,
+        nanos: Zeroizing<Vec<i64>>,
     },
     String {
         present: Option<Vec<bool>>,
         values: Vec<Zeroizing<String>>,
+    },
+    DictString {
+        present: Option<Vec<bool>>,
+        dict: Vec<Zeroizing<String>>,
+        indices: Zeroizing<Vec<i64>>,
     },
     Binary {
         present: Option<Vec<bool>>,
@@ -1011,6 +1096,7 @@ fn count_present(present: &Option<Vec<bool>>, total: usize) -> usize {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_column(
     types: &[OrcType],
     encodings: &[ColumnEncoding],
@@ -1018,55 +1104,71 @@ fn decode_column(
     col: usize,
     rows: usize,
     out: &mut [Option<ColumnData>],
+    budget: &mut Budget<'_>,
     depth: usize,
 ) -> Result<(), Reason> {
     if depth > MAX_SCHEMA_DEPTH {
         return Err("unsupported");
     }
     let ty = types.get(col).ok_or("corrupt")?;
-    let enc = encodings
-        .get(col)
-        .map(|e| e.kind)
-        .unwrap_or(ColumnEncodingKind::DirectV2);
+    let col_enc = encodings.get(col).copied().unwrap_or(ColumnEncoding {
+        kind: ColumnEncodingKind::DirectV2,
+        dictionary_size: 0,
+    });
+    let enc = col_enc.kind;
     let present = match streams.get(col, StreamKind::Present) {
-        Some(p) => Some(decode_bool_rle(p, rows)?),
+        Some(p) => Some(decode_bool_rle(p, rows, budget)?),
         None => None,
     };
     let n_non_null = count_present(&present, rows);
     let data = match ty.kind {
         TypeKind::Boolean => {
             let values = match streams.get(col, StreamKind::Data) {
-                Some(d) => decode_bool_rle(d, n_non_null)?,
-                None => vec![false; n_non_null],
+                Some(d) => decode_bool_rle(d, n_non_null, budget)?,
+                None => {
+                    budget.charge_elements(n_non_null, 1)?;
+                    vec![false; n_non_null]
+                }
             };
             ColumnData::Bool { present, values }
         }
         TypeKind::Byte => {
             let values = match streams.get(col, StreamKind::Data) {
-                Some(d) => decode_byte_rle(d, n_non_null)?
-                    .iter()
-                    .map(|&b| i64::from(b as i8))
-                    .collect(),
-                None => vec![0; n_non_null],
+                Some(d) => {
+                    let raw = decode_byte_rle(d, n_non_null, budget)?;
+                    budget.charge_elements(n_non_null, 8)?;
+                    Zeroizing::new(raw.iter().map(|&b| i64::from(b as i8)).collect())
+                }
+                None => {
+                    budget.charge_elements(n_non_null, 8)?;
+                    Zeroizing::new(vec![0; n_non_null])
+                }
             };
             ColumnData::Int { present, values }
         }
         TypeKind::Short | TypeKind::Int | TypeKind::Long => {
             let values = match streams.get(col, StreamKind::Data) {
-                Some(d) => decode_ints(d, n_non_null, true, enc)?,
-                None => vec![0; n_non_null],
+                Some(d) => decode_ints(d, n_non_null, true, enc, budget)?,
+                None => {
+                    budget.charge_elements(n_non_null, 8)?;
+                    Zeroizing::new(vec![0; n_non_null])
+                }
             };
             ColumnData::Int { present, values }
         }
         TypeKind::Date => {
             let values = match streams.get(col, StreamKind::Data) {
-                Some(d) => decode_ints(d, n_non_null, true, enc)?,
-                None => vec![0; n_non_null],
+                Some(d) => decode_ints(d, n_non_null, true, enc, budget)?,
+                None => {
+                    budget.charge_elements(n_non_null, 8)?;
+                    Zeroizing::new(vec![0; n_non_null])
+                }
             };
             ColumnData::Date { present, values }
         }
         TypeKind::Float => {
-            let mut values = Vec::with_capacity(n_non_null.min(4096));
+            budget.charge_elements(n_non_null, 4)?;
+            let mut values = Zeroizing::new(Vec::with_capacity(n_non_null.min(4096)));
             if let Some(d) = streams.get(col, StreamKind::Data) {
                 let mut at = 0usize;
                 for _ in 0..n_non_null {
@@ -1079,7 +1181,8 @@ fn decode_column(
             ColumnData::Float { present, values }
         }
         TypeKind::Double => {
-            let mut values = Vec::with_capacity(n_non_null.min(4096));
+            budget.charge_elements(n_non_null, 8)?;
+            let mut values = Zeroizing::new(Vec::with_capacity(n_non_null.min(4096)));
             if let Some(d) = streams.get(col, StreamKind::Data) {
                 let mut at = 0usize;
                 for _ in 0..n_non_null {
@@ -1094,7 +1197,8 @@ fn decode_column(
             ColumnData::Double { present, values }
         }
         TypeKind::Decimal => {
-            let mut values = Vec::with_capacity(n_non_null.min(4096));
+            budget.charge_elements(n_non_null, 16)?;
+            let mut values = Zeroizing::new(Vec::with_capacity(n_non_null.min(4096)));
             if let Some(d) = streams.get(col, StreamKind::Data) {
                 let mut at = 0usize;
                 for _ in 0..n_non_null {
@@ -1114,8 +1218,19 @@ fn decode_column(
                 }
             }
             let scales = match streams.get(col, StreamKind::Secondary) {
-                Some(s) => decode_ints(s, n_non_null, true, enc)?,
-                None => vec![i64::from(ty.scale); n_non_null],
+                Some(s) => {
+                    let sc = decode_ints(s, n_non_null, true, enc, budget)?;
+                    for &v in sc.iter() {
+                        if v < 0 || v > MAX_DECIMAL_SCALE as i64 {
+                            return Err("unsupported");
+                        }
+                    }
+                    sc
+                }
+                None => {
+                    budget.charge_elements(n_non_null, 8)?;
+                    Zeroizing::new(vec![i64::from(ty.scale); n_non_null])
+                }
             };
             ColumnData::Decimal {
                 present,
@@ -1125,12 +1240,18 @@ fn decode_column(
         }
         TypeKind::Timestamp | TypeKind::TimestampInstant => {
             let secs = match streams.get(col, StreamKind::Data) {
-                Some(d) => decode_ints(d, n_non_null, true, enc)?,
-                None => vec![0; n_non_null],
+                Some(d) => decode_ints(d, n_non_null, true, enc, budget)?,
+                None => {
+                    budget.charge_elements(n_non_null, 8)?;
+                    Zeroizing::new(vec![0; n_non_null])
+                }
             };
             let nanos = match streams.get(col, StreamKind::Secondary) {
-                Some(s) => decode_ints(s, n_non_null, false, enc)?,
-                None => vec![0; n_non_null],
+                Some(s) => decode_ints(s, n_non_null, false, enc, budget)?,
+                None => {
+                    budget.charge_elements(n_non_null, 8)?;
+                    Zeroizing::new(vec![0; n_non_null])
+                }
             };
             ColumnData::Timestamp {
                 present,
@@ -1138,73 +1259,81 @@ fn decode_column(
                 nanos,
             }
         }
-        TypeKind::String | TypeKind::Varchar | TypeKind::Char => {
-            let values = match enc {
-                ColumnEncodingKind::Dictionary | ColumnEncodingKind::DictionaryV2 => {
-                    let dict_data = streams.get(col, StreamKind::DictionaryData).unwrap_or(&[]);
-                    let lens_raw = streams.get(col, StreamKind::Length).unwrap_or(&[]);
-                    let mut dict = Vec::new();
+        TypeKind::String | TypeKind::Varchar | TypeKind::Char => match enc {
+            ColumnEncodingKind::Dictionary | ColumnEncodingKind::DictionaryV2 => {
+                let dict_data = streams.get(col, StreamKind::DictionaryData).unwrap_or(&[]);
+                let lens_raw = streams.get(col, StreamKind::Length).unwrap_or(&[]);
+                let dict_size = col_enc.dictionary_size;
+                let mut dict = Vec::with_capacity(dict_size.min(4096));
+                if dict_size > 0 {
+                    let lens = decode_ints(lens_raw, dict_size, false, enc, budget)?;
                     let mut at = 0usize;
-                    if !lens_raw.is_empty() && !dict_data.is_empty() {
-                        let mut l_at = 0usize;
-                        let len_vals = match enc {
-                            ColumnEncodingKind::Dictionary => {
-                                decode_int_rle_v1_all(lens_raw, &mut l_at, false)?
-                            }
-                            _ => decode_int_rle_v2_all(lens_raw, &mut l_at, false)?,
-                        };
-                        for l in len_vals {
-                            let l = usize::try_from(l).map_err(|_| "corrupt")?;
-                            let end = at.checked_add(l).ok_or("corrupt")?;
-                            let slice = dict_data.get(at..end).ok_or("corrupt")?;
-                            dict.push(Zeroizing::new(String::from_utf8_lossy(slice).into_owned()));
-                            at = end;
-                        }
-                    }
-                    let idxs = match streams.get(col, StreamKind::Data) {
-                        Some(d) => decode_ints(d, n_non_null, false, enc)?,
-                        None => Vec::new(),
-                    };
-                    let mut vals = Vec::with_capacity(n_non_null.min(4096));
-                    for idx in idxs {
-                        let i = usize::try_from(idx).map_err(|_| "corrupt")?;
-                        let s = dict.get(i).ok_or("corrupt")?;
-                        vals.push(s.clone());
-                    }
-                    vals
-                }
-                _ => {
-                    let raw = streams.get(col, StreamKind::Data).unwrap_or(&[]);
-                    let lens = match streams.get(col, StreamKind::Length) {
-                        Some(l) => decode_ints(l, n_non_null, false, enc)?,
-                        None => vec![0; n_non_null],
-                    };
-                    let mut vals = Vec::with_capacity(n_non_null.min(4096));
-                    let mut at = 0usize;
-                    for l in lens {
+                    for &l in lens.iter() {
                         let l = usize::try_from(l).map_err(|_| "corrupt")?;
                         let end = at.checked_add(l).ok_or("corrupt")?;
-                        let slice = raw.get(at..end).ok_or("corrupt")?;
-                        vals.push(Zeroizing::new(String::from_utf8_lossy(slice).into_owned()));
+                        let slice = dict_data.get(at..end).ok_or("corrupt")?;
+                        budget.charge(slice.len())?;
+                        dict.push(Zeroizing::new(String::from_utf8_lossy(slice).into_owned()));
                         at = end;
                     }
-                    vals
                 }
-            };
-            ColumnData::String { present, values }
-        }
+                let indices = match streams.get(col, StreamKind::Data) {
+                    Some(d) => decode_ints(d, n_non_null, false, enc, budget)?,
+                    None => Zeroizing::new(Vec::new()),
+                };
+                for &idx in indices.iter() {
+                    let i = usize::try_from(idx).map_err(|_| "corrupt")?;
+                    if i >= dict.len() {
+                        return Err("corrupt");
+                    }
+                }
+                ColumnData::DictString {
+                    present,
+                    dict,
+                    indices,
+                }
+            }
+            _ => {
+                let raw = streams.get(col, StreamKind::Data).unwrap_or(&[]);
+                let lens = match streams.get(col, StreamKind::Length) {
+                    Some(l) => decode_ints(l, n_non_null, false, enc, budget)?,
+                    None => {
+                        budget.charge_elements(n_non_null, 8)?;
+                        Zeroizing::new(vec![0; n_non_null])
+                    }
+                };
+                let mut vals = Vec::with_capacity(n_non_null.min(4096));
+                let mut at = 0usize;
+                for &l in lens.iter() {
+                    let l = usize::try_from(l).map_err(|_| "corrupt")?;
+                    let end = at.checked_add(l).ok_or("corrupt")?;
+                    let slice = raw.get(at..end).ok_or("corrupt")?;
+                    budget.charge(slice.len())?;
+                    vals.push(Zeroizing::new(String::from_utf8_lossy(slice).into_owned()));
+                    at = end;
+                }
+                ColumnData::String {
+                    present,
+                    values: vals,
+                }
+            }
+        },
         TypeKind::Binary => {
             let raw = streams.get(col, StreamKind::Data).unwrap_or(&[]);
             let lens = match streams.get(col, StreamKind::Length) {
-                Some(l) => decode_ints(l, n_non_null, false, enc)?,
-                None => vec![0; n_non_null],
+                Some(l) => decode_ints(l, n_non_null, false, enc, budget)?,
+                None => {
+                    budget.charge_elements(n_non_null, 8)?;
+                    Zeroizing::new(vec![0; n_non_null])
+                }
             };
             let mut vals = Vec::with_capacity(n_non_null.min(4096));
             let mut at = 0usize;
-            for l in lens {
+            for &l in lens.iter() {
                 let l = usize::try_from(l).map_err(|_| "corrupt")?;
                 let end = at.checked_add(l).ok_or("corrupt")?;
                 let slice = raw.get(at..end).ok_or("corrupt")?;
+                budget.charge(slice.len())?;
                 vals.push(Zeroizing::new(slice.to_vec()));
                 at = end;
             }
@@ -1214,9 +1343,19 @@ fn decode_column(
             }
         }
         TypeKind::Struct => {
+            budget.charge_elements(n_non_null, VALUE_COST)?;
             let mut fields = Vec::with_capacity(ty.subtypes.len());
             for (i, &child) in ty.subtypes.iter().enumerate() {
-                decode_column(types, encodings, streams, child, n_non_null, out, depth + 1)?;
+                decode_column(
+                    types,
+                    encodings,
+                    streams,
+                    child,
+                    n_non_null,
+                    out,
+                    budget,
+                    depth + 1,
+                )?;
                 let name = ty
                     .field_names
                     .get(i)
@@ -1228,13 +1367,17 @@ fn decode_column(
         }
         TypeKind::List => {
             let lens = match streams.get(col, StreamKind::Length) {
-                Some(l) => decode_ints(l, n_non_null, false, enc)?
-                    .into_iter()
-                    .map(|v| usize::try_from(v).map_err(|_| "corrupt"))
+                Some(l) => decode_ints(l, n_non_null, false, enc, budget)?
+                    .iter()
+                    .map(|&v| usize::try_from(v).map_err(|_| "corrupt"))
                     .collect::<Result<Vec<_>, _>>()?,
                 None => vec![0; n_non_null],
             };
-            let total_elems: usize = lens.iter().copied().sum();
+            let total_elems = lens
+                .iter()
+                .try_fold(0usize, |acc, &l| acc.checked_add(l))
+                .ok_or("limit_size")?;
+            budget.charge_elements(total_elems, VALUE_COST)?;
             let elem_col = *ty.subtypes.first().ok_or("corrupt")?;
             decode_column(
                 types,
@@ -1243,6 +1386,7 @@ fn decode_column(
                 elem_col,
                 total_elems,
                 out,
+                budget,
                 depth + 1,
             )?;
             ColumnData::List {
@@ -1253,13 +1397,17 @@ fn decode_column(
         }
         TypeKind::Map => {
             let lens = match streams.get(col, StreamKind::Length) {
-                Some(l) => decode_ints(l, n_non_null, false, enc)?
-                    .into_iter()
-                    .map(|v| usize::try_from(v).map_err(|_| "corrupt"))
+                Some(l) => decode_ints(l, n_non_null, false, enc, budget)?
+                    .iter()
+                    .map(|&v| usize::try_from(v).map_err(|_| "corrupt"))
                     .collect::<Result<Vec<_>, _>>()?,
                 None => vec![0; n_non_null],
             };
-            let total_entries: usize = lens.iter().copied().sum();
+            let total_entries = lens
+                .iter()
+                .try_fold(0usize, |acc, &l| acc.checked_add(l))
+                .ok_or("limit_size")?;
+            budget.charge_elements(total_entries, VALUE_COST)?;
             let key_col = *ty.subtypes.first().ok_or("corrupt")?;
             let val_col = *ty.subtypes.get(1).ok_or("corrupt")?;
             decode_column(
@@ -1269,6 +1417,7 @@ fn decode_column(
                 key_col,
                 total_entries,
                 out,
+                budget,
                 depth + 1,
             )?;
             decode_column(
@@ -1278,6 +1427,7 @@ fn decode_column(
                 val_col,
                 total_entries,
                 out,
+                budget,
                 depth + 1,
             )?;
             ColumnData::Map {
@@ -1289,8 +1439,11 @@ fn decode_column(
         }
         TypeKind::Union => {
             let tags = match streams.get(col, StreamKind::Data) {
-                Some(d) => decode_byte_rle(d, n_non_null)?.to_vec(),
-                None => vec![0; n_non_null],
+                Some(d) => decode_byte_rle(d, n_non_null, budget)?.to_vec(),
+                None => {
+                    budget.charge_elements(n_non_null, 1)?;
+                    vec![0; n_non_null]
+                }
             };
             let mut counts = vec![0usize; ty.subtypes.len()];
             for &t in &tags {
@@ -1299,7 +1452,16 @@ fn decode_column(
                 }
             }
             for (i, &child) in ty.subtypes.iter().enumerate() {
-                decode_column(types, encodings, streams, child, counts[i], out, depth + 1)?;
+                decode_column(
+                    types,
+                    encodings,
+                    streams,
+                    child,
+                    counts[i],
+                    out,
+                    budget,
+                    depth + 1,
+                )?;
             }
             ColumnData::Union {
                 present,
@@ -1315,90 +1477,7 @@ fn decode_column(
     Ok(())
 }
 
-fn decode_int_rle_v1_all(bytes: &[u8], at: &mut usize, signed: bool) -> Result<Vec<i64>, Reason> {
-    let mut out = Vec::new();
-    while *at < bytes.len() {
-        let hdr = bytes[*at] as i8;
-        *at += 1;
-        if hdr >= 0 {
-            let run = (hdr as usize) + 3;
-            let delta = *bytes.get(*at).ok_or("corrupt")? as i8 as i64;
-            *at += 1;
-            let base_raw = read_uvarint(bytes, at)?;
-            let base = if signed {
-                zigzag_decode(base_raw)
-            } else {
-                base_raw as i64
-            };
-            for i in 0..run {
-                out.push(base.wrapping_add(delta.wrapping_mul(i as i64)));
-            }
-        } else {
-            let lit = (-(hdr as i16)) as usize;
-            for _ in 0..lit {
-                let raw = read_uvarint(bytes, at)?;
-                out.push(if signed {
-                    zigzag_decode(raw)
-                } else {
-                    raw as i64
-                });
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn decode_int_rle_v2_all(bytes: &[u8], at: &mut usize, signed: bool) -> Result<Vec<i64>, Reason> {
-    let mut out = Vec::new();
-    while *at < bytes.len() {
-        let b0 = bytes[*at];
-        *at += 1;
-        match b0 >> 6 {
-            0 => {
-                let width = (((b0 >> 3) & 0x07) as usize) + 1;
-                let run = ((b0 & 0x07) as usize) + 3;
-                let end = at.checked_add(width).ok_or("corrupt")?;
-                let slice = bytes.get(*at..end).ok_or("corrupt")?;
-                *at = end;
-                let mut raw = 0u64;
-                for &b in slice {
-                    raw = (raw << 8) | u64::from(b);
-                }
-                let val = if signed {
-                    zigzag_decode(raw)
-                } else {
-                    raw as i64
-                };
-                out.extend(std::iter::repeat_n(val, run));
-            }
-            1 => {
-                let fb = (b0 >> 1) & 0x1f;
-                let width = fb_decode_width(fb);
-                let b1 = *bytes.get(*at).ok_or("corrupt")?;
-                *at += 1;
-                let run = ((((b0 & 1) as usize) << 8) | (b1 as usize)) + 1;
-                let vals = read_bitpacked(bytes, at, width, run)?;
-                for raw in vals {
-                    out.push(if signed {
-                        zigzag_decode(raw)
-                    } else {
-                        raw as i64
-                    });
-                }
-            }
-            _ => {
-                let mut rest = decode_int_rle_v2(&bytes[*at - 1..], usize::MAX, signed);
-                // Fallback: single-run headers aren't bounded without count; stop cleanly.
-                if let Ok(v) = rest.as_mut() {
-                    out.append(v);
-                }
-                break;
-            }
-        }
-    }
-    Ok(out)
-}
-
+#[allow(clippy::too_many_arguments)]
 fn format_cell(
     cols: &[Option<ColumnData>],
     col: usize,
@@ -1407,12 +1486,12 @@ fn format_cell(
     out: &mut String,
     blob: &mut impl FnMut(&[u8], &mut String),
     depth: usize,
-) {
+) -> Result<(), Reason> {
     if depth > MAX_SCHEMA_DEPTH {
-        return;
+        return Ok(());
     }
     let Some(Some(data)) = cols.get(col) else {
-        return;
+        return Ok(());
     };
     let row_idx = cursors[col];
     cursors[col] = row_idx + 1;
@@ -1425,6 +1504,7 @@ fn format_cell(
         | ColumnData::Date { present, .. }
         | ColumnData::Timestamp { present, .. }
         | ColumnData::String { present, .. }
+        | ColumnData::DictString { present, .. }
         | ColumnData::Binary { present, .. }
         | ColumnData::Struct { present, .. }
         | ColumnData::List { present, .. }
@@ -1435,7 +1515,7 @@ fn format_cell(
         ColumnData::Empty => false,
     };
     if !is_present {
-        return;
+        return Ok(());
     }
     let val_idx = non_null_cursors[col];
     non_null_cursors[col] = val_idx + 1;
@@ -1463,25 +1543,7 @@ fn format_cell(
         ColumnData::Decimal { values, scales, .. } => {
             if let Some(&v) = values.get(val_idx) {
                 let scale = scales.get(val_idx).copied().unwrap_or(0).max(0) as usize;
-                let neg = v < 0;
-                let abs = v.unsigned_abs().to_string();
-                if neg {
-                    out.push('-');
-                }
-                if scale == 0 {
-                    out.push_str(&abs);
-                } else if abs.len() <= scale {
-                    out.push_str("0.");
-                    for _ in 0..(scale - abs.len()) {
-                        out.push('0');
-                    }
-                    out.push_str(&abs);
-                } else {
-                    let split = abs.len() - scale;
-                    out.push_str(&abs[..split]);
-                    out.push('.');
-                    out.push_str(&abs[split..]);
-                }
+                format_i128_decimal(v, scale, out)?;
             }
         }
         ColumnData::Date { values, .. } => {
@@ -1494,7 +1556,13 @@ fn format_cell(
                 let unix_secs = s.saturating_add(ORC_EPOCH_OFFSET_SECS);
                 let enc_ns = nanos.get(val_idx).copied().unwrap_or(0) as u64;
                 let zeros = (enc_ns & 0x07) as u32;
-                let ns = (enc_ns >> 3).saturating_mul(10u64.saturating_pow(zeros));
+                // Per ORC spec: when zeros > 0, multiplier is 10^(zeros + 1).
+                let mult = if zeros == 0 {
+                    1u64
+                } else {
+                    10u64.saturating_pow(zeros + 1)
+                };
+                let ns = (enc_ns >> 3).saturating_mul(mult);
                 let ms = unix_secs
                     .saturating_mul(1000)
                     .saturating_add((ns / 1_000_000) as i64);
@@ -1503,6 +1571,13 @@ fn format_cell(
         }
         ColumnData::String { values, .. } => {
             if let Some(s) = values.get(val_idx) {
+                push_sanitized(out, s);
+            }
+        }
+        ColumnData::DictString { dict, indices, .. } => {
+            if let Some(&idx) = indices.get(val_idx)
+                && let Some(s) = usize::try_from(idx).ok().and_then(|u| dict.get(u))
+            {
                 push_sanitized(out, s);
             }
         }
@@ -1527,7 +1602,7 @@ fn format_cell(
                     out,
                     blob,
                     depth + 1,
-                );
+                )?;
             }
             out.push('}');
         }
@@ -1548,7 +1623,7 @@ fn format_cell(
                     out,
                     blob,
                     depth + 1,
-                );
+                )?;
             }
             out.push(']');
         }
@@ -1572,7 +1647,7 @@ fn format_cell(
                     out,
                     blob,
                     depth + 1,
-                );
+                )?;
                 out.push_str(": ");
                 format_cell(
                     cols,
@@ -1582,7 +1657,7 @@ fn format_cell(
                     out,
                     blob,
                     depth + 1,
-                );
+                )?;
             }
             out.push('}');
         }
@@ -1590,18 +1665,12 @@ fn format_cell(
             if let Some(&tag) = tags.get(val_idx)
                 && let Some(&child) = variants.get(tag as usize)
             {
-                format_cell(cols, child, cursors, non_null_cursors, out, blob, depth + 1);
+                format_cell(cols, child, cursors, non_null_cursors, out, blob, depth + 1)?;
             }
         }
         ColumnData::Empty => {}
     }
-}
-
-fn push_sanitized(out: &mut String, s: &str) {
-    out.extend(s.chars().map(|c| match c {
-        '\t' | '\n' | '\r' | '\0' => ' ',
-        other => other,
-    }));
+    Ok(())
 }
 
 pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize) {
@@ -1622,7 +1691,6 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
             return;
         }
     };
-    let _ = &ps.magic;
     let Some(footer_start) = ps_start.checked_sub(ps.footer_len) else {
         walker.skip(path, "corrupt");
         return;
@@ -1667,11 +1735,7 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
     let mut chunk = Zeroizing::new(String::new());
     let mut first_line = 1u32;
     let mut line = 0u32;
-    let mut binary_skipped = false;
-    let mut attachments: Vec<(PathBuf, Zeroizing<Vec<u8>>)> = Vec::new();
-    let mut attachment_bytes_left = walker.bytes_left;
-    let max_attachments = walker.attachment_entries_left;
-    let mut attachments_capped: Option<Reason> = None;
+    let mut attachments = AttachmentCollector::new(walker);
 
     let flush = |walker: &mut Walker,
                  chunk: &mut Zeroizing<String>,
@@ -1684,12 +1748,14 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
         }
     };
 
+    let mut ratio_left = (bytes.len() as u64)
+        .saturating_mul(MAX_RATIO)
+        .max(RATIO_FLOOR_BYTES);
+
     for stripe in &footer.stripes {
-        let Some(data_start) = stripe
-            .offset
-            .checked_add(stripe.index_len)
-            .and_then(|v| usize::try_from(v).ok())
-        else {
+        // Start from `stripe.offset` (NOT offset + index_len): StripeFooter lists
+        // ROW_INDEX and BLOOM_FILTER streams first, which are skipped below.
+        let Some(stripe_start) = usize::try_from(stripe.offset).ok() else {
             walker.note_skipped(&address, "corrupt");
             continue;
         };
@@ -1732,7 +1798,7 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
             }
         };
 
-        let mut cur = data_start;
+        let mut cur = stripe_start;
         let mut streams = StripeStreams { data: Vec::new() };
         let mut stripe_err: Option<Reason> = None;
         for si in &sf.streams {
@@ -1740,7 +1806,10 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
                 stripe_err = Some("corrupt");
                 break;
             };
-            if si.kind == StreamKind::RowIndex {
+            if matches!(
+                si.kind,
+                StreamKind::RowIndex | StreamKind::BloomFilter | StreamKind::BloomFilterUtf8
+            ) {
                 cur = end;
                 continue;
             }
@@ -1775,19 +1844,41 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
             }
         };
         let mut cols: Vec<Option<ColumnData>> = (0..footer.types.len()).map(|_| None).collect();
-        let decode_res = if root.kind == TypeKind::Struct {
-            let mut ok = Ok(());
-            for &c in &top_cols {
-                if let Err(r) =
-                    decode_column(&footer.types, &sf.columns, &streams, c, nrows, &mut cols, 1)
-                {
-                    ok = Err(r);
-                    break;
+        let decode_res = {
+            let mut budget = Budget {
+                bytes_left: &mut walker.bytes_left,
+                ratio_left: &mut ratio_left,
+            };
+            if root.kind == TypeKind::Struct {
+                let mut ok = Ok(());
+                for &c in &top_cols {
+                    if let Err(r) = decode_column(
+                        &footer.types,
+                        &sf.columns,
+                        &streams,
+                        c,
+                        nrows,
+                        &mut cols,
+                        &mut budget,
+                        1,
+                    ) {
+                        ok = Err(r);
+                        break;
+                    }
                 }
+                ok
+            } else {
+                decode_column(
+                    &footer.types,
+                    &sf.columns,
+                    &streams,
+                    0,
+                    nrows,
+                    &mut cols,
+                    &mut budget,
+                    0,
+                )
             }
-            ok
-        } else {
-            decode_column(&footer.types, &sf.columns, &streams, 0, nrows, &mut cols, 0)
         };
         if let Err(r) = decode_res {
             if matches!(r, "limit_size" | "limit_ratio" | "unsupported") {
@@ -1810,30 +1901,9 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
                 }
                 let col_num = i + 1;
                 let mut blob = |raw: &[u8], text: &mut String| {
-                    if is_container(Path::new("blob"), raw) {
-                        if attachments_capped.is_some() {
-                            return;
-                        }
-                        if attachments.len() >= max_attachments {
-                            attachments_capped = Some("limit_entries");
-                            return;
-                        }
-                        let Some(rem) = attachment_bytes_left.checked_sub(raw.len() as u64) else {
-                            attachments_capped = Some("limit_size");
-                            return;
-                        };
-                        attachment_bytes_left = rem;
-                        let name = format!("row-{line}-column-{col_num}");
-                        attachments.push((join(&address, &name), Zeroizing::new(raw.to_vec())));
-                    } else if !raw.contains(&0)
-                        && let Ok(s) = std::str::from_utf8(raw)
-                    {
-                        push_sanitized(text, s);
-                    } else if !raw.is_empty() {
-                        binary_skipped = true;
-                    }
+                    attachments.handle_blob(&address, line, col_num, raw, text);
                 };
-                format_cell(
+                if let Err(r) = format_cell(
                     &cols,
                     c,
                     &mut cursors,
@@ -1841,7 +1911,11 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
                     &mut chunk,
                     &mut blob,
                     0,
-                );
+                ) {
+                    flush(walker, &mut chunk, &mut first_line, line);
+                    walker.skip(&address, r);
+                    return;
+                }
             }
             chunk.push('\n');
             let cost = (chunk.len() - row_start).max(ROW_COST);
@@ -1857,20 +1931,5 @@ pub(super) fn read(walker: &mut Walker, path: &Path, bytes: &[u8], depth: usize)
     }
 
     flush(walker, &mut chunk, &mut first_line, line);
-    if binary_skipped {
-        walker.skip(&address, "binary");
-    }
-    for (att_path, data) in attachments {
-        if !walker.open_attachment(path, att_path, data, depth) {
-            break;
-        }
-    }
-    if let Some(reason) = attachments_capped
-        && !walker.attachment_exhausted
-    {
-        if matches!(reason, "limit_size" | "limit_entries") {
-            walker.attachment_exhausted = true;
-        }
-        walker.note_skipped(path, reason);
-    }
+    attachments.flush(walker, path, &address, depth);
 }

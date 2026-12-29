@@ -7,6 +7,7 @@
 pub(crate) mod arrow;
 pub(crate) mod avro;
 mod bson;
+mod datalake;
 mod ds_store;
 mod dump_sink;
 mod har;

@@ -437,6 +437,10 @@ mod tests {
             );
         }
         assert_eq!(
+            detect_dangerous_binary(Path::new("notes.orc"), b"ORC 12: note\n"),
+            None
+        );
+        assert_eq!(
             detect_dangerous_binary(Path::new("export.avro"), b"Obj\x01\x00\x00"),
             Some(BinaryKind::DatabaseBackup)
         );

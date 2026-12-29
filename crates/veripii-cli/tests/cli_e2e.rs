@@ -12448,5 +12448,63 @@ mod clip_and_watch_e2e {
             avro_stdout.contains("deny") && avro_stdout.contains("extract_containers = false"),
             "hook must deny .avro when extract_containers = false: {avro_stdout}"
         );
+
+        // With extract_containers = true (default), a clean .avro is allowed by
+        // the hook (judged by contents, not blindly blocked by binary.database_backup),
+        // while the .avro containing a PAN is denied.
+        let mut clean_avro = b"Obj\x01".to_vec();
+        zz(1, &mut clean_avro);
+        zz("avro.schema".len() as i64, &mut clean_avro);
+        clean_avro.extend_from_slice(b"avro.schema");
+        zz(schema.len() as i64, &mut clean_avro);
+        clean_avro.extend_from_slice(schema.as_bytes());
+        zz(0, &mut clean_avro);
+        clean_avro.extend_from_slice(&sync);
+        let mut clean_payload = Vec::new();
+        zz("hello".len() as i64, &mut clean_payload);
+        clean_payload.extend_from_slice(b"hello");
+        zz(1, &mut clean_avro);
+        zz(clean_payload.len() as i64, &mut clean_avro);
+        clean_avro.extend_from_slice(&clean_payload);
+        clean_avro.extend_from_slice(&sync);
+        let clean_path = dir.path().join("clean.avro");
+        std::fs::write(&clean_path, &clean_avro).unwrap();
+
+        let hook_default = |p: &std::path::Path| {
+            let input = serde_json::json!({
+                "hook_event_name": "PreToolUse",
+                "cwd": dir.path().to_str().unwrap(),
+                "tool_name": "Read",
+                "tool_input": { "file_path": p.to_str().unwrap() }
+            });
+            let mut cmd = veripii_cmd();
+            cmd.args(["hook", "--agent", "claude"]);
+            cmd.stdin(std::process::Stdio::piped());
+            cmd.stdout(std::process::Stdio::piped());
+            cmd.stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            use std::io::Write as _;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let clean_out = hook_default(&clean_path);
+        assert_eq!(clean_out.status.code(), Some(0));
+        assert!(
+            !String::from_utf8_lossy(&clean_out.stdout).contains("deny"),
+            "clean .avro must be allowed by hook: {}",
+            String::from_utf8_lossy(&clean_out.stdout)
+        );
+        let dirty_out = hook_default(&avro_path);
+        assert_eq!(dirty_out.status.code(), Some(0));
+        let dirty_stdout = String::from_utf8_lossy(&dirty_out.stdout);
+        assert!(
+            dirty_stdout.contains("deny") && !dirty_stdout.contains(pan),
+            "dirty .avro must be denied without leaking PAN: {dirty_stdout}"
+        );
     }
 }
