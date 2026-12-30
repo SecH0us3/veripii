@@ -271,13 +271,13 @@ exec veripii --ai scan pre-push "$@"</pre>
         <pre data-keep-comments>- uses: actions/checkout@&lt;40-char-sha&gt;
   with:
     fetch-depth: 0
-- uses: SecH0us3/veripii@e2e90d695ec4439ded3fbfa2ff100fbc4e1e34e2 <span class="c"># v0.21.0</span>
+- uses: SecH0us3/veripii@747871a4202b737a90eed7a3568a9915efc0979d <span class="c"># v0.22.0</span>
   with:
     format: github
     ai: true</pre>
         <h3>In GitLab CI</h3>
         <pre class="wrap" data-keep-comments>include:
-  - remote: https://raw.githubusercontent.com/SecH0us3/veripii/e2e90d695ec4439ded3fbfa2ff100fbc4e1e34e2/templates/gitlab/veripii.gitlab-ci.yml <span class="c"># v0.21.0</span></pre>
+  - remote: https://raw.githubusercontent.com/SecH0us3/veripii/747871a4202b737a90eed7a3568a9915efc0979d/templates/gitlab/veripii.gitlab-ci.yml <span class="c"># v0.22.0</span></pre>
         <p class="small">Scans merge requests. <a href="https://github.com/SecH0us3/veripii/blob/main/templates/gitlab/veripii.gitlab-ci.yml" target="_blank" rel="noopener">See what the template runs</a></p>
         <h3>Before an AI agent sees it</h3>
         <pre>veripii hook install --agent claude   <span class="c"># or codex, cursor</span></pre>
