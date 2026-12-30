@@ -1,0 +1,27 @@
+# Demo only, never merged: shows veripii stopping a pull request.
+name: PII check
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  veripii:
+    name: veripii blocks personal data
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Scan the pull request
+        uses: SecH0us3/veripii@3dd96db2a0b77adc233ad4c51097bfcb9a949340 # v0.10.0
+        with:
+          format: github
+          comment-pr: "true"
