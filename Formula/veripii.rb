@@ -3,8 +3,8 @@ class Veripii < Formula
   homepage "https://github.com/SecH0us3/veripii"
   # macOS archive; on_linux overrides it. It is not inside on_arm because "brew tap" also loads
   # a trusted formula as Intel macOS and rejects it without a URL.
-  url "https://github.com/SecH0us3/veripii/releases/download/v0.22.1/veripii-v0.22.1-aarch64-apple-darwin.tar.gz"
-  sha256 "6d31b2aafe5fa3702cbef58b7a779ca0bab08dd39414fd26bc5e0907b8ec26e2"
+  url "https://github.com/SecH0us3/veripii/releases/download/v0.22.2/veripii-v0.22.2-aarch64-apple-darwin.tar.gz"
+  sha256 "612f8c825c4bcc1dd9332cc467fdb0e06720d79d7f9593722dce23569971f6ad"
   license "Apache-2.0"
 
   # Intel macOS (x86_64-apple-darwin) binaries are not published; only Apple Silicon is supported on macOS.
@@ -14,13 +14,13 @@ class Veripii < Formula
 
   on_linux do
     on_arm do
-      url "https://github.com/SecH0us3/veripii/releases/download/v0.22.1/veripii-v0.22.1-aarch64-unknown-linux-musl.tar.gz"
-      sha256 "1d20a50e24df623a66cfcaf7245647179008adf22a883ab28b5f68c92ce9d850"
+      url "https://github.com/SecH0us3/veripii/releases/download/v0.22.2/veripii-v0.22.2-aarch64-unknown-linux-musl.tar.gz"
+      sha256 "a9a44e8f3c44d3e026504416f74948d97a74ea9f4fd396d8f5710081e3ce188e"
     end
 
     on_intel do
-      url "https://github.com/SecH0us3/veripii/releases/download/v0.22.1/veripii-v0.22.1-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "5d79581a7e736b36b177c303721a6265717b62dd13de76ca63a5b86e356aae07"
+      url "https://github.com/SecH0us3/veripii/releases/download/v0.22.2/veripii-v0.22.2-x86_64-unknown-linux-musl.tar.gz"
+      sha256 "8f8f08d2477ee40918d528eeb8b33b2e55ba9f1e83df138ce7f2b4bd47330572"
     end
   end
 
