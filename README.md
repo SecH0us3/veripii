@@ -18,6 +18,7 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, 
 
    ```bash
    brew tap SecH0us3/veripii https://github.com/SecH0us3/veripii
+   brew trust --formula sech0us3/veripii/veripii
    brew install SecH0us3/veripii/veripii
    ```
 
@@ -94,8 +95,11 @@ Autonomous, 100% offline **PII/PCI scanner** for Git repositories, filesystems, 
 
 ```bash
 brew tap SecH0us3/veripii https://github.com/SecH0us3/veripii
+brew trust --formula sech0us3/veripii/veripii
 brew install SecH0us3/veripii/veripii
 ```
+
+Homebrew loads formulae from third-party taps only after you trust them. `brew trust --formula` trusts only `veripii`, not the whole tap.
 
 **Scoop** (Windows x86_64):
 

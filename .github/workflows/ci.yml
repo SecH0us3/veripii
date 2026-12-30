@@ -500,6 +500,8 @@ jobs:
           if ! command -v brew >/dev/null 2>&1; then
             eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
           fi
+          # Trust first: "brew tap" checks only trusted formulae, on every simulated OS and CPU.
+          brew trust --formula sech0us3/veripii/veripii
           brew tap sech0us3/veripii "${GITHUB_WORKSPACE}"
           brew install sech0us3/veripii/veripii
           brew test sech0us3/veripii/veripii

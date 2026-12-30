@@ -1663,6 +1663,11 @@ fi
 if grep -qE 'url .*x86_64-apple-darwin' "${MF_OUT}/Formula/veripii.rb"; then
   fail "update-package-manifests: formula must not reference an Intel macOS archive"
 fi
+# "brew tap" loads a trusted formula as Intel macOS too and rejects it when the URL is inside on_arm.
+for formula in "${MF_OUT}/Formula/veripii.rb" "${ROOT_DIR}/Formula/veripii.rb"; do
+  grep -qE '^  url ".*-aarch64-apple-darwin\.tar\.gz"$' "${formula}" \
+    || fail "update-package-manifests: the macOS url must be at the top level of the formula (${formula})"
+done
 "${PYTHON_BIN}" -I - "${MF_OUT}/bucket/veripii.json" <<'EOF' || fail "update-package-manifests: Scoop manifest content is wrong"
 import json, sys
 m = json.load(open(sys.argv[1]))

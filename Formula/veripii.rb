@@ -1,16 +1,15 @@
 class Veripii < Formula
   desc "Autonomous offline PII/PCI scanner for Git & CI/CD pipelines"
   homepage "https://github.com/SecH0us3/veripii"
+  # macOS archive; on_linux overrides it. It is not inside on_arm because "brew tap" also loads
+  # a trusted formula as Intel macOS and rejects it without a URL.
+  url "https://github.com/SecH0us3/veripii/releases/download/v0.22.1/veripii-v0.22.1-aarch64-apple-darwin.tar.gz"
+  sha256 "6d31b2aafe5fa3702cbef58b7a779ca0bab08dd39414fd26bc5e0907b8ec26e2"
   license "Apache-2.0"
 
   # Intel macOS (x86_64-apple-darwin) binaries are not published; only Apple Silicon is supported on macOS.
   on_macos do
     depends_on arch: :arm64
-
-    on_arm do
-      url "https://github.com/SecH0us3/veripii/releases/download/v0.22.1/veripii-v0.22.1-aarch64-apple-darwin.tar.gz"
-      sha256 "6d31b2aafe5fa3702cbef58b7a779ca0bab08dd39414fd26bc5e0907b8ec26e2"
-    end
   end
 
   on_linux do

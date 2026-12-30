@@ -158,16 +158,15 @@ cat > "${FORMULA_TMP}" <<EOF
 class Veripii < Formula
   desc "Autonomous offline PII/PCI scanner for Git & CI/CD pipelines"
   homepage "https://github.com/${RELEASE_REPO}"
+  # macOS archive; on_linux overrides it. It is not inside on_arm because "brew tap" also loads
+  # a trusted formula as Intel macOS and rejects it without a URL.
+  url "${RELEASE_BASE_URL}/${DARWIN_ARM64_ARCHIVE}"
+  sha256 "${DARWIN_ARM64_SHA}"
   license "Apache-2.0"
 
   # Intel macOS (x86_64-apple-darwin) binaries are not published; only Apple Silicon is supported on macOS.
   on_macos do
     depends_on arch: :arm64
-
-    on_arm do
-      url "${RELEASE_BASE_URL}/${DARWIN_ARM64_ARCHIVE}"
-      sha256 "${DARWIN_ARM64_SHA}"
-    end
   end
 
   on_linux do
