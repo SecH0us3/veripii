@@ -396,26 +396,112 @@ pub(crate) struct InteractiveContext<'a> {
 
 struct AltScreenGuard {
     active: bool,
+    #[cfg(unix)]
+    saved_mode: Option<rustix::termios::Termios>,
 }
 
 impl AltScreenGuard {
     fn enter(is_tty: bool) -> Self {
         if is_tty {
             let mut err = std::io::stderr();
-            let _ = err.write_all(b"\x1b[?1049h\x1b[?25l");
+            // A shell or an earlier program can leave application cursor and keypad
+            // modes on. Then arrows arrive as `ESC O A`, so switch both modes off.
+            let _ = err.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?1l\x1b>");
             let _ = err.flush();
         }
-        Self { active: is_tty }
+        Self {
+            active: is_tty,
+            #[cfg(unix)]
+            saved_mode: if is_tty { enter_raw_mode() } else { None },
+        }
     }
 }
 
 impl Drop for AltScreenGuard {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(saved) = &self.saved_mode {
+            let _ = rustix::termios::tcsetattr(
+                std::io::stdin(),
+                rustix::termios::OptionalActions::Drain,
+                saved,
+            );
+        }
         if self.active {
             let mut err = std::io::stderr();
             let _ = err.write_all(b"\x1b[?25h\x1b[?1049l");
             let _ = err.flush();
         }
+    }
+}
+
+/// Keeps the terminal in raw mode for the whole session and returns the mode to restore.
+///
+/// `Term::read_key` switches to raw mode and back for every key. Between two keys the
+/// terminal echoes input and buffers lines, so the rest of a key sequence can get lost.
+#[cfg(unix)]
+fn enter_raw_mode() -> Option<rustix::termios::Termios> {
+    use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
+    let stdin = std::io::stdin();
+    let saved = tcgetattr(&stdin).ok()?;
+    let mut raw = saved.clone();
+    raw.make_raw();
+    // Keep output processing, so that `\n` still returns to column 1.
+    raw.output_modes = saved.output_modes;
+    tcsetattr(&stdin, OptionalActions::Drain, &raw).ok()?;
+    Some(saved)
+}
+
+/// Reads one key and joins the sequences that `console` returns in pieces.
+///
+/// `console` knows `ESC [ A` but splits `ESC O A` and `ESC [ 1 ; 5 A`. The last letter
+/// would then act as a hotkey: `B` baselines a file, `R` redacts it.
+fn read_full_key(mut read: impl FnMut() -> std::io::Result<Key>) -> std::io::Result<Key> {
+    const MAX_SEQUENCE_CHARS: usize = 32;
+    let key = read()?;
+    let Key::UnknownEscSeq(mut seq) = key else {
+        return Ok(key);
+    };
+    loop {
+        let complete = match seq.as_slice() {
+            ['O'] | ['['] => false,
+            ['[', rest @ ..] => rest.iter().any(|c| matches!(c, '\x40'..='\x7e')),
+            _ => true,
+        };
+        if complete || seq.len() >= MAX_SEQUENCE_CHARS {
+            break;
+        }
+        match read()? {
+            Key::Char(c) => seq.push(c),
+            // Not part of the sequence: drop the sequence, keep the key.
+            other => return Ok(other),
+        }
+    }
+    Ok(decode_escape_sequence(&seq).unwrap_or(Key::UnknownEscSeq(seq)))
+}
+
+fn decode_escape_sequence(seq: &[char]) -> Option<Key> {
+    let (last, params) = match seq {
+        ['O', last] => (*last, String::new()),
+        ['[', params @ .., last] => (*last, params.iter().collect::<String>()),
+        _ => return None,
+    };
+    match last {
+        'A' => Some(Key::ArrowUp),
+        'B' => Some(Key::ArrowDown),
+        'C' => Some(Key::ArrowRight),
+        'D' => Some(Key::ArrowLeft),
+        'H' => Some(Key::Home),
+        'F' => Some(Key::End),
+        'M' if seq[0] == 'O' => Some(Key::Enter),
+        '~' => match params.split(';').next()? {
+            "1" | "7" => Some(Key::Home),
+            "4" | "8" => Some(Key::End),
+            "5" => Some(Key::PageUp),
+            "6" => Some(Key::PageDown),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -450,6 +536,7 @@ enum InputEvent {
     Yes,
     No,
     Quit,
+    Interrupt,
 }
 
 enum InputSource {
@@ -472,9 +559,12 @@ impl InputSource {
     fn next_event(&mut self, in_filter_mode: bool, in_confirm_mode: bool) -> Option<InputEvent> {
         match self {
             Self::Tty(term) => loop {
-                let Ok(key) = term.read_key() else {
+                let Ok(key) = read_full_key(|| term.read_key_raw()) else {
                     return None;
                 };
+                if key == Key::CtrlC {
+                    return Some(InputEvent::Interrupt);
+                }
                 if in_filter_mode {
                     return match key {
                         Key::Enter | Key::Escape => Some(InputEvent::Enter),
@@ -3162,8 +3252,9 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
     let mut session_pseudonym_key: Option<Zeroizing<[u8; 32]>> = None;
     let mut context_cache: Option<ContextCache> = None;
     let mut input = InputSource::new(is_tty);
-    let _alt_guard = AltScreenGuard::enter(is_tty);
+    let alt_guard = AltScreenGuard::enter(is_tty);
     let mut err = std::io::stderr();
+    let mut interrupted = false;
 
     loop {
         if cursor >= visible.len() && !visible.is_empty() {
@@ -3239,6 +3330,10 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
         let Some(event) = input.next_event(in_filter, confirm.is_some()) else {
             break;
         };
+        if event == InputEvent::Interrupt {
+            interrupted = true;
+            break;
+        }
         status_msg = None;
 
         if in_filter {
@@ -3612,7 +3707,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
         }
 
         match event {
-            InputEvent::Quit => break,
+            InputEvent::Quit | InputEvent::Interrupt => break,
             InputEvent::Back => {
                 if screen == Screen::FileDetails {
                     screen = Screen::FileList;
@@ -3758,7 +3853,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
                     status_msg = Some(match open_file_in_os(g, is_tty) {
                         Ok(action) => (
                             StatusKind::Info,
-                            format!("{} {}", action.status_verb(), g.display_path),
+                            format!("{} {}", action.status_verb(), open_display_path(g)),
                         ),
                         Err(msg) => (StatusKind::Error, msg),
                     });
@@ -4141,7 +4236,7 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
     }
 
     drop(context_cache);
-    drop(_alt_guard);
+    drop(alt_guard);
 
     let mut excluded = 0usize;
     let mut deleted = 0usize;
@@ -4189,7 +4284,10 @@ pub(crate) fn run(ctx: InteractiveContext<'_>) -> i32 {
         eprintln!("{baseline_hint}");
     }
 
-    if ctx.summary.scan_errors > 0 || (ctx.fail_on_skipped && ctx.summary.skipped > 0) {
+    if interrupted {
+        // The usual exit code after Ctrl+C.
+        130
+    } else if ctx.summary.scan_errors > 0 || (ctx.fail_on_skipped && ctx.summary.skipped > 0) {
         2
     } else if has_remaining_block
         || (ctx.fail_on_inline_allow && ctx.summary.inline_allow_count > 0)
@@ -4493,7 +4591,12 @@ fn is_macos_safe_binary_ext(ext: &str) -> bool {
     matches!(
         ext,
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tiff" | "tif" | "heic" | "pdf"
-    )
+    ) || is_macro_free_office_ext(ext)
+}
+
+/// Office Open XML files with these extensions cannot hold macros.
+fn is_macro_free_office_ext(ext: &str) -> bool {
+    matches!(ext, "docx" | "xlsx" | "pptx")
 }
 
 fn is_linux_safe_open_ext(ext: &str) -> bool {
@@ -4549,7 +4652,15 @@ fn is_linux_safe_open_ext(ext: &str) -> bool {
             | "tiff"
             | "tif"
             | "pdf"
-    )
+            | "zip"
+            | "tar"
+            | "gz"
+            | "tgz"
+            | "bz2"
+            | "xz"
+            | "7z"
+            | "rar"
+    ) || is_macro_free_office_ext(ext)
 }
 
 fn is_windows_blocked_ext(ext: &str) -> bool {
@@ -4643,20 +4754,31 @@ fn inspect_open_file_content(path: &Path) -> Result<(bool, bool), String> {
     Ok((is_binary, has_shebang))
 }
 
+/// Path of the file that `o` opens, as shown to the user.
+fn open_display_path(group: &FileGroup) -> &str {
+    if group.container.is_none() {
+        return &group.display_path;
+    }
+    group
+        .display_path
+        .split_once("!/")
+        .map_or(group.display_path.as_str(), |(outer, _)| outer)
+}
+
 fn resolve_open_target(group: &FileGroup) -> Result<OpenTarget, String> {
     if !group.filesystem_source || group.commit_oid.is_some() {
         return Err("cannot open Git or non-filesystem sources".to_string());
     }
-    if group.container.is_some() {
-        return Err("cannot open container entries directly".to_string());
-    }
     if group.status == FileStatus::Deleted {
         return Err("cannot open deleted file".to_string());
     }
-    let meta = std::fs::symlink_metadata(&group.path).map_err(|e| {
+    // A page of a PDF or an entry of an archive is not a file: open the file that holds it.
+    let disk_path = group.container.as_deref().unwrap_or(&group.path);
+    let shown = open_display_path(group);
+    let meta = std::fs::symlink_metadata(disk_path).map_err(|e| {
         format!(
             "cannot stat {}: {}",
-            sanitize_terminal(&group.display_path),
+            sanitize_terminal(shown),
             sanitize_terminal(&e.to_string())
         )
     })?;
@@ -4664,10 +4786,10 @@ fn resolve_open_target(group: &FileGroup) -> Result<OpenTarget, String> {
         return Err("refusing to open symlink or non-regular file".to_string());
     }
 
-    let abs_path = std::fs::canonicalize(&group.path).map_err(|e| {
+    let abs_path = std::fs::canonicalize(disk_path).map_err(|e| {
         format!(
             "cannot resolve {}: {}",
-            sanitize_terminal(&group.display_path),
+            sanitize_terminal(shown),
             sanitize_terminal(&e.to_string())
         )
     })?;
@@ -4677,7 +4799,7 @@ fn resolve_open_target(group: &FileGroup) -> Result<OpenTarget, String> {
     let abs_meta = std::fs::symlink_metadata(&abs_path).map_err(|e| {
         format!(
             "cannot stat {}: {}",
-            sanitize_terminal(&group.display_path),
+            sanitize_terminal(shown),
             sanitize_terminal(&e.to_string())
         )
     })?;
@@ -5707,14 +5829,49 @@ mod tests {
             }
         );
 
+        // Office files without macros open in their application. Archives open on Linux
+        // only: on macOS the default application would unpack them next to the archive.
+        for (name, macos_action) in [
+            ("doc.docx", OpenAction::Launched),
+            ("table.xlsx", OpenAction::Launched),
+            ("slides.pptx", OpenAction::Launched),
+            ("archive.zip", OpenAction::Revealed),
+            ("backup.tar", OpenAction::Revealed),
+        ] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, b"BIN\x00data").unwrap();
+            let t = resolve_open_target(&make_group(p)).unwrap();
+            for (platform, action) in [
+                (OpenPlatform::Macos, macos_action),
+                (OpenPlatform::UnixOther, OpenAction::Launched),
+            ] {
+                let build = |exec_bit| {
+                    build_open_command_with_env(
+                        &t.abs_path,
+                        exec_bit,
+                        t.is_binary,
+                        t.has_shebang,
+                        true,
+                        platform,
+                    )
+                };
+                assert_eq!(build(false).unwrap().action, action, "{name}");
+                // A file with the execute bit is never launched.
+                assert!(
+                    build(true).map_or(true, |spec| spec.action == OpenAction::Revealed),
+                    "{name}"
+                );
+            }
+        }
+
         for name in [
             "setup.exe",
             "disk.dmg",
             "install.pkg",
             "App.app",
             "evil.desktop",
-            "archive.zip",
-            "doc.docx",
+            "doc.docm",
+            "legacy.doc",
             "data.db",
         ] {
             let p = dir.path().join(name);
@@ -5796,7 +5953,7 @@ mod tests {
             }
         );
 
-        // Refuses directory, symlink, deleted, Git, and container sources.
+        // Refuses directory, symlink, deleted, and Git sources.
         let subdir = dir.path().join("subdir");
         std::fs::create_dir(&subdir).unwrap();
         assert!(resolve_open_target(&make_group(subdir)).is_err());
@@ -5829,11 +5986,81 @@ mod tests {
             "cannot open Git or non-filesystem sources"
         );
 
-        let mut container_group = make_group(txt);
-        container_group.container = Some(PathBuf::from("archive.zip"));
+        // A PDF page, an archive entry and a nested entry open the file on disk.
+        let pdf = dir.path().join("report.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7\n\0").unwrap();
+        for inner in ["page-5", "a/b.txt", "inner.zip!/deep.txt"] {
+            let mut group = make_group(PathBuf::from(format!("{}!/{inner}", pdf.display())));
+            group.display_path = format!("report.pdf!/{inner}");
+            group.container = Some(pdf.clone());
+            let target = resolve_open_target(&group).unwrap();
+            assert_eq!(target.abs_path, std::fs::canonicalize(&pdf).unwrap());
+            assert_eq!(open_display_path(&group), "report.pdf");
+            let spec = build_open_command_with_env(
+                &target.abs_path,
+                target.has_exec_bit,
+                target.is_binary,
+                target.has_shebang,
+                true,
+                OpenPlatform::Macos,
+            )
+            .unwrap();
+            assert_eq!(spec.action, OpenAction::Launched);
+            assert_eq!(spec.args, vec![target.abs_path.into_os_string()]);
+
+            group.commit_oid = Some("deadbeef".to_string());
+            assert!(resolve_open_target(&group).is_err());
+        }
+        let mut missing = make_group(dir.path().join("gone.zip!/a.txt"));
+        missing.container = Some(dir.path().join("gone.zip"));
+        assert!(resolve_open_target(&missing).is_err());
+    }
+
+    #[test]
+    fn split_escape_sequences_become_one_key() {
+        // `console` returns the first characters as `UnknownEscSeq` and the rest as keys.
+        let read = |first: &str, rest: &str| {
+            let mut keys = vec![Key::UnknownEscSeq(first.chars().collect())];
+            keys.extend(rest.chars().map(Key::Char));
+            keys.push(Key::Tab);
+            let mut keys = keys.into_iter();
+            let key = read_full_key(|| Ok(keys.next().unwrap())).unwrap();
+            assert_eq!(keys.next(), Some(Key::Tab), "{first}{rest}: keys left over");
+            key
+        };
+        for (first, rest, expected) in [
+            ("O", "A", Key::ArrowUp),
+            ("O", "B", Key::ArrowDown),
+            ("O", "C", Key::ArrowRight),
+            ("O", "D", Key::ArrowLeft),
+            ("O", "H", Key::Home),
+            ("O", "F", Key::End),
+            ("O", "M", Key::Enter),
+            ("[1;", "1B", Key::ArrowDown),
+            ("[1;", "129A", Key::ArrowUp),
+            ("[5;", "5~", Key::PageUp),
+            ("[6;", "5~", Key::PageDown),
+            ("[", "B", Key::ArrowDown),
+        ] {
+            assert_eq!(read(first, rest), expected, "{first}{rest}");
+        }
+        // F1-F4 and unknown sequences must not reach the `R`, `P` or `d` hotkeys.
+        for (first, rest) in [
+            ("O", "R"),
+            ("O", "P"),
+            ("[1;", "5R"),
+            ("[20", "0~"),
+            ("x", ""),
+        ] {
+            assert!(
+                matches!(read(first, rest), Key::UnknownEscSeq(_)),
+                "{first}{rest}"
+            );
+        }
+        // Ordinary keys pass through.
         assert_eq!(
-            resolve_open_target(&container_group).unwrap_err(),
-            "cannot open container entries directly"
+            read_full_key(|| Ok(Key::Char('B'))).unwrap(),
+            Key::Char('B')
         );
     }
 

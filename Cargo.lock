@@ -2758,6 +2758,7 @@ dependencies = [
  "globset",
  "hex",
  "image",
+ "rustix",
  "ruzstd",
  "serde_json",
  "sha2",
