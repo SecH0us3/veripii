@@ -5829,14 +5829,49 @@ mod tests {
             }
         );
 
+        // Office files without macros open in their application. Archives open on Linux
+        // only: on macOS the default application would unpack them next to the archive.
+        for (name, macos_action) in [
+            ("doc.docx", OpenAction::Launched),
+            ("table.xlsx", OpenAction::Launched),
+            ("slides.pptx", OpenAction::Launched),
+            ("archive.zip", OpenAction::Revealed),
+            ("backup.tar", OpenAction::Revealed),
+        ] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, b"BIN\x00data").unwrap();
+            let t = resolve_open_target(&make_group(p)).unwrap();
+            for (platform, action) in [
+                (OpenPlatform::Macos, macos_action),
+                (OpenPlatform::UnixOther, OpenAction::Launched),
+            ] {
+                let build = |exec_bit| {
+                    build_open_command_with_env(
+                        &t.abs_path,
+                        exec_bit,
+                        t.is_binary,
+                        t.has_shebang,
+                        true,
+                        platform,
+                    )
+                };
+                assert_eq!(build(false).unwrap().action, action, "{name}");
+                // A file with the execute bit is never launched.
+                assert!(
+                    build(true).map_or(true, |spec| spec.action == OpenAction::Revealed),
+                    "{name}"
+                );
+            }
+        }
+
         for name in [
             "setup.exe",
             "disk.dmg",
             "install.pkg",
             "App.app",
             "evil.desktop",
-            "archive.zip",
-            "doc.docx",
+            "doc.docm",
+            "legacy.doc",
             "data.db",
         ] {
             let p = dir.path().join(name);
